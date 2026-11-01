@@ -1,9 +1,7 @@
 # ARCHITECTURE — ManhwaStudio
 
 Whole-project architecture map: layers, crate dependency direction, cross-layer data flow,
-shared models, background pipelines and the invariants that span crates. It is not a changelog
-and not a module guide: every directory with source code has a `MODULE_README.md` that owns its
-detail, and this file only points there. Working rules for agents live in `PROJECT_RULES.md`.
+shared models, background pipelines and the invariants that span crates.
 
 ## 1. System overview
 
@@ -656,11 +654,10 @@ logged error); the GUI thread only polls and applies results.
 ## 12. Key invariants
 
 **Threading**
-- The GUI thread never blocks: file and network I/O, image decode, saver barriers and worker
-  joins run on workers — including every screen switch of the main window (launcher entry
-  preparation, studio load, studio teardown). Backend failures never hang the GUI; AI actions gate on the pushed
-  health snapshot (`AiButton`); long runs do a one-shot `check_ai_backend_health` first.
-- No model lock is held across I/O, rendering, callbacks or a worker wait.
+- Image decode, saver barriers and every screen switch of the main window (launcher entry
+  preparation, studio load, studio teardown) run on workers. Backend failures never hang the GUI;
+  AI actions gate on the pushed health snapshot (`AiButton`); long runs do a one-shot
+  `check_ai_backend_health` first.
 
 **Shared state**
 - Cross-tab state lives only in the `Arc<Mutex<_>>` models `StudioApp` creates and shares with the tabs.

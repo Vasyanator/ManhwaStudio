@@ -196,6 +196,10 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 
 ## Unreleased
 
+### Fixes
+
+- **LaMa-MPE in the region editor** — the model no longer stops with the error that the `lama_modernised` folder was not found: it works without this folder, and there is nothing extra to install.
+
 ---
 
 # ManhwaStudio — Список изменений
@@ -397,3 +401,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 - **Расцензуренный текстовый энкодер FLUX.2 klein 9B** — теперь кодирует промпты с правильными настройками позиций (раньше они неверно читались из его конфигурации); закэшированные с ним промпты один раз кодируются заново.
 
 ## Не выпущено
+
+### Исправления
+
+- **LaMa-MPE в редакторе области** — модель больше не останавливается с ошибкой о ненайденной папке `lama_modernised`: она работает без этой папки, ничего дополнительно устанавливать не нужно.

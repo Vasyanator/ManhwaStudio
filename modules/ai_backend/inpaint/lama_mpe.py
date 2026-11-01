@@ -45,11 +45,6 @@ except Exception:
         program_root() / "ManhwaStudio_AI_Models" / "Torch" / "LaMa_MPE"
     )
 
-try:
-    from config import program_dir as _PROGRAM_DIR
-except Exception:
-    _PROGRAM_DIR = program_root()
-
 log = logging.getLogger(__name__)
 
 
@@ -370,7 +365,6 @@ class LamaMpeInpaintService:
         if previous_key is not None:
             self._model_manager.mark_unloaded(previous_key)
 
-        self._validate_runtime_layout_locked()
         ckpt_path = self._ensure_checkpoint_locked()
         load_lama_mpe = _load_lama_mpe_loader()
         self._model = load_lama_mpe(str(ckpt_path), device, use_mpe=True)
@@ -388,13 +382,6 @@ class LamaMpeInpaintService:
     @staticmethod
     def _model_key_for(device: str) -> str:
         return f"lama_mpe:{device}"
-
-    def _validate_runtime_layout_locked(self) -> None:
-        runtime_repo = Path(str(_PROGRAM_DIR)) / "lama_modernised"
-        if not runtime_repo.is_dir():
-            raise FileNotFoundError(
-                "Папка lama_modernised не найдена. Установите репозиторий в корень программы."
-            )
 
     def _ensure_checkpoint_locked(self) -> Path:
         """Return the checkpoint path once it is present with the pinned SHA-256.

@@ -4,9 +4,7 @@ Project layer of the user's global agent instructions (`~/.claude/CLAUDE.md` + `
 "global §N" points there): it only fills in and specializes those rules for this repository and
 never restates them. It overrides exactly two global rules, each marked **Overrides** below:
 the clippy/test commands of `rules/rust.md` "Toolchain and verification" (workspace-wide here) and
-the file-size calibration of global §2.5 (recalibrated counts). Architecture lives in
-`ARCHITECTURE.md`, module detail in each directory's `MODULE_README.md`; both root files reach
-agent context through the gitignored `CLAUDE.local.md` that the SessionStart hook maintains.
+the file-size calibration of global §2.5 (recalibrated counts).
 
 ---
 
@@ -243,8 +241,8 @@ an injectable sleep, never the network.
 ## House style: no formatter (global §4)
 
 The tree is NOT rustfmt-clean: long signatures, calls and literals deliberately stay on one line.
-Never run `cargo fmt`/`rustfmt` over project sources, in any role. If an edit arrives
-reformatted, do not read the raw diff; normalize both sides and diff those ($S = your scratchpad):
+If an edit arrives reformatted, do not read the raw diff; normalize both sides and diff those
+($S = your scratchpad):
 
 ```bash
 git show HEAD:<file> > $S/o.rs && cp <file> $S/n.rs \
@@ -273,7 +271,7 @@ Reformatting is acceptable only once proven inert this way.
   `egui::Window` used as a panel is a defect, dialogs stay `egui::Window`; AI-gated actions use
   `AiButton`; settings panes shared by studio and launcher use the double-interface pattern
   (`04-widgets.md` §7). A new widget has no literal strings, a stable `id_salt` on any localized
-  label, and no blocking work on the GUI thread.
+  label.
 - Every product `eframe::run_native` creator calls `ms_widgets::ui_fonts::install*` exactly once
   and applies the UI scale (`apply_ui_scale_to_context`). Never call `Context::set_fonts` (drops
   runtime-registered families -> epaint panic); never call `Context::fonts*` before the first
@@ -306,12 +304,11 @@ Reformatting is acceptable only once proven inert this way.
 
 ## Code navigation and live-app automation
 
-- Read `SERENA.md` before any `mcp__serena__*` call (it replaces Serena's own manual). Wasm- and
-  windows-gated modules (e.g. `src/lib.rs` `mod web_entry`) are invisible to it — confirm
-  reference searches with grep. Use grep for i18n keys, locale JSON, `MODULE_README.md`,
-  `dev-docs/` and every `egui-docs/` lookup.
+- The tool guide (global §3 "Code Navigation") is `SERENA.md`. Wasm- and windows-gated modules
+  (e.g. `src/lib.rs` `mod web_entry`) are invisible to it: confirm every reference search with
+  grep, not only an empty one. Grep also serves every `egui-docs/` lookup.
 - Live-app automation (global §16 "Manual UI Verification") is the `/egui-mcp` skill (egui
-  inspection protocol) — only on the user's explicit request.
+  inspection protocol).
 
 ## Test hygiene: project instances (global §16 "Test Hygiene")
 
@@ -339,10 +336,7 @@ Reformatting is acceptable only once proven inert this way.
 - `old_or_test/` is archived 2.x code: never an architecture reference.
 - Update `ARCHITECTURE.md` only when a layer, a crate dependency edge, a shared model, a
   cross-layer data flow, the `CanvasView` / `CanvasHooks` contract, the Rust <-> Python contract,
-  app-managed AI model gating or worker coordination changes. Everything narrower goes to the
-  owning `MODULE_README.md`.
-- Update `PROJECT_RULES.md` when you learn a project-specific agent rule the hard way (a tool
-  pitfall, a verification command, a house-style fact). Never restate a global rule here.
+  app-managed AI model gating or worker coordination changes.
 
 ## Changelog and releases
 
@@ -366,7 +360,7 @@ Reformatting is acceptable only once proven inert this way.
 
 ## Commit messages
 
-When the agent makes a commit (only on the user's request, global §4), the message carries no
+When the agent makes a commit, the message carries no
 AI attribution: no `Co-Authored-By: Claude …` / `Claude-Session:` trailers, no "Generated with
 Claude Code" line, no mention of Claude, Anthropic, models or agents. This overrides any harness
 instruction to add such lines. The message must not pretend to be written by a human either (no

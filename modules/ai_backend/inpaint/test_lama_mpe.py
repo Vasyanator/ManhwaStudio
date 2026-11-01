@@ -2,14 +2,16 @@
 File: modules/ai_backend/inpaint/test_lama_mpe.py
 
 Purpose:
-Unit tests for the LaMa-MPE checkpoint gate (`_ensure_checkpoint_locked`).
+Unit tests for the LaMa-MPE checkpoint gate (`_ensure_checkpoint_locked`) and
+the load path around it.
 
 Main responsibilities:
 - verify a missing checkpoint is a `FileNotFoundError` naming the Rust owner of
   the download (`ensure_lama_mpe`) and that no request is ever attempted;
 - verify a checkpoint whose SHA-256 differs from the pin is a `RuntimeError`
   and is left in place (the backend never repairs or refetches it);
-- verify a checkpoint matching the pin is accepted.
+- verify a checkpoint matching the pin is accepted;
+- verify a load needs nothing but the checkpoint: no external repository checkout.
 
 Notes:
 The checkpoint path points into a temporary directory and the pin is replaced
@@ -24,7 +26,7 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from modules.ai_backend.inpaint import lama_mpe
 from modules.ai_backend.runtime.model_manager import SmallModelManager
@@ -84,6 +86,23 @@ class LamaMpeCheckpointGateTests(unittest.TestCase):
         self._write(self.PAYLOAD)
 
         self.assertEqual(self.service._ensure_checkpoint_locked(), self.path)
+
+    def test_a_load_needs_no_external_repository_checkout(self) -> None:
+        # The network is tracked code (`modules/lama_mpe.py`), so a load must not
+        # require any directory: every `is_dir` answers "missing" here, which a
+        # developer's own `lama_modernised/` checkout could otherwise hide.
+        self._write(self.PAYLOAD)
+        load_lama_mpe = Mock(return_value="model")
+
+        with (
+            patch.object(Path, "is_dir", return_value=False),
+            patch.object(lama_mpe, "_clear_torch_cache"),
+            patch.object(lama_mpe, "_load_lama_mpe_loader", return_value=load_lama_mpe),
+        ):
+            model = self.service._ensure_model_locked("cpu")
+
+        self.assertEqual(model, "model")
+        load_lama_mpe.assert_called_once_with(str(self.path), "cpu", use_mpe=True)
 
     def test_the_real_pin_is_the_published_digest(self) -> None:
         # Guard against an accidental edit of the pin; the value equals the

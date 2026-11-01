@@ -52,8 +52,9 @@ Every service follows the same shape and is safe to copy from when adding anothe
 - `lama_mpe.py`: `LamaMpeInpaintService` — LaMa MPE (`inpaint.lama_mpe`). SHA-256-checks
   `inpainting_lama_mpe.ckpt` in `ManhwaStudio_AI_Models/Torch/LaMa_MPE` before every load and never
   downloads it: the Rust side (`ms_sysprobe::ai_models::ensure_lama_mpe`) owns the fetch, and a
-  missing file is a `FileNotFoundError` naming it. Requires a `lama_modernised/` checkout in the
-  program root (`_validate_runtime_layout_locked`). Tests: `test_lama_mpe.py`.
+  missing file is a `FileNotFoundError` naming it. The network itself is tracked code
+  (`modules/lama_mpe.py`, `modules/ffc.py`), so no external checkout is needed. Tests:
+  `test_lama_mpe.py`.
 - `aot.py`: `AotInpaintService` — AOT-GAN (`inpaint.aot`), including the ported generator
   (`AOTGenerator` and its scaled-weight-standardized conv blocks). Weights:
   `ManhwaStudio_AI_Models/Torch/AOT/inpainting.ckpt`.

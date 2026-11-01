@@ -82,12 +82,9 @@ Verified in both directions:
 **The failure is silent.** An empty result from a real blind spot is byte-identical to an empty
 result meaning "genuinely unreferenced". You cannot tell them apart from the output.
 
-Therefore, two absolute rules:
-
-1. **An empty Serena reference result is never evidence that a symbol is unused.** Confirm with
-   `grep` before removing, renaming or changing the signature of anything.
-2. **Before trusting any reference search, check how the enclosing module is declared.** One grep
-   for `mod <name>` in the parent answers it.
+Therefore, on top of global §3 ("an empty reference result is never proof"): **before trusting
+any reference search, check how the enclosing module is declared.** One grep for `mod <name>` in
+the parent answers it.
 
 Symbol *listing* is unaffected — `get_symbols_overview` and `find_symbol` are syntactic and do
 show both cfg branches (they list `wasm_stub` and `inner` side by side).
@@ -136,13 +133,8 @@ comments, docs, locale files and `MODULE_README.md`.**
 `write_memory`, `edit_memory`, `delete_memory`, `rename_memory`, `read_memory`, `list_memories`,
 `onboarding`.
 
-Serena keeps its own memory store in `.serena/memories`. It is empty and onboarding has never been
-run. **Keep it that way.** This project deliberately has no persistent agent memory: project
-knowledge belongs in `ARCHITECTURE.md`, `PROJECT_RULES.md`, `MODULE_README.md`, file headers and `dev-docs/`, where it
-is revised together with the code. A memory store is a copy nobody revises — an audit of the 48
-memories this project used to keep found roughly a quarter of them factually wrong, naming
-functions that no longer existed and features described as unbuilt that had shipped. Serena's
-store has exactly the same failure mode. Do not call `onboarding`; it exists to populate it.
+Forbidden by global §3 "No External Memory". The store `.serena/memories` is empty and onboarding
+has never been run.
 
 ---
 
