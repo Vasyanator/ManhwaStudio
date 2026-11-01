@@ -28,7 +28,9 @@ Notes:
 - The title `settings.json` is written ONLY through `ms_docstore::update` (serialized,
   atomic, malformed file never overwritten); this module edits only its own keys there. The
   project writer stores the whole per-title layout plus `canvas.layout_per_title` (the per-title
-  marker, `ms_project::canvas_layout`); the user writer stores only the cross-title preferences.
+  marker, `ms_project::canvas_layout`) and the bubble order, its one key outside `canvas`
+  (`composition.method`, `ms_project::bubble_order`); the user writer stores only the
+  cross-title preferences.
 - This module keeps settings-specific logic out of the main canvas facade.
 */
 
@@ -103,6 +105,7 @@ pub fn canvas_state_from_project(settings: &CanvasSettings) -> CanvasState {
         cache_pages: settings.cache_pages,
         translation_status_display: TranslationStatusDisplay::from_str(&settings.translation_status_display),
         hint_show_outside_default: settings.hint_show_outside_default,
+        bubble_order_mode: settings.bubble_order_mode,
         ..base
     }
 }
@@ -141,6 +144,7 @@ pub fn shared_settings_from_state(state: &CanvasState) -> SharedCanvasSettings {
         cache_pages: state.cache_pages,
         translation_status_display: state.translation_status_display.as_str().to_string(),
         hint_show_outside_default: state.hint_show_outside_default,
+        bubble_order_mode: state.bubble_order_mode,
     }
 }
 
@@ -196,6 +200,7 @@ impl CanvasView {
         self.state.translation_status_display =
             TranslationStatusDisplay::from_str(&snapshot.translation_status_display);
         self.state.hint_show_outside_default = snapshot.hint_show_outside_default;
+        self.state.bubble_order_mode = snapshot.bubble_order_mode;
         self.sync_cache_pages_setting_to_model();
     }
 
@@ -275,9 +280,9 @@ impl CanvasView {
 /// serialized `ms_docstore::update` read-modify-write.
 ///
 /// The mutator edits ONLY the keys this writer owns (`canvas.*` fields of the snapshot including
-/// the whole layout and the per-title marker, the four top-level legacy bubble/focus mirrors and
-/// the listed retired-key removals); every other section
-/// (`OCR`, `canvas.project_custom_spellcheck_words`, ...) is kept as found, and the document
+/// the whole layout and the per-title marker, `composition.method`, the four top-level legacy
+/// bubble/focus mirrors and the listed retired-key removals); every other section and key
+/// (`OCR`, `composition.limit`, `canvas.project_custom_spellcheck_words`, ...) is kept as found, and the document
 /// lock serializes this writer against the other `settings.json` writers.
 ///
 /// # Errors
@@ -305,9 +310,10 @@ pub fn save_canvas_settings_to_project_file(
 
 /// Writes the project-scoped canvas keys of `snapshot` into the `settings.json` root object: the
 /// whole layout (`CanvasLayout::write_json_object` of `snapshot.layout()`) plus the per-title marker
-/// `canvas.layout_per_title = true`, the other project-scoped fields, and, for older builds, the
-/// legacy root mirror of the bubble mode, the two display types and the on-top focus. Removes a
-/// few retired keys; every other key is kept.
+/// `canvas.layout_per_title = true`, the other project-scoped fields, the bubble order (the only
+/// key outside `canvas`: `composition.method`, shared with the Translation tab's section writer,
+/// which never writes it) and, for older builds, the legacy root mirror of the bubble mode, the two
+/// display types and the on-top focus. Removes a few retired keys; every other key is kept.
 fn apply_project_canvas_snapshot(root_obj: &mut Map<String, Value>, snapshot: &SharedCanvasSettings) {
     let layout = snapshot.layout();
     let mut canvas_obj = root_obj
@@ -369,6 +375,7 @@ fn apply_project_canvas_snapshot(root_obj: &mut Map<String, Value>, snapshot: &S
     canvas_obj.remove("copy_from_field");
     canvas_obj.remove("paste_into_field");
     root_obj.insert("canvas".to_string(), Value::Object(canvas_obj));
+    snapshot.bubble_order_mode.write_to_title_settings(root_obj);
 
     // Legacy root mirror: builds before the per-title layout read these root keys as a fallback.
     root_obj.insert(
@@ -497,6 +504,7 @@ mod tests {
             TranslationStatusDisplay::from_str(&project_canvas_settings.translation_status_display);
         canvas.state.hint_show_outside_default =
             project_canvas_settings.hint_show_outside_default;
+        canvas.state.bubble_order_mode = project_canvas_settings.bubble_order_mode;
         canvas.canvas_snapshot()
     }
 
@@ -533,6 +541,7 @@ mod tests {
             translation_status_display: "until_next".to_string(),
             hint_show_outside_default: true,
             layout_preset: ms_project::LayoutPresetSelection::None,
+            bubble_order_mode: ms_project::BubbleOrderMode::Order,
         }
     }
 
@@ -682,6 +691,34 @@ mod tests {
         Ok(())
     }
 
+    /// The bubble order travels from the project settings to the shared snapshot and back into a
+    /// canvas that pulls it.
+    #[test]
+    fn bubble_order_reaches_a_pulling_canvas() {
+        let snapshot = shared_canvas_settings_from_project(&non_default_settings());
+        assert_eq!(snapshot.bubble_order_mode, ms_project::BubbleOrderMode::Order);
+        let mut canvas = CanvasView::default();
+        assert_eq!(canvas.state.bubble_order_mode, ms_project::BubbleOrderMode::Height);
+        canvas.apply_canvas_snapshot(&snapshot);
+        assert_eq!(canvas.state.bubble_order_mode, ms_project::BubbleOrderMode::Order);
+    }
+
+    /// The bubble order lands in `composition.method`, with the section's other keys (the
+    /// Translation tab's) kept, and is the only thing this writer changes there.
+    #[test]
+    fn project_save_writes_the_bubble_order_into_the_composition_section() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let path = dir.path().join("settings.json");
+        let seed = r#"{"composition":{"method":"height","limit":900,"preset":{"user":"mine"}}}"#;
+        std::fs::write(&path, seed).map_err(|err| err.to_string())?;
+        let snapshot = SharedCanvasSettings { bubble_order_mode: ms_project::BubbleOrderMode::Order, ..SharedCanvasSettings::default() };
+        save_canvas_settings_to_project_file(&path, &snapshot)?;
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
+        assert_eq!(written["composition"], serde_json::json!({"method": "order", "limit": 900, "preset": {"user": "mine"}}));
+        assert!(written["canvas"].as_object().is_some_and(|canvas| !canvas.contains_key("method")));
+        Ok(())
+    }
+
     /// Sorted keys of the JSON object at `pointer` in `root` (empty when absent).
     fn object_keys(root: &Value, pointer: &str) -> Vec<String> {
         let mut keys: Vec<String> = root.pointer(pointer).and_then(Value::as_object).map(|obj| obj.keys().cloned().collect()).unwrap_or_default();
@@ -713,7 +750,8 @@ mod tests {
         let mut expected_canvas: Vec<String> = ["layout_per_title", "bubble_type", "show_bubbles", "show_bubble_status", "bubble_opacity", "side_margin_px", "tabs_autosync_enabled", "auto_insert_last_character", "spellcheck_original", "spellcheck_translation", "cache_pages", "translation_status_display", "hint_show_outside_default", "foreign_canvas"].iter().chain(CanvasLayout::JSON_KEYS.iter()).map(|key| (*key).to_string()).collect();
         expected_canvas.sort();
         assert_eq!(object_keys(&written, "/canvas"), expected_canvas);
-        let mut expected_root: Vec<String> = ["canvas", "bubble_type", "editable_bubble_type", "readonly_bubble_type", "on_top_focus_mode", "foreign_root"].iter().map(|key| (*key).to_string()).collect();
+        assert_eq!(object_keys(&written, "/composition"), ["method"]);
+        let mut expected_root: Vec<String> = ["canvas", "composition", "bubble_type", "editable_bubble_type", "readonly_bubble_type", "on_top_focus_mode", "foreign_root"].iter().map(|key| (*key).to_string()).collect();
         expected_root.sort();
         assert_eq!(object_keys(&written, ""), expected_root);
         Ok(())

@@ -196,8 +196,17 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 
 ## Unreleased
 
+### New features
+
+- **Merging bubbles from the canvas menu** — the right-click menu of a text bubble on the Translation canvas has «Merge with previous» and «Merge with next». Each item shows a grey piece of the bubble it will merge with (its translation, or its original if the translation is empty). That bubble is removed and its original and translation are added to the current bubble on a new line, at the start or at the end. Image and hint bubbles are skipped, the merge can cross pages, and one undo brings both bubbles back. The order is the one set in the Composition panel.
+
+### Behaviour changes
+
+- **Bubble order belongs to the canvas** — the order switch in the Composition panel now sets a canvas parameter of the title, and titles keep the order they had. Composition presets no longer store the order: selecting a preset leaves it as it is, and the order no longer counts as a difference from the preset.
+
 ### Fixes
 
+- **Undo of bubble text edits** — after undoing the first edit of a bubble its card kept showing the new text, and the next save could write it back. Undo now restores the card too; the same applies to paste and to machine translation results.
 - **LaMa-MPE in the region editor** — the model no longer stops with the error that the `lama_modernised` folder was not found: it works without this folder, and there is nothing extra to install.
 
 ---
@@ -402,6 +411,15 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 
 ## Не выпущено
 
+### Новые возможности
+
+- **Объединение пузырей из меню холста** — в меню ПКМ текстового пузыря на холсте перевода появились пункты «Объединить с предыдущим» и «Объединить со следующим». В пункте серым показан кусок пузыря, с которым произойдёт объединение (перевод, а если он пуст — оригинал). Этот пузырь удаляется, а его оригинал и перевод добавляются в текущий новой строкой, в начале или в конце. Пузыри-картинки и подсказки пропускаются, объединять можно через границу страниц, одна отмена возвращает оба пузыря. Порядок задаётся на панели компоновки.
+
+### Изменения поведения
+
+- **Порядок пузырей стал параметром холста** — переключатель порядка на панели компоновки теперь меняет параметр холста тайтла, а тайтлы сохраняют свой порядок. Пресеты компоновки больше не хранят порядок: выбор пресета его не меняет, и порядок не считается отличием от пресета.
+
 ### Исправления
 
+- **Отмена правок текста пузыря** — после отмены первой правки карточка пузыря продолжала показывать новый текст, а следующее сохранение могло вернуть его обратно. Теперь отмена восстанавливает и карточку; то же относится к вставке и результатам машинного перевода.
 - **LaMa-MPE в редакторе области** — модель больше не останавливается с ошибкой о ненайденной папке `lama_modernised`: она работает без этой папки, ничего дополнительно устанавливать не нужно.

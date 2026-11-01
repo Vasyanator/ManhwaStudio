@@ -17,12 +17,13 @@ Key tests:
 - marker_title_reads_only_the_title
 - kind_decides_the_legacy_compact_mode / kind_picks_the_fallback_preset
 - fallback_follows_the_users_builtin_override
+- bubble_order_reads_the_composition_method / project_defaults_keep_an_order_title
 
 Notes:
 Pure: the reader takes JSON values, no file is touched.
 */
 
-use super::{BuiltinLayoutPreset, CanvasLayout, CanvasSettings, LayoutPresetSelection, canvas_settings_from_config};
+use super::{BubbleOrderMode, BuiltinLayoutPreset, CanvasLayout, CanvasSettings, LayoutPresetSelection, canvas_settings_from_config};
 use serde_json::{Value, json};
 
 /// One preset-owned field as the reader sees it: its JSON key, a getter rendering the read value
@@ -219,4 +220,24 @@ fn fallback_follows_the_users_builtin_override() {
     assert_eq!(legacy.aside_compact_mode, "none", "the legacy compact mode is the factory row's");
     let pages = read(&json!({"comic_type": "pages", "canvas": {"layout_per_title": true}}), &user);
     assert_eq!(CanvasLayout::of(&pages), BuiltinLayoutPreset::Pages.factory(), "another kind is untouched");
+}
+
+/// The bubble order is outside the layout set: it comes from the title's `composition.method`,
+/// never from `user_config`.
+#[test]
+fn bubble_order_reads_the_composition_method() {
+    assert_eq!(read(&json!({"composition": {"method": "order"}}), &json!({})).bubble_order_mode, BubbleOrderMode::Order);
+    assert_eq!(read(&json!({"composition": {"method": "height"}}), &json!({})).bubble_order_mode, BubbleOrderMode::Height);
+    assert_eq!(read(&json!({}), &json!({"Canvas": {"bubble_order_mode": "order"}})).bubble_order_mode, BubbleOrderMode::Height);
+}
+
+/// The project defaults backfill runs before the reader and fills only MISSING keys: the one
+/// defaulted key is `composition.method`, so an `order` title survives it, and no `canvas.*`
+/// default may exist that the reader would prefer.
+#[test]
+fn project_defaults_keep_an_order_title() {
+    let defaults = ms_config::project_config_defaults();
+    assert_eq!(BubbleOrderMode::from_title_settings(&defaults), BubbleOrderMode::Height);
+    let canvas = defaults.get("canvas").and_then(Value::as_object).expect("canvas defaults section");
+    assert!(canvas.keys().all(|key| !key.contains("order")), "{canvas:?}");
 }

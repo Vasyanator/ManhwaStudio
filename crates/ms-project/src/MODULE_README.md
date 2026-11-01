@@ -89,6 +89,14 @@ joined onto a chapter or title directory.
   lenient decode, `effective_builtin` / `fallback_for_kind` / `effective`), its operations
   `LayoutPresetOp` and their writer (`apply_layout_preset_op_to_user_config` pure,
   `apply_layout_preset_op` one `ms_config::update_user_config_file` RMW). Re-exported from `lib.rs`.
+- `bubble_order.rs`: the ONE owner of the chapter's bubble reading order — `BubbleOrderMode`
+  (`Height` / `Order`, frozen tokens `height` / `order`, re-exported from `lib.rs`), the one
+  comparator (`BubbleOrderMode::compare` over a `BubbleSortKey`, for callers without a `Bubble`;
+  `compare_bubbles` over bubbles), the lenient `Bubble::extra` integer read
+  (`bubble_extra_i32`, `bubble_order_value`) and the per-title setting's codec over
+  `composition.method` (`from_title_settings` / `write_to_title_settings`).
+  `CanvasSettings::bubble_order_mode` is outside the layout set. Equal keys keep the input order: sort stably, there
+  is no id tie-break.
 - `canvas_settings_tests.rs`: tests of the canvas-settings reader (`canvas_settings_from_config`):
   characterization of the legacy per-field document precedence, root fallbacks and clamps, plus
   the per-title (marker) read and the kind-dependent migration parts.

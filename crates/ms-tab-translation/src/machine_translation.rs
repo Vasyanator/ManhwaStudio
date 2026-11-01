@@ -120,7 +120,9 @@ use ms_project::{Bubble, ProjectData};
 use ms_log::runtime_log;
 use ms_tabs_simple::characters::load_characters_for_notes;
 use ms_tabs_simple::terms::load_terms_for_notes;
-use crate::panels::bubbles::{bubble_extra_i32, bubble_extra_string};
+use crate::panels::bubbles::bubble_extra_string;
+use ms_project::BubbleOrderMode;
+use ms_project::bubble_order::BubbleSortKey;
 #[cfg(not(target_arch = "wasm32"))]
 use ms_ai_api::genai::chat::{
     CacheControl, ChatMessage, ChatOptions, ChatRequest, ContentPart, ReasoningEffort,
@@ -250,6 +252,16 @@ impl AiMtSortMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "number" | "id" => Self::Number,
             _ => Self::Height,
+        }
+    }
+
+    /// The bubble order this mode sorts by. The panel's own switch and key stay; only the
+    /// comparison is shared with the rest of the program.
+    #[must_use]
+    fn bubble_order_mode(self) -> BubbleOrderMode {
+        match self {
+            Self::Height => BubbleOrderMode::Height,
+            Self::Number => BubbleOrderMode::Order,
         }
     }
 }
@@ -2011,18 +2023,11 @@ fn split_ai_mt_batches(items: &[MtTranslateItem], batch_size: usize) -> Vec<&[Mt
     batches
 }
 
+/// Stably sorts `items` by the program's one bubble comparator, in `sort_mode`'s order.
 fn sort_ai_mt_items(items: &mut [MtTranslateItem], sort_mode: AiMtSortMode) {
-    items.sort_by(|a, b| match sort_mode {
-        AiMtSortMode::Height => a
-            .page_idx
-            .cmp(&b.page_idx)
-            .then_with(|| a.img_v.total_cmp(&b.img_v)),
-        AiMtSortMode::Number => a
-            .page_idx
-            .cmp(&b.page_idx)
-            .then(a.order.cmp(&b.order))
-            .then_with(|| a.img_v.total_cmp(&b.img_v)),
-    });
+    let mode = sort_mode.bubble_order_mode();
+    let key = |item: &MtTranslateItem| BubbleSortKey { page: item.page_idx, order: item.order, img_v: item.img_v };
+    items.sort_by(|a, b| mode.compare(key(a), key(b)));
 }
 
 /// System prompt of the batched mode: instruction, languages, the answer format and the project
@@ -2881,10 +2886,6 @@ pub fn character_for_bubble(bubble: &Bubble, use_character_names: bool) -> Strin
     }
 }
 
-pub fn bubble_order_for_sort(bubble: &Bubble) -> i32 {
-    bubble_extra_i32(&bubble.extra, "bubble_order", 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3179,6 +3180,24 @@ mod tests {
             err.starts_with(prefix),
             "expected the image-load error, got {err:?}"
         );
+    }
+
+    /// Both AI MT sort modes reach the shared comparator: `Number` is the numbered bubble order.
+    #[test]
+    fn ai_sort_modes_map_onto_the_shared_bubble_order() {
+        let keyed = |bubble_id: i64, page_idx: usize, order: i32, img_v: f32| {
+            let mut item = text_item(bubble_id, true);
+            item.page_idx = page_idx;
+            item.order = order;
+            item.img_v = img_v;
+            item
+        };
+        let ids = |items: &[MtTranslateItem]| items.iter().map(|item| item.bubble_id).collect::<Vec<_>>();
+        let mut items = vec![keyed(1, 1, 0, 0.1), keyed(2, 0, 2, 0.2), keyed(3, 0, 1, 0.9)];
+        sort_ai_mt_items(&mut items, AiMtSortMode::Height);
+        assert_eq!(ids(&items), [2, 3, 1]);
+        sort_ai_mt_items(&mut items, AiMtSortMode::Number);
+        assert_eq!(ids(&items), [3, 2, 1]);
     }
 
     /// Builds a plain text replica with the given translate flag for batching/context tests.

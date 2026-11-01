@@ -352,7 +352,7 @@ extension point for tab behaviour:
 | Area | Methods |
 |---|---|
 | Page overlays | `draw_canvas_mask_overlay_on_page`, `draw_canvas_overlay_on_page`, `draw_canvas_overlay_top_left` (tab panels + panel dock) |
-| Bubble cards | `has_bubble_header`, `build_bubble_header`, `readonly_aside_header_width_hint`, `build_bubble_footer`, `on_bubble_action` |
+| Bubble cards | `has_bubble_header`, `build_bubble_header`, `readonly_aside_header_width_hint`, `build_bubble_footer`, `on_bubble_action`, `on_bubble_merge_refused` |
 | Bubble visibility / status | `should_hide_on_top_bubble`, `should_hide_aside_bubble_line`, `bubble_status_style` |
 | Page context menu | `draw_canvas_page_context_menu`, `suppress_canvas_page_context_menu`, `page_menu_create_bubble_shortcut` (the tab's create-bubble binding text; the canvas names no tab action) |
 | Gestures / scrollbar | `on_page_click`, `canvas_scrollbar_marks` |
@@ -388,6 +388,8 @@ this high (the other two are in `ms-project` and `ms-models`, both below it). Al
   max width when on). Far links stay roughly horizontal while the near column packs invisible spacers
   at far anchor heights so its cards spread and far links thread the gaps.
 - `bubble_on_top_ui.rs`: on-page bubble widgets, focus controls, move, and resize handling.
+- `bubble_merge.rs`: the bubble menu's "merge with previous / next": neighbour rule, text join, the
+  menu section and the drain (see "Bubble merge" below).
 - `bubble_index.rs`: the frame-scoped `id -> position in ProjectData::bubbles` index
   (`FrameBubbleIndex` on `CanvasView`, reset at the start and end of `draw`, built on first use)
   shared by the aside measure / draw passes and the on-top pass. Rebuilt per frame, never cached
@@ -398,7 +400,7 @@ this high (the other two are in `ms-project` and `ms-models`, both below it). Al
   `fs::write`: this worker runs off the GUI thread and an unlocked read-modify-write here could drop
   the ORT SIGILL guard marker written concurrently under the same lock. Its title `settings.json`
   half goes through `ms_docstore::update` for the same reason: the mutator edits only the canvas
-  keys, so it cannot revert keys other writers (translation tab, spellcheck words) own.
+  keys (the `canvas` object plus the legacy mirrors and `composition.method`), so it cannot revert keys other writers (translation tab, spellcheck words) own.
   Scope split: the title half writes the whole per-title LAYOUT (`ms_project::CanvasLayout`, all
   `JSON_KEYS`) plus the marker `canvas.layout_per_title = true` (which makes the reader take the
   layout from the title alone) and a legacy root mirror of the display types and focus for older
@@ -412,6 +414,14 @@ this high (the other two are in `ms-project` and `ms-models`, both below it). Al
   `shared_canvas_settings_from_project`, the seed of `BubblesModel`'s canvas settings. Callers
   outside the crate use these instead of spelling either struct literal; a test pins the
   composition to the studio's former field-by-field seeding.
+  `CanvasState::bubble_order_mode` (rule: `ms_project::bubble_order`) travels this path too, as a
+  per-title parameter deliberately outside the 13-field layout set: no layout preset owns it and
+  Settings has no control for it (the pane still republishes it unchanged in its whole snapshot).
+  The Translation tab's Composition panel switches it inside the overlay hook. Its one key outside
+  `canvas` is `composition.method`, the key titles already stored, so the project writer sets
+  only that key of the `composition` object and the Translation tab's section writer never
+  writes it. No `canvas.*` key or default exists: the defaults backfill runs before the settings
+  reader and would flip `order` titles to `height`.
 - `helpers.rs`: stateless geometry, image, and text helper functions.
 - `pixel_grid.rs`: the ONE per-source-pixel inspection grid, shared with `tabs::ps_editor`
   (`pub(crate)` for that reason). `pixel_grid_spans` is pure geometry (clip-bounded, unit-tested);
@@ -672,6 +682,30 @@ consumer and never reads `Event::Touch` or `multi_touch()` itself.
   handle `drag_stopped` paths (`pending_upsert.insert` + clear `active_*_handle`). It is the single
   source of truth for that commit and is skipped for a normally-finishing gesture, which already
   cleared its state before the fallback runs, so each gesture commits exactly once.
+- `runtime_fingerprints` means "the model record this runtime already reflects". The history apply
+  (`apply_bubbles_history_snapshot`) and the pull (`sync_runtime_from_bubbles`) skip a bubble whose
+  fingerprint matches, so every direct model write of runtime state records the written fingerprint
+  through `BubbleRuntimeState::note_model_write` (flush, paste, `extra` patches, MT results, a merge).
+  A new write path that skips it brings the failure back: undo reverts the model, the runtime keeps
+  the new text, and the next flush writes it back. Undo tests therefore assert the RUNTIME too.
+- Bubble merge (`bubble_merge.rs`): an editable canvas' menu offers, for a `Text` bubble only, the
+  nearest `Text` bubble before and after it. Other classes are skipped; pages are crossed. The order
+  is `CanvasState::bubble_order_mode` through `ms_project::bubble_order` over the model's snapshot,
+  which is the composition panel's order; unplaced records are not in it. The menu finds the two
+  neighbours in one allocation-free scan per open frame that equals a stable sort. An item with no
+  neighbour, a bubble not in the model yet, or a transient conflict (`merge_conflict`: a drag, a
+  pending paste or delete on either bubble, one predicate shared with the drain) is disabled. Each of `text` / `original_text` joins on a new line,
+  absorbed text first for "previous", last for "next", a blank side adding nothing. The kept bubble
+  keeps its id, geometry, type and `extra`. It bypasses `pending_upsert` / `pending_delete` on
+  purpose: the regular flush holds a focused bubble back (the menu selects it) while a delete is
+  immediate, which would drop the absorbed text from the model and make two undo entries. The menu
+  only queues `pending_merge`; `apply_pending_actions` drains it after the scene pass, because a
+  card's write-back of its live text runs after its menu command, and before the delete stage. The
+  drain re-validates everything (ids, classes, gesture, paste, delete); a refusal is logged, reported
+  through `CanvasHooks::on_bubble_merge_refused` (the tab tells the user) and not retried. It flushes pending edits so
+  typing keeps its own undo entry, takes ONE history capture and writes through one
+  `BubblesModel::merge_into`, then tells the hooks `Delete` for the absorbed id. One undo restores
+  both bubbles in the runtime and the model. The translation panel's card menu has no merge.
 - Bubble text writes wait `TEXT_UPSERT_DEBOUNCE_SECS` in `pending_text_upsert` (promoted by the
   canvas draw), and the per-frame flush skips locally locked (focused / debounced / pasting)
   bubbles. A persistence point therefore calls `flush_all_bubble_edits_now` instead: it promotes
@@ -779,6 +813,7 @@ consumer and never reads `Event::Touch` or `multi_touch()` itself.
   `PIXEL_INSPECTION_MIN_DEVICE_PX` in `lib.rs`.
 - To change bubble editing behavior, start in `bubble_runtime.rs` and the relevant
   bubble UI module.
+- To change the merge rule, its menu section or its drain, edit `bubble_merge.rs`.
 - To change hint-bubble behavior, edit `bubble_runtime.rs` (`create_hint_bubble_at_pointer_shortcut`,
   `promote_bubble_to_hint`, `is_runtime_bubble_hidden` and its three call sites, the write-back in
   `flush_bubble_upserts_to_model`), `helpers.rs::hint_show_outside_from_extra`, and

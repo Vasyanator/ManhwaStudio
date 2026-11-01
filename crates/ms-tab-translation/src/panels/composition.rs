@@ -7,7 +7,8 @@ bubbles, hosts the plain/MiniJinja formatting options, and exports the result to
 
 Main responsibilities:
 - own `CompositionPanelOptions` (the settings boundary read and written by the tab (`tab/settings_io.rs`) through the
-  codec below)
+  codec below); the bubble order is NOT one of them: it is a canvas parameter
+  (`CanvasState::bubble_order_mode`) the panel only switches and the composer takes as an argument
 - filter, sort and format bubbles into the composed text (`compose_translation_text`)
 - own the ONE JSON mapping of `CompositionPanelOptions` (`write_composition_options_json` /
   `read_composition_options_json`, `CompositionPanelOptions::stored_form`), shared by the
@@ -40,10 +41,11 @@ unit-tested without a `ProjectData`. Composition of an input containing no hints
 byte-identical to the pre-hint composer.
 */
 
-use ms_project::{Bubble, ProjectData};
+use ms_project::bubble_order::compare_bubbles;
+use ms_project::{Bubble, BubbleOrderMode, ProjectData};
 use crate::panels::composition_presets::CompositionPresets;
 use crate::panels::bubbles::{
-    bubble_extra_bool, bubble_extra_i32, bubble_extra_string,
+    bubble_extra_bool, bubble_extra_string,
 };
 use ms_widgets::WheelSpinBox;
 use eframe::egui;
@@ -93,34 +95,12 @@ fn vars_info_text() -> &'static str {
     t!("translation.composition.variables_help")
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
-pub enum CompositionSortMethod {
-    #[default]
-    Height,
-    Order,
-}
-
-impl CompositionSortMethod {
-    pub fn key(self) -> &'static str {
-        match self {
-            CompositionSortMethod::Height => "height",
-            CompositionSortMethod::Order => "order",
-        }
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            CompositionSortMethod::Height => t!("translation.composition.sort_by_height"),
-            CompositionSortMethod::Order => t!("translation.composition.sort_by_replica_number"),
-        }
-    }
-
-    pub fn from_key(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("order") {
-            Self::Order
-        } else {
-            Self::Height
-        }
+/// The localized name of a bubble order, shown next to the panel's toggle.
+#[must_use]
+fn bubble_order_mode_title(mode: BubbleOrderMode) -> &'static str {
+    match mode {
+        BubbleOrderMode::Height => t!("translation.composition.sort_by_height"),
+        BubbleOrderMode::Order => t!("translation.composition.sort_by_replica_number"),
     }
 }
 
@@ -178,14 +158,14 @@ impl CharacterNamePosition {
     }
 }
 
-/// Every composition setting. One value is both the per-title `settings.json` `composition`
+/// Every composition setting except the bubble order, a canvas parameter
+/// (`CanvasState::bubble_order_mode`). One value is both the per-title `settings.json` `composition`
 /// section and the payload of a composition preset (`composition_presets`): its ONE JSON
 /// mapping is [`write_composition_options_json`] / [`read_composition_options_json`].
 /// `PartialEq` compares [`Self::stored_form`] values to tell "the preset differs from the
 /// screen".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositionPanelOptions {
-    pub sort_method: CompositionSortMethod,
     pub source_mode: CompositionSourceMode,
     pub ignore_translated_lines: bool,
     pub merge_same_character: bool,
@@ -231,7 +211,6 @@ pub struct CompositionPanelOptions {
 impl Default for CompositionPanelOptions {
     fn default() -> Self {
         Self {
-            sort_method: CompositionSortMethod::Height,
             source_mode: CompositionSourceMode::Original,
             ignore_translated_lines: true,
             merge_same_character: true,
@@ -290,13 +269,13 @@ fn stored_nl_replace(value: &str) -> String {
 
 /// Writes every field of `options` into a composition JSON object (the title `settings.json`
 /// `composition` section, or one entry of `composition_presets`). Keys the codec does not own
-/// (e.g. the title's selected-preset key) are left untouched. The ONE writer of this mapping.
+/// (the title's selected-preset key, and `method`, the canvas settings writer's) are left
+/// untouched. The ONE writer of this mapping.
 ///
 /// The exhaustive destructuring is deliberate: a new option field must not compile until it
 /// is given a key here and in [`read_composition_options_json`].
 pub fn write_composition_options_json(obj: &mut Map<String, Value>, options: &CompositionPanelOptions) {
     let CompositionPanelOptions {
-        sort_method,
         source_mode,
         ignore_translated_lines,
         merge_same_character,
@@ -324,7 +303,6 @@ pub fn write_composition_options_json(obj: &mut Map<String, Value>, options: &Co
     let mut put = |key: &str, value: Value| {
         obj.insert(key.to_string(), value);
     };
-    put("method", Value::String(sort_method.key().to_string()));
     put("source_mode", Value::String(source_mode.key().to_string()));
     put("ignore_translated_lines", Value::Bool(*ignore_translated_lines));
     put("merge_same_character", Value::Bool(*merge_same_character));
@@ -356,10 +334,10 @@ pub fn write_composition_options_json(obj: &mut Map<String, Value>, options: &Co
 /// Overlays the keys present in a composition JSON object onto `options`, then normalizes
 /// them. An absent key, or one of the wrong JSON type, leaves its field as it was; callers
 /// that want "absent = default" start from `CompositionPanelOptions::default()`. The ONE
-/// reader of the mapping written by [`write_composition_options_json`].
+/// reader of the mapping written by [`write_composition_options_json`]; a `method` key (the
+/// title's bubble order, also found in old presets) is not part of it and is ignored.
 pub fn read_composition_options_json(obj: &Map<String, Value>, options: &mut CompositionPanelOptions) {
     let CompositionPanelOptions {
-        sort_method,
         source_mode,
         ignore_translated_lines,
         merge_same_character,
@@ -414,9 +392,6 @@ pub fn read_composition_options_json(obj: &Map<String, Value>, options: &mut Com
     read_string("character_name_prefix", character_name_prefix);
     read_string("character_name_suffix", character_name_suffix);
     read_string("jinja2_template", jinja2_template);
-    if let Some(raw) = obj.get("method").and_then(Value::as_str) {
-        *sort_method = CompositionSortMethod::from_key(raw);
-    }
     if let Some(raw) = obj.get("source_mode").and_then(Value::as_str) {
         *source_mode = CompositionSourceMode::from_key(raw);
     }
@@ -539,13 +514,15 @@ pub struct CompositionPanelActions {
     pub request_rebuild: bool,
 }
 
-/// Draws the panel: the «Текст» / «Параметры» sub-tabs over `options`. `presets` is the
-/// app-wide composition preset store, drawn at the top of «Параметры».
+/// Draws the panel: the «Текст» / «Параметры» sub-tabs over `options`. `order_mode` is the
+/// canvas' bubble order, flipped by the «Текст» toggle (which then asks for a rebuild); `presets`
+/// is the app-wide composition preset store, drawn at the top of «Параметры».
 pub fn draw_composition_panel(
     ui: &mut egui::Ui,
     project: &ProjectData,
     state: &mut CompositionPanelState,
     options: &mut CompositionPanelOptions,
+    order_mode: &mut BubbleOrderMode,
     presets: &mut CompositionPresets,
 ) -> CompositionPanelActions {
     let mut actions = CompositionPanelActions::default();
@@ -568,21 +545,24 @@ pub fn draw_composition_panel(
     ui.separator();
 
     match state.tab {
-        CompositionTab::Text => draw_text_tab(ui, project, state, options, &mut actions),
+        CompositionTab::Text => draw_text_tab(ui, project, state, order_mode, &mut actions),
         CompositionTab::Params => draw_params_tab(ui, state, options, presets, &mut actions),
     }
 
     actions
 }
 
+/// The composed text of `project`. `order_mode` is the canvas' bubble order; the MiniJinja path
+/// hands the template the bubbles unsorted and does not read it.
 pub fn compose_translation_text(
     project: &ProjectData,
     options: &CompositionPanelOptions,
+    order_mode: BubbleOrderMode,
 ) -> String {
     if options.jinja2_enabled {
         return compose_minijinja(project, options);
     }
-    compose_plain(project, options)
+    compose_plain(project, options, order_mode)
 }
 
 pub fn normalize_wrap_with(value: &str) -> String {
@@ -598,7 +578,7 @@ fn draw_text_tab(
     ui: &mut egui::Ui,
     project: &ProjectData,
     state: &mut CompositionPanelState,
-    options: &mut CompositionPanelOptions,
+    order_mode: &mut BubbleOrderMode,
     actions: &mut CompositionPanelActions,
 ) {
     ui.horizontal(|ui| {
@@ -608,15 +588,14 @@ fn draw_text_tab(
             .on_hover_text(t!("translation.composition.toggle_sort_tooltip"))
             .clicked()
         {
-            options.sort_method = if options.sort_method == CompositionSortMethod::Height {
-                CompositionSortMethod::Order
-            } else {
-                CompositionSortMethod::Height
+            // Not `options_changed`: the order belongs to the canvas, which publishes and saves it.
+            *order_mode = match *order_mode {
+                BubbleOrderMode::Height => BubbleOrderMode::Order,
+                BubbleOrderMode::Order => BubbleOrderMode::Height,
             };
-            actions.options_changed = true;
             actions.request_rebuild = true;
         }
-        ui.label(options.sort_method.title());
+        ui.label(bubble_order_mode_title(*order_mode));
     });
 
     draw_readonly_big_text(
@@ -930,7 +909,7 @@ fn draw_character_name_options(ui: &mut egui::Ui, options: &mut CompositionPanel
     changed
 }
 
-fn compose_plain(project: &ProjectData, options: &CompositionPanelOptions) -> String {
+fn compose_plain(project: &ProjectData, options: &CompositionPanelOptions, order_mode: BubbleOrderMode) -> String {
     let use_original = options.source_mode == CompositionSourceMode::Original;
     // Every entry is `(bubble, emits)`. An ordinary text bubble that fails the filter is KEPT here
     // with `emits = false`: it must stay in reading order as a barrier, otherwise a hint standing
@@ -975,20 +954,7 @@ fn compose_plain(project: &ProjectData, options: &CompositionPanelOptions) -> St
         return no_items_text().to_string();
     }
 
-    filtered.sort_by(|(a, _), (b, _)| match options.sort_method {
-        CompositionSortMethod::Height => a
-            .img_idx
-            .cmp(&b.img_idx)
-            .then_with(|| a.img_v.total_cmp(&b.img_v)),
-        CompositionSortMethod::Order => {
-            let a_order = bubble_extra_i32(&a.extra, "bubble_order", 0);
-            let b_order = bubble_extra_i32(&b.extra, "bubble_order", 0);
-            a.img_idx
-                .cmp(&b.img_idx)
-                .then(a_order.cmp(&b_order))
-                .then_with(|| a.img_v.total_cmp(&b.img_v))
-        }
-    });
+    filtered.sort_by(|(a, _), (b, _)| compare_bubbles(order_mode, a, b));
 
     let newline_replacement = if options.nl_replace.is_empty() {
         " ".to_string()
@@ -2060,7 +2026,7 @@ fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CharacterNameFormat, CharacterNamePosition, ComposedItem, CompositionPanelOptions, CompositionSortMethod, CompositionSourceMode, EmitParams, compose_plain,
+        BubbleOrderMode, CharacterNameFormat, CharacterNamePosition, ComposedItem, CompositionPanelOptions, CompositionSourceMode, EmitParams, compose_plain,
         ExportFormat, emit_composition_items, image_bubble_area_translations, is_hint_bubble,
         is_image_bubble, read_composition_options_json, write_composition_options_json, write_export,
     };
@@ -2127,7 +2093,6 @@ mod tests {
     #[test]
     fn codec_round_trip_equals_stored_form() {
         let edge = CompositionPanelOptions {
-            sort_method: CompositionSortMethod::Order,
             source_mode: CompositionSourceMode::Translation,
             ignore_translated_lines: false,
             merge_same_character: false,
@@ -2508,15 +2473,27 @@ mod tests {
             text_bubble(2, 0.2, "source A", "translated A"),
             text_bubble(3, 0.3, "source B", ""),
         ]);
-        assert_eq!(compose_plain(&project, &plain_options()), "source B");
+        assert_eq!(compose_plain(&project, &plain_options(), BubbleOrderMode::Height), "source B");
 
         // Control: with the filter off, replica A survives and the hint binds to it.
         let mut options = plain_options();
         options.ignore_translated_lines = false;
         assert_eq!(
-            compose_plain(&project, &options),
+            compose_plain(&project, &options, BubbleOrderMode::Height),
             "(note)\n\nsource A\n\nsource B"
         );
+    }
+
+    /// The composer sorts in the order it is given, not in anything the options hold.
+    #[test]
+    fn compose_plain_sorts_in_the_given_bubble_order() {
+        let mut first = text_bubble(1, 0.1, "high", "");
+        first.extra.insert("bubble_order".to_string(), Value::from(2));
+        let mut second = text_bubble(2, 0.9, "low", "");
+        second.extra.insert("bubble_order".to_string(), Value::from(1));
+        let project = test_project(vec![first, second]);
+        assert_eq!(compose_plain(&project, &plain_options(), BubbleOrderMode::Height), "high\n\nlow");
+        assert_eq!(compose_plain(&project, &plain_options(), BubbleOrderMode::Order), "low\n\nhigh");
     }
 
     #[test]
@@ -2527,7 +2504,7 @@ mod tests {
             text_bubble(2, 0.2, "", ""),
             text_bubble(3, 0.3, "source B", ""),
         ]);
-        assert_eq!(compose_plain(&project, &plain_options()), "source B");
+        assert_eq!(compose_plain(&project, &plain_options(), BubbleOrderMode::Height), "source B");
     }
 
     #[test]
@@ -2545,7 +2522,7 @@ mod tests {
         ]);
         let options = plain_options();
         assert!(!options.include_image_bubbles);
-        assert_eq!(compose_plain(&project, &options), "(note)\n\nsource B");
+        assert_eq!(compose_plain(&project, &options, BubbleOrderMode::Height), "(note)\n\nsource B");
     }
 
     #[test]
@@ -2555,7 +2532,7 @@ mod tests {
             text_bubble(1, 0.1, "source A", "translated A"),
             text_bubble(2, 0.2, "source B", "translated B"),
         ]);
-        assert_eq!(compose_plain(&project, &plain_options()), super::no_items_text());
+        assert_eq!(compose_plain(&project, &plain_options(), BubbleOrderMode::Height), super::no_items_text());
     }
 
     fn image_bubble(text: &str, extra: Map<String, Value>) -> Bubble {
@@ -2674,9 +2651,9 @@ mod tests {
     fn default_name_options_reproduce_the_historical_output() {
         let project = named_project();
         let options = CompositionPanelOptions::default();
-        assert_eq!(compose_plain(&project, &options), "`a1`\n`a2` - Ann\n\n`b1` - Bob");
+        assert_eq!(compose_plain(&project, &options, BubbleOrderMode::Height), "`a1`\n`a2` - Ann\n\n`b1` - Bob");
         let unmerged = CompositionPanelOptions { merge_same_character: false, ..CompositionPanelOptions::default() };
-        assert_eq!(compose_plain(&project, &unmerged), "`a1` - Ann\n\n`a2` - Ann\n\n`b1` - Bob");
+        assert_eq!(compose_plain(&project, &unmerged, BubbleOrderMode::Height), "`a1` - Ann\n\n`a2` - Ann\n\n`b1` - Bob");
     }
 
     /// `Before` puts `{prefix}{name}{suffix}` in front of the line (or the merged group) with no
@@ -2691,9 +2668,9 @@ mod tests {
             wrap_with_enabled: false,
             ..CompositionPanelOptions::default()
         };
-        assert_eq!(compose_plain(&project, &before), "[Ann]: a1\na2\n\n[Bob]: b1");
+        assert_eq!(compose_plain(&project, &before, BubbleOrderMode::Height), "[Ann]: a1\na2\n\n[Bob]: b1");
         let before_unmerged = CompositionPanelOptions { merge_same_character: false, ..before.clone() };
-        assert_eq!(compose_plain(&project, &before_unmerged), "[Ann]: a1\n\n[Ann]: a2\n\n[Bob]: b1");
+        assert_eq!(compose_plain(&project, &before_unmerged, BubbleOrderMode::Height), "[Ann]: a1\n\n[Ann]: a2\n\n[Bob]: b1");
 
         let after = CompositionPanelOptions {
             character_name_position: CharacterNamePosition::After,
@@ -2703,7 +2680,7 @@ mod tests {
             merge_same_character: false,
             ..CompositionPanelOptions::default()
         };
-        assert_eq!(compose_plain(&project, &after), "a1\n— Ann.\n\na2\n— Ann.\n\nb1\n— Bob.");
+        assert_eq!(compose_plain(&project, &after, BubbleOrderMode::Height), "a1\n— Ann.\n\na2\n— Ann.\n\nb1\n— Bob.");
     }
 
     /// With names off the name options change nothing.
@@ -2718,7 +2695,7 @@ mod tests {
             wrap_with_enabled: false,
             ..CompositionPanelOptions::default()
         };
-        assert_eq!(compose_plain(&project, &options), "a1\n\na2\n\nb1");
+        assert_eq!(compose_plain(&project, &options, BubbleOrderMode::Height), "a1\n\na2\n\nb1");
     }
 
     /// A settings object or preset written before the name options existed reads as the
@@ -2763,5 +2740,7 @@ mod tests {
         let mut read_back = CompositionPanelOptions { character_name_prefix: String::new(), ..CompositionPanelOptions::default() };
         read_composition_options_json(obj, &mut read_back);
         assert_eq!(read_back, CompositionPanelOptions::default().stored_form());
+        // `method` stays in the tree for the canvas settings reader, which agrees on the default.
+        assert_eq!(BubbleOrderMode::from_title_settings(&defaults), BubbleOrderMode::default());
     }
 }

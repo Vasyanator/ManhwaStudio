@@ -10,7 +10,8 @@ Main items:
   recovery below does not make the two crates circular — see the re-export note).
   `Bubble` stores per-bubble placement plus optional `bubble_class`
   (`text`/`image`) and optional `bubble_type` (`default`/`aside`/`on_top`) for text display.
-- `CanvasSettings` stores editable/readonly default bubble display types. Its 13 layout fields
+- `CanvasSettings` stores editable/readonly default bubble display types and the title's bubble
+  order (`BubbleOrderMode`, owned by `bubble_order.rs`). Its 13 layout fields
   default from the layout table in `canvas_layout.rs` (`CanvasLayout`, `BuiltinLayoutPreset`,
   `BASE_BUILTIN`, `LayoutPresetSelection`; re-exported here), which also owns their per-title
   read and migration rule and the app-wide preset store (`CanvasLayoutPresets`).
@@ -102,6 +103,9 @@ pub mod save_merge;
 // The canvas LAYOUT presets: the preset-owned subset of `CanvasSettings` and the factory table
 // every canvas default is built from (one owner; see the file header).
 pub mod canvas_layout;
+// The chapter's bubble reading order: its modes, the per-bubble number and the one comparator.
+pub mod bubble_order;
+pub use bubble_order::BubbleOrderMode;
 pub use canvas_layout::{
     BASE_BUILTIN, BuiltinLayoutPreset, CanvasLayout, CanvasLayoutPresets, LAYOUT_PRESETS_KEY, LayoutPresetOp, LayoutPresetSelection, LayoutPresetStoreError, apply_layout_preset_op,
     apply_layout_preset_op_to_user_config, save_layout_preset_selection, seed_image_set_title,
@@ -190,6 +194,9 @@ pub struct CanvasSettings {
     /// `LayoutPresetSelection::from_title`). Owned by the Settings pane, not part of
     /// `SharedCanvasSettings`.
     pub layout_preset: LayoutPresetSelection,
+    /// The title's bubble reading order, a canvas parameter outside the layout set: presets never
+    /// touch it. Stored as `composition.method` (see `bubble_order.rs` for why not `canvas.*`).
+    pub bubble_order_mode: BubbleOrderMode,
 }
 
 /// The title KIND (`comic_type` of its `settings.json`): page-based comic or webtoon ribbon. Set by
@@ -271,6 +278,7 @@ impl Default for CanvasSettings {
             translation_status_display: "marks".to_string(),
             hint_show_outside_default: false,
             layout_preset: LayoutPresetSelection::None,
+            bubble_order_mode: BubbleOrderMode::default(),
         }
     }
 }
@@ -2035,7 +2043,8 @@ fn legacy_backup_path(path: &Path) -> PathBuf {
 /// preset, taken with the user's override from `user_config` `Canvas.layout_presets`). A legacy `aside` / `on_top` `bubble_type` then pins both display types. The other
 /// fields read the title `canvas` object, a few with a legacy root key, and the cross-title user
 /// preferences (`bubble_status_rules`, `cache_pages`, `translation_status_display`,
-/// `hint_show_outside_default`) the user config first.
+/// `hint_show_outside_default`) the user config first. The bubble order reads the title's
+/// `composition` object (`BubbleOrderMode::from_title_settings`).
 fn canvas_settings_from_config(settings: &Value, user_settings: &Value) -> CanvasSettings {
     let mut out = CanvasSettings::default();
     let canvas = settings.get("canvas");
@@ -2047,6 +2056,7 @@ fn canvas_settings_from_config(settings: &Value, user_settings: &Value) -> Canva
     let fallback = CanvasLayoutPresets::from_user_config(user_settings).fallback_for_kind(kind);
     canvas_layout::read_title_layout(settings, user_settings, kind, &fallback).apply_to(&mut out);
     out.layout_preset = LayoutPresetSelection::from_title(canvas, kind);
+    out.bubble_order_mode = BubbleOrderMode::from_title_settings(settings);
     if let Some(v) = canvas
         .and_then(|c| c.get("bubble_type"))
         .or_else(|| settings.get("bubble_type"))

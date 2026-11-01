@@ -25,7 +25,7 @@ Main flow:
 Utilities:
 - footer parsing helpers: `footer_state_for_bubble`, `bubble_footer_state_from_record`,
   `bubble_extra_string` (без trim, сохраняет пользовательские пробелы),
-  `bubble_extra_bool`, `bubble_extra_i32`, `ImageBubbleSave` + `ImageBubbleSource` (the one
+  `bubble_extra_bool`, `ImageBubbleSave` + `ImageBubbleSource` (the one
   image-bubble file job — clipboard paste or picked-file copy, read + atomic write on a worker,
   shared with the canvas footer), `image_bubbles_dir`,
   `default_image_crop_rect` (the one default page-crop rect, from known page sizes) and
@@ -36,6 +36,7 @@ Utilities:
 use ms_canvas::{BubbleClass, BubbleTextField, CanvasView};
 use ms_input::{HitPhase, InputFrame};
 use ms_sysprobe::paste_image;
+use ms_project::bubble_order::{bubble_extra_i32, bubble_order_value};
 use ms_project::{Bubble, ProjectData};
 use ms_widgets::{WheelComboBox, WheelSpinBox};
 use eframe::egui;
@@ -1439,7 +1440,7 @@ pub fn footer_state_for_bubble(
 
 pub fn bubble_footer_state_from_record(bubble: &Bubble) -> BubbleFooterState {
     BubbleFooterState {
-        bubble_order: bubble_extra_i32(&bubble.extra, "bubble_order", 0).clamp(0, 100_000),
+        bubble_order: bubble_order_value(bubble).clamp(0, 100_000),
         is_known_character: bubble_extra_bool(&bubble.extra, "is_known_character", true),
         character_name: bubble_extra_string(&bubble.extra, "character_name"),
         clarification: bubble_extra_string(&bubble.extra, "clarification"),
@@ -1466,20 +1467,6 @@ pub fn bubble_extra_bool(extra: &Map<String, Value>, key: &str, default: bool) -
             "0" | "false" | "no" | "off" => false,
             _ => default,
         },
-        _ => default,
-    }
-}
-
-pub fn bubble_extra_i32(extra: &Map<String, Value>, key: &str, default: i32) -> i32 {
-    let Some(raw) = extra.get(key) else {
-        return default;
-    };
-    match raw {
-        Value::Number(v) => v
-            .as_i64()
-            .and_then(|iv| i32::try_from(iv).ok())
-            .unwrap_or(default),
-        Value::String(v) => v.trim().parse::<i32>().unwrap_or(default),
         _ => default,
     }
 }

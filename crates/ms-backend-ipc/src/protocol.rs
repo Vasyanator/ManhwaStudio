@@ -180,7 +180,11 @@ use serde_json::{Map, Value, json};
 /// keys `General.sdcpp_build` (string slug, absent = catalog default), `General.sdcpp_device`
 /// (`"auto"` or `{name, description}`) and `General.sdcpp_threads` (integer, 0 = auto) for the
 /// app's Stable-Diffusion.cpp worker; the backend never reads them.
-pub const PROTOCOL_VERSION: u32 = 24;
+/// 25: `user_config` `TranslarionTab.composition_presets`: a preset entry no longer carries
+/// `method` (a stored one is ignored and dropped when the entry is rewritten): the bubble order is
+/// a canvas parameter, stored per title as `composition.method` by the canvas settings writer.
+/// The backend reads none of them.
+pub const PROTOCOL_VERSION: u32 = 25;
 
 // ============================================================================
 // FRAME SIZE GUARDS

@@ -31,7 +31,7 @@ Threading/persistence:
 */
 
 use ms_config::bubble_status::{BubbleStatusRule, default_bubble_status_rules};
-use ms_project::{BASE_BUILTIN, Bubble, CanvasLayout};
+use ms_project::{BASE_BUILTIN, Bubble, BubbleOrderMode, CanvasLayout};
 use ms_docstore::{DocKind, DocRef};
 use ms_log::runtime_log;
 use anyhow::{Context, Result};
@@ -128,6 +128,8 @@ pub struct SharedCanvasSettings {
     /// Initial value of a newly created hint bubble's `hint_show_outside_translation` flag.
     /// User-level (cross-project) preference; see `canvas/settings.rs` for its persistence.
     pub hint_show_outside_default: bool,
+    /// The title's bubble reading order. Not part of [`Self::layout`]: no preset owns it.
+    pub bubble_order_mode: BubbleOrderMode,
 }
 
 impl Default for SharedCanvasSettings {
@@ -178,6 +180,7 @@ impl Default for SharedCanvasSettings {
             cache_pages: true,
             translation_status_display: "marks".to_string(),
             hint_show_outside_default: false,
+            bubble_order_mode: BubbleOrderMode::default(),
         }
     }
 }
@@ -634,6 +637,30 @@ impl BubblesModel {
         rebuild_bubble_index(&mut self.bubble_index_by_id, bubbles);
         self.touch_and_save()?;
         Ok(())
+    }
+
+    /// Replaces the record of `rec.id` with `rec` and removes the bubble `absorbed_id`, atomically:
+    /// one revision step and one autosave action, so a merge is one gesture for the saver, the
+    /// autosave gate and every reader of the model.
+    ///
+    /// # Errors
+    /// Fails with nothing changed when either bubble is missing or the two ids are equal: a merge
+    /// has no meaningful partial form.
+    pub fn merge_into(&mut self, rec: Bubble, absorbed_id: i64) -> Result<()> {
+        let kept_id = rec.id;
+        let (Some(kept_index), Some(absorbed_index)) = (self.bubble_index_by_id.get(&kept_id).copied(), self.bubble_index_by_id.get(&absorbed_id).copied()) else {
+            anyhow::bail!("cannot merge bubble {absorbed_id} into {kept_id}: a bubble is missing");
+        };
+        if kept_index == absorbed_index {
+            anyhow::bail!("cannot merge bubble {kept_id} into itself");
+        }
+        let bubbles = Arc::make_mut(&mut self.bubbles);
+        if let Some(existing) = bubbles.get_mut(kept_index) {
+            *existing = rec;
+        }
+        bubbles.remove(absorbed_index);
+        rebuild_bubble_index(&mut self.bubble_index_by_id, bubbles);
+        self.touch_and_save()
     }
 
     pub fn unplace(&mut self, bid: i64) -> Result<()> {
@@ -1101,6 +1128,43 @@ mod tests {
             Some("third")
         );
         assert!(model.extra_of(1).is_none());
+    }
+
+    /// A merge is atomic: one revision step, the kept record replaced in place, the absorbed one
+    /// gone, and the id index still resolving whatever followed it in the list.
+    #[test]
+    fn merge_into_replaces_kept_and_removes_absorbed_in_one_revision() {
+        let mut model = model_with(vec![
+            bubble_with_extra(1, "k", "absorbed"),
+            bubble_with_extra(2, "k", "kept"),
+            bubble_with_extra(3, "k", "third"),
+        ]);
+        let revision = model.revision();
+        let mut merged = bubble_with_extra(2, "k", "kept");
+        merged.text = "merged".to_string();
+
+        model.merge_into(merged, 1).expect("merge should succeed");
+
+        assert_eq!(model.revision(), revision + 1, "one gesture is one revision step");
+        assert!(model.extra_of(1).is_none());
+        assert_eq!(model.with_bubble(2, |bubble| bubble.text.clone()).as_deref(), Some("merged"));
+        assert_eq!(model.extra_of(3).and_then(|extra| extra.get("k")).and_then(Value::as_str), Some("third"));
+        assert_eq!(model.snapshot().iter().map(|bubble| bubble.id).collect::<Vec<_>>(), vec![2, 3]);
+    }
+
+    /// A merge naming a missing bubble, or the same bubble twice, changes nothing.
+    #[test]
+    fn merge_into_rejects_missing_or_equal_ids_without_changing_the_model() {
+        let mut model = model_with(vec![bubble_with_extra(1, "k", "a"), bubble_with_extra(2, "k", "b")]);
+        let revision = model.revision();
+
+        assert!(model.merge_into(bubble_with_extra(1, "k", "x"), 9).is_err());
+        assert!(model.merge_into(bubble_with_extra(9, "k", "x"), 1).is_err());
+        assert!(model.merge_into(bubble_with_extra(1, "k", "x"), 1).is_err());
+
+        assert_eq!(model.revision(), revision);
+        assert_eq!(model.extra_of(1).and_then(|extra| extra.get("k")).and_then(Value::as_str), Some("a"));
+        assert_eq!(model.snapshot().len(), 2);
     }
 
     /// A successful barrier means every mutation enqueued before it is present in staging.

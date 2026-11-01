@@ -9,7 +9,7 @@ canvas toasts and the image-bubble file helpers.
 Key functions:
 - impl CanvasHooks for TranslationTabState: draw_canvas_overlay_top_left (polling, flushes,
   pending Composition rebuild, then the panel dock), build_bubble_footer, bubble_status_style,
-  on_bubble_action, draw_canvas_page_context_menu, canvas_scrollbar_marks, mask / page overlays.
+  on_bubble_action, on_bubble_merge_refused, draw_canvas_page_context_menu, canvas_scrollbar_marks, mask / page overlays.
 - TranslationTabState::build_image_bubble_footer_controls / build_hint_bubble_footer_controls.
 - TranslationTabState::push_toast / draw_toast / draw_startup_page_load_toast.
 - is_image_bubble_record / is_hint_bubble_record (the image-bubble file paste / copy is
@@ -19,7 +19,7 @@ Key functions:
 */
 
 use ms_widgets::bubble_status::{BubbleBorderStyle, BubbleStatusContext, evaluate_bubble_status_rules};
-use ms_canvas::{BubbleAction, BubbleClass, CanvasHooks, CanvasScrollbarContext, CanvasUiStatus, CanvasView};
+use ms_canvas::{BubbleAction, BubbleClass, BubbleMergeRefusal, CanvasHooks, CanvasScrollbarContext, CanvasUiStatus, CanvasView};
 use ms_project::{Bubble, ProjectData};
 use crate::panels::bubbles::{ImageBubbleFilePick, ImageBubbleSave, ImageBubbleSource, bubble_extra_bool, bubble_extra_string, default_image_crop_rect};
 use ms_widgets::panel_dock::PanelDockState;
@@ -33,6 +33,20 @@ use std::path::Path;
 use super::{FOOTER_CHARACTER_AUTOCOMPLETE_MAX, HINT_SHOW_OUTSIDE_EXTRA_KEY, OcrToast, TranslationTabState, TranslationTool};
 use super::characters::footer_autocomplete_candidates;
 use super::scrollbar_marks;
+
+/// What the user is told about a refused bubble merge. Nothing changed in every case: `Warning`
+/// when choosing it again can work, `Error` when something is actually broken.
+fn bubble_merge_refusal_notice(refusal: BubbleMergeRefusal) -> (&'static str, Severity) {
+    match refusal {
+        BubbleMergeRefusal::GestureRunning | BubbleMergeRefusal::PastePending | BubbleMergeRefusal::DeletePending => {
+            (t!("canvas.bubble_menu.merge_busy_error"), Severity::Warning)
+        }
+        BubbleMergeRefusal::NotMergeable => (t!("canvas.bubble_menu.merge_failed_error"), Severity::Warning),
+        BubbleMergeRefusal::NoModel | BubbleMergeRefusal::ModelLock | BubbleMergeRefusal::ModelWrite => {
+            (t!("canvas.bubble_menu.merge_failed_error"), Severity::Error)
+        }
+    }
+}
 
 impl TranslationTabState {
     /// Shows `text` as the canvas toast for `duration_s` seconds (at least 0.2 s), replacing any
@@ -336,8 +350,9 @@ impl CanvasHooks for TranslationTabState {
         // A pending rebuild (tool just switched on, settings just loaded) is done here rather
         // than in the body: the body runs only while its tab is in front, and the dock below
         // must see the fresh text on this very frame.
-        if self.tools.is_on(TranslationTool::Composition) && self.composition_rebuild_requested {
-            self.rebuild_composition_text(project);
+        let order_mode = canvas.state.bubble_order_mode;
+        if self.tools.is_on(TranslationTool::Composition) && self.composition_rebuild_due(order_mode) {
+            self.rebuild_composition_text(project, order_mode);
         }
 
         let show_startup_load_toast =
@@ -559,6 +574,11 @@ impl CanvasHooks for TranslationTabState {
         }
     }
 
+    fn on_bubble_merge_refused(&mut self, ctx: &egui::Context, refusal: BubbleMergeRefusal) {
+        let (text, severity) = bubble_merge_refusal_notice(refusal);
+        self.push_toast(ctx, text.to_string(), severity, 4.0);
+    }
+
     fn draw_canvas_page_context_menu(
         &mut self,
         ui: &mut egui::Ui,
@@ -675,4 +695,21 @@ pub(super) fn rect_coords_value(rect: [f32; 4]) -> Value {
         .into_iter()
         .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BubbleMergeRefusal, Severity, bubble_merge_refusal_notice};
+
+    /// A refusal that may pass warns with text naming that; a broken model is an error.
+    #[test]
+    fn a_refused_merge_notice_matches_its_meaning() {
+        for refusal in [BubbleMergeRefusal::GestureRunning, BubbleMergeRefusal::PastePending, BubbleMergeRefusal::DeletePending] {
+            assert_eq!(bubble_merge_refusal_notice(refusal), (t!("canvas.bubble_menu.merge_busy_error"), Severity::Warning));
+        }
+        assert_eq!(bubble_merge_refusal_notice(BubbleMergeRefusal::NotMergeable), (t!("canvas.bubble_menu.merge_failed_error"), Severity::Warning));
+        for refusal in [BubbleMergeRefusal::NoModel, BubbleMergeRefusal::ModelLock, BubbleMergeRefusal::ModelWrite] {
+            assert_eq!(bubble_merge_refusal_notice(refusal), (t!("canvas.bubble_menu.merge_failed_error"), Severity::Error));
+        }
+    }
 }

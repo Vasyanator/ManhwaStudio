@@ -1413,6 +1413,26 @@ mod spellcheck_words_save_tests {
         assert!(!pane.show_bubbles);
     }
 
+    /// The bubble order has no Settings control: the pane's whole-snapshot publish carries the
+    /// value the Composition panel set, adopted before the pane's edit.
+    #[test]
+    fn the_panes_publish_keeps_the_bubble_order() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut model = BubblesModel::new_with_staging_probe(Vec::new(), dir.path().join("bubbles.json"), dir.path().join("unsaved_bubbles.json"), SharedCanvasSettings::default(), None, false);
+        let mut pane = SharedCanvasSettings::default();
+        let mut seen = 0;
+        adopt_newer_model_canvas(&model, &mut pane, &mut seen);
+
+        let mut canvas = model.canvas_snapshot();
+        canvas.bubble_order_mode = ms_project::BubbleOrderMode::Order;
+        model.set_canvas_settings(canvas);
+
+        adopt_newer_model_canvas(&model, &mut pane, &mut seen);
+        pane.aside_scale_pct = 150;
+        model.set_canvas_settings(pane.clone());
+        assert_eq!(model.canvas_snapshot().bubble_order_mode, ms_project::BubbleOrderMode::Order);
+    }
+
     #[test]
     fn coalescing_keeps_a_pending_edit_the_newer_request_does_not_carry() {
         let merged = request(Some("shared edit"), None).absorb_newer(request(None, Some("project edit")));

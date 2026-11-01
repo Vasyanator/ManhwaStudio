@@ -88,6 +88,7 @@ Key TranslationTabState field groups:
   `ai_backend_health*`,
   `mt_controller`, `mt_panel_options`, `text_detector_controller`,
   `text_detector_options`, `composition_panel_options`, `composition_panel_state`,
+  `composition_text_order` (the canvas' bubble order the composed text was built in),
   `composition_presets` (app-wide presets; per-title selection).
 - Detector runtime/cache: `text_detector_results`, `text_detector_mask_textures`,
   shared `text_mask_model`, `text_mask_synced_revision`,
@@ -124,7 +125,7 @@ use crate::input::{ContextFacts, TranslationInputLabels};
 use ms_memory::{CacheEvictionReport, CacheEvictionRequest, CacheReloadCost, CacheResourceInfo, CacheResourceKind, select_eviction_candidates};
 use ms_models::SessionCapabilities;
 use ms_models::text_mask_model::TextMaskModel;
-use ms_project::ProjectData;
+use ms_project::{BubbleOrderMode, ProjectData};
 use crate::adv_rec::AdvancedRecognitionWindow;
 use ms_local_ai::backend_health::{AiBackendHealthSnapshot, AiBackendProbeCommand};
 use ms_local_ai::local_ai::LocalAiAvailability;
@@ -602,6 +603,9 @@ pub struct TranslationTabState {
     /// per title, saved with the `composition` section.
     composition_presets: CompositionPresets,
     composition_rebuild_requested: bool,
+    /// The bubble order `composition_panel_state.composed_text` was built in; `None` before the
+    /// first build.
+    composition_text_order: Option<BubbleOrderMode>,
     /// This frame's binding texts (`TranslationInputLabels::from_registry`), set by the host.
     input_labels: TranslationInputLabels,
     /// This frame's input, set by the host for its draw (`begin_input_frame`) and cleared after
@@ -756,6 +760,7 @@ impl TranslationTabState {
             composition_panel_state: CompositionPanelState::default(),
             composition_presets: CompositionPresets::default(),
             composition_rebuild_requested: true,
+            composition_text_order: None,
             input_labels: TranslationInputLabels::default(),
             input_frame: None,
             last_is_known_character: true,

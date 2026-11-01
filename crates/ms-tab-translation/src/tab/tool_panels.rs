@@ -431,7 +431,7 @@ impl TranslationTabState {
             TranslationTool::Bubbles => self.draw_bubbles_tool_body(ui, &ctx, canvas, project),
             TranslationTool::Ocr => self.draw_ocr_tool_body(ui, &ctx, project),
             TranslationTool::MachineTranslation => self.draw_mt_tool_body(ui, &ctx, canvas, project),
-            TranslationTool::Composition => self.draw_composition_tool_body(ui, project),
+            TranslationTool::Composition => self.draw_composition_tool_body(ui, canvas, project),
             TranslationTool::TextDetector => self.draw_detector_tool_body(ui, &ctx, canvas, project),
         }
     }
@@ -650,20 +650,23 @@ impl TranslationTabState {
 
     /// Draws the Composition tool body and rebuilds the composed text when the panel asks for
     /// it. A pending rebuild (tool just switched on, settings loaded) is done by the overlay hook
-    /// before the dock runs, so it never waits for this body to come to the front.
-    fn draw_composition_tool_body(&mut self, ui: &mut egui::Ui, project: &ProjectData) {
+    /// before the dock runs, so it never waits for this body to come to the front. The panel's
+    /// order switch edits the canvas state directly: this body runs inside the canvas' overlay
+    /// hook, before `publish_canvas_settings`, so the edit is published and saved this frame.
+    fn draw_composition_tool_body(&mut self, ui: &mut egui::Ui, canvas: &mut CanvasView, project: &ProjectData) {
         let actions = draw_composition_panel(
             ui,
             project,
             &mut self.composition_panel_state,
             &mut self.composition_panel_options,
+            &mut canvas.state.bubble_order_mode,
             &mut self.composition_presets,
         );
         if actions.options_changed {
             self.composition_settings_dirty = true;
         }
         if actions.request_rebuild {
-            self.rebuild_composition_text(project);
+            self.rebuild_composition_text(project, canvas.state.bubble_order_mode);
         }
     }
 
@@ -800,6 +803,7 @@ mod tests {
     use super::{TRANSLATION_TOOLS_TAB, ToolToggles, TranslationTabState, TranslationTool, tools_bar_outer_widths};
     use crate::tab::translation_default_dock_layout;
     use ms_config::app_tab::AppTab;
+    use ms_project::BubbleOrderMode;
     use ms_widgets::panel_dock::{PanelDockState, PanelId};
 
     /// A dock state holding the «Перевод» default arrangement, with nothing dirty.
@@ -858,6 +862,20 @@ mod tests {
         tab.composition_rebuild_requested = false;
         tab.set_tool_on(TranslationTool::Composition, true);
         assert!(tab.composition_rebuild_requested, "Composition rebuilds when switched on");
+    }
+
+    /// The composed text follows the canvas' bubble order even when nothing requested a rebuild
+    /// (the order arrived in a snapshot another canvas published).
+    #[test]
+    fn an_order_change_behind_the_panel_makes_a_rebuild_due() {
+        let mut tab = TranslationTabState::default();
+        assert!(tab.composition_rebuild_due(BubbleOrderMode::Height), "never built");
+        tab.composition_rebuild_requested = false;
+        tab.composition_text_order = Some(BubbleOrderMode::Height);
+        assert!(!tab.composition_rebuild_due(BubbleOrderMode::Height));
+        assert!(tab.composition_rebuild_due(BubbleOrderMode::Order));
+        tab.composition_rebuild_requested = true;
+        assert!(tab.composition_rebuild_due(BubbleOrderMode::Height));
     }
 
     /// A tool switched on comes to the FRONT of its (shared) panel, which is expanded; a tool

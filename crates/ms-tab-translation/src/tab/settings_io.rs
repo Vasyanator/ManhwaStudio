@@ -20,7 +20,7 @@ Notes:
 - The saver is started by `TranslationTabState::new` and joined by its `Drop` (`tab.rs`).
 */
 
-use ms_project::ProjectData;
+use ms_project::{BubbleOrderMode, ProjectData};
 use crate::machine_translation::{AiMtContextSource, AiMtImageDetail, AiMtImageMode, AiMtReasoning, AiMtSortMode, MtService};
 use crate::ocr::OcrEngine;
 use ms_sysprobe::ai_models::external_catalog::PaddleVlVariant;
@@ -39,11 +39,22 @@ use super::{TranslationSettingsSaveRequest, TranslationTabState};
 use super::ocr_flow::parse_char_replacement_rules;
 
 impl TranslationTabState {
-    pub(super) fn rebuild_composition_text(&mut self, project: &ProjectData) {
+    /// Recomposes the panel's text in the canvas' bubble order `order_mode` and remembers that
+    /// order, see [`Self::composition_rebuild_due`].
+    pub(super) fn rebuild_composition_text(&mut self, project: &ProjectData, order_mode: BubbleOrderMode) {
         self.composition_panel_options.normalize();
         self.composition_panel_state.composed_text =
-            compose_translation_text(project, &self.composition_panel_options);
+            compose_translation_text(project, &self.composition_panel_options, order_mode);
         self.composition_rebuild_requested = false;
+        self.composition_text_order = Some(order_mode);
+    }
+
+    /// Whether the overlay hook must recompose for the canvas' current `order_mode`: a rebuild
+    /// was requested, or the order changed behind the panel (a shared snapshot another canvas
+    /// published), which raises no request of its own.
+    #[must_use]
+    pub(super) fn composition_rebuild_due(&self, order_mode: BubbleOrderMode) -> bool {
+        self.composition_rebuild_requested || self.composition_text_order != Some(order_mode)
     }
 
     pub(super) fn ensure_ocr_settings_loaded(&mut self, project: &ProjectData) {

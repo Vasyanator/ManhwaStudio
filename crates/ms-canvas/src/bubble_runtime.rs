@@ -23,6 +23,7 @@ Key functions:
 - sync_runtime_from_model_or_project()
 - sync_shared_models_while_hidden(): the same pull for a canvas that is not drawn (inactive tab)
 - apply_pending_actions()
+- note_model_write(): the one way a direct model write of runtime state updates `runtime_fingerprints`
 - is_runtime_bubble_hidden(): the SINGLE hidden-hint visibility gate; every runtime-bubble scan
   that feeds drawing, hit-testing, or layout must consult it
 - page_bubbles_bucketed(): the sole bubble-column scanner; applies the gate
@@ -44,6 +45,7 @@ use super::helpers::{
     serialize_image_text_areas, side_to_string, splice_char_range, upsert_rect_coords_into_extra,
 };
 use super::bubble_action::BubbleSnapshotOp;
+use super::bubble_merge::BubbleMergeRequest;
 use super::types::{
     AsideDragState, AsideItem, BubbleAction, BubbleCopyPasteTarget, BubbleTextField,
     CanvasContextMenuTarget, CopiedBubbleData, FocusedBubbleTextInput, HangulInsertTarget,
@@ -177,6 +179,9 @@ pub(super) struct BubbleRuntimeState {
     pub(super) on_top_drag_state: Option<OnTopDragState>,
     pub(super) next_bubble_id: i64,
     pub(super) pending_delete: HashSet<i64>,
+    /// The merge a bubble menu asked for this frame, drained by `apply_pending_actions`
+    /// (`bubble_merge.rs`).
+    pub(super) pending_merge: Option<BubbleMergeRequest>,
     pub(super) pending_translate: HashSet<i64>,
     pub(super) pending_upsert: HashSet<i64>,
     pub(super) pending_text_upsert: HashMap<i64, f64>,
@@ -235,6 +240,7 @@ impl Default for BubbleRuntimeState {
             on_top_drag_state: None,
             next_bubble_id: 1,
             pending_delete: HashSet::new(),
+            pending_merge: None,
             pending_translate: HashSet::new(),
             pending_upsert: HashSet::new(),
             pending_text_upsert: HashMap::new(),
@@ -267,11 +273,23 @@ impl BubbleRuntimeState {
     /// 8-point rect resize, and an image text-area resize). Positional model writes are debounced
     /// while one is active and committed when it ends; one-shot placement (`move_active_bid`) is
     /// not included because it writes once per click, not every frame.
-    fn positional_drag_gesture_active(&self) -> bool {
+    pub(super) fn positional_drag_gesture_active(&self) -> bool {
         self.aside_drag_state.is_some()
             || self.on_top_drag_state.is_some()
             || self.active_rect_handle.is_some()
             || self.active_area_handle.is_some()
+    }
+
+    /// Records that this canvas itself wrote a record with `fingerprint` for bubble `bid` into the
+    /// model. Every direct model write of runtime state (a flush, a paste, a merge, an MT result,
+    /// an `extra` patch) goes through here once the write succeeded.
+    ///
+    /// `runtime_fingerprints` means "the model record this runtime already reflects". The history
+    /// apply and the pull compare against it, so a write that leaves the old value behind makes
+    /// them skip a bubble that really differs: undo reverted the model and left the new text in
+    /// the runtime, and the next flush wrote it back.
+    pub(super) fn note_model_write(&mut self, bid: i64, fingerprint: u64) {
+        self.runtime_fingerprints.insert(bid, fingerprint);
     }
 
     /// Records the staged pre-mutation snapshot as a `BubbleSnapshotOp` if the model actually
@@ -632,20 +650,24 @@ impl CanvasView {
         };
 
         self.capture_bubble_history_before_mutation();
-        let update_result = {
+        let (update_result, written) = {
             let Ok(mut locked) = model.lock() else {
                 runtime_log::log_warn(format!(
                     "[canvas::bubble_runtime] failed to lock BubblesModel for translation result; bubble_id={bubble_id}"
                 ));
                 return false;
             };
-            locked.update_translation_result_deferred_save(bubble_id, translated_text, "translated")
+            let result = locked.update_translation_result_deferred_save(bubble_id, translated_text, "translated");
+            (result, locked.with_bubble(bubble_id, bubble_fingerprint))
         };
         match update_result {
             Ok(Some((revision, save_task))) => {
                 save_task.persist();
                 self.bubble_runtime.synced_bubbles_revision = revision;
                 self.bubble_runtime.pending_upsert.remove(&bubble_id);
+                if let Some(fingerprint) = written {
+                    self.bubble_runtime.note_model_write(bubble_id, fingerprint);
+                }
                 true
             }
             Ok(None) => true,
@@ -693,25 +715,29 @@ impl CanvasView {
         };
 
         self.capture_bubble_history_before_mutation();
-        let update_result = {
+        let (update_result, written) = {
             let Ok(mut locked) = model.lock() else {
                 runtime_log::log_warn(format!(
                     "[canvas::bubble_runtime] failed to lock BubblesModel for multimodal translation result; bubble_id={bubble_id}"
                 ));
                 return false;
             };
-            locked.update_translation_and_original_deferred_save(
+            let result = locked.update_translation_and_original_deferred_save(
                 bubble_id,
                 original_text,
                 translated_text,
                 "translated",
-            )
+            );
+            (result, locked.with_bubble(bubble_id, bubble_fingerprint))
         };
         match update_result {
             Ok(Some((revision, save_task))) => {
                 save_task.persist();
                 self.bubble_runtime.synced_bubbles_revision = revision;
                 self.bubble_runtime.pending_upsert.remove(&bubble_id);
+                if let Some(fingerprint) = written {
+                    self.bubble_runtime.note_model_write(bubble_id, fingerprint);
+                }
                 true
             }
             Ok(None) => true,
@@ -833,6 +859,7 @@ impl CanvasView {
             None
         };
 
+        let fingerprint = bubble_fingerprint(&rec);
         let Ok(mut locked) = model.lock() else {
             runtime_log::log_warn(format!(
                 "[canvas::bubble_runtime] failed to lock BubblesModel for extra patch; bubble_id={bubble_id}"
@@ -842,6 +869,7 @@ impl CanvasView {
         match locked.create_or_replace(rec) {
             Ok(()) => {
                 self.bubble_runtime.synced_bubbles_revision = locked.revision();
+                self.bubble_runtime.note_model_write(bubble_id, fingerprint);
                 self.bubble_runtime.pending_upsert.remove(&bubble_id);
                 self.bubble_runtime.pending_text_upsert.remove(&bubble_id);
                 if let Some(rect) = patched_rect
@@ -975,6 +1003,7 @@ impl CanvasView {
 
     fn apply_bubbles_history_snapshot(&mut self, bubbles: &[Bubble], revision: u64) {
         self.bubble_runtime.pending_delete.clear();
+        self.bubble_runtime.pending_merge = None;
         self.bubble_runtime.pending_translate.clear();
         self.bubble_runtime.pending_upsert.clear();
         self.bubble_runtime.pending_text_upsert.clear();
@@ -1106,9 +1135,11 @@ impl CanvasView {
                         original_text: updated_rt.original_text.clone(),
                         extra,
                     };
+                    let fingerprint = bubble_fingerprint(&rec);
                     match locked.create_or_replace(rec) {
                         Ok(()) => {
                             self.bubble_runtime.synced_bubbles_revision = locked.revision();
+                            self.bubble_runtime.note_model_write(bid, fingerprint);
                             self.bubble_runtime.pending_upsert.remove(&bid);
                             self.bubble_runtime.pending_text_upsert.remove(&bid);
                             return true;
@@ -1933,13 +1964,16 @@ impl CanvasView {
         acc.finish()
     }
 
-    pub(super) fn apply_pending_actions(&mut self, hooks: &mut dyn CanvasHooks) {
+    pub(super) fn apply_pending_actions(&mut self, ctx: &egui::Context, project: &ProjectData, hooks: &mut dyn CanvasHooks) {
         let mut pending_translate: Vec<i64> =
             self.bubble_runtime.pending_translate.drain().collect();
         pending_translate.sort_unstable();
         for bid in pending_translate {
             hooks.on_bubble_action(BubbleAction::Translate, bid);
         }
+
+        // Before the deletes: a merge refuses while either bubble is queued for deletion.
+        self.drain_pending_merge(ctx, project, hooks);
 
         if !self.bubble_runtime.pending_delete.is_empty()
             && self.bubble_runtime.bubbles_model.is_some()
@@ -2146,9 +2180,11 @@ impl CanvasView {
                 original_text: record_original,
                 extra,
             };
+            let fingerprint = bubble_fingerprint(&rec);
             match locked.create_or_replace(rec) {
                 Ok(()) => {
                     had_success = true;
+                    self.bubble_runtime.note_model_write(bid, fingerprint);
                     self.bubble_runtime.pending_text_upsert.remove(&bid);
                     self.bubble_runtime.pending_upsert.remove(&bid);
                 }
@@ -2298,10 +2334,12 @@ impl CanvasView {
                     original_text: rt.original_text.clone(),
                     extra,
                 };
+                let fingerprint = bubble_fingerprint(&rec);
                 if let Ok(mut locked) = model.lock()
                     && locked.create_or_replace(rec).is_ok()
                 {
                     self.bubble_runtime.synced_bubbles_revision = locked.revision();
+                    self.bubble_runtime.note_model_write(bid, fingerprint);
                     self.bubble_runtime.pending_upsert.remove(&bid);
                 }
             }
@@ -2421,7 +2459,7 @@ impl CanvasView {
         }
     }
 
-    fn remove_runtime_bubble(&mut self, bid: i64) {
+    pub(super) fn remove_runtime_bubble(&mut self, bid: i64) {
         self.bubble_runtime.runtime_bubbles.remove(&bid);
         self.bubble_runtime.runtime_fingerprints.remove(&bid);
         self.bubble_runtime.pending_upsert.remove(&bid);
@@ -2503,7 +2541,7 @@ enum UpsertFlushScope {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::types::{BubbleClass, BubbleType, ImageTextArea, RectCoords};
     use ms_project::Side;
@@ -2823,7 +2861,7 @@ mod tests {
     ///
     /// Only `bubbles` is read by the bubble-runtime flush/sync paths exercised here; all paths are
     /// empty placeholders and nothing is written to disk by the project itself.
-    fn empty_project() -> ProjectData {
+    pub(crate) fn empty_project() -> ProjectData {
         let empty = || std::path::PathBuf::new();
         ProjectData {
             project_dir: empty(),
@@ -2865,7 +2903,7 @@ mod tests {
 
     /// Builds a `BubblesModel` with isolated temporary save paths so the background saver does not
     /// touch any real project and concurrent tests do not collide.
-    fn test_model(bubbles: Vec<Bubble>) -> Arc<Mutex<BubblesModel>> {
+    pub(crate) fn test_model(bubbles: Vec<Bubble>) -> Arc<Mutex<BubblesModel>> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let unsaved =
@@ -2880,7 +2918,7 @@ mod tests {
     }
 
     /// Builds a persisted text `Bubble` record at the given page/anchor.
-    fn text_bubble_record(id: i64, img_idx: usize, u: f32, v: f32, side: Side) -> Bubble {
+    pub(crate) fn text_bubble_record(id: i64, img_idx: usize, u: f32, v: f32, side: Side) -> Bubble {
         Bubble {
             id,
             img_idx,
@@ -3052,6 +3090,117 @@ mod tests {
         assert!(canvas.try_undo_bubbles_history());
         assert_eq!(model_text(&model), "");
         assert!(!canvas.try_undo_bubbles_history());
+    }
+
+    /// The live text of bubble 1 in the runtime, the state an undo must have reverted.
+    fn runtime_text(canvas: &CanvasView) -> &str {
+        canvas.bubble_runtime.runtime_bubbles[&1].text.as_str()
+    }
+
+    /// A canvas bound to a model holding one text bubble with `text`, synced from it.
+    fn canvas_with_one_bubble(text: &str) -> (CanvasView, Arc<Mutex<BubblesModel>>, ProjectData) {
+        let project = empty_project();
+        let mut record = text_bubble_record(1, 0, 0.30, 0.30, Side::Left);
+        record.text = text.to_string();
+        let model = test_model(vec![record]);
+        let mut canvas = CanvasView::default();
+        canvas.set_bubbles_model(Arc::clone(&model));
+        canvas.sync_runtime_from_model_or_project(&project);
+        (canvas, model, project)
+    }
+
+    /// The first edit after a pull: undo and redo reach the RUNTIME, and nothing is left for a
+    /// flush to write back over the undone model.
+    #[test]
+    fn undo_of_a_flushed_edit_reverts_the_runtime_too() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+        let model_text = || model.lock().expect("lock model").with_bubble(1, |b| b.text.clone()).expect("bubble 1 exists");
+
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "typed".to_string();
+        canvas.commit_text_upsert_now(1);
+        canvas.flush_bubble_upserts_to_model(&project);
+        assert_eq!(model_text(), "typed");
+
+        assert!(canvas.try_undo_bubbles_history());
+        assert_eq!(model_text(), "pulled");
+        assert_eq!(runtime_text(&canvas), "pulled");
+
+        // A later regular flush of the same bubble must not resurrect the undone text.
+        canvas.commit_text_upsert_now(1);
+        canvas.flush_bubble_upserts_to_model(&project);
+        assert_eq!(model_text(), "pulled");
+    }
+
+    /// Undo and redo of a flushed edit, each checked in the runtime.
+    #[test]
+    fn redo_of_a_flushed_edit_restores_the_runtime() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "typed".to_string();
+        canvas.commit_text_upsert_now(1);
+        canvas.flush_bubble_upserts_to_model(&project);
+
+        assert!(canvas.try_undo_bubbles_history());
+        assert_eq!(runtime_text(&canvas), "pulled");
+        assert!(canvas.try_redo_bubbles_history());
+        assert_eq!(runtime_text(&canvas), "typed");
+        assert_eq!(model.lock().expect("lock model").with_bubble(1, |b| b.text.clone()).as_deref(), Some("typed"));
+        assert!(canvas.try_undo_bubbles_history());
+        assert_eq!(runtime_text(&canvas), "pulled");
+    }
+
+    /// A whole-bubble paste writes the model directly: undo and redo reach the runtime as well.
+    #[test]
+    fn undo_and_redo_of_a_whole_bubble_paste_reach_the_runtime() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+        canvas.bubble_runtime.copied_bubble_data = Some(CopiedBubbleData {
+            bubble_type: BubbleType::Aside,
+            bubble_class: BubbleClass::Text,
+            text: "pasted".to_string(),
+            original_text: "pasted original".to_string(),
+            extra: Map::new(),
+        });
+
+        assert!(canvas.paste_copied_whole_bubble_into_bid(&project, 1, 0.0));
+        assert_eq!(model.lock().expect("lock model").with_bubble(1, |b| b.text.clone()).as_deref(), Some("pasted"));
+
+        assert!(canvas.try_undo_bubbles_history());
+        assert_eq!(runtime_text(&canvas), "pulled");
+        assert_eq!(canvas.bubble_runtime.runtime_bubbles[&1].original_text, "");
+        assert!(canvas.try_redo_bubbles_history());
+        assert_eq!(runtime_text(&canvas), "pasted");
+        assert_eq!(canvas.bubble_runtime.runtime_bubbles[&1].original_text, "pasted original");
+    }
+
+    /// A machine translation result writes the model directly: undo reaches the runtime as well.
+    #[test]
+    fn undo_of_a_machine_translation_result_reaches_the_runtime() {
+        let (mut canvas, _model, _project) = canvas_with_one_bubble("pulled");
+
+        assert!(canvas.apply_machine_translation_result(1, "translated".to_string()));
+        assert_eq!(runtime_text(&canvas), "translated");
+
+        assert!(canvas.try_undo_bubbles_history());
+        assert_eq!(runtime_text(&canvas), "pulled");
+        assert!(canvas.try_redo_bubbles_history());
+        assert_eq!(runtime_text(&canvas), "translated");
+    }
+
+    /// The fingerprint names what was written, so a pull seeing this canvas' own record defers
+    /// nothing for a bubble still locked by its focus: the echo is not a remote update.
+    #[test]
+    fn a_pull_of_an_own_write_defers_nothing_for_a_locked_bubble() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "typed".to_string();
+        canvas.bubble_runtime.pending_upsert.insert(1);
+        canvas.bubble_runtime.focused_bubbles.insert(1);
+        canvas.flush_all_bubble_edits_now(&project);
+        let unrelated = text_bubble_record(2, 0, 0.60, 0.60, Side::Left);
+        model.lock().expect("lock model").create_or_replace(unrelated).expect("foreign write");
+
+        canvas.sync_runtime_from_model_or_project(&project);
+
+        assert!(canvas.bubble_runtime.deferred_remote_bubbles.is_empty());
     }
 
     /// Two canvases on one model edit the same bubble: the left (inactive) canvas holds an OLDER

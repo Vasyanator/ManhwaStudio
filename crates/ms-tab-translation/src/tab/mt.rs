@@ -17,8 +17,9 @@ Key functions:
 */
 
 use ms_canvas::CanvasView;
+use ms_project::bubble_order::bubble_order_value;
 use ms_project::{Bubble, ProjectData};
-use crate::machine_translation::{AiMtImageMode, AiMtOptions, MtControllerEvent, MtImageArea, MtImageInput, MtImageSource, MtRequestPreviewPart, MtTranslateItem, MtTranslateRequest, bubble_order_for_sort, build_ai_mt_request_preview, character_for_bubble, whole_minutes_ceil};
+use crate::machine_translation::{AiMtImageMode, AiMtOptions, MtControllerEvent, MtImageArea, MtImageInput, MtImageSource, MtRequestPreviewPart, MtTranslateItem, MtTranslateRequest, build_ai_mt_request_preview, character_for_bubble, whole_minutes_ceil};
 use ms_ai_api::{ImageInputSupport, image_input_support, is_probable_quota_or_limit_error};
 use crate::panels::bubbles::bubble_extra_string;
 use crate::panels::machine_translation::{MtPanelProgress, MtPanelTab, MtStopNotice};
@@ -302,7 +303,7 @@ impl TranslationTabState {
                 bubble_id: bubble.id,
                 page_idx: bubble.img_idx,
                 img_v: bubble.img_v,
-                order: bubble_order_for_sort(bubble),
+                order: bubble_order_value(bubble),
                 character: character_for_bubble(
                     bubble,
                     self.mt_panel_options.ai_use_character_names,
@@ -363,7 +364,7 @@ impl TranslationTabState {
                 bubble_id: bubble.id,
                 page_idx: bubble.img_idx,
                 img_v: bubble.img_v,
-                order: bubble_order_for_sort(bubble),
+                order: bubble_order_value(bubble),
                 character: character_for_bubble(
                     bubble,
                     self.mt_panel_options.ai_use_character_names,
@@ -418,7 +419,7 @@ impl TranslationTabState {
                 bubble_id,
                 page_idx: bubble.img_idx,
                 img_v: bubble.img_v,
-                order: bubble_order_for_sort(bubble),
+                order: bubble_order_value(bubble),
                 character: character_for_bubble(
                     bubble,
                     self.mt_panel_options.ai_use_character_names,

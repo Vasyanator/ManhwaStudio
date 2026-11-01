@@ -156,7 +156,8 @@ shared wiki view). The studio never references
   the `Hotkeys` codec, the per-frame router (`InputRouter` -> `InputFrame`) and the canvas touch
   router (`ms_input::touch`). Used by `ms-canvas`, `ms-tools`, `ms-studio-tab`, the tabs and the
   root; never by `ms-widgets`.
-- `ms-project` — `ProjectData`, `ComicType`, `CanvasSettings`, project scan, save-merge.
+- `ms-project` — `ProjectData`, `ComicType`, `CanvasSettings`, project scan, save-merge, the bubble
+  reading order (`bubble_order`: `BubbleOrderMode`, the one comparator).
 - `ms-widgets` — project widget set (`panel_dock`, `Wheel*`, `AiButton`, spellchecked edits),
   `ui_fonts`, `ui_scale`.
 - `ms-native-runtime` — process-global native ONNX manager (sessions, LRU, crash guard).
@@ -391,6 +392,10 @@ shared wiki view). The studio never references
   `CanvasView::sync_shared_models_while_hidden`, which its tab calls before applying background
   results through that canvas (`StudioTab::poll_background`); the studio's per-frame flush of
   inactive canvases writes the resulting edits.
+- The bubble reading order is a canvas parameter (`CanvasState::bubble_order_mode`, shared through
+  `SharedCanvasSettings`, per title in `composition.method`, outside the layout set and the Settings
+  UI); the Composition panel only switches it. The bubble menu's merge uses it; AI MT keeps its own
+  switch and shares only the comparator.
 - Bubble text spellcheck follows the typesetting language, not the UI language. Bubble status
   borders: rules in `ms_config::bubble_status` (GUI-free), painting in `ms_widgets::bubble_status`.
 

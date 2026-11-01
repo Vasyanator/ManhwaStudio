@@ -14,7 +14,7 @@ Key structures:
 - CanvasHintHelp / CanvasHintRow / CanvasBottomHint
 - SourceTextureUploadBudget
 - BubbleAction / BubbleClass / BubbleType / BubbleMode / BubbleTextField / BubbleCopyPasteTarget
-- BubbleMenuContext / BubbleMenuCommand / BubbleMenuOutcome
+- BubbleMenuContext / BubbleMenuCommand / BubbleMenuOutcome / BubbleMergeDirection / BubbleMergeRefusal
 - FocusedBubbleTextInput / HangulInsertTarget
 - RectCoords
 - RuntimeBubble
@@ -31,7 +31,7 @@ Notes:
 */
 
 use ms_widgets::bubble_status::{BubbleStatusRule, default_bubble_status_rules};
-use ms_project::{BASE_BUILTIN, CanvasLayout, ProjectData, Side};
+use ms_project::{BASE_BUILTIN, BubbleOrderMode, CanvasLayout, ProjectData, Side};
 use eframe::egui;
 use egui::{Pos2, Rect, Vec2};
 use serde_json::{Map, Value};
@@ -637,6 +637,37 @@ pub struct BubbleMenuContext<'a> {
     pub field: Option<BubbleTextField>,
 }
 
+/// Which reading-order neighbour of a bubble a merge absorbs. The neighbour's text lands before
+/// the bubble's own for [`Self::Previous`], after it for [`Self::Next`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum BubbleMergeDirection {
+    /// The nearest text bubble before this one.
+    Previous,
+    /// The nearest text bubble after this one.
+    Next,
+}
+
+/// Why a merge the menu queued did nothing. Nothing changed and the request is not retried: the
+/// user can choose it again. The menu computed the request earlier, so any of these can
+/// legitimately happen at drain time (`CanvasHooks::on_bubble_merge_refused`).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum BubbleMergeRefusal {
+    /// A positional drag is running: its model write waits for the release.
+    GestureRunning,
+    /// A clipboard paste is about to land in one of the two bubbles.
+    PastePending,
+    /// One of the two bubbles is queued for deletion.
+    DeletePending,
+    /// No `BubblesModel` is bound, so there is nothing to write to.
+    NoModel,
+    /// A bubble is gone, is the same one twice, or stopped being a text bubble.
+    NotMergeable,
+    /// The model lock is poisoned.
+    ModelLock,
+    /// The model refused the write.
+    ModelWrite,
+}
+
 /// A single deferred mutation requested by a bubble context menu.
 ///
 /// The menu itself performs only borrow-free side effects inline (clipboard copies, spellcheck
@@ -657,6 +688,14 @@ pub enum BubbleMenuCommand {
     SwitchType(BubbleType),
     /// Open the floating Hangul jamo keyboard for the given bubble field.
     OpenHangulKeyboard(BubbleTextField),
+    /// Absorb the text bubble `neighbour` into this bubble. Queued, not applied here: the merge
+    /// runs after the scene pass, in `apply_pending_actions` (`bubble_merge.rs`).
+    MergeWith {
+        /// The bubble that disappears. May be stale by drain time, which re-validates it.
+        neighbour: i64,
+        /// Which side of this bubble `neighbour` is on.
+        direction: BubbleMergeDirection,
+    },
 }
 
 /// Result of rendering a bubble context menu.
@@ -894,6 +933,10 @@ pub struct CanvasState {
     /// Initial value of `extra["hint_show_outside_translation"]` for a NEWLY created hint bubble.
     /// A cross-project user preference; existing hints keep their own per-bubble value.
     pub hint_show_outside_default: bool,
+    /// The chapter's bubble reading order. A per-title canvas parameter outside the layout set: no
+    /// layout preset owns it and Settings has no control for it, the Translation tab's Composition
+    /// panel switches it. Stored as `composition.method` (`ms_project::bubble_order`).
+    pub bubble_order_mode: BubbleOrderMode,
 }
 
 impl Default for CanvasState {
@@ -957,6 +1000,7 @@ impl CanvasState {
             // three in step.
             translation_status_display: TranslationStatusDisplay::Marks,
             hint_show_outside_default: false,
+            bubble_order_mode: BubbleOrderMode::Height,
         }
     }
 }
@@ -1009,6 +1053,10 @@ mod tests {
         assert!(project.aside_second_column);
         assert_eq!(shared.aside_second_column, project.aside_second_column);
         assert_eq!(state.aside_second_column, project.aside_second_column);
+
+        assert_eq!(project.bubble_order_mode, ms_project::BubbleOrderMode::Height);
+        assert_eq!(shared.bubble_order_mode, project.bubble_order_mode);
+        assert_eq!(state.bubble_order_mode, project.bubble_order_mode);
 
         for defaults in [
             ms_config::user_config_defaults(),

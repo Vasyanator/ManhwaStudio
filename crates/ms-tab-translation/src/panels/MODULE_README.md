@@ -193,14 +193,18 @@ and footer fields, then flushes text changes back through `CanvasView` after a d
   attachment rule (below). Keeping emission pure is what makes those rules unit-testable.
   It also owns the ONE JSON mapping of `CompositionPanelOptions`
   (`write_composition_options_json` / `read_composition_options_json`, compared through
-  `CompositionPanelOptions::stored_form`), used by `tab.rs` for the title section and by the
-  presets.
-- `composition_presets.rs`: app-wide named presets of every composition option (sorting
-  included), drawn with `ms_widgets::PresetPicker` at the top of «Параметры». Two built-ins ship
+  `CompositionPanelOptions::stored_form`), used by `tab/settings_io.rs` for the title section and
+  by the presets.
+  The bubble order is not an option: it is the canvas parameter `CanvasState::bubble_order_mode`
+  (rule: `ms_project::bubble_order`; stored as `composition.method` by the canvas settings
+  writer, a key this codec neither reads nor writes). The panel's toggle flips it through a
+  borrowed `&mut BubbleOrderMode`, and `compose_translation_text` takes it as an argument.
+- `composition_presets.rs`: app-wide named presets of every composition option, drawn with `ms_widgets::PresetPicker` at the top of «Параметры». Two built-ins ship
   (`BuiltinCompositionPreset`: «Экспорт перевода» / «Перевод через ИИ»), identified by a stable
   `id()` with a localized `display_name()`; their values are `factory()`. Stored in `user_config`
   › `TranslarionTab.composition_presets` = `{version: 1, builtin: {<id>: {…}}, user: {<name>: {…}}}`
-  (same keys as the title `composition` section; Python never reads it, listed in the v19
+  (the codec's keys; the bubble order is not among them, a stored `method` is ignored and dropped
+  by the entry's next write, and selecting a preset never changes the order; Python never reads it, listed in the v19
   `PROTOCOL_VERSION` note); a store without a numeric `version` is the earlier flat
   `{<name>: {…}}` map, read as user presets and moved under `user` by the first write; an unknown
   version is read-only. Seeded from the pre-read `user_settings`
@@ -222,7 +226,7 @@ and footer fields, then flushes text changes back through `CanvasView` after a d
 - Panels must not own AI backend health, controller workers, text detector storage jobs, or canvas
   state machines.
 - Option structs are the settings boundary between panel UI, project settings persistence, and
-  controller request construction. Keep parser/writer mappings in `tab.rs` synchronized when
+  controller request construction. Keep parser/writer mappings in `tab/settings_io.rs` synchronized when
   adding fields; composition is the exception — its mapping lives only in the `composition.rs`
   codec (exhaustive destructuring makes a new field fail to compile there), and a new
   composition option is preset material unless the preset value is split from the options. The AI API connection state (`ai_api: AiApiConnectionState`) persists only
@@ -293,8 +297,8 @@ and footer fields, then flushes text changes back through `CanvasView` after a d
   its states and jobs: `../tab/browser_extension.rs`.
 - To change bubble card editing or footer metadata UI, edit `bubbles.rs` and related footer sync
   code in `tab.rs`.
-- To change prompt composition, MiniJinja variables, sort/merge rules, or export formats, edit
-  `composition.rs`.
+- To change prompt composition, MiniJinja variables, merge rules, or export formats, edit
+  `composition.rs`; the bubble order rule is `ms_project::bubble_order`.
 - To add a built-in composition preset, add a variant to `BuiltinCompositionPreset` in
   `composition_presets.rs` (its `id()` is a persistence key: never rename it; its name is an i18n
   key) and list it in `ALL`; preset storage and picker behaviour live in the same file.

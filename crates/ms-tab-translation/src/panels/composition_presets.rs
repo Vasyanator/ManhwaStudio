@@ -29,9 +29,10 @@ Key functions:
 - apply_preset_write(): the pure `user_config` mutation of one operation.
 
 Notes:
-- A preset value is a whole `CompositionPanelOptions` in `stored_form` (sorting included);
-  its JSON is the ONE codec of `composition.rs`, so a preset entry has exactly the keys of
-  the title `composition` section.
+- A preset value is a whole `CompositionPanelOptions` in `stored_form`; its JSON is the ONE codec
+  of `composition.rs`, so a preset entry has exactly the codec's keys. The bubble order is a canvas
+  parameter, not an option: selecting a preset never changes it, and a `method` key in a stored
+  entry is ignored and dropped by the entry's next write.
 - Storage: `user_config` › `TranslarionTab` (misspelled, frozen) › `composition_presets` =
   `{"version": 1, "builtin": {"<id>": {…}}, "user": {"<name>": {…}}}`. Rust-only: the Python
   backend never reads it (outside `PROTOCOL_VERSION`). A store WITHOUT a numeric `version` is
@@ -71,7 +72,7 @@ use ms_widgets::{PresetPicker, PresetPickerAction, PresetPickerState};
 use serde_json::{Map, Value};
 
 use crate::panels::composition::{
-    CharacterNamePosition, CompositionPanelActions, CompositionPanelOptions, CompositionSortMethod, CompositionSourceMode, read_composition_options_json,
+    CharacterNamePosition, CompositionPanelActions, CompositionPanelOptions, CompositionSourceMode, read_composition_options_json,
     write_composition_options_json,
 };
 
@@ -138,7 +139,6 @@ impl BuiltinCompositionPreset {
     pub(crate) fn factory(self) -> CompositionPanelOptions {
         let options = match self {
             Self::TranslationExport => CompositionPanelOptions {
-                sort_method: CompositionSortMethod::Height,
                 source_mode: CompositionSourceMode::Translation,
                 ignore_translated_lines: true,
                 merge_same_character: true,
@@ -164,7 +164,6 @@ impl BuiltinCompositionPreset {
                 jinja2_template: String::new(),
             },
             Self::AiTranslation => CompositionPanelOptions {
-                sort_method: CompositionSortMethod::Height,
                 source_mode: CompositionSourceMode::Original,
                 ignore_translated_lines: true,
                 merge_same_character: true,
@@ -961,7 +960,7 @@ mod tests {
             "character_name_position": "before", "character_name_prefix": "", "character_name_suffix": ": ",
             "hint_extra_sep": "", "hint_wrap": "()", "hint_wrap_enabled": true, "ignore_translated_lines": true,
             "include_hint_bubbles": true, "include_image_bubbles": true, "jinja2_enabled": false, "jinja2_template": "",
-            "limit": 650, "limit_enabled": false, "merge_same_character": true, "method": "height", "nl_replace": " ",
+            "limit": 650, "limit_enabled": false, "merge_same_character": true, "nl_replace": " ",
             "nl_replace_enabled": false, "replica_prefix": "- ", "sep_between": "\\n\\n", "sep_same_character": "\\n",
             "source_mode": "translation", "use_character_names": true, "wrap_with": "``", "wrap_with_enabled": false
         })
@@ -973,7 +972,7 @@ mod tests {
             "character_name_position": "after", "character_name_prefix": " - ", "character_name_suffix": "",
             "hint_extra_sep": "", "hint_wrap": "()", "hint_wrap_enabled": true, "ignore_translated_lines": true,
             "include_hint_bubbles": true, "include_image_bubbles": false, "jinja2_enabled": false, "jinja2_template": "",
-            "limit": 650, "limit_enabled": true, "merge_same_character": true, "method": "height", "nl_replace": " ",
+            "limit": 650, "limit_enabled": true, "merge_same_character": true, "nl_replace": " ",
             "nl_replace_enabled": true, "replica_prefix": "", "sep_between": "\\n\\n", "sep_same_character": "\\n",
             "source_mode": "original", "use_character_names": true, "wrap_with": "``", "wrap_with_enabled": true
         })
@@ -1030,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn select_applies_every_value_including_sorting() {
+    fn select_applies_every_value() {
         let mut presets = store(&[]);
         let mut options = CompositionPanelOptions::default();
         let actions = presets.select(&builtin(EXPORT), &mut options);
@@ -1224,9 +1223,21 @@ mod tests {
         let presets = CompositionPresets::from_user_settings(&settings, None);
         assert_eq!(presets.user.keys().collect::<Vec<_>>(), vec!["partial", "version", "Экспорт перевода"]);
         assert!(presets.overrides.is_empty() && presets.unsupported_version.is_none());
-        let expected = CompositionPanelOptions { limit: 5000, sort_method: CompositionSortMethod::Order, ..CompositionPanelOptions::default() };
+        // The stored `method` is ignored: the order is a canvas parameter.
+        let expected = CompositionPanelOptions { limit: 5000, ..CompositionPanelOptions::default() };
         assert_eq!(presets.user.get("partial"), Some(&expected.stored_form()));
         assert_eq!(presets.user.get("Экспорт перевода"), Some(&EXPORT.factory()));
+    }
+
+    /// A preset carries no bubble order: a stored `method` changes nothing, and a preset is
+    /// never written with one.
+    #[test]
+    fn a_stored_method_is_ignored_and_never_written() {
+        let settings = json!({"TranslarionTab": {"composition_presets": {"version": 1, "user": {"mine": {"limit": 5000, "method": "order"}}}}});
+        let presets = CompositionPresets::from_user_settings(&settings, None);
+        let expected = CompositionPanelOptions { limit: 5000, ..CompositionPanelOptions::default() }.stored_form();
+        assert_eq!(presets.user.get("mine"), Some(&expected));
+        assert!(preset_json(&expected).get("method").is_none());
     }
 
     #[test]

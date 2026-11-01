@@ -473,8 +473,8 @@ is an author note addressed to the translator, not a replica.
   input, region detection, background drain, scrollbar marks, browser extension) — map and
   contracts in `tab/MODULE_README.md`. The title `settings.json` is
   written only via `ms_docstore::update` touching the tab's four sections (`OCR`,
-  `machine_translation`, `composition`, `text_detector`); a malformed file makes the save fail
-  and is left untouched. Retired `text_detector.params` keys (`STALE_TEXT_DETECTOR_PARAM_KEYS`:
+  `machine_translation`, `composition` except its `method` key, which the canvas settings writer
+  owns, `text_detector`); a malformed file makes the save fail and is left untouched. Retired `text_detector.params` keys (`STALE_TEXT_DETECTOR_PARAM_KEYS`:
   the old CTD font-size and rearrange-batch params) are ignored on read and stripped on write.
   The `characters.json` watch uses `ms_docstore::signature`.
 - `ocr.rs`: `TranslationOcrController`, OCR load/recognize worker, framed IPC calls via
@@ -635,7 +635,7 @@ is an author note addressed to the translator, not a replica.
   detail. A hint is an author note addressed to the translator: it carries ONE line in
   `Bubble.text`, points at an anchor and owns an area exactly like an ordinary aside text bubble
   (canvas geometry, `crates/ms-canvas/src/MODULE_README.md`), and its only job is to be injected into the
-  composed prompt next to the replica it comments on. Binding is FORWARD, in composition sort
+  composed prompt next to the replica it comments on. Binding is FORWARD, in the canvas' bubble
   order (`img_v`, or the replica-order spin box the hint shares with every other class): a hint
   attaches to the next ORDINARY replica after it, skipping image bubbles and other hints. Two
   consequences that must not be re-derived by hand: (1) the authoring rule is "place a hint ABOVE
@@ -824,7 +824,8 @@ is an author note addressed to the translator, not a replica.
   `mt_limits/` (numbers only in `mt_limits/table.rs`); providers never pace themselves.
 - To change bubble list editing, footer fields, search/filter behavior, or text write-through, edit
   `panels/bubbles.rs` and footer sync helpers in `tab/characters.rs`.
-- To change composed text generation or export, edit `panels/composition.rs`.
+- To change composed text generation or export, edit `panels/composition.rs`. The bubble order
+  rule itself is `ms_project::bubble_order`; its value is the canvas' `bubble_order_mode`.
 - To change advanced manual OCR crop behavior, edit `adv_rec.rs`; keep OCR dispatch in `tab/ocr_flow.rs`.
 - To change NeuroLate's "Auto" rules, persisted keys or settings widgets, edit `neurolate.rs` /
   `neurolate/view.rs`; the key panel step and request parameters, `tab/neurolate.rs`; the

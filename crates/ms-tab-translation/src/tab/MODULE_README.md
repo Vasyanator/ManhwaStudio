@@ -41,7 +41,11 @@ wrapper that the studio root holds is `host.rs` (`TranslationTab`); the panels i
 - `canvas_hooks.rs`: `impl CanvasHooks for TranslationTabState`, the image / hint footer halves,
   canvas toasts, image-bubble file and crop helpers.
 - `settings_io.rs`: title settings hydration (OCR, MT, composition, text detector), the coalescing
-  saver thread and its `ms_docstore::update` write, settings key parsers.
+  saver thread and its `ms_docstore::update` write, settings key parsers, and the composed text
+  rebuild. The text is built in the canvas' `bubble_order_mode`: the Composition body flips that
+  field directly (inside the overlay hook, before the canvas publishes), and the overlay hook
+  recomposes when the order differs from the one the text was built in
+  (`composition_rebuild_due`), which also covers an order pulled from another canvas.
 - `tool_panels.rs`: the five tools (`TranslationTool`, `ToolToggles`), the toolbar, the per-tool
   dock bodies, restore / toggle / focus and persistence of the on-set.
 - `dock.rs`: the tab's panel dock (`translation_default_dock_layout`, re-exported by `tab.rs` for

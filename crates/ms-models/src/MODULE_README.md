@@ -127,6 +127,8 @@ it from its `[dev-dependencies]`, so no production build carries them.
   `writer_clean_stem`; never restate the name or the fit rule. Only the exact canonical name binds:
   a same-stem file of another extension (`001.webp`) belongs to no page (`NoMatchingPage`).
 - Do not hold model locks during long operations or disk I/O. Clone snapshots first.
+- To replace one bubble and remove another as one gesture (one revision step, one autosave action,
+  all or nothing), use `BubblesModel::merge_into`.
 - To read a single bubble (or its `extra` map) by id, use `BubblesModel::with_bubble` /
   `extra_of` instead of `snapshot()`; they look up via `bubble_index_by_id` and avoid cloning
   the whole list. The saver channel carries `BubblesSaverMessage`, whose snapshot variant holds an

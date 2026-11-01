@@ -57,6 +57,7 @@ Internal submodules:
 - `helpers`: stateless helpers for geometry, overlay tiling, hashing, and text sizing.
 - `scene`: page strip, viewport draw pipeline, page interactions, and floating controls.
 - `bubble_runtime`: bubble runtime bucket (state, model sync, clipboard, history, pending writes).
+- `bubble_merge`: the bubble menu's "merge with previous / next": neighbour rule, text join, drain.
 - `bubble_aside_ui`: aside bubble columns, repack, anchor links, and aside drag interactions.
 - `bubble_on_top_ui`: on-top bubble widgets, move/resize handles, and hit-rect tracking.
 - `overlay_runtime`: clean-overlay runtime bucket (state, worker, tile upload, draw/edit ops).
@@ -316,6 +317,7 @@ pub(crate) const BUBBLE_TRANSLATION_SPELLCHECK_DISABLED_KEY: &str =
 mod bubble_action;
 mod bubble_aside_ui;
 mod bubble_index;
+mod bubble_merge;
 mod bubble_on_top_ui;
 mod bubble_runtime;
 mod helpers;
@@ -352,7 +354,7 @@ pub use self::types::ImageTextArea;
 
 pub use self::types::{
     AsideBubbleCompactMode, AsideBubbleSideMode, BubbleAction, BubbleClass, BubbleCopyPasteTarget,
-    BubbleMenuCommand, BubbleMenuContext, BubbleMenuOutcome, BubbleMode, BubbleTextField,
+    BubbleMergeDirection, BubbleMergeRefusal, BubbleMenuCommand, BubbleMenuContext, BubbleMenuOutcome, BubbleMode, BubbleTextField,
     BubbleType, CanvasBottomHint, CanvasHintHelp, CanvasHintRow,
     CanvasState, CanvasUiStatus, OnTopFocusMode, OverlayRectPx, RectCoords,
     SourceTextureUploadBudget, TranslationStatusDisplay,
@@ -796,6 +798,11 @@ pub trait CanvasHooks {
     }
 
     fn on_bubble_action(&mut self, _action: BubbleAction, _bubble_id: i64) {}
+
+    /// A merge the bubble menu queued was refused at drain time: nothing changed and the request
+    /// is not retried, so this is where the user learns why the click did nothing. The canvas has
+    /// already logged it. Default: nothing.
+    fn on_bubble_merge_refused(&mut self, _ctx: &egui::Context, _refusal: BubbleMergeRefusal) {}
 
     fn draw_canvas_page_context_menu(
         &mut self,
@@ -1668,7 +1675,7 @@ impl CanvasView {
         self.draw_hangul_keyboard_panel(ctx, canvas_rect);
 
         self.capture_clipboard_events(project, ctx);
-        self.apply_pending_actions(hooks);
+        self.apply_pending_actions(ctx, project, hooks);
         let now_s = ctx.input(|i| i.time);
         self.promote_debounced_text_upserts(now_s);
         self.apply_deferred_remote_updates();
@@ -1970,6 +1977,7 @@ impl CanvasView {
                 ui.close();
             }
         }
+        self.show_bubble_merge_section(ui, bid, &mut outcome);
         if self.editable {
             ui.separator();
             let mut original_spellcheck_enabled =
@@ -2082,6 +2090,9 @@ impl CanvasView {
             }
             BubbleMenuCommand::OpenHangulKeyboard(field) => {
                 self.open_hangul_keyboard_session(ctx, bid, field);
+            }
+            BubbleMenuCommand::MergeWith { neighbour, direction } => {
+                self.request_bubble_merge(bid, neighbour, direction);
             }
         }
     }
@@ -2364,10 +2375,12 @@ impl CanvasView {
         };
 
         self.capture_bubble_history_before_mutation();
+        let fingerprint = bubble_fingerprint(&rec);
         match model.lock() {
             Ok(mut locked) => match locked.create_or_replace(rec) {
                 Ok(()) => {
                     self.bubble_runtime.synced_bubbles_revision = locked.revision();
+                    self.bubble_runtime.note_model_write(bid, fingerprint);
                     true
                 }
                 Err(err) => {

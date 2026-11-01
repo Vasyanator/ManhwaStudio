@@ -189,8 +189,13 @@ from __future__ import annotations
 # catalog default), `General.sdcpp_device` ("auto" or {name, description}) and
 # `General.sdcpp_threads` (integer, 0 = auto) for the app's Stable-Diffusion.cpp
 # worker; the backend never reads them.
+# 25: user_config `TranslarionTab.composition_presets`: a preset entry no longer
+# carries `method` (a stored one is ignored and dropped when the entry is
+# rewritten): the bubble order is a canvas parameter, stored per title as
+# `composition.method` by the canvas settings writer. The backend reads none of
+# them.
 # ============================================================================
-PROTOCOL_VERSION = 24
+PROTOCOL_VERSION = 25
 
 # ============================================================================
 # FRAME SIZE GUARDS

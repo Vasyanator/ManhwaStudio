@@ -53,6 +53,20 @@ fn save_keeps_keys_of_other_writers() -> Result<(), String> {
     Ok(())
 }
 
+/// `composition.method` belongs to the canvas settings writer: the section writer keeps it and
+/// keeps its other foreign key too.
+#[test]
+fn save_leaves_the_bubble_order_key_alone() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let path = dir.path().join("settings.json");
+    std::fs::write(&path, r#"{"composition":{"method":"order","foreign":1}}"#).map_err(|err| err.to_string())?;
+    save_defaults(&path)?;
+    let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
+    assert_eq!(root["composition"]["method"], "order");
+    assert_eq!(root["composition"]["foreign"], 1);
+    Ok(())
+}
+
 /// Declared behavior change: a corrupt `settings.json` is no longer replaced by `{}` plus
 /// the four sections; the save fails and the file stays byte-identical.
 #[test]
