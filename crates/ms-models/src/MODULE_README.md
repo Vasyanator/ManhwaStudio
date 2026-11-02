@@ -223,7 +223,8 @@ it from its `[dev-dependencies]`, so no production build carries them.
 - Undo/redo for clean overlays uses `ms_actions::ActionHistory<CleanOverlayDiffOp>`: each committed
   edit is a tiled, zstd-compressed, reversible straight-RGBA `RasterDiff`, bounded by a 128-step
   count cap AND a per-memory-profile COMPRESSED byte budget (`MemoryBudget::clean_overlay_undo_bytes`,
-  pushed via `set_memory_profile`). Applying a diff (`apply_raster_diff`) mutates the straight-RGBA
+  pushed via `set_memory_profile`, which also stores the profile for `memory_profile()` readers: the
+  cleaning region host budgets its generation variants by it). Applying a diff (`apply_raster_diff`) mutates the straight-RGBA
   cache first, then re-derives the `ColorImage` over the changed rects with `from_rgba_unmultiplied`
   so both representations stay byte-consistent. Region/brush construction is bounded and runs inline;
   the full-page construction path (`apply_overlay_snapshot`: clear / quick-clean / large region apply)

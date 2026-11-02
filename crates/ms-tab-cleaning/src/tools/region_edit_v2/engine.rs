@@ -13,7 +13,8 @@ Key structures:
 - `AiEngine`: the trait every engine implements
 - `EngineSection`: which picker section («Без промпта» / «С промптом») an engine appears in
 - `MaskLayerSpec`: one mask layer an engine wants painted (re-exported from `layers`)
-- `EngineRunRequest`: everything the host hands an engine to start one run
+- `EngineRunRequest`: everything the host hands an engine to start one run, with its place in
+  the sequence of one «Обработать» (`variant_index`)
 - `MarksMode`, `MarksSupport`, `RunMarks`: how the user's marks layer may reach an engine, what
   an engine accepts, and what one run carries
 - `EnginePoll`: what one `poll` says about the run in flight
@@ -21,6 +22,7 @@ Key structures:
 - `RunOptionsCtx`: the host facts an engine's pinned run options may depend on
 
 Key functions:
+- `draw_variant_count()`: the one «Вариантов за запуск» row engines put under «Обработать»
 - `composite_marks_over()`: the straight-alpha "over" of the marks layer onto a region (pure)
 - `violation_text()`: the localized sentence for one `SizeViolation`
 - `region_size_refusal()`: the run-path re-check of an engine's `FrameConstraints`
@@ -45,9 +47,10 @@ transparent layer — from the engine's `marks_support()`, so an engine only eve
 
 use super::geometry::{FrameConstraints, SizeViolation, check_size};
 use ms_canvas::OverlayRectPx;
+use super::variants::{DEFAULT_VARIANT_COUNT, MAX_VARIANT_COUNT};
 use ms_region_postprocess::PostprocessSettings;
 use eframe::egui;
-use ms_widgets::{AiCaps, AiRequirement};
+use ms_widgets::{AiCaps, AiRequirement, WheelSpinBox};
 
 /// Which picker section an engine appears in.
 ///
@@ -96,6 +99,23 @@ pub struct EngineRunRequest {
     /// when nothing is drawn, AND when the marks were composited into `region` already
     /// (`MarksMode::OverlayOnRegion`) — an engine never has to composite anything itself.
     pub marks: RunMarks,
+    /// 0-based position of this run in the sequence of one «Обработать»
+    /// (`AiEngine::variant_count`). Every run of a sequence gets the same region, masks and
+    /// marks; only a PINNED seed reads this, moving by it (`variants::pinned_variant_seed`) so
+    /// the variants differ. A random seed is drawn per run as ever.
+    pub variant_index: u32,
+}
+
+/// Draws the shared «Вариантов за запуск» row an engine puts into `draw_run_options`, and
+/// returns whether the count changed: the engine owns the value and persists it.
+pub fn draw_variant_count(ui: &mut egui::Ui, count: &mut u32) -> bool {
+    let before = *count;
+    ui.horizontal(|ui| {
+        ui.label(t!("cleaning.region_frame.variant_count_label"));
+        ui.add(WheelSpinBox::new(count).range(DEFAULT_VARIANT_COUNT..=MAX_VARIANT_COUNT).clamp_existing_to_range(true))
+            .on_hover_text(tf!("cleaning.region_frame.variant_count_hint", button = t!("cleaning.tools.area_editor.process_button")));
+    });
+    *count != before
 }
 
 /// How the user's marks layer reaches an engine.
@@ -438,6 +458,19 @@ pub trait AiEngine: Send {
     /// what to keep for the answer.
     fn postprocess_settings(&self) -> Option<PostprocessSettings> {
         None
+    }
+
+    /// How many variants one «Обработать» runs, one after another. Default: `1`. The host reads
+    /// it once at «Обработать» and freezes it for the sequence, normalizing it
+    /// (`variants::normalize_variant_count`); it also reads it per frame for the memory budget, so
+    /// it must stay cheap.
+    ///
+    /// The contract stays "one `start`, one image": the host repeats the `start` with the same
+    /// pixels and a growing `variant_index`, so nothing here needs a multi-image answer. Whatever
+    /// else `start` reads is read per run: a parameter edited during a sequence reaches the
+    /// variants that have not started.
+    fn variant_count(&self) -> u32 {
+        1
     }
 
     /// Starts one run. The engine takes over `request` and reports through `poll`.

@@ -230,6 +230,30 @@ impl MemoryBudget {
     pub fn ps_editor_undo_bytes_usize(self) -> usize {
         usize::try_from(self.ps_editor_undo_bytes()).unwrap_or(usize::MAX)
     }
+
+    /// Total-bytes budget for the generation variants one region frame holds in
+    /// the Cleaning tab, scaled by the active memory profile.
+    ///
+    /// Variants are user-editable state, not a reconstructable cache, so nothing
+    /// is ever evicted: a store at this budget refuses the NEXT run, and the
+    /// variants it already holds stay. A first single run is never refused,
+    /// however large its frame.
+    #[must_use]
+    pub fn region_variant_bytes(self) -> u64 {
+        match self.profile {
+            MemoryProfile::Minimal => 512 * MIB,
+            MemoryProfile::Low => GIB,
+            MemoryProfile::Medium => 2 * GIB,
+            MemoryProfile::Maximum => 4 * GIB,
+        }
+    }
+
+    /// [`Self::region_variant_bytes`] as `usize` for arithmetic against buffer
+    /// lengths. Saturates to `usize::MAX` on a 32-bit overflow, never panicking.
+    #[must_use]
+    pub fn region_variant_bytes_usize(self) -> usize {
+        usize::try_from(self.region_variant_bytes()).unwrap_or(usize::MAX)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,6 +736,16 @@ fn eviction_priority(kind: CacheResourceKind, request: &CacheEvictionRequest) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn region_variant_budget_grows_with_the_profile() {
+        let budget = |profile| MemoryBudget::for_profile(profile).region_variant_bytes();
+        assert_eq!(budget(MemoryProfile::Minimal), 512 * MIB);
+        assert!(budget(MemoryProfile::Minimal) < budget(MemoryProfile::Low));
+        assert!(budget(MemoryProfile::Low) < budget(MemoryProfile::Medium));
+        assert!(budget(MemoryProfile::Medium) < budget(MemoryProfile::Maximum));
+        assert_eq!(budget(MemoryProfile::Maximum), 4 * GIB);
+    }
 
     fn resource(id: &str, kind: CacheResourceKind, page_idx: Option<usize>) -> CacheResourceInfo {
         CacheResourceInfo {

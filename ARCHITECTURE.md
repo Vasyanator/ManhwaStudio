@@ -427,7 +427,8 @@ change) through `ms_studio_tab::StudioTab`; drawing and every ordered sequence s
   built-in HTTP requests or the user's Chromium through the extension (`ms-browser-bridge`).
 - **Cleaning** — `ms-tab-cleaning`: clean overlays, brush / region tools, two region-edit tools
   on ONE generic host (`tools/region_edit_v2`: `RegionEditHost` + `HostSpec`, engines behind
-  `AiEngine`) — the local AI region editor (`tools/ai_editor`) and the cloud «ИИ редактирование
+  `AiEngine`, one run = one image; the host keeps a frame's pending generation variants and drives
+  the N-variant sequence) — the local AI region editor (`tools/ai_editor`) and the cloud «ИИ редактирование
   (API)» (`tools/ai_api_editor`, no Torch, over `ms_ai_api::image_edit`) — and the watermark
   engine. FLUX klein engines answer RAW model output; the host finishes it through
   `ms-region-postprocess` and re-derives the pending result live when post settings change. Writes only through `CleanOverlaysModel`.
@@ -647,7 +648,7 @@ logged error); the GUI thread only polls and applies results.
 | Custom font compile (one job per recipe key, memory LRU, disk cache, prune) and the editor's latest-wins subset preview | `ms-tab-typing/src/custom_fonts/` + `hybrid_editor/`, compiler `ms-custom-fonts` |
 | PS editor page decode, raster effects | `ms-tab-ps-editor` |
 | Cleaning region loader, inpaint runs, quick text clean | `ms-tab-cleaning` |
-| Region-edit post-process re-derivation (latest-wins, one worker per pending raw result) | `ms-tab-cleaning/src/tools/region_edit_v2/postprocess.rs` + `ms-region-postprocess` |
+| Region-edit post-process re-derivation (latest-wins, one retargeted worker on the shown variant) | `ms-tab-cleaning/src/tools/region_edit_v2/postprocess.rs` + `ms-region-postprocess` |
 | Cloud image-edit run (submit, poll, download, exact-size finish) | `ms-tab-cleaning/src/tools/ai_api_editor` + `ms_ai_api::image_edit` |
 | Characters / Notes / Wiki background work | `ms-tabs-simple` |
 | Batch processing of new projects | `ms-launcher/src/new_project/batch_processing/` |

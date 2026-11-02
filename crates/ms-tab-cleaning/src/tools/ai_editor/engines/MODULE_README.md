@@ -17,7 +17,8 @@ AiEngine::constraints()    -> the frame's size rules
 AiEngine::mask_layers()    -> the frame's mask stack (tint + name key per layer)
 AiEngine::draw_progress    -> the pinned top of «Редактор области» (FLUX.2 / SDXL bar; LaMa / SDXL model download)
 AiEngine::draw_parameters  -> the scrolled body of «Редактор области»
-AiEngine::draw_run_options -> per-run options pinned under «Обработать» (FLUX.2 klein only)
+AiEngine::draw_run_options -> per-run options pinned under «Обработать» (the shared variant count, FLUX.2 klein's attention option)
+AiEngine::variant_count    -> how many runs one «Обработать» makes (LaMa: the default one); `start` reads `variant_index` only for a pinned seed
 AiEngine::start(request)   -> region + masks in, worker thread out
 AiEngine::poll(ctx)        -> Idle / Running / Done(ColorImage) / Failed(message)
 ```

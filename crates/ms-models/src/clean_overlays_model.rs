@@ -23,6 +23,8 @@ Core behavior:
 - Keeps pages with no clean layer virtual (`None`) and treats fully transparent loaded clean layers
   as absent when they were not user edits, avoiding full transparent CPU images until tools
   materialize the page.
+- Remembers the memory profile it was told about (`memory_profile`), so a consumer can budget its
+  own user-editable state by the setting without a second push.
 - Keeps undo/redo history for cleaning commits via `ms_actions::ActionHistory<CleanOverlayDiffOp>`:
   each edit is stored as a tiled, zstd-compressed, reversible straight-RGBA delta (`RasterDiff`),
   bounded by a 128-step count cap AND a per-memory-profile COMPRESSED byte budget; the redo branch
@@ -307,6 +309,9 @@ pub struct CleanOverlaysModel {
     /// delta; bounded by `OVERLAY_HISTORY_LIMIT` steps and a per-profile
     /// compressed byte budget (see `set_memory_profile`).
     history: ActionHistory<CleanOverlayDiffOp>,
+    /// The active memory profile, as last set by `set_memory_profile`; the default until the
+    /// profile is known. Readers budget their own user-editable state by it.
+    memory_profile: MemoryProfile,
     /// The project's autosave gate (`None` until `set_autosave_gate`): every save-dirtying edit
     /// reports one action to it; the overlay autosave thread polls it to decide when to write.
     autosave_gate: Option<Arc<AutosaveGate>>,
@@ -361,6 +366,7 @@ impl CleanOverlaysModel {
                 OVERLAY_HISTORY_LIMIT,
                 MemoryBudget::for_profile(MemoryProfile::default()).clean_overlay_undo_bytes_usize(),
             ),
+            memory_profile: MemoryProfile::default(),
             autosave_gate: None,
         }
     }
@@ -442,7 +448,14 @@ impl CleanOverlaysModel {
         }
     }
 
+    /// The memory profile last set through [`Self::set_memory_profile`].
+    #[must_use]
+    pub fn memory_profile(&self) -> MemoryProfile {
+        self.memory_profile
+    }
+
     pub fn set_memory_profile(&mut self, profile: MemoryProfile) {
+        self.memory_profile = profile;
         self.set_page_cache_policy(PageCachePolicy::for_profile(profile, self.page_cache.len()));
         // Re-tune the undo-history byte budget; enforced immediately (may evict
         // oldest entries), but always keeps at least one undoable step.
@@ -2184,6 +2197,14 @@ mod tests {
         assert!(!model.has_cached_page_rgba(1));
         assert!(!model.has_cached_page_rgba(2));
         assert!(model.has_cached_page_rgba(3));
+    }
+
+    #[test]
+    fn the_memory_profile_is_kept() {
+        let mut model = multi_page_model(1);
+        assert_eq!(model.memory_profile(), MemoryProfile::default());
+        model.set_memory_profile(MemoryProfile::Maximum);
+        assert_eq!(model.memory_profile(), MemoryProfile::Maximum);
     }
 
     #[test]

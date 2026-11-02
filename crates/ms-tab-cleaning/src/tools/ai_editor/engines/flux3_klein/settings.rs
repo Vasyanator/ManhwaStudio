@@ -180,6 +180,9 @@ pub(super) struct Flux3KleinSettings {
     pub(super) steps: u32,
     /// A pinned seed, `None` = a fresh random one per run (the backend draws it and echoes it).
     pub(super) seed: Option<u64>,
+    /// «Вариантов за запуск»: how many variants one «Обработать» runs, one after another. A
+    /// document of an earlier build reads as one. Never on the wire.
+    pub(super) variant_count: u32,
     /// «Референсы и в текстовый энкодер»: `encoder_mode = vl_refs` (Qwen3-VL also sees the
     /// reference images); off = `text`, the reference behaviour. Only the bf16 encoder has the
     /// vision tower: with a GGUF encoder the stored choice is kept but `text` is sent.
@@ -227,6 +230,7 @@ impl Default for Flux3KleinSettings {
             uncached_prompt: String::new(),
             steps: FLUX3_DEFAULT_STEPS,
             seed: None,
+            variant_count: DEFAULT_VARIANT_COUNT,
             vl_refs: false,
             ae_bf16: false,
             fp8_compute: Flux3Fp8Compute::Auto.wire().to_string(),
@@ -242,6 +246,15 @@ impl Default for Flux3KleinSettings {
 }
 
 impl Flux3KleinSettings {
+    /// A `normalized()` copy for variant `index` of a sequence: a pinned seed moves by the index,
+    /// wrapping inside `0..=seed_max` (the runtime's domain); a random seed stays random.
+    #[must_use]
+    pub(super) fn for_variant(&self, index: u32, seed_max: u64) -> Self {
+        let mut settings = self.normalized();
+        settings.seed = settings.seed.map(|seed| pinned_variant_seed(seed, index, seed_max));
+        settings
+    }
+
     /// A copy with every field forced into its supported range: unknown tokens fall back to
     /// their defaults, numbers are clamped, text is trimmed, and `vl_refs` is off while a GGUF
     /// encoder is selected (D6: the GGUF file has no vision tower; the backend refuses the pair
@@ -260,6 +273,7 @@ impl Flux3KleinSettings {
             uncached_prompt: self.uncached_prompt.clone(),
             steps: self.steps.clamp(FLUX3_STEPS_MIN, FLUX3_STEPS_MAX),
             seed: self.seed,
+            variant_count: normalize_variant_count(self.variant_count),
             vl_refs: self.vl_refs && !self.encoder_format().is_gguf(),
             ae_bf16: self.ae_bf16,
             fp8_compute: Flux3Fp8Compute::from_wire(&self.fp8_compute).wire().to_string(),
@@ -697,6 +711,42 @@ mod tests {
         assert_eq!(settings.normalized().to_params(false)["source_root"], json!("/home/u/flux.3-klein"));
     }
 
+    /// A pinned seed moves by the variant index and reaches the wire; a random one stays random.
+    #[test]
+    fn the_seed_of_a_variant_reaches_the_wire() {
+        let pinned = Flux3KleinSettings { seed: Some(42), ..Flux3KleinSettings::default() };
+        assert_eq!(pinned.for_variant(0, u64::MAX).to_params(false)["seed"], json!(42));
+        assert_eq!(pinned.for_variant(3, u64::MAX).to_params(false)["seed"], json!(45));
+        assert_eq!(Flux3KleinSettings::default().for_variant(3, u64::MAX).to_params(false)["seed"], Value::Null);
+    }
+
+    #[test]
+    fn a_pinned_seed_moves_by_the_variant_index() {
+        let pinned = Flux3KleinSettings { seed: Some(u64::MAX), ..Flux3KleinSettings::default() };
+        assert_eq!(pinned.for_variant(1, u64::MAX).seed, Some(0), "the whole u64 range wraps");
+    }
+
+    #[test]
+    fn the_sdcpp_seed_stays_in_range_across_variants() {
+        let pinned = Flux3KleinSettings { seed: Some(FLUX3_SDCPP_SEED_MAX), ..Flux3KleinSettings::default() };
+        for index in 0..8 {
+            assert!(pinned.for_variant(index, FLUX3_SDCPP_SEED_MAX).seed.is_some_and(|seed| seed <= FLUX3_SDCPP_SEED_MAX), "variant {index}");
+        }
+    }
+
+    #[test]
+    fn an_old_document_reads_one_variant() {
+        let loaded: Flux3KleinSettings = serde_json::from_value(json!({ "prompt": "x" })).expect("a partial document loads");
+        assert_eq!(loaded.variant_count, 1);
+    }
+
+    #[test]
+    fn normalized_clamps_the_count() {
+        let settings = |variant_count| Flux3KleinSettings { variant_count, ..Flux3KleinSettings::default() };
+        assert_eq!(settings(0).normalized().variant_count, 1);
+        assert_eq!(settings(99).normalized().variant_count, 8);
+    }
+
     /// A round trip through the file shape keeps every field, the optional seed included.
     #[test]
     fn the_document_round_trips() {
@@ -732,6 +782,8 @@ mod tests {
         assert_eq!(runtime, Some(json!("pytorch")), "an earlier document runs on PyTorch");
         let sdcpp = saved.as_object_mut().expect("an object").remove("sdcpp");
         assert_eq!(sdcpp, Some(serde_json::to_value(SdCppRunOptions::default()).expect("serializes")), "an earlier document has the default sd.cpp options");
+        let count = saved.as_object_mut().expect("an object").remove("variant_count");
+        assert_eq!(count, Some(json!(1)), "an earlier document runs one variant");
         let mut saved_keys: Vec<&str> = saved.as_object().expect("an object").keys().map(String::as_str).collect();
         saved_keys.sort_unstable();
         let mut old_keys: Vec<&str> = old.as_object().expect("an object").keys().map(String::as_str).collect();

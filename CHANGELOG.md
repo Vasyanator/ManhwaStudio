@@ -198,6 +198,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 
 ### New features
 
+- **Several generations on one region frame** — in the Cleaning region editors, running a generation again before Apply or Cancel keeps the earlier results and adds a new generation, even with a changed prompt or parameters. A row under the frame's buttons switches between them with arrows or a list, «Generation #1: 2/4»; Apply takes the variant on screen, and Cancel stops a running generation or, with none running, drops all results. FLUX, SDXL and the cloud editor have a «Variants per run» setting from 1 to 8: variants are generated one after another, and a pinned seed moves by one per variant. In the cloud editor each variant is a separate paid request. LaMa has no such setting: it has no randomness, so a repeat only differs after changing its parameters. While a result is pending, the mask stays locked, «Erase mask» included.
 - **Merging bubbles from the canvas menu** — the right-click menu of a text bubble on the Translation canvas has «Merge with previous» and «Merge with next». Each item shows a grey piece of the bubble it will merge with (its translation, or its original if the translation is empty). That bubble is removed and its original and translation are added to the current bubble on a new line, at the start or at the end. Image and hint bubbles are skipped, the merge can cross pages, and one undo brings both bubbles back. The order is the one set in the Composition panel.
 
 ### Improvements
@@ -418,6 +419,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 
 ### Новые возможности
 
+- **Несколько генераций в одной рамке** — в редакторах области на вкладке «Клин» повторная генерация до применения или отмены сохраняет прежние результаты и добавляет новую, в том числе с изменённым промптом или параметрами. Ряд под кнопками рамки переключает их стрелками или списком: «Генерация #1: 2/4». «Применить» берёт вариант на экране, а «Отменить» останавливает идущую генерацию, а если её нет — убирает все результаты. В FLUX, SDXL и облачном редакторе появилась настройка «Вариантов за запуск» от 1 до 8: варианты создаются по очереди, а закреплённый seed сдвигается на единицу для каждого. В облачном редакторе каждый вариант — отдельный платный запрос. У LaMa такой настройки нет: в ней нет случайности, поэтому повтор отличается только при смене параметров. Пока результат не применён, маска заблокирована, включая кнопку «Стереть маску».
 - **Объединение пузырей из меню холста** — в меню ПКМ текстового пузыря на холсте перевода появились пункты «Объединить с предыдущим» и «Объединить со следующим». В пункте серым показан кусок пузыря, с которым произойдёт объединение (перевод, а если он пуст — оригинал). Этот пузырь удаляется, а его оригинал и перевод добавляются в текущий новой строкой, в начале или в конце. Пузыри-картинки и подсказки пропускаются, объединять можно через границу страниц, одна отмена возвращает оба пузыря. Порядок задаётся на панели компоновки.
 
 ### Улучшения

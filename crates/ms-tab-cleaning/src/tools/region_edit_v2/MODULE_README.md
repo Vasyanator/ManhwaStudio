@@ -5,7 +5,7 @@ The reusable on-canvas region-editing framework of the cleaning tab, and the GEN
 built on it. The framework replaces the detached region-editor window flow (not
 `RegionEditToolBase` itself, which stays untouched) with a selection FRAME drawn over the page
 strip: eight resize handles, a drag strip above it, a colour marks layer, N mask layers over it and a processed-result layer
-inside it, and a button row plus a status line below it (the frame size in pixels, e.g. `512x512`, right-aligned in the same row; the status text is elided before it). The host (`RegionEditHost`) turns that
+inside it, and a button row plus a status line below it (the frame size in pixels, e.g. `512x512`, right-aligned in the same row; the status text is elided before it), with a generation-variant switcher between the two while the host holds several results. The host (`RegionEditHost`) turns that
 frame plus a catalog of AI engines (`AiEngine`) into a whole `CleaningTool`: it loads the source
 region, runs the selected engine, fills a mask layer from a backend detector and merges a result
 into the clean overlay. A consumer tool is only a `HostSpec` — id, title, egui id salts, log tag
@@ -22,12 +22,13 @@ layers.rs          pixels          MaskStack (N L8 layers + the RGBA marks layer
 input.rs           hit geometry    handle rects, and the move/resize maths a drag performs
 render.rs          paint only      strokes, handles, chrome plates, status text, off-screen arrow
 frame.rs           the pass        RegionFrame: state, the per-frame pass, the reported intent
-engine.rs          the contract    AiEngine + run request/poll; the one size-violation wording
+engine.rs          the contract    AiEngine + run request/poll; the one size-violation wording; the variant count row
 engine_settings.rs engine helper   the settings save gate shared by every hosted engine
 engine_settings_file.rs  engine helper   an engine's settings file: read/quarantine, atomic write, SettingsSaver
 host.rs            the tool        HostSpec, RegionEditHost: run, mask generation, apply, tests
 host_panels.rs     the panels      the host's compact panel and its half of the main panel
 postprocess.rs     host helper     a raw answer's capture and its latest-wins post-process worker
+variants.rs        host helper     the generation variants: store, step model, run sequence, count and seed rules, budget, action resolver
 ```
 
 Dependency direction: the framework files know nothing of the host; `host*.rs`, `engine.rs` and
@@ -174,11 +175,14 @@ that owns the context, the canvas and the project at once:
   «Применить», «Сравнить», «Скрыть рамку», «Отменить» and «Стереть маску» (in that slot order),
   so starting a run is always a panel action. «Сравнить» and «Скрыть рамку» are the chrome
   buttons a panel must NOT repeat — a frame that scrolled out of view has nothing to look at.
+  The variant switcher IS repeated (`request_variant`, the same `variant_combo`): what the panel
+  applies is the shown variant, so the panel must be able to choose it.
   `CHROME_MIN_W` is sized from the widest Russian / English caption for FIVE slots
   (`chrome_caption_slots_hold_the_russian_and_english_captions` guards it).
 - **«Сравнить» is a MOMENTARY HOLD, not a toggle, and with «Скрыть рамку» it is one of the two
-  buttons that are not a request.** It is enabled while a result is pending — the condition «Применить» has, except that
-  «Применить» also waits out a settling result (`set_result_settling`, see the host) — and
+  buttons that are not a request.** It is enabled while a result is held, also under a further
+  run, when «Применить» is closed; «Применить» also waits out a settling result
+  (`set_result_settling`, see the host) — and
   while its pointer button is down the pending result layer is not painted, so the original
   pixels show through. `compare_held` is recomputed from scratch in every drawn pass as
   "enabled AND `Response::is_pointer_button_down_on`" — never toggled, never accumulated — and
@@ -189,7 +193,7 @@ that owns the context, the canvas and the project at once:
   also why the button row is sensed BEFORE the frame's contents are painted — a hold sensed
   after them would apply one frame late, and egui may not repaint again until the release.
 - **«Скрыть рамку» is a LATCHING toggle with «Сравнить»'s enablement** (`FrameButtons::hide_frame`
-  = a result is pending, settling included — tuning a settling result with the frame hidden is
+  = a result is held, settling and a further run included — tuning a settling result with the frame hidden is
   its main use). A click flips the private `frame_hidden` latch, read only through the pure
   `chrome_hidden(buttons, latch)`, which re-checks the enablement like `result_hidden`; the
   button shows its state through egui's selected style. The latch is cleared by
@@ -318,6 +322,12 @@ that owns the context, the canvas and the project at once:
   construction, and `render.rs` only turns the arc into a polygon.
 - To change a chrome colour, a plate, the grip or the arrow: `render.rs` only; the state colours
   are retuned studio-wide in `crates/ms-theme/src/canvas.rs`.
+- To change the variant switcher's look: `variant_row_layout`, `variant_combo` and
+  `sense_variant_row` in `frame.rs`, `draw_variant_switcher` in `host_panels.rs`. To change which
+  actions of one frame win: `resolve_actions` in `variants.rs`. To change the budget:
+  `next_run_bytes` / `run_fits_budget` there, the tiers in `ms-memory`. To change the sequence:
+  `RunSequence` there, `advance_sequence` / `land_variant` / `end_run` in `host.rs`; the count row
+  is `draw_variant_count` in `engine.rs`, the seed rule `pinned_variant_seed`.
 - To change the lock rules, the button enablement, the status line or the pass order:
   `frame.rs`. The chrome row's buttons are `sense_buttons` there (slot order and captions;
   `CHROME_MIN_W` and its caption test when a slot is added); what «Скрыть рамку» hides is
@@ -381,25 +391,28 @@ CleaningTool::apply_input       the shared brush actions on the active brush, th
 
 `draw_overlay_ui` is the whole per-frame pass and its ORDER is load-bearing:
 
-1. `push_engine_rules`, then `request_postprocess`: read `allows_empty_mask()` and `constraints()` back from the engine into
+1. `push_engine_rules`, `push_variant_budget`, `request_postprocess`, `set_variant_row`: read `allows_empty_mask()` and `constraints()` back from the engine into
    the frame and `marks_support()` into the marks mode — the engine may derive any of them from
    a parameter the user changed in this same frame's panel body, which ran earlier inside
    `CanvasView::draw`; a stale copy silently blocks or allows a run (§13.5) or validates against
    the previous model's size rules. It also pushes the marks eyedropper's claim on the click.
-   `request_postprocess` forwards the engine's live post-process settings to a pending raw
-   result and sets the frame's settling flag BEFORE the pass, which folds a queued apply (and
-   draws its own button) against `buttons()`: an apply in the frame of a settings change is
-   dropped, never merged with the previous settings' image;
+   `request_postprocess` (`reconcile_postprocess`) points the one worker at what needs it and
+   sets the frame's settling flag BEFORE the pass, which folds a queued apply (and draws its own
+   button) against `buttons()`: an apply in the frame of a settings change is dropped, never
+   merged with the previous settings' image. The variant row is fixed here too, so one pass
+   lays out its hitbox, rows and touch holes from one answer;
 2. `RegionFrame::update` — the frame settles its rectangle and reports a `FrameOutcome`;
 3. push `set_backend_available` / `set_torch_available` / `set_region` — after the pass, so the
    rectangle is THIS frame's (an engine may treat a moved rectangle as "a different image" and
    cancel its run). `set_region` also carries `geometry_settled` = `!drag_active()`, read after
    the pass, so the frame on which the pointer is released already reports settled;
-4. act on the outcome: clear mask, cancel, process, apply, and last the mask generation the
-   compact panel may have queued — `cancel_run` clears that flag, so a cancel and a generate
-   clicked in the same frame resolve as the cancel;
+4. act on the outcome: clear mask (re-checked against the lock), then `resolve_actions` decides
+   which of cancel, pick, apply and process run, in that order — «Обработать» stands open beside
+   «Применить» and «Отменить» while a result is held, so two surfaces can ask for both in one
+   frame. Last comes the mask generation the compact panel may have queued — `cancel_work` clears
+   that flag, so a cancel and a generate clicked in the same frame resolve as the cancel;
 5. `poll_region_load()`, `poll_mask_generation(ctx)`, `poll_engine(ctx)`, then
-   `poll_postprocess()` (a raw answer that landed in this poll starts its derivation now).
+   `poll_postprocess(ctx)` (a raw answer that landed in this poll starts its derivation now).
 
 ```
 «Обработать» -> start_run()             capture the clean-overlay chunk, send a RegionLoadRequest
@@ -466,17 +479,61 @@ Host contracts:
   the run mask the result is the page as loaded, original alpha included, and marks never bleed
   into it), the colour-match REFERENCE is the region the model was sent, measured on the ring
   around the run mask — or, for a `whole_region` run, on the region's edge band
-  (`ms_region_postprocess::ColourReference`, chosen in `postprocess.rs`). The pending result is
-  re-derived from the kept raw answer whenever the engine's live settings change (re-read every
-  frame, like `constraints()`); the first derivation runs while the frame is still `Processing`,
-  later ones replace the shown pixels in place (`ResultLayer::replace_image`): a re-derivation of
-  the SAME pending result (`Lineage`: the host's `raw_lineage` id) uploads only the mask's
-  bounding box (`TextureHandle::set_partial`), since outside the run mask every derivation is the
-  original; anything else is one full `TextureHandle::set`. While one is in flight the frame is SETTLING: «Применить» is closed and
-  the status line says so, `processing` is never toggled, «Сравнить» / «Отменить» stay.
+  (`ms_region_postprocess::ColourReference`, chosen in `postprocess.rs`). The shown variant is
+  re-derived from its kept raw answer whenever the engine's live settings change (re-read every
+  frame, like `constraints()`); the first derivation runs while the frame is still `Processing`
+  and creates the variant, later ones replace the shown pixels in place
+  (`ResultLayer::replace_image`): a re-derivation of the SAME variant (`Lineage`: the host's
+  `raw_lineage` id) uploads only the mask's bounding box (`TextureHandle::set_partial`), since
+  outside the run mask every derivation is the original; anything else is one full
+  `TextureHandle::set`. While the shown variant is stale the frame is SETTLING: «Применить» is
+  closed and the status line says so, `processing` is never toggled, «Сравнить» / «Отменить» stay.
   `cancel_run`, `apply_result` and `deactivate` drop the capture and the worker. A failed
-  derivation is logged with its detail and shown as `error_postprocess`: the first one releases
-  the frame without a result, a later one keeps the last good result as a final one.
+  derivation is logged with its detail and shown as `error_postprocess`: on a landing it releases
+  the frame with nothing added, on a stored variant it leaves that variant final.
+- **A frame holds many results, one at a time on screen (`variants.rs`).** A repeated «Обработать»
+  keeps what is pending and adds a generation; it is jumped to when it lands, and the number is
+  its index + 1, so a failed or cancelled run consumes none. Nothing but `clear` removes a
+  variant, so flat indices are stable. The frame has one `ResultLayer` (one texture); the host
+  shows a variant through `show_result`, a full upload that shares the pixels. «Применить» merges
+  what is on screen and releases everything.
+  - **One worker, retargeted by lineage.** A worker whose lineage is in the store belongs to the
+    shown variant (`reconcile_postprocess` drops it otherwise); one whose lineage is not is
+    LANDING, and that fact replaces `result().is_none()`, which no longer means "first
+    derivation". At most one landing exists and it outranks a re-derivation.
+  - **Settling is one fact:** `shown.stale(live)`, true in the very call a dial or a pick changes
+    it, so «Применить» never opens on a picture the settings no longer describe.
+  - **`Processing` over a result** leaves it clear of the scrim, with the row, «Сравнить» and
+    «Скрыть рамку» live; «Применить» and «Стереть маску» are closed, `apply_result` and
+    `clear_requested_mask` restate that. The mask stays locked while any result is held.
+  - **«Отменить» has two meanings:** with work in flight `cancel_work` stops it and keeps every
+    finished variant (a landing derivation counts as unfinished); with none `cancel_run` drops
+    them all. A frame never stays `Processing`: a failed load, run or landing releases it.
+  - **The budget refuses, it never evicts.** `MemoryBudget::region_variant_bytes` by the live
+    memory profile, read per frame with `try_lock` (a worker may hold that mutex across a page
+    clone, so a busy model keeps the last value); `budget_block_reason` closes «Обработать»,
+    charging the whole count and what the run keeps (`RunKeeps`: an overlay-marks raw generation
+    holds two capture images), and a
+    first single run always fits. A running sequence is never re-checked.
+  - **A sequence is the host's, an engine still does "one `start`, one image".**
+    `AiEngine::variant_count()` is read at «Обработать» and frozen in `RunSequence`. The region,
+    the masks and the marks are captured once per generation at hand-off (`SequenceInput`: the
+    request as a template, the shared `RunCapture` / `MarksRestore`), so later runs need no load
+    and see the pixels the first saw. Parameters are NOT frozen: an engine reads its settings per
+    `start`, so an edit during a sequence reaches the variants not started yet (accepted).
+    `variant_index` moves only a pinned seed (`pinned_variant_seed`, wrapping inside the runtime's
+    domain); a pinned seed with an unchanged click repeats the previous generation.
+    The next run starts in `advance_sequence`, after every poll, once `land_variant` counted the
+    last one, i.e. after its derivation, so at most one landing exists. `Processing` is held
+    across the gap. The first variant opens the generation with Y = planned and is jumped to; a
+    later one joins without moving the view. `end_run` is the one way a run ends: it seals Y to
+    what landed, so a failure, a refused start, a gate closed between variants (engine gate only:
+    nothing closes it transiently, so it stops rather than waits) or a cancel keeps what landed.
+    Nothing advances while the tab is undrawn: the host is polled only from `draw_overlay_ui`,
+    so for the cloud engine no paid request starts unattended.
+  - **A cancelled run cannot land.** `AiEngine::cancel` empties the engine's run slot; `poll` reads
+    only that slot, and `abandoned` / `detached` only wait for the worker to end. A new engine
+    must keep this: the host trusts it and keeps no run id of its own.
 - **Apply validates the size and refuses (D7).** `check_result_fits` rejects a wrong size or an
   out-of-overlay rectangle before `replace_overlay_region_px` could rescale or clip; the same
   check runs on the engine's answer (`accept_result`) and on the loaded region
@@ -542,8 +599,8 @@ Host contracts:
   derivation into the result layer and re-uploads it into the existing texture
   (`ResultLayer::replace_image` shares the pixels with the upload, no copy). That re-upload
   happens once per DERIVATION, so up to every frame while a dial is dragged.
-- **A failed re-derivation keeps the last good result** (a deliberate choice): the first failed
-  derivation of a raw answer releases the frame with no result, but a later one (reachable only
+- **A failed re-derivation keeps the last good result** (a deliberate choice): a failed landing
+  derivation releases the frame with nothing added, but a later one (reachable only
   through a worker panic or a `Render` error the normalized settings cannot produce) drops the
   worker and leaves the last shown image pending with «Применить» open, so the user is never
   locked out. From then on post-process edits no longer re-derive it; the error is reported

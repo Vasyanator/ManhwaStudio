@@ -212,6 +212,7 @@ sentences.
   it is never copied.
 
 ## Contracts and invariants
+- `variant_count` lives in the per-variant settings file and is drawn on both runtimes. `Flux2KleinSettings::for_variant` is the one place a pinned seed moves: inside `u64` on PyTorch, inside `FLUX2_SDCPP_SEED_MAX` on sd.cpp.
 - **The GUI thread never blocks.** Every function in `wire.rs`,
   `engine/actions.rs` (and the shared prompt-cache jobs it starts) and the IO in `settings.rs`
   and `session.rs` runs on an `ms_thread::spawn` worker; `AiEngine::poll` only drains channels.

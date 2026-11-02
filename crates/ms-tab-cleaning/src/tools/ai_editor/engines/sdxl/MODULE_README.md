@@ -71,6 +71,7 @@ subtree and it is one-directional.
   panel layout, the run gate or the polling.
 
 ## Contracts and invariants
+- `variant_count` is one value of the document, across both modes. `SdxlSettings::for_variant` moves a pinned seed inside `i64`; a negative seed (the backend's random) stays.
 - **The mask is MANDATORY and means REGENERATE.** `allows_empty_mask()` is unconditionally `false`:
   SDXL inpainting has no whole-region mode the way FLUX.2 klein does, so an empty mask describes no
   work. The host disables «Обработать» and draws no «работает без маски» hint. The single layer

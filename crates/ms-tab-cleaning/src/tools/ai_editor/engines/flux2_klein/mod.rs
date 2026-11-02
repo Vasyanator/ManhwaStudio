@@ -296,7 +296,8 @@ Contracts:
   SUPPORTED — the shipped klein checkpoints are distilled, but the paths are the user's and
   may point at one that is not.
 */
-use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx};
+use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count};
+use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count, pinned_variant_seed};
 // The host-side post-process: its persisted settings (flattened into this engine's document)
 // and the latent-mask dilation the run worker applies before the mask goes on the wire.
 use ms_region_postprocess::{PostprocessSettings, dilate_ellipse};

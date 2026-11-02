@@ -6,7 +6,7 @@ The two panel bodies of `RegionEditHost` (`host.rs`): the compact part in «Вы
 инструмент» (engine picker, mask/marks switch, brush and marks colour, mask layer, mask
 generation, mask actions, marks mode, per-layer pixel counts) and the host's own half of the main «Редактор области» panel (the run / apply / cancel
 row, the «no mask needed» hint, the frame's status line, the size violation and the last
-message). Split from `host.rs` only to keep that file readable; the two are one type.
+message, and the variant switcher while the host holds several generation results). Split from `host.rs` only to keep that file readable; the two are one type.
 
 Key functions:
 - `draw_engine_picker()`, `draw_brush_controls()`, `draw_layer_picker()`,
@@ -14,6 +14,7 @@ Key functions:
   the compact panel
 - `marks_mode_label()`: the caption of one marks mode
 - `draw_host_actions()`: the host's part of the main panel
+- `draw_variant_switcher()`: the panel's copy of the frame's variant row
 - `constraint_lines()`: the active engine's size rules as panel sentences (pure, tested)
 - `engine_picker_shown()`: the one-engine rule of the picker (pure, tested)
 
@@ -27,9 +28,10 @@ share stored widget state.
 */
 
 use super::engine::{AiEngine, EngineSection, MarksMode, violation_text};
-use super::frame::PaintTarget;
+use super::frame::{PaintTarget, variant_combo};
 use super::geometry::{FrameConstraints, check_size};
 use super::host::RegionEditHost;
+use super::variants::VariantPick;
 use crate::tools::mask_generation;
 use ms_widgets::{AiButton, AiCaps, AiRequirement, WheelSlider};
 use eframe::egui;
@@ -50,6 +52,10 @@ const ENGINE_SECTIONS: [EngineSection; 2] = [EngineSection::WithoutPrompt, Engin
 /// half again their height. Only the SPACING is scaled — the widget, its colours and its shape
 /// stay the theme's, so the button reads as emphasised rather than as a different control.
 const PROCESS_BUTTON_EMPHASIS: f32 = 1.5;
+
+/// Width of the variant combo in the main panel, in points: narrower than the frame's own, the
+/// panel is, and the row wraps when the panel is narrower still.
+const VARIANT_PANEL_COMBO_W: f32 = 180.0;
 
 impl RegionEditHost {
     /// Draws the engine picker: toggle buttons in one row per non-empty section (§13.1).
@@ -386,13 +392,14 @@ impl RegionEditHost {
     }
 
     /// Draws the host's own part of the main panel: the run button, the two actions that
-    /// resolve a pending result, the green «no mask needed» hint, the frame's status line
-    /// and the last message.
+    /// resolve a pending result, the variant switcher, the green «no mask needed» hint, the
+    /// frame's status line and the last message.
     ///
-    /// «Обработать» lives HERE and nowhere else: the frame's own chrome row carries only
-    /// Применить / Отменить / Стереть маску. Applying and cancelling are repeated here because
-    /// a frame holding a result is LOCKED and a locked frame may scroll out of view entirely —
-    /// its chrome row is then unreachable and this panel is the only way to resolve the result.
+    /// «Обработать» lives HERE and nowhere else: the frame's own chrome row carries Применить /
+    /// Сравнить / Скрыть рамку / Отменить / Стереть маску. Applying, cancelling and switching
+    /// variants are repeated here because a frame holding a result is LOCKED and a locked frame
+    /// may scroll out of view entirely — its chrome rows are then unreachable and this panel is
+    /// the only way to resolve the result, or to choose which variant «Применить» merges.
     pub(super) fn draw_host_actions(&mut self, ui: &mut egui::Ui) {
         let enabled = self.frame.buttons();
         let block_reason = self.run_block_reason();
@@ -439,6 +446,7 @@ impl RegionEditHost {
                 self.frame.request_cancel();
             }
         });
+        self.draw_variant_switcher(ui);
         self.draw_empty_mask_hint(ui);
         ui.label(self.frame.status_text());
         if let Some(violation) = self.frame.size_violation() {
@@ -451,6 +459,29 @@ impl RegionEditHost {
             } else {
                 ui.small(&message.text);
             }
+        }
+    }
+
+    /// The panel's copy of the frame's variant switcher: the same combo and the same picks,
+    /// queued through the frame. Nothing while the frame shows no row.
+    fn draw_variant_switcher(&mut self, ui: &mut egui::Ui) {
+        let Some(row) = self.frame.variant_row().cloned() else {
+            return;
+        };
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("◀").on_hover_text(t!("cleaning.region_frame.variant_prev_tooltip")).clicked() {
+                pick = Some(VariantPick::Prev);
+            }
+            if let Some(picked) = variant_combo(ui, (self.spec.tool_id, "variants"), VARIANT_PANEL_COMBO_W, &row) {
+                pick = Some(picked);
+            }
+            if ui.button("▶").on_hover_text(t!("cleaning.region_frame.variant_next_tooltip")).clicked() {
+                pick = Some(VariantPick::Next);
+            }
+        });
+        if let Some(pick) = pick {
+            self.frame.request_variant(pick);
         }
     }
 

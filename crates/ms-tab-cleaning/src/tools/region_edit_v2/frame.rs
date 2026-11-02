@@ -26,9 +26,13 @@ Key functions:
   a pending result (same-size swap; «Применить» closed while settling)
 - `paint_brush_cursor()`: the brush ring the frame has to own itself, because `tab.rs` draws no
   tool cursor over the frame (the frame's `Area` is not the canvas view)
+- `RegionFrame::set_variant_row()`, `show_result()`, `request_variant()`: the host's generation
+  variants as the frame sees them: one row to draw, one result layer to show
 - `derive_lock()`, `derive_visual()`, `derive_buttons()`, `stroke_erases()`,
-  `result_hidden()`, `chrome_hidden()`, `keep_in_view_px()`, `initial_marks_radius()`: the pure
-  rules
+  `result_hidden()`, `chrome_hidden()`, `processing_scrim_shown()`, `keep_in_view_px()`,
+  `initial_marks_radius()`: the pure rules
+- `variant_row_layout()`, `variant_combo()`, `variant_label()`: the variant switcher, the two
+  last ones shared with the dock panel
 - `fold_pending()`: queued panel requests, dropped when the frame no longer allows them
 
 Notes:
@@ -54,6 +58,10 @@ down the pending result layer is not painted, so the original pixels show throug
 row and the result layer (strip, border, handles, marks, masks, status row) is skipped, so the
 user sees how the result's edges join the page. That is why the row is sensed BEFORE the frame's
 contents are painted, and the status row is painted only after the buttons were sensed.
+While the host holds two or more generation variants a switcher row (◀ combo ▶) sits between the
+button row and the status row; it is sensed with the buttons and stays with «Скрыть рамку». It
+exists only on a locked frame, so its height never moves the rectangle, and it is fixed before
+the pass (`set_variant_row`), so the hitbox, the rows and the touch holes of a pass agree.
 The marks brush paints a colour layer under the masks with a brush of its OWN radius; in marks
 mode `cleaning.frame.marks_rect` (Ctrl+drag over the body by default) draws an unfilled
 rectangle. The canvas zoom drag cannot start over the frame (the router sees no canvas there), so
@@ -68,12 +76,14 @@ use super::geometry::{
 use super::input::{DragKind, DragState, HANDLE_RADIUS, HandleKind, correction_delta_to_px, handle_hit_rects, handle_points, moved_rect_px, resized_rect_px, screen_delta_to_px};
 use super::layers::{Lineage, MaskLayerSpec, MaskStack, ResultLayer, hollow_rect_boxes};
 use super::render;
+use super::variants::{VariantPick, VariantPos, VariantRow};
 use crate::input;
 use ms_canvas::{CanvasView, OverlayRectPx};
 use ms_input::{HitPhase, InputFrame, view};
 use ms_tools::MaskBrush;
 use ms_input::touch;
 use egui::{Color32, Id, Pos2, Rect, Sense, Vec2, pos2, vec2};
+use std::sync::Arc;
 
 /// Id source of the frame's `egui::Area` and the stem of every widget id inside it.
 ///
@@ -85,6 +95,11 @@ const FRAME_AREA_ID: &str = "cleaning_region_frame_v2";
 const TOP_STRIP_H: f32 = 20.0;
 /// Height of the action button row below the frame, in screen points.
 const BUTTONS_H: f32 = 24.0;
+/// Height of the variant switcher row, in screen points.
+const VARIANTS_H: f32 = 24.0;
+/// Width of the switcher's combo, in screen points: «Генерация #12: 1/8» and the English label
+/// fit with room for the arrow, and the three parts stay inside `CHROME_MIN_W`.
+const VARIANT_COMBO_W: f32 = 240.0;
 /// Height of the status line below the button row, in screen points.
 const STATUS_H: f32 = 18.0;
 /// Spacing at each seam between the frame and its chrome rows, in screen points.
@@ -217,6 +232,8 @@ pub struct FrameOutcome {
     pub cancel_requested: bool,
     /// Every mask layer should be cleared.
     pub clear_mask_requested: bool,
+    /// The switcher asked for another generation variant.
+    pub variant: Option<VariantPick>,
 }
 
 impl FrameOutcome {
@@ -224,12 +241,13 @@ impl FrameOutcome {
     ///
     /// Every field is a REQUEST, so the union is the right combination: a dock panel and the
     /// frame's own button row can ask for the same action in one frame, and asking twice must
-    /// mean the same as asking once.
+    /// mean the same as asking once. Two picks cannot both act: the first one stands.
     fn merge(&mut self, other: Self) {
         self.process_requested |= other.process_requested;
         self.apply_requested |= other.apply_requested;
         self.cancel_requested |= other.cancel_requested;
         self.clear_mask_requested |= other.clear_mask_requested;
+        self.variant = self.variant.or(other.variant);
     }
 }
 
@@ -241,23 +259,26 @@ impl FrameOutcome {
 /// to look at).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameButtons {
-    /// «Обработать»: the size is valid, nothing is running and the mask is not empty.
+    /// «Обработать»: the size is valid, nothing is running and the mask is not empty. A held
+    /// result does not close it: a further run adds a generation.
     pub process: bool,
-    /// «Применить»: a result is pending and is not being re-derived (`result_settling`).
+    /// «Применить»: a result is held, is not being re-derived (`result_settling`) and nothing is
+    /// running.
     pub apply: bool,
-    /// «Сравнить»: a result is pending, i.e. there is something to hide. The same condition as
-    /// `apply` except while the result settles — the button exists to show what is UNDER the
-    /// pending result, and there is nothing to compare while the frame is free or a run has not
-    /// answered yet.
+    /// «Сравнить»: a result is held, i.e. there is something to hide — also under a run, which
+    /// leaves the shown result on screen. There is nothing to compare while the frame is free or
+    /// a first run has not answered yet.
     pub compare: bool,
     /// «Скрыть рамку»: exactly `compare`'s condition, settling included. The latching toggle
     /// hides everything but the button row and the pending result, so the user can judge how
     /// the result's edges join the page — tuning a settling result with the frame hidden is its
     /// main use, so settling does not close it.
     pub hide_frame: bool,
-    /// «Отменить»: a result is pending, or work is running and can be cancelled.
+    /// «Отменить»: a result is held, or work is running and can be cancelled. Under a run it
+    /// stops the run alone; with nothing running it drops every held result (the host decides).
     pub cancel: bool,
-    /// «Стереть маску»: the mask stack holds something to erase — a mask pixel or a mark.
+    /// «Стереть маску»: the frame is not locked by a result or by work, and the mask stack holds
+    /// something to erase — a mask pixel or a mark. Held results describe their mask.
     pub clear_mask: bool,
 }
 
@@ -313,11 +334,13 @@ fn derive_visual(lock: FrameLock, violation: Option<SizeViolation>) -> FrameVisu
     }
 }
 
-/// The enablement of the six frame actions, from the table of the design (§10.3).
+/// The enablement of the six frame actions, from the table of the design (§15).
 ///
-/// «Обработать» needs a lock of `Free` or `MaskPainted`, not merely "not processing": a
-/// second run started while a result is still pending would replace that result without the
-/// user ever seeing it, and the frame offers no way to get the discarded one back.
+/// `has_result` is apart from `lock` because `Processing` outranks `ResultPending`: a further
+/// run keeps a held result on screen. «Обработать» therefore needs only "not processing": such a
+/// run adds a generation and replaces nothing, and it may start over a settling result too.
+/// «Применить» closes under a run: releasing the frame there would pull it out from under the
+/// work in flight. «Сравнить», «Скрыть рамку» and «Отменить» stay.
 ///
 /// `allows_empty_mask` relaxes the non-empty-mask requirement, and nothing else (D16): a
 /// consumer whose run regenerates the WHOLE region has nothing for the user to paint, so
@@ -326,25 +349,23 @@ fn derive_visual(lock: FrameLock, violation: Option<SizeViolation>) -> FrameVisu
 ///
 /// `mask_empty` is about the MASK layers only — marks alone never enable «Обработать», they
 /// annotate a run, they do not describe one — while «Стереть маску» clears the marks too, so it
-/// is offered while either holds something (`marks_empty`).
+/// is offered while either holds something (`marks_empty`). It follows the lock: under a result
+/// or a run the mask describes work already handed over.
 ///
 /// `result_settling` — the host is re-deriving the pending result from new post-process
 /// settings — closes «Применить» only: applying then would merge an image the settings no
 /// longer describe. «Сравнить», «Скрыть рамку» and «Отменить» stay, the shown (stale) result is
 /// still real.
 #[must_use]
-fn derive_buttons(lock: FrameLock, violation: Option<SizeViolation>, mask_empty: bool, marks_empty: bool, allows_empty_mask: bool, result_settling: bool) -> FrameButtons {
+fn derive_buttons(lock: FrameLock, violation: Option<SizeViolation>, mask_empty: bool, marks_empty: bool, allows_empty_mask: bool, result_settling: bool, has_result: bool) -> FrameButtons {
     let processing = matches!(lock, FrameLock::Processing);
-    let has_result = matches!(lock, FrameLock::ResultPending);
     FrameButtons {
-        process: violation.is_none()
-            && matches!(lock, FrameLock::Free | FrameLock::MaskPainted)
-            && (!mask_empty || allows_empty_mask),
-        apply: has_result && !result_settling,
+        process: violation.is_none() && !processing && (!mask_empty || allows_empty_mask),
+        apply: has_result && !result_settling && !processing,
         compare: has_result,
         hide_frame: has_result,
         cancel: has_result || processing,
-        clear_mask: !mask_empty || !marks_empty,
+        clear_mask: matches!(lock, FrameLock::Free | FrameLock::MaskPainted) && (!mask_empty || !marks_empty),
     }
 }
 
@@ -372,6 +393,14 @@ fn chrome_hidden(buttons: FrameButtons, frame_hidden: bool) -> bool {
     buttons.hide_frame && frame_hidden
 }
 
+/// Whether the «обработка» scrim dims the frame: only while there is no result to look at. A
+/// further run leaves the shown result clear, the user is judging it; the status line and the
+/// engine panel report the run.
+#[must_use]
+fn processing_scrim_shown(lock: FrameLock, has_result: bool) -> bool {
+    matches!(lock, FrameLock::Processing) && !has_result
+}
+
 /// The actions a dock panel queued for the next pass.
 ///
 /// A panel body runs inside `CanvasView::draw` and may mutate only the tool, so it cannot act
@@ -383,6 +412,7 @@ struct PendingRequests {
     process: bool,
     apply: bool,
     cancel: bool,
+    variant: Option<VariantPick>,
 }
 
 /// Folds queued dock-panel requests into this pass's outcome, dropping every one the frame no
@@ -470,12 +500,14 @@ pub fn page_source_size(canvas: &CanvasView, page_idx: usize, zoom: f32) -> Opti
 }
 
 /// The chrome heights the frame lays its rows out with. One place, so the hitbox the
-/// geometry clamps and the rows the pass paints can never disagree.
+/// geometry clamps and the rows the pass paints can never disagree. `variants_row` says whether
+/// the switcher row is up this pass (`RegionFrame::variant_row_shown`).
 #[must_use]
-fn chrome() -> FrameChrome {
+fn chrome(variants_row: bool) -> FrameChrome {
     FrameChrome {
         top_strip_h: TOP_STRIP_H,
         buttons_h: BUTTONS_H,
+        variants_h: if variants_row { VARIANTS_H } else { 0.0 },
         status_h: STATUS_H,
         gap: CHROME_GAP,
         min_row_w: CHROME_MIN_W,
@@ -525,7 +557,8 @@ fn keep_in_view_px(lock: FrameLock, rect_px: OverlayRectPx, page: &PagePlacement
     if !lock.is_free() {
         return rect_px;
     }
-    let delta = keep_in_view_delta(page.screen_rect(rect_px), &chrome(), page.screen, usable);
+    // A free frame holds no result, and only a result brings the switcher row.
+    let delta = keep_in_view_delta(page.screen_rect(rect_px), &chrome(false), page.screen, usable);
     let (dx, dy) = correction_delta_to_px(delta, page.zoom);
     if dx == 0 && dy == 0 {
         return rect_px;
@@ -556,6 +589,9 @@ pub struct RegionFrame {
     /// lock reason and never touches `processing`, so the frame stays `ResultPending` and the
     /// shown result keeps its «Сравнить» / «Отменить». Only meaningful with a result.
     result_settling: bool,
+    /// The host's generation variants, pushed before every pass; `Some` only while there are at
+    /// least two. Only meaningful with a result (`variant_row_shown`).
+    variant_row: Option<VariantRow>,
     processing: bool,
     drag: Option<DragState>,
     /// The mask brush. Its radius is independent of the marks brush's.
@@ -641,6 +677,7 @@ impl RegionFrame {
             allows_empty_mask: false,
             result: None,
             result_settling: false,
+            variant_row: None,
             processing: false,
             drag: None,
             brush: MaskBrush::default(),
@@ -792,7 +829,7 @@ impl RegionFrame {
     /// Which of the six frame actions are available right now.
     #[must_use]
     pub fn buttons(&self) -> FrameButtons {
-        derive_buttons(self.lock(), self.size_violation(), self.masks.is_empty(), self.masks.marks_is_empty(), self.allows_empty_mask, self.result_settling)
+        derive_buttons(self.lock(), self.size_violation(), self.masks.is_empty(), self.masks.marks_is_empty(), self.allows_empty_mask, self.result_settling, self.result.is_some())
     }
 
     #[must_use]
@@ -809,8 +846,8 @@ impl RegionFrame {
         self.result.as_ref()
     }
 
-    /// Stores or drops the pending processed result. Dropping it also ends the settling and the
-    /// «Скрыть рамку» latch, both of which describe the result.
+    /// Stores or drops the pending processed result. Dropping it also ends the settling, the
+    /// variant row and the «Скрыть рамку» latch, all of which describe the result.
     ///
     /// The frame does NOT validate the result's size against `rect_px`: applying it is the
     /// tool's job and so is that check (D7) — `replace_overlay_region_px` would silently
@@ -821,8 +858,54 @@ impl RegionFrame {
             self.result_settling = false;
             // Neither can the frame stay hidden: the next result starts with a visible frame.
             self.frame_hidden = false;
+            self.variant_row = None;
         }
         self.result = result;
+    }
+
+    /// Shows `image` as the pending result: in the existing layer (same size only, one full
+    /// upload, see `ResultLayer::show_shared`), or as a new layer when none is pending. `lineage`
+    /// is `image`'s stream. Returns `false`, having changed nothing, when the size differs.
+    ///
+    /// The frame holds one result layer however many variants the host holds; the host decides
+    /// which one this is. No size check against `rect_px`, as in `set_result`.
+    pub fn show_result(&mut self, image: Arc<egui::ColorImage>, lineage: Option<u64>) -> bool {
+        match self.result.as_mut() {
+            Some(result) => result.show_shared(image, lineage),
+            None => {
+                let layer = ResultLayer::from_shared(image);
+                self.result = Some(match lineage {
+                    Some(id) => layer.in_lineage(id),
+                    None => layer,
+                });
+                true
+            }
+        }
+    }
+
+    /// Publishes the host's generation variants for the next pass. Called BEFORE `update`, so
+    /// one pass lays its hitbox and its rows out from one answer.
+    pub fn set_variant_row(&mut self, row: Option<VariantRow>) {
+        self.variant_row = row;
+    }
+
+    /// The variants to switch between, `None` while there is no row to draw.
+    #[must_use]
+    pub fn variant_row(&self) -> Option<&VariantRow> {
+        self.variant_row.as_ref().filter(|_| self.result.is_some())
+    }
+
+    /// Whether the switcher row is up.
+    #[must_use]
+    fn variant_row_shown(&self) -> bool {
+        self.variant_row().is_some()
+    }
+
+    /// Queues a variant pick made in a dock panel: a locked frame may be out of view, and the
+    /// result the panel can apply is the one the pick selects. Dropped when the row is gone by
+    /// the next pass.
+    pub fn request_variant(&mut self, pick: VariantPick) {
+        self.pending.variant = Some(pick);
     }
 
     /// Replaces the pending result's pixels in place (same size only; `lineage` decides whether a
@@ -961,6 +1044,7 @@ impl RegionFrame {
         self.masks.clear_all();
         self.result = None;
         self.result_settling = false;
+        self.variant_row = None;
         self.frame_hidden = false;
         self.processing = false;
         self.cancel_gestures();
@@ -1159,6 +1243,7 @@ impl RegionFrame {
         //    surface that can resolve it — dropping the request there would strand the frame.
         let pending = std::mem::take(&mut self.pending);
         fold_pending(pending, self.buttons(), &mut outcome);
+        outcome.variant = pending.variant.filter(|_| self.variant_row_shown());
 
         let Some(viewport) = canvas.visible_scene_rect() else {
             // The canvas has not laid out yet; a gesture cannot be continued against geometry
@@ -1188,7 +1273,8 @@ impl RegionFrame {
         // right now and deliberately not recomputed after the page transition below: a
         // transition preserves the frame's screen position, and the next pass re-derives this
         // anyway — the same per-frame convergence the keep-in-view clamp already relies on.
-        let usable = geometry::usable_viewport_for(hitbox_rect(frame_screen, &chrome()), viewport, host.panel_rects);
+        let chrome = chrome(self.variant_row_shown());
+        let usable = geometry::usable_viewport_for(hitbox_rect(frame_screen, &chrome), viewport, host.panel_rects);
 
         // 1. Page transition — only for a free frame, and only while nothing is being
         //    dragged: re-anchoring under a live drag would move the frame out from under the
@@ -1216,7 +1302,7 @@ impl RegionFrame {
         self.page_px = Some([anchor.page.w, anchor.page.h]);
         let frame_screen = anchor.page.screen_rect(rect_px);
 
-        let hitbox = hitbox_rect(frame_screen, &chrome());
+        let hitbox = hitbox_rect(frame_screen, &chrome);
         // 3. Off-screen: only a locked frame can get here (a free one was just pulled back),
         //    and it gets an arrow instead of a chrome nobody could reach.
         if !hitbox.intersect(usable).is_positive() {
@@ -1312,7 +1398,7 @@ impl RegionFrame {
             return outcome;
         };
         let frame_screen = cx.page.screen_rect(rect_px);
-        let hitbox = hitbox_rect(frame_screen, &chrome());
+        let hitbox = hitbox_rect(frame_screen, &chrome(self.variant_row_shown()));
         self.hitbox = Some(hitbox.intersect(cx.usable));
 
         let lock = self.lock();
@@ -1365,7 +1451,7 @@ impl RegionFrame {
             result.ensure_texture(&ctx);
             result.draw(ui.painter(), frame_screen);
         }
-        if matches!(lock, FrameLock::Processing) {
+        if processing_scrim_shown(lock, self.result.is_some()) {
             render::paint_processing_scrim(ui.painter(), frame_screen);
         }
     }
@@ -1670,11 +1756,21 @@ impl RegionFrame {
         // the button row would be painted over the two corner discs and the bottom midpoint one.
         let buttons_top = frame_bottom + HANDLE_RADIUS + CHROME_GAP;
         let buttons = Rect::from_min_max(pos2(hitbox.left(), buttons_top), pos2(hitbox.right(), buttons_top + BUTTONS_H));
-        let status_top = buttons.bottom() + CHROME_GAP;
+        let variants = self.variant_row_shown().then(|| {
+            let top = buttons.bottom() + CHROME_GAP;
+            Rect::from_min_max(pos2(hitbox.left(), top), pos2(hitbox.right(), top + VARIANTS_H))
+        });
+        let status_top = variants.map_or(buttons.bottom(), |row| row.bottom()) + CHROME_GAP;
         let status = Rect::from_min_max(pos2(hitbox.left(), status_top), pos2(hitbox.right(), status_top + STATUS_H));
 
         render::paint_row_background(ui.painter(), buttons);
         self.sense_buttons(ui, buttons, outcome);
+        // Before the hidden return: switching variants is what the hidden frame is for, so the
+        // row stays with the buttons.
+        if let Some(row) = variants {
+            render::paint_row_background(ui.painter(), row);
+            self.sense_variant_row(ui, row, outcome);
+        }
 
         if chrome_hidden(self.buttons(), self.frame_hidden) {
             return;
@@ -1727,6 +1823,61 @@ impl RegionFrame {
             outcome.clear_mask_requested = true;
         }
     }
+
+    /// Senses the variant switcher laid out in `row`: ◀, the combo, ▶. A pick lands in `outcome`;
+    /// the host performs it, so a frame never decides which image it shows.
+    fn sense_variant_row(&self, ui: &mut egui::Ui, row: Rect, outcome: &mut FrameOutcome) {
+        let Some(variants) = self.variant_row() else {
+            return;
+        };
+        let [prev, combo, next] = variant_row_layout(row);
+        if chrome_button(ui, prev, "variant_prev", "◀", true, false).on_hover_text(t!("cleaning.region_frame.variant_prev_tooltip")).clicked() {
+            outcome.variant = Some(VariantPick::Prev);
+        }
+        let builder = egui::UiBuilder::new().max_rect(combo).id_salt((FRAME_AREA_ID, "variants"));
+        let picked = ui
+            .scope_builder(builder, |ui| {
+                // What actually sets a combo button's height, as for `Button`.
+                ui.spacing_mut().interact_size.y = VARIANTS_H;
+                variant_combo(ui, (FRAME_AREA_ID, "variant_combo"), combo.width(), variants)
+            })
+            .inner;
+        if picked.is_some() {
+            outcome.variant = picked;
+        }
+        if chrome_button(ui, next, "variant_next", "▶", true, false).on_hover_text(t!("cleaning.region_frame.variant_next_tooltip")).clicked() {
+            outcome.variant = Some(VariantPick::Next);
+        }
+    }
+}
+
+/// The three cells of the variant switcher in `row`, left to right: the arrows, `BUTTONS_H` wide,
+/// around the combo, the group centred on the row. Pure.
+#[must_use]
+fn variant_row_layout(row: Rect) -> [Rect; 3] {
+    let width = BUTTONS_H + BUTTON_GAP + VARIANT_COMBO_W + BUTTON_GAP + BUTTONS_H;
+    let left = row.center().x - width / 2.0;
+    let cell = |left: f32, width: f32| Rect::from_min_size(pos2(left, row.top()), vec2(width, row.height()));
+    let combo_left = left + BUTTONS_H + BUTTON_GAP;
+    [cell(left, BUTTONS_H), cell(combo_left, VARIANT_COMBO_W), cell(combo_left + VARIANT_COMBO_W + BUTTON_GAP, BUTTONS_H)]
+}
+
+/// The label of one variant: «Генерация #X: N/Y». Resolved per call, so it follows a language
+/// switch.
+#[must_use]
+pub(super) fn variant_label(pos: VariantPos) -> String {
+    tf!("cleaning.region_frame.variant_label", generation = pos.generation, n = pos.n, of = pos.of)
+}
+
+/// The variant combo, shared by the chrome row and the dock panel. Returns the pick when the
+/// user chose another variant. The wheel over it cycles the variants and wraps, as the arrows do.
+///
+/// Its popup is a `Foreground` area of its own, so the frame's clip rect does not cut it
+/// (`egui-docs/06-overlays.md` §7).
+pub(super) fn variant_combo(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, row: &VariantRow) -> Option<VariantPick> {
+    let mut flat = row.shown;
+    ms_widgets::WheelComboBox::from_id_salt(id_salt).width(width).show_index(ui, &mut flat, row.order.len(), |index| row.order.pos(index).map_or_else(String::new, variant_label));
+    (flat != row.shown).then_some(VariantPick::At(flat))
 }
 
 /// The page the frame is anchored to, resolved for one frame.
@@ -1874,38 +2025,38 @@ mod tests {
 
     #[test]
     fn buttons_of_a_free_frame_with_an_empty_mask() {
-        let b = derive_buttons(FrameLock::Free, None, true, true, false, false);
+        let b = derive_buttons(FrameLock::Free, None, true, true, false, false, false);
         assert_eq!(b, FrameButtons { process: false, apply: false, compare: false, hide_frame: false, cancel: false, clear_mask: false });
     }
 
     #[test]
     fn buttons_of_a_painted_frame() {
-        let b = derive_buttons(FrameLock::MaskPainted, None, false, true, false, false);
+        let b = derive_buttons(FrameLock::MaskPainted, None, false, true, false, false, false);
         assert_eq!(b, FrameButtons { process: true, apply: false, compare: false, hide_frame: false, cancel: false, clear_mask: true });
     }
 
     #[test]
     fn buttons_of_a_painted_frame_with_an_invalid_size() {
-        let b = derive_buttons(FrameLock::MaskPainted, Some(SizeViolation::TooSmall), false, true, false, false);
+        let b = derive_buttons(FrameLock::MaskPainted, Some(SizeViolation::TooSmall), false, true, false, false, false);
         assert!(!b.process, "an invalid size must block processing");
         assert!(!b.compare, "there is no result to compare against yet");
         assert!(b.clear_mask, "erasing the mask is how the user gets back to a free frame");
     }
 
-    /// A pending result must not be replaceable by a second run: the discarded one cannot be
-    /// recovered, so «Обработать» stays disabled until the user applies or cancels.
+    /// A held result leaves «Обработать» open (a further run adds a generation) and locks the
+    /// mask it was made from.
     #[test]
     fn buttons_of_a_pending_result() {
-        let b = derive_buttons(FrameLock::ResultPending, None, false, true, false, false);
-        assert_eq!(b, FrameButtons { process: false, apply: true, compare: true, hide_frame: true, cancel: true, clear_mask: true });
+        let b = derive_buttons(FrameLock::ResultPending, None, false, true, false, false, true);
+        assert_eq!(b, FrameButtons { process: true, apply: true, compare: true, hide_frame: true, cancel: true, clear_mask: false });
     }
 
     /// A result being re-derived from new post-process settings cannot be applied (it would
     /// merge an image the settings no longer describe), but stays comparable and cancellable.
     #[test]
     fn buttons_of_a_settling_result() {
-        let b = derive_buttons(FrameLock::ResultPending, None, false, true, false, true);
-        assert_eq!(b, FrameButtons { process: false, apply: false, compare: true, hide_frame: true, cancel: true, clear_mask: true });
+        let b = derive_buttons(FrameLock::ResultPending, None, false, true, false, true, true);
+        assert_eq!(b, FrameButtons { process: true, apply: false, compare: true, hide_frame: true, cancel: true, clear_mask: false });
     }
 
     /// Settling needs a result, ends with it, and is named by the status line.
@@ -1930,9 +2081,118 @@ mod tests {
 
     #[test]
     fn buttons_while_processing() {
-        let b = derive_buttons(FrameLock::Processing, None, false, true, false, false);
+        let b = derive_buttons(FrameLock::Processing, None, false, true, false, false, false);
         // No result exists yet, so there is nothing for «Сравнить» to hide.
-        assert_eq!(b, FrameButtons { process: false, apply: false, compare: false, hide_frame: false, cancel: true, clear_mask: true });
+        assert_eq!(b, FrameButtons { process: false, apply: false, compare: false, hide_frame: false, cancel: true, clear_mask: false });
+    }
+
+    /// A further run leaves the held result on screen: it can be looked at and looked under, it
+    /// cannot be applied, and no second run starts.
+    #[test]
+    fn buttons_while_processing_over_a_result() {
+        let b = derive_buttons(FrameLock::Processing, None, false, true, false, false, true);
+        assert_eq!(b, FrameButtons { process: false, apply: false, compare: true, hide_frame: true, cancel: true, clear_mask: false });
+    }
+
+    /// A mask or marks may be erased only on an unlocked frame, whatever the stack holds.
+    #[test]
+    fn the_mask_cannot_be_cleared_while_results_are_held() {
+        for (mask_empty, marks_empty) in [(false, true), (true, false), (false, false)] {
+            assert!(derive_buttons(FrameLock::MaskPainted, None, mask_empty, marks_empty, false, false, false).clear_mask);
+            assert!(!derive_buttons(FrameLock::ResultPending, None, mask_empty, marks_empty, false, false, true).clear_mask);
+            assert!(!derive_buttons(FrameLock::Processing, None, mask_empty, marks_empty, false, false, true).clear_mask);
+        }
+    }
+
+    /// The scrim dims only a frame with no result to judge.
+    #[test]
+    fn no_scrim_over_a_shown_result() {
+        assert!(processing_scrim_shown(FrameLock::Processing, false));
+        assert!(!processing_scrim_shown(FrameLock::Processing, true));
+        assert!(!processing_scrim_shown(FrameLock::ResultPending, true));
+    }
+
+    /// A row of two variants, the second one shown.
+    fn two_variant_row() -> VariantRow {
+        use super::super::variants::{Variant, VariantStore};
+        let image = Arc::new(egui::ColorImage::filled([2, 2], Color32::WHITE));
+        let mut store = VariantStore::default();
+        store.push_generation(Variant::final_pixels(Arc::clone(&image)), 1);
+        store.push_generation(Variant::final_pixels(image), 1);
+        store.row().expect("two variants make a row")
+    }
+
+    /// The row takes hitbox height exactly while it is drawn: with a result and a row.
+    #[test]
+    fn the_row_grows_the_hitbox_only_while_shown() {
+        let mut frame = frame_with_a_result();
+        assert!(!frame.variant_row_shown());
+        frame.set_variant_row(Some(two_variant_row()));
+        assert!(frame.variant_row_shown());
+        let body = screen(100.0, 100.0, 700.0, 300.0);
+        let with = hitbox_rect(body, &chrome(frame.variant_row_shown()));
+        assert_eq!(with.height(), hitbox_rect(body, &chrome(false)).height() + VARIANTS_H + CHROME_GAP);
+        frame.result = None;
+        assert!(!frame.variant_row_shown(), "a row without a result is not drawn");
+        assert!(frame.variant_row().is_none());
+    }
+
+    /// A pick queued in the panel reaches the outcome only while the row still exists.
+    #[test]
+    fn a_queued_variant_pick_survives_only_while_the_row_is_shown() {
+        let mut bench = InputBench::new(screen(0.0, 0.0, 400.0, 300.0));
+        let canvas = CanvasView::default();
+        let mut frame = frame_with_a_result();
+        frame.set_variant_row(Some(two_variant_row()));
+        frame.request_variant(VariantPick::Next);
+        let mut outcome = FrameOutcome::default();
+        bench.frame(egui::Modifiers::NONE, Vec::new(), &[], |ui, input| {
+            outcome = frame.update(ui.ctx(), &canvas, FrameHost { panel_rects: &[], page_count: 1, input });
+        });
+        assert_eq!(outcome.variant, Some(VariantPick::Next), "the fold survives every early return");
+
+        frame.request_variant(VariantPick::Next);
+        frame.set_variant_row(None);
+        bench.frame(egui::Modifiers::NONE, Vec::new(), &[], |ui, input| {
+            outcome = frame.update(ui.ctx(), &canvas, FrameHost { panel_rects: &[], page_count: 1, input });
+        });
+        assert_eq!(outcome.variant, None, "no row: nothing to pick from");
+    }
+
+    #[test]
+    fn variant_row_layout_is_centred() {
+        let row = screen(100.0, 300.0, 700.0, 324.0);
+        let [prev, combo, next] = variant_row_layout(row);
+        assert_eq!(combo.center().x, row.center().x);
+        assert_eq!((prev.width(), next.width(), combo.width()), (BUTTONS_H, BUTTONS_H, VARIANT_COMBO_W));
+        assert_eq!(combo.left() - prev.right(), BUTTON_GAP);
+        assert_eq!(next.left() - combo.right(), BUTTON_GAP);
+        assert_eq!((prev.top(), prev.bottom()), (row.top(), row.bottom()));
+        assert!(next.right() - prev.left() <= CHROME_MIN_W, "the group fits the narrowest chrome");
+    }
+
+    #[test]
+    fn outcomes_merge_keeps_the_first_pick() {
+        let mut outcome = FrameOutcome { variant: Some(VariantPick::Prev), ..FrameOutcome::default() };
+        outcome.merge(FrameOutcome { variant: Some(VariantPick::Next), ..FrameOutcome::default() });
+        assert_eq!(outcome.variant, Some(VariantPick::Prev));
+        let mut outcome = FrameOutcome::default();
+        outcome.merge(FrameOutcome { variant: Some(VariantPick::Next), ..FrameOutcome::default() });
+        assert_eq!(outcome.variant, Some(VariantPick::Next));
+    }
+
+    /// The row describes results: both ways of dropping them drop it too.
+    #[test]
+    fn the_row_dies_with_the_result() {
+        let mut frame = frame_with_a_result();
+        frame.set_variant_row(Some(two_variant_row()));
+        frame.set_result(None);
+        assert!(frame.variant_row.is_none(), "`set_result(None)` drops the row");
+
+        let mut frame = frame_with_a_result();
+        frame.set_variant_row(Some(two_variant_row()));
+        frame.reset();
+        assert!(frame.variant_row.is_none(), "`reset` drops it too");
     }
 
     // -----------------------------------------------------------------------------------
@@ -2002,7 +2262,7 @@ mod tests {
         let free = keep_in_view_px(FrameLock::Free, start, &placement, usable);
         assert_ne!(free.y, start.y, "a free frame must be pulled into the viewport");
         let pulled = frame_screen_rect(page, 1.0, free);
-        let hitbox = hitbox_rect(pulled, &chrome());
+        let hitbox = hitbox_rect(pulled, &chrome(false));
         assert!(usable.contains_rect(hitbox), "hitbox {hitbox:?} outside {usable:?}");
         assert_eq!((free.x, free.w, free.h), (start.x, start.w, start.h), "only the y axis needed a correction");
 
@@ -2054,7 +2314,7 @@ mod tests {
         let mut frame = RegionFrame::new(free_constraints(), &test_layers(&[Color32::RED, Color32::GREEN]));
         frame.page_idx = Some(0);
         frame.rect_px = Some(rect_px(0, 0, 100, 100));
-        frame.hitbox = Some(hitbox_rect(body, &chrome()));
+        frame.hitbox = Some(hitbox_rect(body, &chrome(false)));
         frame
     }
 
@@ -2084,8 +2344,8 @@ mod tests {
         // widened row instead, so the test would stop proving what it was written to prove.
         let body = screen(200.0, 300.0, 700.0, 500.0);
         let frame = placed_frame(body);
-        let above = body.top() - chrome().above() - 1.0;
-        let below = body.bottom() + chrome().below() + 1.0;
+        let above = body.top() - chrome(false).above() - 1.0;
+        let below = body.bottom() + chrome(false).below() + 1.0;
         assert!(!frame.captures_pointer(pos2(body.center().x, above)), "above the strip");
         assert!(!frame.captures_pointer(pos2(body.center().x, below)), "below the status line");
         // The side handles stick out by `HANDLE_RADIUS`, so the hitbox does too.
@@ -2111,7 +2371,7 @@ mod tests {
     /// [`drag_started_at`] with any pointer button.
     fn drag_started_by(body: Rect, grab: Pos2, button: egui::PointerButton) -> Option<DragKind> {
         let mut frame = placed_frame(body);
-        let hitbox = hitbox_rect(body, &chrome());
+        let hitbox = hitbox_rect(body, &chrome(false));
         let mut bench = InputBench::new(hitbox.expand(100.0));
         let none = egui::Modifiers::NONE;
         for events in [
@@ -2241,15 +2501,16 @@ mod tests {
         assert!(!frame.compare_held, "`reset` ends the hold with the other gestures");
     }
 
-    /// «Сравнить» is enabled by exactly the condition «Применить» is while nothing settles:
-    /// both act on the pending result, and a user who can apply one can always look under it
-    /// first.
+    /// «Сравнить» follows the held result and nothing else: a user who can see a result can
+    /// always look under it, also under a further run, when «Применить» is closed.
     #[test]
-    fn compare_is_offered_exactly_when_apply_is() {
+    fn compare_is_offered_exactly_while_a_result_is_held() {
         for lock in [FrameLock::Free, FrameLock::MaskPainted, FrameLock::ResultPending, FrameLock::Processing] {
             for mask_empty in [false, true] {
-                let b = derive_buttons(lock, None, mask_empty, true, false, false);
-                assert_eq!(b.compare, b.apply, "lock {lock:?}, mask_empty {mask_empty}");
+                for has_result in [false, true] {
+                    let b = derive_buttons(lock, None, mask_empty, true, false, false, has_result);
+                    assert_eq!(b.compare, has_result, "lock {lock:?}, mask_empty {mask_empty}");
+                }
             }
         }
     }
@@ -2266,8 +2527,10 @@ mod tests {
             for violation in [None, Some(SizeViolation::TooSmall)] {
                 for mask_empty in [false, true] {
                     for settling in [false, true] {
-                        let b = derive_buttons(lock, violation, mask_empty, true, false, settling);
-                        assert_eq!(b.hide_frame, b.compare, "lock {lock:?}, violation {violation:?}, mask_empty {mask_empty}, settling {settling}");
+                        for has_result in [false, true] {
+                            let b = derive_buttons(lock, violation, mask_empty, true, false, settling, has_result);
+                            assert_eq!(b.hide_frame, b.compare, "lock {lock:?}, violation {violation:?}, mask_empty {mask_empty}, settling {settling}");
+                        }
                     }
                 }
             }
@@ -2277,8 +2540,8 @@ mod tests {
     /// Neither the latch nor the enablement alone hides anything.
     #[test]
     fn chrome_hidden_needs_both_the_latch_and_the_enablement() {
-        let on = derive_buttons(FrameLock::ResultPending, None, false, true, false, false);
-        let off = derive_buttons(FrameLock::MaskPainted, None, false, true, false, false);
+        let on = derive_buttons(FrameLock::ResultPending, None, false, true, false, false, true);
+        let off = derive_buttons(FrameLock::MaskPainted, None, false, true, false, false, false);
         assert!(chrome_hidden(on, true));
         assert!(!chrome_hidden(on, false), "an enabled toggle that is off hides nothing");
         assert!(!chrome_hidden(off, true), "a stale latch without a result hides nothing");
@@ -2394,7 +2657,7 @@ mod tests {
     #[test]
     fn a_frame_narrower_than_the_chrome_still_gets_readable_rows() {
         let narrow = Rect::from_min_size(pos2(400.0, 300.0), vec2(12.8, 12.8));
-        let hitbox = hitbox_rect(narrow, &chrome());
+        let hitbox = hitbox_rect(narrow, &chrome(false));
         assert!((hitbox.width() - CHROME_MIN_W).abs() < 1e-3, "{hitbox:?}");
         assert!((hitbox.center().x - narrow.center().x).abs() < 1e-3, "the chrome stays centred on the frame");
 
@@ -2458,19 +2721,19 @@ mod tests {
 
     #[test]
     fn a_queued_panel_request_is_dropped_when_the_action_is_no_longer_allowed() {
-        let pending = PendingRequests { process: true, apply: true, cancel: true };
+        let pending = PendingRequests { process: true, apply: true, cancel: true, ..PendingRequests::default() };
 
-        // A pending result: apply and cancel are allowed, a second run is not (F4).
+        // A pending result: all three are allowed; `resolve_actions` picks among them.
         let mut outcome = FrameOutcome::default();
-        fold_pending(pending, derive_buttons(FrameLock::ResultPending, None, false, true, false, false), &mut outcome);
+        fold_pending(pending, derive_buttons(FrameLock::ResultPending, None, false, true, false, false, true), &mut outcome);
         assert_eq!(
             outcome,
-            FrameOutcome { process_requested: false, apply_requested: true, cancel_requested: true, clear_mask_requested: false }
+            FrameOutcome { process_requested: true, apply_requested: true, cancel_requested: true, clear_mask_requested: false, variant: None }
         );
 
         // A free frame with an empty mask allows none of the three.
         let mut outcome = FrameOutcome::default();
-        fold_pending(pending, derive_buttons(FrameLock::Free, None, true, true, false, false), &mut outcome);
+        fold_pending(pending, derive_buttons(FrameLock::Free, None, true, true, false, false, false), &mut outcome);
         assert_eq!(outcome, FrameOutcome::default());
     }
 
@@ -2555,7 +2818,7 @@ mod tests {
         frame.request_apply();
         frame.request_cancel();
         frame.request_process();
-        assert_eq!(frame.pending, PendingRequests { process: true, apply: true, cancel: true });
+        assert_eq!(frame.pending, PendingRequests { process: true, apply: true, cancel: true, variant: None });
         // `reset` releases the frame, so nothing queued against the released state survives.
         frame.reset();
         assert_eq!(frame.pending, PendingRequests::default());
@@ -2636,9 +2899,9 @@ mod tests {
 
     #[test]
     fn marks_count_in_the_button_table_for_clearing_only() {
-        let b = derive_buttons(FrameLock::MaskPainted, None, true, false, false, false);
+        let b = derive_buttons(FrameLock::MaskPainted, None, true, false, false, false, false);
         assert_eq!(b, FrameButtons { process: false, apply: false, compare: false, hide_frame: false, cancel: false, clear_mask: true });
-        let b = derive_buttons(FrameLock::MaskPainted, None, true, false, true, false);
+        let b = derive_buttons(FrameLock::MaskPainted, None, true, false, true, false, false);
         assert!(b.process, "an engine that runs without a mask still may");
     }
 
@@ -2646,7 +2909,7 @@ mod tests {
     /// one pass per entry, the way the real pass runs it: the hover sensor, then the body, then
     /// the painting.
     fn drive_body(frame: &mut RegionFrame, body: Rect, passes: Vec<(egui::Modifiers, Vec<egui::Event>)>) {
-        let hitbox = hitbox_rect(body, &chrome());
+        let hitbox = hitbox_rect(body, &chrome(false));
         let mut bench = InputBench::new(hitbox.expand(200.0));
         for (modifiers, events) in passes {
             bench.frame(modifiers, events, &[input::REGION_FRAME], |ui, input| {

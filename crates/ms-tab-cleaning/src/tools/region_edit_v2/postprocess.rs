@@ -11,6 +11,7 @@ thread and the generation bookkeeping, so `host.rs` gains hooks and no state mac
 Key structures:
 - `RunCapture`: the unmarked region (and, in overlay-marks mode, the marked region the model
   was sent), kept from the hand-off to the answer
+- `RawSource`: everything a derivation reads, shared by a stored variant and its worker
 - `PendingRaw`: the worker of one pending raw result, its requested and shown generations
 - `PostprocessFailure`: why a derivation produced no image (technical detail for the log)
 
@@ -18,7 +19,8 @@ Key structures:
 
 Key functions:
 - `PendingRaw::start()`: validates the sizes, spawns the worker, submits generation 1
-- `PendingRaw::request()`, `poll()`, `settling()`, `lineage()`: the per-frame drive
+- `PendingRaw::request()`, `poll()`, `settling()`, `lineage()`, `effective()`, `source()`: the
+  per-frame drive
 
 Notes:
 Nothing here blocks the GUI thread: the RGB conversion of every buffer, every render and the
@@ -32,13 +34,16 @@ Latest-wins: the worker drains its queue to the newest job before each render, a
 every answer (error included) of a generation older than the newest one requested, so a
 superseded derivation that lands late is never shown. Dropping a `PendingRaw` drops the job
 sender; the worker finishes the render in hand (bounded, a few hundred ms on a 6 MP region at
-the finest scale) and exits — it is never joined on the GUI thread.
+the finest scale) and exits — it is never joined on the GUI thread. The inputs are read through a
+shared `RawSource`, so the host can drop a worker and start another on the same variant without
+copying a buffer; the worker's stage caches die with it.
 */
 
 use super::engine::RawRegionResult;
 use super::layers::ResultPatch;
 use ms_region_postprocess::{ColourReference, EffectiveSettings, PostprocessSettings, RegionInputs, RegionPostprocessor};
 use eframe::egui;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 /// What a run whose engine answers raw pixels keeps from the hand-off until its answer lands.
@@ -62,6 +67,53 @@ impl RunCapture {
     pub(super) fn new(original: egui::ColorImage, sent: Option<egui::ColorImage>) -> Self {
         Self { original, sent }
     }
+}
+
+/// Everything a derivation of one raw answer reads: what its run kept, and the answer itself.
+/// Held by a stored variant and shared with its worker, so a variant can be re-derived for as
+/// long as it lives.
+pub(super) struct RawSource {
+    capture: Arc<RunCapture>,
+    raw: RawRegionResult,
+}
+
+// `RawRegionResult` implements no `Debug`, and neither side's pixels belong in a log.
+impl std::fmt::Debug for RawSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawSource")
+            .field("size", &self.raw.image.size)
+            .field("whole_region", &self.raw.whole_region)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RawSource {
+    /// Pairs a raw answer with what its run kept.
+    #[must_use]
+    pub(super) fn new(capture: Arc<RunCapture>, raw: RawRegionResult) -> Self {
+        Self { capture, raw }
+    }
+
+    /// Bytes this one answer holds: its image and its masks. A run's capture is counted apart
+    /// (`base_bytes`), because several answers may share it.
+    #[must_use]
+    pub(super) fn bytes(&self) -> usize {
+        let sample = self.raw.sample_mask.as_ref().map_or(0, Vec::len);
+        image_bytes(&self.raw.image).saturating_add(self.raw.mask.len()).saturating_add(sample)
+    }
+
+    /// Bytes the run's capture holds: the unmarked region and the marked one, when kept.
+    #[must_use]
+    pub(super) fn base_bytes(&self) -> usize {
+        let sent = self.capture.sent.as_ref().map_or(0, image_bytes);
+        image_bytes(&self.capture.original).saturating_add(sent)
+    }
+}
+
+/// Bytes the pixels of `image` occupy.
+#[must_use]
+pub(super) fn image_bytes(image: &egui::ColorImage) -> usize {
+    image.pixels.len().saturating_mul(std::mem::size_of::<egui::Color32>())
 }
 
 /// Why a derivation produced no image. The text is technical (English `Display` of a typed
@@ -130,10 +182,13 @@ pub(super) struct PendingRaw {
     /// The host's id of this pending result: every `Derived` of it shares the outside-mask
     /// pixels, which is what lets `ResultLayer` upload only a patch (`ResultLayer::lineage`).
     lineage: u64,
+    /// The inputs the worker reads, kept here so the first derivation can hand them to the
+    /// variant it creates.
+    source: Arc<RawSource>,
 }
 
 impl PendingRaw {
-    /// Validates `raw` against `capture`, spawns ONE `ms_thread` worker owning a
+    /// Validates `source`'s buffers, spawns ONE `ms_thread` worker owning a
     /// `RegionPostprocessor` (the RGB conversion of every buffer runs ON the worker) and submits
     /// generation 1 for `settings`. `log_tag` prefixes the worker's log lines; `lineage` is the
     /// host's unique id of this pending result (see the field). Call it on the GUI thread: the
@@ -143,15 +198,16 @@ impl PendingRaw {
     /// [`PostprocessFailure::Shape`] when the raw image, the kept regions or a mask do not all
     /// describe the same `w x h` region, [`PostprocessFailure::Spawn`] when the thread cannot be
     /// started. Nothing is left running on an error.
-    pub(super) fn start(ctx: &egui::Context, capture: RunCapture, raw: RawRegionResult, settings: PostprocessSettings, log_tag: &'static str, lineage: u64) -> Result<Self, PostprocessFailure> {
-        check_shapes(&capture, &raw)?;
+    pub(super) fn start(ctx: &egui::Context, source: Arc<RawSource>, settings: PostprocessSettings, log_tag: &'static str, lineage: u64) -> Result<Self, PostprocessFailure> {
+        check_shapes(&source)?;
         let effective = settings.effective();
         let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
         let (answer_tx, answer_rx) = std::sync::mpsc::channel::<Answer>();
         let waker = Waker { ctx: ctx.clone(), viewport: ctx.viewport_id() };
+        let worker_source = Arc::clone(&source);
         ms_thread::Builder::new()
             .name("region-postprocess".to_string())
-            .spawn(move || run_worker(capture, raw, &job_rx, &answer_tx, &waker, log_tag))
+            .spawn(move || run_worker(&worker_source, &job_rx, &answer_tx, &waker, log_tag))
             .map_err(|error| PostprocessFailure::Spawn(error.to_string()))?;
         let mut pending = Self {
             job_tx: Some(job_tx),
@@ -162,6 +218,7 @@ impl PendingRaw {
             shown_generation: 0,
             lost: None,
             lineage,
+            source,
         };
         pending.submit(effective);
         Ok(pending)
@@ -171,6 +228,19 @@ impl PendingRaw {
     #[must_use]
     pub(super) fn lineage(&self) -> u64 {
         self.lineage
+    }
+
+    /// The effective form of the settings last asked for: what the answer `poll` returns was
+    /// rendered with (`poll` drops every older generation).
+    #[must_use]
+    pub(super) fn effective(&self) -> EffectiveSettings {
+        self.requested_effective
+    }
+
+    /// The inputs this worker reads.
+    #[must_use]
+    pub(super) fn source(&self) -> Arc<RawSource> {
+        Arc::clone(&self.source)
     }
 
     /// Asks for a derivation with `settings` unless they are the ones last asked for (or have
@@ -243,8 +313,9 @@ impl PendingRaw {
     }
 }
 
-/// Every buffer of `raw` and `capture` must describe the region of `raw.image`.
-fn check_shapes(capture: &RunCapture, raw: &RawRegionResult) -> Result<(), PostprocessFailure> {
+/// Every buffer of `source` must describe the region of its raw image.
+fn check_shapes(source: &RawSource) -> Result<(), PostprocessFailure> {
+    let RawSource { capture, raw } = source;
     let [w, h] = raw.image.size;
     let area = w.checked_mul(h).ok_or_else(|| PostprocessFailure::Shape(format!("{w}x{h} overflows")))?;
     if capture.original.size != raw.image.size {
@@ -344,7 +415,8 @@ fn derive(processor: &mut RegionPostprocessor, original: &egui::ColorImage, bbox
 /// until the job sender is dropped. Every outcome is answered and wakes the GUI; a closed
 /// answer channel (the host dropped the result) ends the loop. The first derivation is logged
 /// at INFO (size, settings, duration), later ones only to the trace log; failures warn.
-fn run_worker(capture: RunCapture, raw: RawRegionResult, job_rx: &Receiver<Job>, answer_tx: &Sender<Answer>, waker: &Waker, log_tag: &'static str) {
+fn run_worker(source: &RawSource, job_rx: &Receiver<Job>, answer_tx: &Sender<Answer>, waker: &Waker, log_tag: &'static str) {
+    let RawSource { capture, raw } = source;
     let [w, h] = raw.image.size;
     let inputs = RegionInputs {
         width: w,
@@ -353,7 +425,7 @@ fn run_worker(capture: RunCapture, raw: RawRegionResult, job_rx: &Receiver<Job>,
         reference: capture.sent.as_ref().map(rgb_bytes),
         generated: rgb_bytes(&raw.image),
         mask: raw.mask.clone(),
-        sample_mask: raw.sample_mask,
+        sample_mask: raw.sample_mask.clone(),
         // A whole-region run has no ring outside its (solid) mask: it is colour-matched against
         // the region's edge band instead.
         colour_reference: if raw.whole_region { ColourReference::EdgeBand } else { ColourReference::Ring },
@@ -396,20 +468,20 @@ mod tests {
     use egui::Color32;
 
     /// A 4x4 grey region with a 2x2 mask in its centre, and a red raw answer.
-    fn fixture() -> (RunCapture, RawRegionResult) {
+    fn fixture() -> (Arc<RunCapture>, RawRegionResult) {
         let original = egui::ColorImage::filled([4, 4], Color32::from_rgb(90, 90, 90));
         let mut mask = vec![0u8; 16];
         for idx in [5, 6, 9, 10] {
             mask[idx] = 255;
         }
         let raw = RawRegionResult { image: egui::ColorImage::filled([4, 4], Color32::from_rgb(200, 0, 0)), mask, sample_mask: None, whole_region: false };
-        (RunCapture::new(original, None), raw)
+        (Arc::new(RunCapture::new(original, None)), raw)
     }
 
     /// Starts a pending result on a context that has no event loop (repaint requests are
     /// recorded and dropped).
-    fn start(capture: RunCapture, raw: RawRegionResult, settings: PostprocessSettings) -> Result<PendingRaw, PostprocessFailure> {
-        PendingRaw::start(&egui::Context::default(), capture, raw, settings, "[test]", 7)
+    fn start(capture: Arc<RunCapture>, raw: RawRegionResult, settings: PostprocessSettings) -> Result<PendingRaw, PostprocessFailure> {
+        PendingRaw::start(&egui::Context::default(), Arc::new(RawSource::new(capture, raw)), settings, "[test]", 7)
     }
 
     /// Polls until a derivation lands or the deadline passes.
@@ -494,6 +566,7 @@ mod tests {
         let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
         let (answer_tx, answer_rx) = std::sync::mpsc::channel::<Answer>();
         let effective = settings.effective();
+        let (capture, raw) = fixture();
         let mut pending = PendingRaw {
             job_tx: Some(job_tx),
             answer_rx,
@@ -503,6 +576,7 @@ mod tests {
             shown_generation: 0,
             lost: None,
             lineage: 1,
+            source: Arc::new(RawSource::new(capture, raw)),
         };
         pending.submit(effective);
         (pending, job_rx, answer_tx)
@@ -555,11 +629,11 @@ mod tests {
         raw.mask.pop();
         assert!(matches!(start(capture, raw, PostprocessSettings::default()), Err(PostprocessFailure::Shape(_))));
         let (_, raw) = fixture();
-        let capture = RunCapture::new(egui::ColorImage::filled([4, 3], Color32::WHITE), None);
+        let capture = Arc::new(RunCapture::new(egui::ColorImage::filled([4, 3], Color32::WHITE), None));
         assert!(matches!(start(capture, raw, PostprocessSettings::default()), Err(PostprocessFailure::Shape(_))));
         let (_, mut raw) = fixture();
         raw.sample_mask = Some(vec![0; 3]);
-        let capture = RunCapture::new(egui::ColorImage::filled([4, 4], Color32::WHITE), Some(egui::ColorImage::filled([4, 4], Color32::RED)));
+        let capture = Arc::new(RunCapture::new(egui::ColorImage::filled([4, 4], Color32::WHITE), Some(egui::ColorImage::filled([4, 4], Color32::RED))));
         assert!(matches!(start(capture, raw, PostprocessSettings::default()), Err(PostprocessFailure::Shape(_))));
     }
 

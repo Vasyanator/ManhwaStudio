@@ -123,6 +123,16 @@ impl Default for SdxlSettings {
 }
 
 impl SdxlSettings {
+    /// A copy for variant `index` of a sequence: a pinned seed moves by the index inside `i64`;
+    /// `-1` (and any other negative, which the backend reads as random) stays random.
+    #[must_use]
+    pub(super) fn for_variant(&self, index: u32) -> Self {
+        let seed = u64::try_from(self.seed).ok().map_or(self.seed, |seed| {
+            i64::try_from(pinned_variant_seed(seed, index, i64::MAX.unsigned_abs())).unwrap_or(self.seed)
+        });
+        Self { seed, ..self.clone() }
+    }
+
     /// The shipped defaults of `mode`.
     ///
     /// Only the denoise differs between the two: the 9-channel pipeline regenerates the hole
@@ -158,6 +168,9 @@ pub(super) struct SdxlPersisted {
     pub(super) mode: String,
     pub(super) nine_channel: SdxlSettings,
     pub(super) four_channel: SdxlSettings,
+    /// «Вариантов за запуск», one value across both modes. A document of an earlier build
+    /// reads as one.
+    pub(super) variant_count: u32,
 }
 
 impl Default for SdxlPersisted {
@@ -166,6 +179,7 @@ impl Default for SdxlPersisted {
             mode: SdxlMode::NineChannel.wire().to_string(),
             nine_channel: SdxlSettings::for_mode(SdxlMode::NineChannel),
             four_channel: SdxlSettings::for_mode(SdxlMode::FourChannel),
+            variant_count: DEFAULT_VARIANT_COUNT,
         }
     }
 }
@@ -262,6 +276,29 @@ mod tests {
         );
         // Everything except the denoise is shared, which is what makes switching mode cheap.
         assert_eq!(SdxlSettings { denoise_strength: nine.denoise_strength, ..four.clone() }, nine);
+    }
+
+    #[test]
+    fn a_random_seed_stays_random_across_variants() {
+        let random = SdxlSettings::default();
+        assert_eq!(random.for_variant(3).seed, SDXL_RANDOM_SEED);
+        let negative = SdxlSettings { seed: -7, ..SdxlSettings::default() };
+        assert_eq!(negative.for_variant(3).seed, -7, "any negative is the backend's random");
+    }
+
+    #[test]
+    fn a_pinned_seed_moves_by_the_variant_index() {
+        let pinned = SdxlSettings { seed: 42, ..SdxlSettings::default() };
+        assert_eq!(pinned.for_variant(0).seed, 42);
+        assert_eq!(pinned.for_variant(3).seed, 45);
+        let top = SdxlSettings { seed: i64::MAX, ..SdxlSettings::default() };
+        assert_eq!(top.for_variant(1).seed, 0, "wraps inside `i64`, never to the random sentinel");
+    }
+
+    #[test]
+    fn an_old_document_reads_one_variant() {
+        let old: SdxlPersisted = serde_json::from_str(r#"{"mode":"nine_channel"}"#).expect("deserialize");
+        assert_eq!(old.variant_count, 1);
     }
 
     /// The on-disk document keeps BOTH modes: switching mode and back must not reset the

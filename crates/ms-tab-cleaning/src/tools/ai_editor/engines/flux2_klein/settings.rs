@@ -471,6 +471,9 @@ pub(super) struct Flux2KleinSettings {
     /// `true`, also for a file written before the field existed (the struct-level
     /// `#[serde(default)]`).
     pub(super) text_attention_in_mask: bool,
+    /// «Вариантов за запуск»: how many variants one «Обработать» runs, one after another. A
+    /// file written before the field existed reads as one (the struct-level `#[serde(default)]`).
+    pub(super) variant_count: u32,
     /// The local runtime a run uses: `ImageEditRuntime::wire()` (`pytorch` / `sdcpp`), the
     /// switch at the top of the panel. A file without the field (every file written before
     /// Stable-Diffusion.cpp existed) and an unknown id read as PyTorch ([`Self::runtime`]).
@@ -535,6 +538,7 @@ impl Default for Flux2KleinSettings {
             // On: a prompt that may also act outside the mask can edit a matching object
             // the user never selected, and painting a mask says "only here".
             text_attention_in_mask: true,
+            variant_count: DEFAULT_VARIANT_COUNT,
             // PyTorch: the only runtime that existed before, so nothing changes for a user who
             // never touches the switch.
             runtime: ImageEditRuntime::PyTorch.wire().to_string(),
@@ -544,6 +548,14 @@ impl Default for Flux2KleinSettings {
 }
 
 impl Flux2KleinSettings {
+    /// A copy for variant `index` of a sequence: a pinned seed moves by the index, wrapping
+    /// inside `0..=seed_max` (the runtime's domain); a random seed is left to its run.
+    #[must_use]
+    pub(super) fn for_variant(&self, index: u32, seed_max: u64) -> Self {
+        let seed = if self.use_seed { pinned_variant_seed(self.seed, index, seed_max) } else { self.seed };
+        Self { seed, ..self.clone() }
+    }
+
     /// Returns a copy with every field forced into its supported range: unknown
     /// step/dtype/service values fall back to their defaults, numeric ranges are
     /// clamped, and non-finite floats are replaced by the default. This is the ONLY
@@ -611,6 +623,7 @@ impl Flux2KleinSettings {
             mask_dilate_px: self.mask_dilate_px.min(FLUX2_DILATE_MAX),
             postprocess: self.postprocess.normalized(),
             text_attention_in_mask: self.text_attention_in_mask,
+            variant_count: normalize_variant_count(self.variant_count),
             runtime: self.runtime().wire().to_string(),
             sdcpp: self.sdcpp.normalized(),
         }
@@ -1451,6 +1464,39 @@ mod tests {
         }
     }
 
+    /// A pinned seed moves by the variant index, in the runtime's domain; a random one stays.
+    #[test]
+    fn a_pinned_seed_moves_by_the_variant_index() {
+        let pinned = Flux2KleinSettings { use_seed: true, seed: 42, ..Flux2KleinSettings::default() };
+        assert_eq!(pinned.for_variant(0, u64::MAX).seed, 42);
+        assert_eq!(pinned.for_variant(3, u64::MAX).seed, 45);
+        let random = Flux2KleinSettings { use_seed: false, seed: 42, ..Flux2KleinSettings::default() };
+        assert_eq!(random.for_variant(3, u64::MAX).seed, 42, "the stored value of a random run is not sent");
+        assert_eq!(random.for_variant(3, u64::MAX).to_params(false)["seed"], Value::Null);
+    }
+
+    /// A pinned seed at sd.cpp's top stays takeable by every later variant.
+    #[test]
+    fn the_sdcpp_seed_stays_in_range_across_variants() {
+        let pinned = Flux2KleinSettings { use_seed: true, seed: FLUX2_SDCPP_SEED_MAX, ..Flux2KleinSettings::default() };
+        for index in 0..8 {
+            assert!(pinned.for_variant(index, FLUX2_SDCPP_SEED_MAX).seed <= FLUX2_SDCPP_SEED_MAX, "variant {index}");
+        }
+    }
+
+    #[test]
+    fn an_old_document_reads_one_variant() {
+        assert_eq!(loaded_settings(&json!({ "prompt": "x" })).variant_count, 1);
+    }
+
+    #[test]
+    fn normalized_clamps_the_count() {
+        let settings = |variant_count| Flux2KleinSettings { variant_count, ..Flux2KleinSettings::default() };
+        assert_eq!(settings(0).normalized().variant_count, 1);
+        assert_eq!(settings(99).normalized().variant_count, 8);
+        assert_eq!(settings(4).normalized().variant_count, 4);
+    }
+
     /// A settings file written by an older build carries keys nothing maps to any more:
     /// `whole_region` (the mode is derived from the mask), `max_sequence_length` (pinned to
     /// [`FLUX2_MAX_SEQ`]) and `brush_radius` (the brush belongs to the host). The struct does
@@ -1756,7 +1802,7 @@ mod tests {
         // `installed_formats` is never written (`serde(skip)`).
         assert_eq!(
             added,
-            ["color_match_local_pct", "color_match_scale_px", "encoder_on_cpu", "ram_step", "runtime", "sdcpp", "text_attention_in_mask", "text_encoder_format", "transformer_format", "uncached_prompt", "variant", "vram_step"],
+            ["color_match_local_pct", "color_match_scale_px", "encoder_on_cpu", "ram_step", "runtime", "sdcpp", "text_attention_in_mask", "text_encoder_format", "transformer_format", "uncached_prompt", "variant", "variant_count", "vram_step"],
             "only the variant, the run option, the two step axes, the encoder placement, the local colour match, the two weight formats, the «Нет» stash, the runtime and the sd.cpp options were added"
         );
         for retired in ["placement", "low_cpu_mem_usage", "vae_slicing", "unload_transformer_before_vae", "unload_text_encoder_after_encode"] {

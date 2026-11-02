@@ -584,10 +584,13 @@ pub struct FrameChrome {
     pub top_strip_h: f32,
     /// The action button row below the frame.
     pub buttons_h: f32,
+    /// The variant switcher row between the button row and the status line; `0` while it is
+    /// absent, and then neither the row nor its seam takes any height.
+    pub variants_h: f32,
     /// The status line below the button row.
     pub status_h: f32,
-    /// Spacing inserted at each of the three seams: strip/frame, frame/buttons,
-    /// buttons/status.
+    /// Spacing inserted at each seam: strip/frame, frame/buttons, buttons/variants (only with
+    /// a variant row), and the seam above the status line.
     pub gap: f32,
     /// Smallest width, in screen points, the chrome rows may have.
     ///
@@ -617,13 +620,16 @@ impl FrameChrome {
         non_negative(self.handle_margin) + non_negative(self.top_strip_h) + non_negative(self.gap)
     }
 
-    /// Height the chrome adds BELOW the frame: the handle margin, then gap, button row, gap,
-    /// status line.
+    /// Height the chrome adds BELOW the frame: the handle margin, then gap, button row, the
+    /// variant row with its gap when there is one, gap, status line.
     #[must_use]
     pub fn below(&self) -> f32 {
+        let variants = non_negative(self.variants_h);
+        let variants = if variants > 0.0 { non_negative(self.gap) + variants } else { 0.0 };
         non_negative(self.handle_margin)
             + non_negative(self.gap)
             + non_negative(self.buttons_h)
+            + variants
             + non_negative(self.gap)
             + non_negative(self.status_h)
     }
@@ -1060,7 +1066,7 @@ mod tests {
     }
 
     fn chrome() -> FrameChrome {
-        FrameChrome { top_strip_h: 20.0, buttons_h: 24.0, status_h: 16.0, gap: 4.0, min_row_w: 240.0, handle_margin: 8.0 }
+        FrameChrome { top_strip_h: 20.0, buttons_h: 24.0, variants_h: 0.0, status_h: 16.0, gap: 4.0, min_row_w: 240.0, handle_margin: 8.0 }
     }
 
     fn rect(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Rect {
@@ -1446,6 +1452,19 @@ mod tests {
         assert_eq!(hit.max.x, frame.max.x + 8.0);
     }
 
+    /// An absent variant row takes no height at all, its seam included; a present one adds the
+    /// row and one gap, below the frame only.
+    #[test]
+    fn a_zero_variants_row_adds_no_height() {
+        let frame = rect(100.0, 100.0, 400.0, 200.0);
+        let without = hitbox_rect(frame, &chrome());
+        assert_eq!(chrome().below(), 56.0);
+        let with = hitbox_rect(frame, &FrameChrome { variants_h: 24.0, ..chrome() });
+        assert_eq!(with.max.y, without.max.y + 28.0);
+        assert_eq!(with.min.y, without.min.y, "the row sits below the frame");
+        assert_eq!(FrameChrome { variants_h: -3.0, ..chrome() }.below(), chrome().below(), "a negative height reads as absent");
+    }
+
     #[test]
     fn the_hitbox_always_clears_the_handles_that_stick_out_of_the_frame() {
         // The handles are drawn and hit-tested OUTSIDE the frame, so every one of them has
@@ -1476,6 +1495,7 @@ mod tests {
         let odd = FrameChrome {
             top_strip_h: -50.0,
             buttons_h: f32::NAN,
+            variants_h: f32::NAN,
             status_h: 10.0,
             gap: -1.0,
             min_row_w: -8.0,

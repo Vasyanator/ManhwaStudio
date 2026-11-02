@@ -127,6 +127,7 @@ encoder, and its forecast (`profiles.encoder`) leaves the encoder out unless it 
 - `test_support.rs`: `cfg(test)` fixtures and the list of every key the code spells.
 
 ## Contracts and invariants
+- `variant_count` is a setting, never on the wire. `Flux3KleinSettings::for_variant` (`normalized()` plus the moved seed) is what a run sends: a pinned seed moves inside `u64` on PyTorch, inside `FLUX3_SDCPP_SEED_MAX` on sd.cpp.
 - **The GUI thread never blocks**: settings IO, reference reads, every IPC call and the file
   dialogs run on workers; `poll` only drains channels and runs every frame.
 - **The size rule has one owner**: `frame_constraints()` declares it, `check_size` decides it,

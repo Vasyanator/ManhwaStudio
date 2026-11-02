@@ -633,6 +633,7 @@ mod tests {
             region: egui::ColorImage::new([8, 8], vec![egui::Color32::BLACK; 64]),
             masks: vec![vec![0u8; 8]],
             marks: RunMarks::None,
+            variant_index: 0,
         };
         assert!(engine.start(short_mask).is_err());
         assert!(engine.run_rx.is_none(), "a refused start must leave no run behind");
@@ -643,6 +644,7 @@ mod tests {
             region: egui::ColorImage::new([8, 8], vec![egui::Color32::BLACK; 64]),
             masks: vec![vec![0u8; 64], vec![0u8; 64]],
             marks: RunMarks::None,
+            variant_index: 0,
         };
         assert!(engine.start(wrong_layer_count).is_err());
 
@@ -652,6 +654,7 @@ mod tests {
             region: egui::ColorImage::new([4, 4], vec![egui::Color32::BLACK; 16]),
             masks: vec![vec![0u8; 64]],
             marks: RunMarks::None,
+            variant_index: 0,
         };
         assert!(engine.start(wrong_region).is_err());
 
@@ -661,6 +664,7 @@ mod tests {
             region: egui::ColorImage::new([0, 0], Vec::new()),
             masks: vec![Vec::new()],
             marks: RunMarks::None,
+            variant_index: 0,
         };
         assert!(engine.start(empty_rect).is_err());
     }
@@ -692,6 +696,7 @@ mod tests {
                 region: egui::ColorImage::new([w, h], vec![egui::Color32::BLACK; pixels]),
                 masks: vec![vec![255u8; pixels]],
                 marks: RunMarks::None,
+                variant_index: 0,
             };
             assert!(
                 engine.start(request).is_err(),

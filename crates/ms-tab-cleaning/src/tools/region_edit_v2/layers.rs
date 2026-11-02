@@ -29,7 +29,8 @@ Key functions:
 - `MaskStack::paint_marks_segment`, `paint_marks_boxes`, `push_marks_undo`, `marks_rgba`
 - `hollow_rect_boxes()`: the pixel boxes of an unfilled rectangle (pure)
 - `MaskStack::ensure_textures`, `MaskStack::draw_marks`, `MaskStack::draw_masks`
-- `ResultLayer::ensure_texture`, `ResultLayer::replace_image`, `ResultLayer::draw`
+- `ResultLayer::ensure_texture`, `ResultLayer::replace_image`, `ResultLayer::show_shared`,
+  `ResultLayer::draw`
 
 Notes:
 Modelled on `Flux2SessionState` (`tools/ai_editor/engines/flux2_klein/session.rs`), with N mask
@@ -1127,14 +1128,18 @@ impl std::fmt::Debug for ResultLayer {
 }
 
 impl ResultLayer {
-    /// Takes ownership of a processed image. Nothing is uploaded until the layer is first drawn.
+    /// Shares a processed image with whoever else holds it (the host's variant store). Nothing
+    /// is uploaded until the layer is first drawn.
+    #[must_use]
+    pub fn from_shared(image: Arc<egui::ColorImage>) -> Self {
+        Self { image, texture: None, lineage: None }
+    }
+
+    /// [`Self::from_shared`] for an image nobody else holds: the tests' way to build a result.
+    #[cfg(test)]
     #[must_use]
     pub fn new(image: egui::ColorImage) -> Self {
-        Self {
-            image: Arc::new(image),
-            texture: None,
-            lineage: None,
-        }
+        Self::from_shared(Arc::new(image))
     }
 
     /// The layer with its image marked as the first of the stream `lineage` (see `Lineage`).
@@ -1154,6 +1159,33 @@ impl ResultLayer {
     #[must_use]
     pub fn image(&self) -> &egui::ColorImage {
         &self.image
+    }
+
+    /// The processed pixels as a shared handle, so a re-derived image can be kept beside the
+    /// layer without a copy.
+    #[must_use]
+    pub fn shared_image(&self) -> Arc<egui::ColorImage> {
+        Arc::clone(&self.image)
+    }
+
+    /// Shows `image`, an image of the same size held elsewhere, in place of the current one: one
+    /// full upload into the existing texture, sharing the pixels (no copy, no handle churn).
+    /// Returns `false`, having changed nothing, when the size differs.
+    ///
+    /// The layer adopts `lineage`, so a later patch of `image`'s own stream is valid again
+    /// (`replace_image`). The host's variant switch uses it; there is one texture per frame
+    /// however many variants the host holds.
+    pub fn show_shared(&mut self, image: Arc<egui::ColorImage>, lineage: Option<u64>) -> bool {
+        if image.size != self.image.size {
+            return false;
+        }
+        if let Some(texture) = self.texture.as_mut() {
+            // The same filter `ensure_texture` uploads with.
+            texture.set(Arc::clone(&image), TextureOptions::LINEAR);
+        }
+        self.image = image;
+        self.lineage = lineage;
+        true
     }
 
     /// Replaces the pending image IN PLACE with `image` of the same size, re-uploading it into the
@@ -1736,6 +1768,32 @@ mod tests {
         assert!(result.texture.is_some(), "the texture handle is kept, not re-created");
         // The queued upload holds the layer's own pixels: shared, not a GUI-thread copy.
         assert!(Arc::strong_count(&result.image) >= 2, "the upload shares the image");
+    }
+
+    /// A shown variant replaces the layer in one full upload sharing its pixels, and its own
+    /// stream's patches are valid afterwards.
+    #[test]
+    fn show_shared_uploads_in_full_and_adopts_the_lineage() {
+        let ctx = egui::Context::default();
+        let mut result = ResultLayer::new(egui::ColorImage::filled([4, 2], Color32::RED)).in_lineage(3);
+        result.ensure_texture(&ctx);
+        let texture = result.texture.clone().expect("uploaded above");
+        queued_uploads(&ctx, &texture);
+
+        let shown = Arc::new(egui::ColorImage::filled([4, 2], Color32::BLUE));
+        assert!(result.show_shared(Arc::clone(&shown), Some(4)));
+        assert_eq!(queued_uploads(&ctx, &texture), vec![false], "one whole upload");
+        assert!(Arc::ptr_eq(&result.shared_image(), &shown), "no copy of the pixels");
+        let patch = ResultPatch { pos: [1, 0], image: egui::ColorImage::filled([1, 1], Color32::GREEN) };
+        assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), Some(Lineage { id: 4, patch: Some(patch) })));
+        assert_eq!(queued_uploads(&ctx, &texture), vec![true], "the adopted stream may patch");
+    }
+
+    #[test]
+    fn show_shared_refuses_another_size() {
+        let mut result = ResultLayer::new(egui::ColorImage::filled([4, 2], Color32::RED));
+        assert!(!result.show_shared(Arc::new(egui::ColorImage::filled([2, 4], Color32::BLUE)), None));
+        assert_eq!(result.image().pixels[0], Color32::RED, "a refusal changes nothing");
     }
 
     /// The upload deltas queued for `texture` since the last call: `true` per partial one.

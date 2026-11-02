@@ -127,19 +127,19 @@ impl Flux3KleinEngine {
 
     /// Starts an sd.cpp run of `input` with the validated files of the current selection: the
     /// request is built on a prep worker (`poll_sdcpp_run` then starts the job). A blank seed is
-    /// drawn here.
+    /// drawn here; a pinned one moves by `variant` inside sd.cpp's range.
     ///
     /// # Errors
     /// The run gate's own line when the files are not (or no longer) validated for this
     /// selection — `start` checks the gate first, so this only guards the race.
-    pub(super) fn start_sdcpp(&mut self, input: Flux3RunInput) -> Result<(), String> {
+    pub(super) fn start_sdcpp(&mut self, input: Flux3RunInput, variant: u32) -> Result<(), String> {
         let key = flux3_sdcpp_files_key(&self.settings);
         let files = match self.sdcpp_files.as_ref().filter(|answer| answer.key == key).map(|answer| &answer.files) {
             Some(Ok(files)) => files.clone(),
             Some(Err(err)) => return Err(err.message()),
             None => return Err(t!("cleaning.tools.flux3_klein.sdcpp_files_checking_status").to_string()),
         };
-        let settings = self.settings.normalized();
+        let settings = self.settings.for_variant(variant, FLUX3_SDCPP_SEED_MAX);
         let seed = settings.seed.unwrap_or_else(draw_flux3_sdcpp_seed);
         ms_log::runtime_log::log_info(format!(
             "[cleaning] {FLUX3_LOG_LABEL} sd.cpp run requested: DiT {}, encoder {}, steps {}, seed {seed}, references cap {}",
@@ -643,7 +643,7 @@ mod tests {
         run_input.mask[0] = 0;
         run_input.whole_region = false;
         let sent_mask = run_input.mask.clone();
-        engine.start_sdcpp(run_input).expect("validated files");
+        engine.start_sdcpp(run_input, 0).expect("validated files");
         assert!(engine.pipeline_busy());
         let Some(Flux3SdcppRun::Preparing { rx, seed }) = engine.sdcpp_run.take() else {
             panic!("the run starts with its prep");

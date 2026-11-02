@@ -25,6 +25,9 @@ Key submodules:
 - `host_panels`: the host's two panel bodies
 - `postprocess`: what a run of a raw-answer engine keeps, and the latest-wins worker that
   derives (and re-derives) its pending result
+- `variants`: the generation variants a frame holds — the store, the pure step model of the
+  switcher, the sequence of one «Обработать», the count and pinned-seed rules engines share, the
+  memory budget arithmetic and the one-frame action resolver
 - `size_oracle` (test only): the frozen legacy size rules the live ones are swept against
 
 Notes:
@@ -42,6 +45,7 @@ pub mod frame;
 pub mod geometry;
 pub mod host;
 pub mod layers;
+pub mod variants;
 
 // Internal to the framework: their items are `pub(super)` and exist only to serve `frame`.
 mod input;

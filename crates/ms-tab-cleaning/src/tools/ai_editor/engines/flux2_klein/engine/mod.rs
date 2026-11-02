@@ -860,8 +860,9 @@ impl Flux2KleinEngine {
         let Some(Ok(files)) = self.sdcpp.files_for(&self.settings).cloned() else {
             return Err(t!("cleaning.tools.flux2_klein.sdcpp_files_checking_status").to_string());
         };
+        let variant = request.variant_index;
         let input = Self::run_input(request)?;
-        self.sdcpp.start(input, self.settings.normalized(), files)?;
+        self.sdcpp.start(input, self.settings.for_variant(variant, FLUX2_SDCPP_SEED_MAX).normalized(), files)?;
         self.run_status = None;
         Ok(())
     }
@@ -960,6 +961,7 @@ impl Flux2KleinEngine {
             region,
             masks,
             marks,
+            variant_index: _,
         } = request;
         let reference = match marks {
             RunMarks::None => None,
@@ -1356,9 +1358,13 @@ impl AiEngine for Flux2KleinEngine {
         draw_flux2_progress_section(ui, &self.progress, self.run_status.as_deref());
     }
 
-    /// «Внимание только к маске», pinned under «Обработать». A change of the painted state
-    /// re-arms the forecast while the option is on, because it moves the attention-mask term.
+    /// «Вариантов за запуск» on both runtimes, then «Внимание только к маске», pinned under
+    /// «Обработать». A change of the painted state re-arms the forecast while the option is on,
+    /// because it moves the attention-mask term.
     fn draw_run_options(&mut self, ui: &mut egui::Ui, ctx: RunOptionsCtx) {
+        if draw_variant_count(ui, &mut self.settings.variant_count) {
+            self.note_settings_changed();
+        }
         // A diffusers attention option: Stable-Diffusion.cpp has no counterpart, so nothing is
         // drawn there.
         if self.settings.runtime() == ImageEditRuntime::SdCpp {
@@ -1439,8 +1445,9 @@ impl AiEngine for Flux2KleinEngine {
         if self.non_run_pipeline_busy() {
             return Err(t!("cleaning.tools.flux2_klein.pipeline_busy_error").to_string());
         }
+        let variant = request.variant_index;
         let input = Self::run_input(request)?;
-        self.session.start_run(input, &self.settings, &self.progress)?;
+        self.session.start_run(input, &self.settings.for_variant(variant, u64::MAX), &self.progress)?;
         // A run may have to load weights it did not have; the catalog and the forecast are
         // stale afterwards.
         self.status_wanted = true;
@@ -1452,6 +1459,10 @@ impl AiEngine for Flux2KleinEngine {
         // is in flight, which is what setting it to `None` here prevents.
         self.run_status = None;
         Ok(())
+    }
+
+    fn variant_count(&self) -> u32 {
+        normalize_variant_count(self.settings.variant_count)
     }
 
     /// Drains every channel the engine owns and reports the run.
@@ -2081,6 +2092,7 @@ mod tests {
             region,
             masks,
             marks: RunMarks::None,
+            variant_index: 0,
         };
 
         assert!(
@@ -2154,6 +2166,7 @@ mod tests {
             region: egui::ColorImage::filled([128, 128], Color32::WHITE),
             masks: vec![vec![255u8; 128 * 128]],
             marks,
+            variant_index: 0,
         }
     }
 

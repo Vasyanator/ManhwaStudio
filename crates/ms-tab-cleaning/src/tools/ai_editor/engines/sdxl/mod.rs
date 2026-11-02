@@ -74,7 +74,8 @@ Notes:
   a field needs, the run gate refuses until it is installed). Any other repository id is
   refused here, never sent.
 */
-use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MaskLayerSpec};
+use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MaskLayerSpec, RunOptionsCtx, draw_variant_count};
+use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count, pinned_variant_seed};
 use super::lama::{
     LamaModelSpec, default_lama_model_filename, ensure_lama_model_for_external,
     lama_v2_model_catalog,

@@ -603,7 +603,7 @@ impl Flux3KleinEngine {
     /// # Errors
     /// A localized message for any of those refusals.
     pub(super) fn run_input(request: EngineRunRequest, references: &Flux3References) -> Result<Flux3RunInput, String> {
-        let EngineRunRequest { page_idx, rect_px, region, masks, marks } = request;
+        let EngineRunRequest { page_idx, rect_px, region, masks, marks, variant_index: _ } = request;
         let marks_reference = match marks {
             RunMarks::None => None,
             RunMarks::Reference(reference) => Some(reference),
@@ -905,9 +905,12 @@ impl AiEngine for Flux3KleinEngine {
         self.fold_panel_frame(intents, selection_before);
     }
 
-    /// Draws nothing: FLUX.3 has no per-run option. It only learns whether the next run would
-    /// carry a marks reference, which the forecast counts, and re-asks the forecast on a change.
-    fn draw_run_options(&mut self, _ui: &mut egui::Ui, ctx: RunOptionsCtx) {
+    /// «Вариантов за запуск». It also learns whether the next run would carry a marks
+    /// reference, which the forecast counts, and re-asks the forecast on a change.
+    fn draw_run_options(&mut self, ui: &mut egui::Ui, ctx: RunOptionsCtx) {
+        if draw_variant_count(ui, &mut self.settings.variant_count) {
+            self.note_settings_changed();
+        }
         if self.marks_reference != ctx.marks_reference {
             self.marks_reference = ctx.marks_reference;
             self.resources.arm();
@@ -971,6 +974,7 @@ impl AiEngine for Flux3KleinEngine {
         if let Some(reason) = self.run_block_reason() {
             return Err(reason);
         }
+        let variant = request.variant_index;
         let input = Self::run_input(request, &self.references)?;
         // The request is the truth about the marks: correct a stale forecast question.
         if self.marks_reference != input.marks_reference.is_some() {
@@ -978,9 +982,9 @@ impl AiEngine for Flux3KleinEngine {
             self.resources.arm();
         }
         if self.settings.runtime() == ImageEditRuntime::SdCpp {
-            return self.start_sdcpp(input);
+            return self.start_sdcpp(input, variant);
         }
-        let settings = self.settings.normalized();
+        let settings = self.settings.for_variant(variant, u64::MAX);
         let claim = begin_progress_generation(&self.progress);
         let progress = Arc::clone(&self.progress);
         let (tx, rx) = mpsc::channel();
@@ -990,6 +994,10 @@ impl AiEngine for Flux3KleinEngine {
         self.run_rx = Some(rx);
         self.run_status = None;
         Ok(())
+    }
+
+    fn variant_count(&self) -> u32 {
+        normalize_variant_count(self.settings.variant_count)
     }
 
     /// Drains every channel, keeps the derived state current, reports the run.
@@ -1084,6 +1092,7 @@ mod tests {
             region: egui::ColorImage::filled([w, h], Color32::WHITE),
             masks: vec![vec![if painted { 255 } else { 0 }; w * h]],
             marks,
+            variant_index: 0,
         }
     }
 

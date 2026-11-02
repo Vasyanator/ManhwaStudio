@@ -45,9 +45,10 @@ use super::constraints::frame_constraints;
 use super::decisions::{RunGate, run_block_reason};
 use super::settings::{API_EDIT_LOG_LABEL, ApiEditSettings, BLEND_RADIUS_MAX_PX, load_api_edit_settings, save_api_edit_settings};
 use super::worker::{RunJob, WorkerEvent, spawn_run};
-use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RunMarks, region_size_refusal};
+use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RunMarks, RunOptionsCtx, draw_variant_count, region_size_refusal};
 use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsSaver};
 use crate::tools::region_edit_v2::geometry::{FrameConstraints, upscale_factor_for};
+use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count};
 use ms_ai_api::image_edit::{CancelFlag, ImageEditKeyRunner, ImageEditKeySlot, ImageEditKeyState, ImageEditProvider, ImageEditSelection, ImageEditStage, MaskBlend, draw_image_edit_picker, key_slot};
 use ms_ai_api::{AiApiNotice, KeyBlockActions};
 use ms_canvas::OverlayRectPx;
@@ -115,6 +116,8 @@ pub(super) struct CloudEditEngine {
     prompt: String,
     /// How the edit is blended back inside the mask.
     blend: MaskBlend,
+    /// «Вариантов за запуск», as the panel shows it.
+    variant_count: u32,
     /// Channel of the initial settings load, `None` once it landed.
     settings_rx: Option<Receiver<ApiEditSettings>>,
     /// Whether the initial load landed; gates saving (writing before it would overwrite the
@@ -158,6 +161,7 @@ impl CloudEditEngine {
             selection: defaults.selection(),
             prompt: defaults.prompt.clone(),
             blend: defaults.blend(),
+            variant_count: DEFAULT_VARIANT_COUNT,
             settings_rx: None,
             settings_loaded: false,
             dirty: false,
@@ -215,12 +219,13 @@ impl CloudEditEngine {
         self.selection = settings.selection();
         self.prompt.clone_from(&settings.prompt);
         self.blend = settings.blend();
+        self.variant_count = settings.variant_count();
         self.key_slot_stale = true;
     }
 
     /// The document persisted to the settings file, captured from the live state.
     fn persisted(&self) -> ApiEditSettings {
-        ApiEditSettings::capture(&self.selection, &self.prompt, self.blend)
+        ApiEditSettings::capture(&self.selection, &self.prompt, self.blend, self.variant_count)
     }
 
     /// Drives the shared `SettingsSaver`: a change is written on a worker once it stayed
@@ -449,6 +454,13 @@ fn stage_text(stage: ImageEditStage) -> String {
     }
 }
 
+/// The line saying how many paid requests one «Обработать» makes; `None` for one, which is what
+/// the button always meant. Pure.
+#[must_use]
+fn paid_requests_line(count: u32) -> Option<String> {
+    (count > 1).then(|| tf!("cleaning.tools.ai_api_editor.paid_requests_hint", count = count))
+}
+
 impl AiEngine for CloudEditEngine {
     fn id(&self) -> &'static str {
         "cloud_edit"
@@ -493,6 +505,20 @@ impl AiEngine for CloudEditEngine {
         } else {
             MarksSupport::OVERLAY_ONLY
         }
+    }
+
+    /// «Вариантов за запуск», and from two up the sentence saying each one is a paid request.
+    fn draw_run_options(&mut self, ui: &mut egui::Ui, _ctx: RunOptionsCtx) {
+        if draw_variant_count(ui, &mut self.variant_count) {
+            self.dirty = true;
+        }
+        if let Some(line) = paid_requests_line(self.variant_count) {
+            ui.small(line);
+        }
+    }
+
+    fn variant_count(&self) -> u32 {
+        normalize_variant_count(self.variant_count)
     }
 
     fn draw_parameters(&mut self, ui: &mut egui::Ui) {
@@ -698,9 +724,9 @@ mod tests {
         engine.settings_loaded = true;
         engine.prompt = "remove the text".to_string();
         let rect = OverlayRectPx { x: 0, y: 0, w: 1024, h: 1024 };
-        let short_mask = EngineRunRequest { page_idx: 0, rect_px: rect, region: egui::ColorImage::filled([1024, 1024], egui::Color32::WHITE), masks: vec![vec![0u8; 8]], marks: RunMarks::None };
+        let short_mask = EngineRunRequest { page_idx: 0, rect_px: rect, region: egui::ColorImage::filled([1024, 1024], egui::Color32::WHITE), masks: vec![vec![0u8; 8]], marks: RunMarks::None, variant_index: 0 };
         assert!(engine.start(short_mask).is_err());
-        let two_layers = EngineRunRequest { page_idx: 0, rect_px: rect, region: egui::ColorImage::filled([1024, 1024], egui::Color32::WHITE), masks: vec![Vec::new(), Vec::new()], marks: RunMarks::None };
+        let two_layers = EngineRunRequest { page_idx: 0, rect_px: rect, region: egui::ColorImage::filled([1024, 1024], egui::Color32::WHITE), masks: vec![Vec::new(), Vec::new()], marks: RunMarks::None, variant_index: 0 };
         assert!(engine.start(two_layers).is_err());
         assert!(engine.run.is_none(), "a refused start leaves no run behind");
     }
@@ -736,7 +762,7 @@ mod tests {
     #[test]
     fn start_refuses_marks_the_model_cannot_take() {
         let rect = OverlayRectPx { x: 0, y: 0, w: 64, h: 32 };
-        let request = |marks: RunMarks| EngineRunRequest { page_idx: 0, rect_px: rect, region: egui::ColorImage::filled([64, 32], egui::Color32::WHITE), masks: vec![vec![0u8; 64 * 32]], marks };
+        let request = |marks: RunMarks| EngineRunRequest { page_idx: 0, rect_px: rect, region: egui::ColorImage::filled([64, 32], egui::Color32::WHITE), masks: vec![vec![0u8; 64 * 32]], marks, variant_index: 0 };
         let mut engine = engine_for(ImageEditProvider::Xai, "grok-imagine-image-2.0");
         let refusal = tf!("cleaning.tools.ai_api_editor.marks_reference_unsupported_error", button = t!("cleaning.tools.area_editor.marks_mode_overlay_button"));
         assert_eq!(engine.start(request(RunMarks::Reference(egui::ColorImage::filled([64, 32], egui::Color32::RED)))), Err(refusal.clone()));
@@ -813,7 +839,7 @@ mod tests {
         engine.cancel();
         assert_eq!(engine.run_block_reason().as_deref(), Some(closing.as_str()));
         let rect = OverlayRectPx { x: 0, y: 0, w: 1024, h: 1024 };
-        let request = EngineRunRequest { page_idx: 0, rect_px: rect, region: egui::ColorImage::filled([1024, 1024], egui::Color32::WHITE), masks: vec![vec![0u8; 1024 * 1024]], marks: RunMarks::None };
+        let request = EngineRunRequest { page_idx: 0, rect_px: rect, region: egui::ColorImage::filled([1024, 1024], egui::Color32::WHITE), masks: vec![vec![0u8; 1024 * 1024]], marks: RunMarks::None, variant_index: 0 };
         assert_eq!(engine.start(request).err().as_deref(), Some(closing.as_str()), "start refuses while the cancelled worker runs");
         assert!(engine.run.is_none(), "a refused start leaves no run behind");
         engine.poll_detached(&ctx);
@@ -881,5 +907,11 @@ mod tests {
             assert!(lines[idx + 1..].iter().all(|other| other != line), "{line} is used twice");
         }
         assert!(lines[2].contains('3'));
+    }
+
+    #[test]
+    fn the_paid_line_appears_past_one() {
+        assert_eq!(paid_requests_line(1), None);
+        assert_eq!(paid_requests_line(3), Some(tf!("cleaning.tools.ai_api_editor.paid_requests_hint", count = 3)));
     }
 }

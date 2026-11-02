@@ -4,7 +4,7 @@ File: ai_api_editor/settings.rs
 Purpose:
 Everything the cloud engine persists to `ms_config::ai_api_edit_settings_path()` — the selected
 provider, each visited provider's model id and endpoint (region id or server address), the
-prompt and the mask blend — plus the file IO. WHEN the file is written is the shared
+prompt, the mask blend and the variant count — plus the file IO. WHEN the file is written is the shared
 `SettingsSaver`'s decision (`region_edit_v2::engine_settings_file`: quiet-time debounce, retry,
 teardown flush); this file only writes it, atomically, through the shared `write_settings_json`.
 
@@ -27,6 +27,7 @@ is armed (`persistence_suppressed_by_tests`, the pattern of
 */
 
 use crate::tools::region_edit_v2::engine_settings_file::{SettingsWriteError, write_settings_json};
+use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count};
 use ms_ai_api::image_edit::{ImageEditProvider, ImageEditSelection, MaskBlend, ProviderChoice};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -66,6 +67,9 @@ pub(super) struct ApiEditSettings {
     pub dilate_px: u32,
     /// `MaskBlend::feather_px`.
     pub feather_px: u32,
+    /// «Вариантов за запуск»: every variant is one paid request. A document of an earlier build
+    /// reads as one.
+    pub variant_count: u32,
 }
 
 impl Default for ApiEditSettings {
@@ -78,6 +82,7 @@ impl Default for ApiEditSettings {
             prompt: String::new(),
             dilate_px: blend.dilate_px,
             feather_px: blend.feather_px,
+            variant_count: DEFAULT_VARIANT_COUNT,
         }
     }
 }
@@ -90,7 +95,7 @@ fn default_provider() -> ImageEditProvider {
 impl ApiEditSettings {
     /// The document for the engine's live state.
     #[must_use]
-    pub(super) fn capture(selection: &ImageEditSelection, prompt: &str, blend: MaskBlend) -> Self {
+    pub(super) fn capture(selection: &ImageEditSelection, prompt: &str, blend: MaskBlend, variant_count: u32) -> Self {
         let choices = selection
             .choices
             .iter()
@@ -103,7 +108,14 @@ impl ApiEditSettings {
             prompt: prompt.to_string(),
             dilate_px: blend.dilate_px.min(BLEND_RADIUS_MAX_PX),
             feather_px: blend.feather_px.min(BLEND_RADIUS_MAX_PX),
+            variant_count: normalize_variant_count(variant_count),
         }
+    }
+
+    /// The variant count this document describes, clamped like the blend.
+    #[must_use]
+    pub(super) fn variant_count(&self) -> u32 {
+        normalize_variant_count(self.variant_count)
     }
 
     /// The picker selection this document describes, with the selected provider's empty fields
@@ -219,7 +231,7 @@ mod tests {
         let mut selection = ImageEditSelection::new(ImageEditProvider::OpenAi);
         selection.select_provider(ImageEditProvider::DashScope);
         let blend = MaskBlend { dilate_px: 7, feather_px: 3 };
-        let document = ApiEditSettings::capture(&selection, "remove the text", blend);
+        let document = ApiEditSettings::capture(&selection, "remove the text", blend, 3);
         let parsed: ApiEditSettings = serde_json::from_str(&serde_json::to_string(&document).expect("serialize")).expect("deserialize");
         assert_eq!(parsed, document);
 
@@ -243,6 +255,22 @@ mod tests {
         assert_eq!(parsed.blend().dilate_px, BLEND_RADIUS_MAX_PX);
         assert_eq!(parsed.blend().feather_px, MaskBlend::default().feather_px);
         assert!(parsed.prompt.is_empty());
+    }
+
+    /// A document of an earlier build runs one variant; a hand-edited count is clamped on load
+    /// and on capture.
+    #[test]
+    fn an_old_document_reads_one_variant() {
+        let old: ApiEditSettings = serde_json::from_str(r#"{"provider":"openai"}"#).expect("parses");
+        assert_eq!(old.variant_count(), 1);
+    }
+
+    #[test]
+    fn the_count_is_clamped_on_load() {
+        let edited: ApiEditSettings = serde_json::from_str(r#"{"variant_count":99}"#).expect("parses");
+        assert_eq!(edited.variant_count(), 8);
+        let zero: ApiEditSettings = serde_json::from_str(r#"{"variant_count":0}"#).expect("parses");
+        assert_eq!(zero.variant_count(), 1);
     }
 
     /// The test build never touches the user's file.

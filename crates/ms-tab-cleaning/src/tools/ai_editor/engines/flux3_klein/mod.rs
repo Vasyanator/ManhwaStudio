@@ -76,7 +76,8 @@ config for bf16 / GGUF + DiT(format) + encoder(format)) and fetched by the engin
 preflight of the gated BFL repository, adoption of an existing tree by hash, verify), drawn by
 the shared `draw_ocr_model_download`. The backend downloads nothing for FLUX.3.
 */
-use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx, region_size_refusal};
+use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count, region_size_refusal};
+use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count, pinned_variant_seed};
 // The post-process settings the host applies to a raw run answer (one owner of defaults, ranges, UI).
 use ms_region_postprocess::PostprocessSettings;
 use ms_backend_ipc as backend_ipc;

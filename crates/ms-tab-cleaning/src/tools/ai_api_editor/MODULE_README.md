@@ -42,6 +42,7 @@ worker.rs          read_key -> RgbaRegion (+ marks_reference) -> run_image_edit(
   `ms_thread` worker.
 
 ## Contracts and invariants
+- `variant_count` is persisted and clamped on load. Every variant is an independent `start`, one paid request, never a retry; a sequence stops on the first failure, and past one variant the panel states the number of paid requests (`paid_requests_line`). A cancel drops the rest of the sequence; a POST already in flight may still be billed.
 - **The size rule has one owner: `region_edit_v2::geometry`.** The selected offer's rule is DATA
   copied 1:1; `k` comes only from `upscale_factor_for`, and `ms_ai_api` only asserts the answer is
   exactly `k·W × k·H`. A wrong size is an error (`SizeMismatch`), never a resample; the host's D7

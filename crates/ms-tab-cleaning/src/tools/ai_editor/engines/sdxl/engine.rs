@@ -56,6 +56,8 @@ pub struct SdxlEngine {
     nine_channel: SdxlSettings,
     /// Parameters of the 4-channel mode. Kept even while the 9-channel mode is selected.
     four_channel: SdxlSettings,
+    /// «Вариантов за запуск», one value across both modes.
+    variant_count: u32,
     /// Channel of the initial settings load, `None` once it has landed.
     settings_rx: Option<Receiver<SdxlPersisted>>,
     /// Whether the initial load has landed. Gates saving: writing before it would overwrite
@@ -105,6 +107,7 @@ impl SdxlEngine {
             mode: SdxlMode::NineChannel,
             nine_channel: SdxlSettings::for_mode(SdxlMode::NineChannel),
             four_channel: SdxlSettings::for_mode(SdxlMode::FourChannel),
+            variant_count: DEFAULT_VARIANT_COUNT,
             settings_rx: None,
             settings_loaded: false,
             dirty: false,
@@ -160,6 +163,7 @@ impl SdxlEngine {
                     self.mode = SdxlMode::from_wire(&persisted.mode);
                     self.nine_channel = persisted.nine_channel;
                     self.four_channel = persisted.four_channel;
+                    self.variant_count = normalize_variant_count(persisted.variant_count);
                 }
                 self.settings_loaded = true;
                 self.settings_rx = None;
@@ -178,6 +182,7 @@ impl SdxlEngine {
             mode: self.mode.wire().to_string(),
             nine_channel: self.nine_channel.clone(),
             four_channel: self.four_channel.clone(),
+            variant_count: self.variant_count,
         }
     }
 
@@ -594,7 +599,7 @@ impl AiEngine for SdxlEngine {
 
         let cfg = SdxlRunConfig {
             mode: self.mode,
-            settings: self.active_settings().clone(),
+            settings: self.active_settings().for_variant(request.variant_index),
         };
         // Claimed on the GUI thread rather than on the worker: the claim then happens in the
         // order the user pressed the button, whatever order the threads start in.
@@ -660,6 +665,17 @@ impl AiEngine for SdxlEngine {
                 EnginePoll::Failed(message)
             }
         }
+    }
+
+    /// «Вариантов за запуск», pinned under «Обработать».
+    fn draw_run_options(&mut self, ui: &mut egui::Ui, _ctx: RunOptionsCtx) {
+        if draw_variant_count(ui, &mut self.variant_count) {
+            self.note_settings_changed();
+        }
+    }
+
+    fn variant_count(&self) -> u32 {
+        normalize_variant_count(self.variant_count)
     }
 
     /// Detaches the run in flight: its answer is dropped, its progress generation is retired
@@ -865,6 +881,7 @@ mod tests {
             region: egui::ColorImage::new([8, 8], vec![egui::Color32::BLACK; 64]),
             masks: vec![vec![0u8; 8]],
             marks: RunMarks::None,
+            variant_index: 0,
         };
         assert!(engine.start(short_mask).is_err());
         assert!(engine.run_rx.is_none(), "a refused start must leave no run behind");
@@ -875,6 +892,7 @@ mod tests {
             region: egui::ColorImage::new([8, 8], vec![egui::Color32::BLACK; 64]),
             masks: vec![vec![0u8; 64], vec![0u8; 64]],
             marks: RunMarks::None,
+            variant_index: 0,
         };
         assert!(engine.start(wrong_layer_count).is_err());
 
@@ -884,6 +902,7 @@ mod tests {
             region: egui::ColorImage::new([4, 4], vec![egui::Color32::BLACK; 16]),
             masks: vec![vec![0u8; 64]],
             marks: RunMarks::None,
+            variant_index: 0,
         };
         assert!(engine.start(wrong_region).is_err());
 
@@ -893,6 +912,7 @@ mod tests {
             region: egui::ColorImage::new([0, 0], Vec::new()),
             masks: vec![Vec::new()],
             marks: RunMarks::None,
+            variant_index: 0,
         };
         assert!(engine.start(empty_rect).is_err());
         assert!(engine.run_rx.is_none());
@@ -914,6 +934,7 @@ mod tests {
                 region: egui::ColorImage::new([w, h], vec![egui::Color32::BLACK; pixels]),
                 masks: vec![vec![255u8; pixels]],
                 marks: RunMarks::None,
+                variant_index: 0,
             };
             assert!(
                 engine.start(request).is_err(),
@@ -941,6 +962,7 @@ mod tests {
                 ..SdxlSettings::for_mode(SdxlMode::NineChannel)
             },
             four_channel: SdxlSettings::for_mode(SdxlMode::FourChannel),
+            variant_count: DEFAULT_VARIANT_COUNT,
         };
 
         // The user edits in the same frame, BEFORE the poll that drains the channel.
@@ -981,6 +1003,7 @@ mod tests {
                 ..SdxlSettings::for_mode(SdxlMode::NineChannel)
             },
             four_channel: SdxlSettings::for_mode(SdxlMode::FourChannel),
+            variant_count: DEFAULT_VARIANT_COUNT,
         };
         let _send_result = tx.send(from_file);
         engine.poll_settings_load();

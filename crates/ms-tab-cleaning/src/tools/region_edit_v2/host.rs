@@ -4,7 +4,7 @@ File: region_edit_v2/host.rs
 Purpose:
 The GENERIC host of the on-canvas region-editing framework: one `CleaningTool` that puts a
 `RegionFrame` in front of a catalog of AI engines (`super::engine::AiEngine`). The host owns the
-rectangle, the mask stack, the pending result and the apply path; an engine owns its
+rectangle, the mask stack, the pending generation variants and the apply path; an engine owns its
 parameters, its settings file, its wire protocol and its worker threads. Everything that makes
 one hosted tool differ from another — its id, its title, its egui id salts, its log tag and its
 engine catalog — is a `HostSpec` the consumer tool declares (`../ai_editor/` is one).
@@ -17,21 +17,27 @@ Main responsibilities:
   (D15/D16)
 - push the per-frame facts an engine may not cache: backend/Torch availability and the frame
   rectangle
-- gate «Обработать» (`run_block_reason`: the engine's reason, then the host's PyTorch rule) and
-  the tool button (`ai_requirement`: the union of the catalog's engine requirements,
+- gate «Обработать» (`run_block_reason`: the engine's reason, the host's PyTorch rule, the
+  variant memory budget) and the tool button (`ai_requirement`: the union of the catalog's engine requirements,
   `catalog_requirement`)
 - tell the selected engine when the user starts working with it (`AiEngine::on_selected`: the
   picker's switch and the tool's activation), so FLUX can leave an unavailable PyTorch
 - run one job: load the source region on a worker, hand it to the engine, poll it, and turn
-  the answer into the frame's pending result or into a user-facing failure (D14)
+  the answer into a new variant of the frame or into a user-facing failure (D14)
+- hold the generation variants (`variants.rs`): a repeated «Обработать» keeps what is pending and
+  adds a generation, the switcher shows one, «Применить» merges the shown one, «Отменить» stops a
+  run or, with none running, drops them all
+- drive the sequence of one «Обработать» (`RunSequence`): the engine's `variant_count()` frozen at
+  the press, one captured input, one `start` per variant, each after the last one landed
 - run mask generation into the selected mask layer through the same region load
 - fill what the selected mask layer encloses («Заполнить обведённое», `fill_enclosed_in_frame`,
   gated by `fill_enclosed_block_reason`)
 - refuse a result whose size is not exactly the frame rect (D7), with a message and a log
 - finish a RAW engine answer (`EnginePoll::DoneRaw`): keep the unmarked region from the
-  hand-off, run the post-process on one latest-wins worker (`postprocess.rs`) and re-derive the
-  pending result whenever the engine's live post-process settings change
-  (`request_postprocess` before the frame pass, `poll_postprocess` after the engine poll)
+  hand-off, run the post-process on one latest-wins worker (`postprocess.rs`) and keep the shown
+  variant derived from the engine's live post-process settings (`reconcile_postprocess` retargets
+  the one worker; `request_postprocess` before the frame pass, `poll_postprocess` after the
+  engine poll)
 - own the marks mode (how the marks layer reaches the engine), keep it inside the selected
   engine's `marks_support()` and package the marks into each run (`prepare_run_marks`)
 - own the marks colour selector, and keep its eyedropper click from also painting
@@ -50,8 +56,12 @@ Key functions:
   (scrolled), host actions + engine run options (pinned)
 - `run_options_ctx()`: the host facts handed to `AiEngine::draw_run_options`
 - `start_run()`, `poll_region_load()`, `poll_engine()`: the three steps of one run
+- `land_variant()`: where every finished run becomes a variant, and the sequence goes on or ends
+- `advance_sequence()`, `end_run()`: the next run of a sequence; the one way a run ends
 - `accept_raw_result()`, `request_postprocess()` / `poll_postprocess()`: a raw answer's start
   and the two halves of its per-frame drive
+- `cancel_work()`, `discard_results()`, `cancel_run()`: the two meanings of «Отменить» and both
+- `apply_pick()`: a variant pick, with the settling it causes in the same frame
 - `apply_result()`: the only `&mut CanvasView` action
 - `select_engine()`: applies an engine's constraints and mask layers to the frame
 - `capture_clean_overlay()`: the clean chunk that is composited over the page crop
@@ -81,7 +91,8 @@ use super::engine::{
 use super::frame::{FrameHost, FrameLock, RegionFrame, page_source_size};
 use super::geometry::FrameConstraints;
 use super::layers::{Lineage, ResultLayer};
-use super::postprocess::{Derived, PendingRaw, PostprocessFailure, RunCapture};
+use super::postprocess::{Derived, PendingRaw, PostprocessFailure, RawSource, RunCapture};
+use super::variants::{RunKeeps, RunSequence, SequenceInput, Variant, VariantPick, VariantStore, next_run_bytes, normalize_variant_count, resolve_actions, run_fits_budget};
 use crate::tools::base::{
     CleaningTool, RegionLoadRequest, RegionLoadResult, capture_overlay_chunk, overlay_rect_to_scene_rect,
     spawn_region_loader_thread,
@@ -90,11 +101,14 @@ use crate::tools::mask_generation::{self, GeneratedMask, MaskGenerationJob, Mask
 use crate::input::{self, CleaningLabels};
 use ms_input::{ContextId, InputFrame};
 use ms_canvas::{CanvasView, OverlayRectPx};
+use ms_memory::{MemoryBudget, MemoryProfile};
+use ms_models::clean_overlays_model::CleanOverlaysModel;
 use ms_project::ProjectData;
+use ms_region_postprocess::PostprocessSettings;
 use ms_widgets::{AiCaps, AiRequirement, ColorPresets, PresetDefaults, ViewportColorSelector};
 use eframe::egui;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::JoinHandle;
 
 /// Size requirements a frame carries while NO engine could be selected.
@@ -103,6 +117,9 @@ use std::thread::JoinHandle;
 /// than a runtime state — the constructor logs it. The values impose nothing, so the frame
 /// stays grey and «Обработать» is refused for want of an engine, not for its size.
 const NO_ENGINE_CONSTRAINTS: FrameConstraints = FrameConstraints::UNCONSTRAINED;
+
+/// Bytes per MiB, for the budget sentence.
+const BYTES_PER_MIB: usize = 1024 * 1024;
 
 /// What a consumer tool declares to get a `RegionEditHost` of its own.
 ///
@@ -240,6 +257,14 @@ fn reconcile_marks_mode(current: MarksMode, support: MarksSupport) -> MarksMode 
     if support.supports(current) { current } else { support.preferred() }
 }
 
+/// Whether a run under `mode` composites the marks INTO the region it sends: the one fact behind
+/// `prepare_run_marks`' overlay branch, what such a run keeps, and what the budget charges for it.
+/// `mode` is the mode in force (`reconcile_marks_mode`).
+#[must_use]
+fn marks_composited_into_region(mode: MarksMode, marks_empty: bool) -> bool {
+    mode == MarksMode::OverlayOnRegion && !marks_empty
+}
+
 /// Why the marks could not be packaged for a run. Each is a broken internal invariant (the
 /// marks layer always has the frame's size), reported rather than papered over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -293,7 +318,7 @@ fn prepare_run_marks(mode: MarksMode, region: egui::ColorImage, marks_rgba: &[u8
 /// What a run that composited the marks INTO its region keeps, so the marks can be taken back
 /// out of the engine's answer (`restore_untouched_marked_pixels`).
 #[derive(Debug)]
-struct MarksRestore {
+pub(super) struct MarksRestore {
     /// The region as loaded, without the marks.
     original: egui::ColorImage,
     /// The region exactly as the engine received it, marks composited.
@@ -438,19 +463,32 @@ pub struct RegionEditHost {
     /// end its sampling, and must not keep the brush disabled from behind a closed panel.
     pub(super) marks_selector_drawn: bool,
     /// `Some` while a run that composited the marks into its region is in flight: what
-    /// `accept_result` needs to take them back out of the answer. Dropped with the run.
-    /// Never set for an engine whose answer is raw: `run_capture` covers the marks there.
-    marks_restore: Option<MarksRestore>,
+    /// `accept_result` needs to take them back out of the answer. Dropped with the run; shared by
+    /// the runs of a sequence. Never set for an engine whose answer is raw: `run_capture` covers
+    /// the marks there.
+    marks_restore: Option<Arc<MarksRestore>>,
     /// `Some` while a run of an engine that answers RAW pixels (`postprocess_settings()` is
     /// `Some`) is in flight: the unmarked region (the composite base) and the marked one it was
     /// sent (the colour-match reference). Taken by `accept_raw_result`; dropped with the run.
-    run_capture: Option<RunCapture>,
-    /// `Some` from a raw answer until the result is applied or cancelled: the post-process
-    /// worker that derives the pending result, and re-derives it when the settings change.
+    run_capture: Option<Arc<RunCapture>>,
+    /// The ONE post-process worker: on a raw answer that has not landed yet, or on the shown
+    /// variant while its derivation is wanted. A worker whose lineage is not in `variants` is
+    /// LANDING: its first derivation creates the variant (`show_derived`).
     pending_raw: Option<PendingRaw>,
-    /// The lineage id of the newest `PendingRaw` (one per raw answer): a result layer uploads
-    /// only a patch for a re-derivation of the SAME pending result (`ResultLayer::replace_image`).
+    /// The id of the newest raw answer, one per answer: it names that answer's variant, and a
+    /// result layer uploads only a patch for a re-derivation of the SAME variant
+    /// (`ResultLayer::replace_image`).
     raw_lineage: u64,
+    /// The finished generation variants of the frame. Empty while the frame holds no result.
+    variants: VariantStore,
+    /// The «Обработать» in flight, from the moment its region load is queued until `end_run`.
+    /// `None` for a mask generation, which shares the load.
+    sequence: Option<RunSequence>,
+    /// What `variants` may hold before a new run is refused, bytes: the memory profile's answer,
+    /// re-read every frame (`push_variant_budget`).
+    variant_budget_bytes: usize,
+    /// Whether the poisoned-model warning of `push_variant_budget` was written: it runs per frame.
+    budget_poison_logged: bool,
     /// The binding texts of the brush hints (`set_input_labels`).
     pub(super) labels: Arc<CleaningLabels>,
 }
@@ -515,6 +553,10 @@ impl RegionEditHost {
             run_capture: None,
             pending_raw: None,
             raw_lineage: 0,
+            variants: VariantStore::default(),
+            sequence: None,
+            variant_budget_bytes: MemoryBudget::for_profile(MemoryProfile::default()).region_variant_bytes_usize(),
+            budget_poison_logged: false,
             labels: Arc::default(),
         }
     }
@@ -571,22 +613,103 @@ impl RegionEditHost {
         self.engine().and_then(AiEngine::switch_block_reason)
     }
 
-    /// Why «Обработать» must refuse for the selected engine right now, localized; `None` when
-    /// the engine side allows a run (the frame's own rules are checked by the frame).
+    /// Why «Обработать» must refuse right now, localized; `None` when the host side allows a
+    /// run (the frame's own rules are checked by the frame).
     ///
     /// ONE rule, read by the button AND by [`Self::start_run`], so a greyed-out button and a
-    /// refused click cannot disagree. The engine's own reason wins — it is the more specific
-    /// one ("no model selected") — and only then the host's PyTorch rule: the tool button is
-    /// gated on the UNION of its engines' requirements (`ai_requirement`) and an engine's
-    /// picker button on what it OFFERS, so a Torch-needing configuration can still be selected
-    /// and is refused here, by name.
+    /// refused click cannot disagree: [`Self::engine_block_reason`], then the variant memory
+    /// budget. Runs per frame, so neither half may touch a file.
     #[must_use]
     pub(super) fn run_block_reason(&self) -> Option<String> {
+        self.engine_block_reason().or_else(|| self.budget_block_reason())
+    }
+
+    /// Why the selected engine cannot run now; `None` with no engine. The engine's own reason
+    /// wins — it is the more specific one ("no model selected") — and only then the host's
+    /// PyTorch rule: the tool button is gated on the UNION of its engines' requirements
+    /// (`ai_requirement`) and an engine's picker button on what it OFFERS, so a Torch-needing
+    /// configuration can still be selected and is refused here, by name.
+    #[must_use]
+    fn engine_block_reason(&self) -> Option<String> {
         let engine = self.engine()?;
         engine.run_block_reason().or_else(|| {
             (engine.requires_torch() && !self.torch_available)
                 .then(|| tf!("cleaning.region_edit.torch_required_error", engine = engine.title()))
         })
+    }
+
+    /// Why the variants held leave no room for another run; `None` while they do.
+    ///
+    /// The variants are user work, so the budget refuses the next run and never drops one. The
+    /// charge is what the frame's size, the engine's kind of answer and the whole count will
+    /// add: a sequence is charged at its start and never checked again. With nothing held the
+    /// refusal can only be the count, so the sentence names that way out.
+    #[must_use]
+    fn budget_block_reason(&self) -> Option<String> {
+        let rect = self.frame.rect_px()?;
+        let count = self.run_variant_count();
+        let planned = usize::try_from(count).unwrap_or(usize::MAX);
+        let held = self.variants.bytes();
+        let budget = self.variant_budget_bytes;
+        if run_fits_budget(held, next_run_bytes(rect.w, rect.h, self.run_keeps(), planned), budget, planned) {
+            return None;
+        }
+        Some(if held == 0 {
+            tf!("cleaning.tools.area_editor.variants_budget_count_error", count = count, budget = budget / BYTES_PER_MIB)
+        } else {
+            tf!("cleaning.tools.area_editor.variants_budget_error", used = held / BYTES_PER_MIB, budget = budget / BYTES_PER_MIB)
+        })
+    }
+
+    /// What a run started now would keep: the same facts `hand_region_to_engine` decides by.
+    #[must_use]
+    fn run_keeps(&self) -> RunKeeps {
+        if !self.engine().is_some_and(|engine| engine.postprocess_settings().is_some()) {
+            return RunKeeps::FinalPixels;
+        }
+        let mode = reconcile_marks_mode(self.marks_mode, self.marks_support());
+        if marks_composited_into_region(mode, self.frame.masks().marks_is_empty()) {
+            RunKeeps::RawMarked
+        } else {
+            RunKeeps::Raw
+        }
+    }
+
+    /// How many variants one «Обработать» of the selected engine runs now.
+    #[must_use]
+    fn run_variant_count(&self) -> u32 {
+        normalize_variant_count(self.engine().map_or(1, AiEngine::variant_count))
+    }
+
+    /// Opens the sequence of the «Обработать» just queued, freezing the engine's count.
+    fn open_sequence(&mut self) {
+        self.sequence = Some(RunSequence::new(self.run_variant_count()));
+    }
+
+    /// Re-reads the variant budget from the memory profile the clean-overlay model was told
+    /// about, which follows the user's setting live. Keeps the last value with no model.
+    fn push_variant_budget(&mut self, canvas: &CanvasView) {
+        if let Some(model) = canvas.clean_overlays_model_handle() {
+            self.read_variant_budget(&model);
+        }
+    }
+
+    /// [`Self::push_variant_budget`] from `model`. Runs per frame on the GUI thread, and a worker
+    /// may hold this mutex across a whole page clone (the region loader's cache store), so it
+    /// never waits: a busy model keeps the last value for this frame, which is no error. A
+    /// poisoned one keeps it too (logged once).
+    fn read_variant_budget(&mut self, model: &Mutex<CleanOverlaysModel>) {
+        let profile = match model.try_lock() {
+            Ok(model) => model.memory_profile(),
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(error)) => {
+                if !std::mem::replace(&mut self.budget_poison_logged, true) {
+                    ms_log::runtime_log::log_warn(format!("{} the clean-overlay model is poisoned, the variant budget stays at {} bytes: {error}", self.spec.log_tag, self.variant_budget_bytes));
+                }
+                return;
+            }
+        };
+        self.variant_budget_bytes = MemoryBudget::for_profile(profile).region_variant_bytes_usize();
     }
 
     /// Whether the mask may still be edited: no result waits and nothing is running.
@@ -760,8 +883,8 @@ impl RegionEditHost {
     }
 
     /// Step 1 of a run: refuses what the selected engine refuses, then queues the region load
-    /// (D14). The load mechanics themselves are [`Self::request_region`], shared with mask
-    /// generation.
+    /// (D14) and opens the sequence, which freezes the variant count. The load mechanics
+    /// themselves are [`Self::request_region`], shared with mask generation.
     fn start_run(&mut self, canvas: &CanvasView, project: &ProjectData) {
         let Some(engine) = self.engine() else {
             self.report_error(
@@ -776,6 +899,9 @@ impl RegionEditHost {
             return;
         }
         self.request_region(canvas, project, LoadPurpose::Run);
+        if self.pending_load.is_some() {
+            self.open_sequence();
+        }
     }
 
     /// Step 1 of a mask generation: asks the loader worker for the same source region a run
@@ -964,7 +1090,7 @@ impl RegionEditHost {
                             LoadPurpose::MaskGeneration => self.start_mask_detection(pending, region),
                         },
                         Err(error) => {
-                            self.frame.set_processing(false);
+                            self.end_run();
                             self.report_error(t!("cleaning.tools.area_editor.error_region_load").to_string(), &error);
                         }
                     }
@@ -972,7 +1098,7 @@ impl RegionEditHost {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if self.pending_load.take().is_some() {
-                        self.frame.set_processing(false);
+                        self.end_run();
                         self.report_error(
                             t!("cleaning.tools.area_editor.error_region_load").to_string(),
                             &"the region loader worker died with a job in flight",
@@ -994,7 +1120,7 @@ impl RegionEditHost {
         let rect = pending.rect;
         let expected = [rect.w, rect.h];
         if region.size != expected {
-            self.frame.set_processing(false);
+            self.end_run();
             self.report_error(
                 t!("cleaning.tools.area_editor.error_region_size").to_string(),
                 &format!(
@@ -1008,7 +1134,7 @@ impl RegionEditHost {
         let mask_bytes = rect.w.saturating_mul(rect.h);
         if masks.size() != (rect.w, rect.h) {
             let (mask_w, mask_h) = masks.size();
-            self.frame.set_processing(false);
+            self.end_run();
             self.report_error(
                 t!("cleaning.tools.area_editor.error_region_size").to_string(),
                 &format!("the mask stack is {mask_w}x{mask_h}, the frame region is {}x{}", rect.w, rect.h),
@@ -1017,7 +1143,7 @@ impl RegionEditHost {
         }
         let masks: Vec<Vec<u8>> = (0..masks.layer_count()).map(|idx| masks.bytes(idx).to_vec()).collect();
         if masks.iter().any(|layer| layer.len() != mask_bytes) {
-            self.frame.set_processing(false);
+            self.end_run();
             self.report_error(
                 t!("cleaning.tools.area_editor.error_region_size").to_string(),
                 &format!("a mask layer does not hold {mask_bytes} bytes: {:?}", masks.iter().map(Vec::len).collect::<Vec<_>>()),
@@ -1037,7 +1163,7 @@ impl RegionEditHost {
         }
         let frame_masks = self.frame.masks();
         let marks_empty = frame_masks.marks_is_empty();
-        let marked_overlay = mode == MarksMode::OverlayOnRegion && !marks_empty;
+        let marked_overlay = marks_composited_into_region(mode, marks_empty);
         // Decided at hand-off and frozen for the run: an engine answers raw pixels exactly when
         // it publishes post-process settings (`AiEngine::postprocess_settings`).
         let raw_answer = self.engine().is_some_and(|engine| engine.postprocess_settings().is_some());
@@ -1048,7 +1174,7 @@ impl RegionEditHost {
         let (region, marks) = match prepare_run_marks(mode, region, frame_masks.marks_rgba(), marks_empty) {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.frame.set_processing(false);
+                self.end_run();
                 // An internal invariant broke (the marks layer always has the frame's size): say
                 // so, rather than blame the loaded region.
                 self.report_error(t!("cleaning.tools.area_editor.error_marks_shape").to_string(), &error);
@@ -1056,8 +1182,8 @@ impl RegionEditHost {
             }
         };
         let (restore, capture) = match original {
-            Some(original) if raw_answer => (None, Some(RunCapture::new(original, marked_overlay.then(|| region.clone())))),
-            Some(original) => (Some(MarksRestore { original, sent: region.clone() }), None),
+            Some(original) if raw_answer => (None, Some(Arc::new(RunCapture::new(original, marked_overlay.then(|| region.clone()))))),
+            Some(original) => (Some(Arc::new(MarksRestore { original, sent: region.clone() })), None),
             None => (None, None),
         };
         let request = EngineRunRequest {
@@ -1066,7 +1192,21 @@ impl RegionEditHost {
             region,
             masks,
             marks,
+            variant_index: 0,
         };
+        // One capture per generation: the later runs reuse this very input, so they need no new
+        // load, and the mask and the marks are locked or frozen here for all of them.
+        if let Some(sequence) = self.sequence.as_mut().filter(|sequence| sequence.planned() > 1) {
+            sequence.keep_input(SequenceInput { template: request.clone(), capture: capture.clone(), restore: restore.clone() });
+        }
+        if self.start_engine(request, capture, restore) {
+            self.report_info(t!("cleaning.tools.area_editor.run_started_status").to_string());
+        }
+    }
+
+    /// Hands one prepared run to the engine and keeps what its answer will need. Returns whether
+    /// it started; a refusal ends the run and says why.
+    fn start_engine(&mut self, request: EngineRunRequest, capture: Option<Arc<RunCapture>>, restore: Option<Arc<MarksRestore>>) -> bool {
         let outcome = match self.engine_mut() {
             Some(engine) => engine.start(request),
             None => Err(t!("cleaning.tools.area_editor.error_no_engine").to_string()),
@@ -1075,13 +1215,48 @@ impl RegionEditHost {
             Ok(()) => {
                 self.marks_restore = restore;
                 self.run_capture = capture;
-                self.report_info(t!("cleaning.tools.area_editor.run_started_status").to_string());
+                true
             }
             Err(reason) => {
-                self.frame.set_processing(false);
+                self.end_run();
                 self.report_error(reason, &"the engine refused the run request");
+                false
             }
         }
+    }
+
+    /// Starts the next run of a sequence when one is due. Runs after every poll, so the next
+    /// variant follows a landing in the same frame; because a landing is counted only after its
+    /// derivation, one landing at most exists.
+    ///
+    /// The engine's gate is asked again and a refusal stops the sequence: nothing closes it
+    /// transiently between two runs, so waiting would be waiting for the user. The budget is not
+    /// asked, the whole sequence was charged at its start.
+    fn advance_sequence(&mut self) {
+        if !self.sequence.as_ref().is_some_and(RunSequence::next_due) {
+            return;
+        }
+        if let Some(reason) = self.engine_block_reason() {
+            self.end_run();
+            self.report_error(reason, &"the engine's gate closed between two variants");
+            return;
+        }
+        match self.sequence.as_mut().and_then(RunSequence::next_request) {
+            Some(SequenceInput { template, capture, restore }) => {
+                self.start_engine(template, capture, restore);
+            }
+            None => self.end_run(),
+        }
+    }
+
+    /// The one way a run ends, whatever ended it: closes the generation at what landed (Y
+    /// shrinks to it), forgets the sequence and releases the frame. No generation is touched
+    /// when nothing of this run landed.
+    fn end_run(&mut self) {
+        if self.sequence.take().is_some_and(|sequence| sequence.landed() > 0) {
+            self.variants.seal_last();
+        }
+        self.frame.set_processing(false);
     }
 
     /// Step 2 of a mask generation: hands the loaded region to the detector worker.
@@ -1192,26 +1367,26 @@ impl RegionEditHost {
                     // The engine published post-process settings at hand-off and then answered
                     // final pixels: whichever half is wrong, the host cannot tell which picture
                     // it got, so the answer is refused rather than shown.
-                    self.frame.set_processing(false);
+                    self.end_run();
                     self.report_error(
                         t!("cleaning.tools.area_editor.error_postprocess").to_string(),
                         &"contract violation: an engine with post-process settings answered final pixels (Done)",
                     );
                     return;
                 }
-                self.accept_result(image);
+                self.accept_result(ctx, image);
             }
             EnginePoll::DoneRaw(raw) => self.accept_raw_result(ctx, raw),
             EnginePoll::Failed(reason) => {
                 self.marks_restore = None;
                 self.run_capture = None;
-                self.frame.set_processing(false);
+                self.end_run();
                 self.report_error(reason, &"the engine reported a failed run");
             }
         }
     }
 
-    /// Stores a finished run as the frame's pending result, or refuses it on size (D7).
+    /// Stores a finished run as a new variant of the frame, or refuses it on size (D7).
     ///
     /// The check is against the frame's CURRENT rectangle, which is the one the run started
     /// with — the frame is locked for the whole run — so a mismatch means the engine answered
@@ -1219,10 +1394,10 @@ impl RegionEditHost {
     ///
     /// A run that composited the marks into its region gets them taken back out first
     /// (`restore_untouched_marked_pixels`): marks are instructions, never content.
-    fn accept_result(&mut self, mut image: egui::ColorImage) {
-        self.frame.set_processing(false);
+    fn accept_result(&mut self, ctx: &egui::Context, mut image: egui::ColorImage) {
         let restore = self.marks_restore.take();
         let Some(rect) = self.frame.rect_px() else {
+            self.end_run();
             self.report_error(
                 t!("cleaning.tools.area_editor.error_no_frame").to_string(),
                 &"a result arrived for a frame that has no rectangle",
@@ -1230,6 +1405,7 @@ impl RegionEditHost {
             return;
         };
         if image.size != [rect.w, rect.h] {
+            self.end_run();
             self.report_error(
                 t!("cleaning.tools.area_editor.error_size_mismatch").to_string(),
                 &format!(
@@ -1246,14 +1422,50 @@ impl RegionEditHost {
                 self.spec.log_tag
             ));
         }
-        self.frame.set_result(Some(ResultLayer::new(image)));
+        self.land_variant(ctx, Variant::final_pixels(Arc::new(image)));
+    }
+
+    /// The end of every successful run. The first variant of a sequence opens a generation with
+    /// its planned Y, and the frame jumps to it; a later one joins that generation and the frame
+    /// stays where the user is. Then the sequence goes on (`advance_sequence`), the frame still
+    /// `Processing`, or the run ends. Generation numbers come from here, so a run that never
+    /// gets here consumes none.
+    ///
+    /// Shown first and stored second: a refusal (a size other than the shown result's, which
+    /// the locked rectangle and the D7 checks rule out) leaves the store and the frame agreeing.
+    /// Repaints: the pass of this frame already ran, and the row and the hitbox change.
+    fn land_variant(&mut self, ctx: &egui::Context, variant: Variant) {
+        let planned = self.sequence.as_ref().map_or(1, RunSequence::planned);
+        if self.sequence.as_ref().is_none_or(RunSequence::is_first) {
+            if !self.frame.show_result(Arc::clone(variant.image()), variant.lineage()) {
+                // Nothing may stay behind as a landing worker of a variant that will never exist.
+                self.pending_raw = None;
+                self.end_run();
+                self.report_error(
+                    t!("cleaning.tools.area_editor.error_size_mismatch").to_string(),
+                    &"a finished variant differs in size from the shown result",
+                );
+                return;
+            }
+            self.variants.push_generation(variant, usize::try_from(planned).unwrap_or(usize::MAX));
+        } else {
+            self.variants.push_to_last(variant);
+        }
+        ctx.request_repaint();
+        if self.sequence.as_mut().is_some_and(RunSequence::note_landed) {
+            let landed = self.sequence.as_ref().map_or(1, RunSequence::landed);
+            self.report_info(tf!("cleaning.tools.area_editor.variant_progress_status", n = landed, of = planned));
+            return;
+        }
+        self.end_run();
         self.report_info(t!("cleaning.tools.area_editor.result_ready_status").to_string());
     }
 
     /// Starts the post-process of a RAW answer (D7 size check first). The frame stays
     /// `Processing` until the first derivation lands in `poll_postprocess`, which only then
-    /// sets the pending result — so a slow first derivation reads as part of the run and can be
-    /// cancelled like one.
+    /// creates the variant — so a slow first derivation reads as part of the run and can be
+    /// cancelled like one. A worker busy on a stored variant is replaced: the landing goes
+    /// first, and `reconcile_postprocess` starts over for whatever is stale after it.
     ///
     /// Refused, with a log, when the run kept no capture (the engine published no post-process
     /// settings at hand-off) or publishes none now: both mean the engine broke the
@@ -1262,11 +1474,11 @@ impl RegionEditHost {
         let capture = self.run_capture.take();
         self.marks_restore = None;
         let refuse = |host: &mut Self, detail: &dyn std::fmt::Display| {
-            host.frame.set_processing(false);
+            host.end_run();
             host.report_error(t!("cleaning.tools.area_editor.error_postprocess").to_string(), detail);
         };
         let Some(rect) = self.frame.rect_px() else {
-            self.frame.set_processing(false);
+            self.end_run();
             self.report_error(
                 t!("cleaning.tools.area_editor.error_no_frame").to_string(),
                 &"a raw result arrived for a frame that has no rectangle",
@@ -1274,7 +1486,7 @@ impl RegionEditHost {
             return;
         };
         if raw.image.size != [rect.w, rect.h] {
-            self.frame.set_processing(false);
+            self.end_run();
             self.report_error(
                 t!("cleaning.tools.area_editor.error_size_mismatch").to_string(),
                 &format!(
@@ -1293,109 +1505,220 @@ impl RegionEditHost {
             return;
         };
         self.raw_lineage = self.raw_lineage.wrapping_add(1);
-        match PendingRaw::start(ctx, capture, raw, settings, self.spec.log_tag, self.raw_lineage) {
+        match PendingRaw::start(ctx, Arc::new(RawSource::new(capture, raw)), settings, self.spec.log_tag, self.raw_lineage) {
             Ok(pending) => self.pending_raw = Some(pending),
             Err(error) => refuse(self, &error),
         }
     }
 
-    /// The request half of a pending raw result's per-frame drive, run BEFORE the frame pass:
-    /// forwards the engine's live post-process settings (changed by this frame's panel body,
-    /// which ran earlier inside `CanvasView::draw`) and tells the frame whether a derivation is
-    /// in flight. Running it before the pass is what keeps an apply clicked in the same frame
-    /// as a settings change from merging the previous settings' image: the pass folds a queued
-    /// apply, and draws its own button, against `buttons()`, which reads this flag. A no-op
-    /// without a pending raw result; `processing` is never touched for a re-derivation.
-    fn request_postprocess(&mut self) {
-        let Some(pending) = self.pending_raw.as_mut() else {
-            return;
-        };
-        if let Some(settings) = self.engines.get(self.selected).and_then(|engine| engine.postprocess_settings()) {
-            pending.request(settings);
-        }
-        self.frame.set_result_settling(pending.settling());
+    /// The request half of the post-process drive, run BEFORE the frame pass: see
+    /// [`Self::reconcile_postprocess`]. Running it before the pass is what keeps an apply clicked
+    /// in the same frame as a settings change from merging the previous settings' image: the
+    /// pass folds a queued apply, and draws its own button, against `buttons()`, which reads the
+    /// settling flag. `processing` is never touched for a re-derivation.
+    fn request_postprocess(&mut self, ctx: &egui::Context) {
+        self.reconcile_postprocess(ctx);
     }
 
-    /// The poll half of a pending raw result's per-frame drive (pass step 5, after
-    /// `poll_engine`): shows the derivation of the newest requested settings and updates the
-    /// frame's settling flag (a raw answer that landed this frame starts its derivation here).
-    /// A no-op without a pending raw result.
+    /// Whether the worker is on a raw answer no variant exists for yet.
+    #[must_use]
+    fn landing_worker(&self) -> bool {
+        self.pending_raw.as_ref().is_some_and(|pending| self.variants.index_of(pending.lineage()).is_none())
+    }
+
+    /// The engine's live post-process settings, as the store compares them.
+    #[must_use]
+    fn live_postprocess(&self) -> Option<PostprocessSettings> {
+        self.engines.get(self.selected).and_then(|engine| engine.postprocess_settings())
+    }
+
+    /// Whether the shown variant no longer describes the live settings. The frame's settling
+    /// flag; a fact of the store, so it turns true in the very call a dial or a pick changes it.
+    #[must_use]
+    fn shown_stale(&self) -> bool {
+        let live = self.live_postprocess().map(|settings| settings.effective());
+        self.variants.shown().is_some_and(|variant| variant.stale(live))
+    }
+
+    /// Points the one worker at what needs it, and tells the frame whether the shown variant
+    /// settles. Cheap; run every frame and right after a pick.
     ///
-    /// The first derivation turns the still-`Processing` frame into `ResultPending`; a later
-    /// one replaces the shown pixels in place. A failure is logged and shown: the first one
-    /// releases the frame with no result, a later one keeps the last good result as a final
-    /// one (no further re-derivation), so «Применить» is never left closed for good.
+    /// A landing worker keeps its answer and follows the live settings: at most one landing
+    /// exists, and it outranks any re-derivation. Otherwise the worker belongs to the shown
+    /// variant: one on another variant is dropped, and a stale shown variant with no worker gets
+    /// one. A variant that cannot get one stops following the settings, as a failed
+    /// re-derivation does.
+    fn reconcile_postprocess(&mut self, ctx: &egui::Context) {
+        let live = self.live_postprocess();
+        if !self.landing_worker() {
+            let shown = self.variants.shown().and_then(Variant::lineage);
+            if self.pending_raw.as_ref().is_some_and(|pending| Some(pending.lineage()) != shown) {
+                self.pending_raw = None;
+            }
+        }
+        if let (Some(pending), Some(settings)) = (self.pending_raw.as_mut(), live) {
+            pending.request(settings);
+        }
+        if self.pending_raw.is_none()
+            && self.shown_stale()
+            && let Some(settings) = live
+        {
+            self.start_shown_worker(ctx, settings);
+        }
+        self.frame.set_result_settling(self.shown_stale());
+    }
+
+    /// Starts the worker on the shown variant. Only for a raw variant, `shown_stale` holds.
+    fn start_shown_worker(&mut self, ctx: &egui::Context, settings: PostprocessSettings) {
+        let Some(index) = self.variants.shown_index() else {
+            return;
+        };
+        let target = self.variants.shown().and_then(|variant| Some((Arc::clone(variant.raw()?), variant.lineage()?)));
+        let Some((source, lineage)) = target else {
+            return;
+        };
+        match PendingRaw::start(ctx, source, settings, self.spec.log_tag, lineage) {
+            Ok(pending) => self.pending_raw = Some(pending),
+            Err(error) => {
+                self.variants.make_final(index);
+                self.report_postprocess_error(&error);
+            }
+        }
+    }
+
+    /// The poll half of the post-process drive (pass step 5, after `poll_engine`): takes the
+    /// worker's answer and updates the frame's settling flag (a raw answer that landed this
+    /// frame starts its derivation here).
+    ///
+    /// The first derivation of a raw answer creates its variant; a later one replaces the shown
+    /// pixels in place. A failure is logged and shown: on a landing it releases the frame with
+    /// nothing added, on a stored variant it leaves that variant final with its last good image
+    /// (no further re-derivation), so «Применить» is never left closed for good.
     ///
     /// No repaint is scheduled here: the worker wakes the GUI after every answer and when it
     /// exits (`postprocess.rs`), so a landed derivation is polled on the very next frame.
-    fn poll_postprocess(&mut self) {
-        let Some(pending) = self.pending_raw.as_mut() else {
-            return;
-        };
-        match pending.poll() {
+    fn poll_postprocess(&mut self, ctx: &egui::Context) {
+        match self.pending_raw.as_mut().and_then(PendingRaw::poll) {
             None => {}
-            Some(Ok(derived)) => self.show_derived(derived),
+            Some(Ok(derived)) => self.show_derived(ctx, derived),
             Some(Err(error)) => self.fail_postprocess(&error),
         }
-        let settling = self.pending_raw.as_ref().is_some_and(PendingRaw::settling);
-        self.frame.set_result_settling(settling);
+        self.frame.set_result_settling(self.shown_stale());
     }
 
-    /// Puts a finished derivation on screen: the pending result's first image, or a
-    /// replacement of the shown one (a patch upload when it replaces an image of the same
-    /// pending result, see `raw_lineage`).
-    fn show_derived(&mut self, derived: Derived) {
-        let lineage = self.pending_raw.as_ref().map(PendingRaw::lineage);
+    /// Takes a finished derivation: a landing creates its variant (`land_variant`), a stored
+    /// variant gets the image replaced on screen and remembers what it now describes (a patch
+    /// upload, see `raw_lineage`). A worker never stays on a variant that is not shown
+    /// (`reconcile_postprocess`), so an answer for one is logged and dropped.
+    fn show_derived(&mut self, ctx: &egui::Context, derived: Derived) {
+        let Some(pending) = self.pending_raw.as_ref() else {
+            return;
+        };
+        let (lineage, effective) = (pending.lineage(), pending.effective());
         let Derived { image, patch } = derived;
-        if self.frame.result().is_none() {
-            self.frame.set_processing(false);
-            let layer = ResultLayer::new(image);
-            self.frame.set_result(Some(match lineage {
-                Some(id) => layer.in_lineage(id),
-                None => layer,
-            }));
-            self.report_info(t!("cleaning.tools.area_editor.result_ready_status").to_string());
+        let Some(index) = self.variants.index_of(lineage) else {
+            let source = pending.source();
+            self.land_variant(ctx, Variant::derived(Arc::new(image), source, effective, lineage));
+            return;
+        };
+        if self.variants.shown_index() != Some(index) {
+            ms_log::runtime_log::log_warn(format!("{} dropped a derivation of variant {index}, which is not shown", self.spec.log_tag));
             return;
         }
         let size = image.size;
-        if !self.frame.replace_result_image(image, lineage.map(|id| Lineage { id, patch })) {
+        if !self.frame.replace_result_image(image, Some(Lineage { id: lineage, patch })) {
             let shown = self.frame.result().map(ResultLayer::size);
             self.fail_postprocess(&PostprocessFailure::Shape(format!("a {}x{} derivation for the shown {shown:?} result", size[0], size[1])));
+            return;
+        }
+        if let Some(image) = self.frame.result().map(ResultLayer::shared_image) {
+            self.variants.record_derivation(index, image, effective);
         }
     }
 
-    /// Reports a failed derivation and drops the pending raw result (see `poll_postprocess`).
+    /// Reports a failed derivation of the worker and drops it. A stored variant turns final; a
+    /// landing has no variant, so its run ends here, with nothing added and every earlier result
+    /// kept, and a sequence stops with it. Never leaves the frame in `Processing` for a landing.
     fn fail_postprocess(&mut self, error: &PostprocessFailure) {
-        self.pending_raw = None;
-        if self.frame.result().is_none() {
-            self.frame.set_processing(false);
+        let stored = self.pending_raw.take().and_then(|pending| self.variants.index_of(pending.lineage()));
+        match stored {
+            Some(index) => self.variants.make_final(index),
+            None => self.end_run(),
         }
-        self.frame.set_result_settling(false);
+        self.report_postprocess_error(error);
+    }
+
+    /// The sentence of a failed derivation, with its technical reason for the log.
+    fn report_postprocess_error(&mut self, error: &PostprocessFailure) {
         self.report_error(t!("cleaning.tools.area_editor.error_postprocess").to_string(), error);
     }
 
-    /// Abandons everything in flight: the engine's run, a mask detection, the region load that
-    /// precedes either, and a queued generation request.
+    /// Stops everything in flight and keeps every finished variant: the engine's run and the
+    /// rest of its sequence, a mask detection, the region load that precedes either, a queued
+    /// generation request and a landing derivation (its answer is unfinished work). A worker on a
+    /// stored variant stays. A cancelled run cannot land later: `AiEngine::cancel` ends it for
+    /// the host at once, and every engine drops that answer (its `poll` only reads the run slot
+    /// the cancel emptied).
     ///
     /// Dropping `mask_generation_rx` is what cancels a detection: it stops a model download the
     /// detection runs, and the backend call itself cannot be stopped mid-call, so its answer is
     /// discarded on arrival instead of reaching a mask the user has meanwhile taken back.
-    fn cancel_run(&mut self) {
+    fn cancel_work(&mut self) {
         self.pending_load = None;
         self.marks_restore = None;
         self.run_capture = None;
-        // Dropping it stops the post-process worker after the render in hand.
-        self.pending_raw = None;
+        if self.landing_worker() {
+            // Dropping it stops the post-process worker after the render in hand.
+            self.pending_raw = None;
+        }
         self.mask_generation_rx = None;
         self.generate_mask_requested = false;
         if let Some(engine) = self.engine_mut() {
             engine.cancel();
         }
-        self.frame.set_processing(false);
+        self.end_run();
+    }
+
+    /// Drops every finished variant, the worker with them, and the frame's result.
+    fn discard_results(&mut self) {
+        self.pending_raw = None;
+        self.variants.clear();
         self.frame.set_result(None);
     }
 
-    /// Merges the pending result into the clean overlay and releases the frame.
+    /// Abandons everything the frame holds besides its masks: work in flight and every variant.
+    fn cancel_run(&mut self) {
+        self.cancel_work();
+        self.discard_results();
+    }
+
+    /// Performs a variant pick: the frame shows the variant at once, and if it is stale the
+    /// worker moves to it and «Применить» closes in this same call. Nothing happens when the pick
+    /// lands on the shown variant.
+    fn apply_pick(&mut self, ctx: &egui::Context, pick: VariantPick) {
+        let previous = self.variants.shown_index();
+        if !self.variants.pick(pick) {
+            return;
+        }
+        let Some((image, lineage)) = self.variants.shown().map(|variant| (Arc::clone(variant.image()), variant.lineage())) else {
+            return;
+        };
+        if !self.frame.show_result(image, lineage) {
+            // The label must never name a variant other than the one on screen: «Применить»
+            // merges what is on screen. Every variant has the locked rectangle's size, so this
+            // is a guard, not a path.
+            if let Some(previous) = previous {
+                self.variants.pick(VariantPick::At(previous));
+            }
+            self.report_error(t!("cleaning.tools.area_editor.error_size_mismatch").to_string(), &"a picked variant differs in size from the shown result");
+            return;
+        }
+        self.reconcile_postprocess(ctx);
+        ctx.request_repaint();
+    }
+
+    /// Merges the shown result into the clean overlay and releases the frame; every other
+    /// variant goes with it.
     ///
     /// The size check runs FIRST and refuses rather than rescales (D7). A refusal leaves the
     /// result pending, so the user can cancel it or resize nothing and try again.
@@ -1413,6 +1736,13 @@ impl RegionEditHost {
             // an image the post-process settings no longer describe.
             ms_log::runtime_log::log_warn(format!("{} apply refused: the result is still being re-derived", self.spec.log_tag));
             self.report_info(t!("cleaning.region_frame.status.result_settling").to_string());
+            return;
+        }
+        if self.frame.lock() == FrameLock::Processing {
+            // The same restatement of `FrameButtons::apply`: `frame.reset` below would pull the
+            // frame out from under the run in flight.
+            ms_log::runtime_log::log_warn(format!("{} apply refused: a run is in flight", self.spec.log_tag));
+            self.report_info(t!("cleaning.region_frame.status.processing").to_string());
             return;
         }
         let Some(result) = self.frame.result() else {
@@ -1436,21 +1766,56 @@ impl RegionEditHost {
             );
             return;
         }
-        self.frame.reset();
-        self.pending_raw = None;
-        self.run_capture = None;
+        self.release_after_apply();
         self.report_info(t!("cleaning.tools.area_editor.applied_status").to_string());
+    }
+
+    /// Everything a merged result releases: the frame's contents, every variant and the worker.
+    fn release_after_apply(&mut self) {
+        self.frame.reset();
+        self.discard_results();
+        self.run_capture = None;
+    }
+
+    /// Clears the masks a «Стереть маску» of the chrome asked for, re-checking the lock: a
+    /// request folded before this frame's lock changed must not empty the mask a result or a run
+    /// was made from.
+    fn clear_requested_mask(&mut self) {
+        if self.mask_editable() {
+            self.frame.masks_mut().clear_all();
+        }
     }
 }
 
-/// The status line of a frame cancel: a pending result is "discarded"; without one the cancel
-/// only stopped work in flight (a run, a mask detection or the region load before either) and
-/// says so. The frame offers cancel only while one of the two exists (`FrameButtons::cancel`).
-fn cancel_status_text(had_result: bool) -> String {
-    if had_result {
-        t!("cleaning.tools.area_editor.cancelled_status").to_string()
-    } else {
-        t!("cleaning.mask_editor.processing_cancelled_status").to_string()
+/// What a frame cancel did, which is what its status line says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelSentence {
+    /// Nothing was running: the held results are gone.
+    Discarded,
+    /// Work in flight stopped (a run, a mask detection or the region load before either) and
+    /// there was no result to keep.
+    Stopped,
+    /// Work in flight stopped and the finished variants stay.
+    StoppedKept,
+}
+
+/// The sentence for a cancel in a frame with work in flight or not, holding a result or not.
+/// The frame offers cancel only while one of the two exists (`FrameButtons::cancel`).
+#[must_use]
+fn cancel_sentence(work_in_flight: bool, has_result: bool) -> CancelSentence {
+    match (work_in_flight, has_result) {
+        (true, true) => CancelSentence::StoppedKept,
+        (false, true) => CancelSentence::Discarded,
+        (true | false, false) => CancelSentence::Stopped,
+    }
+}
+
+/// The status line of a frame cancel.
+fn cancel_status_text(sentence: CancelSentence) -> String {
+    match sentence {
+        CancelSentence::Discarded => t!("cleaning.tools.area_editor.cancelled_status").to_string(),
+        CancelSentence::Stopped => t!("cleaning.mask_editor.processing_cancelled_status").to_string(),
+        CancelSentence::StoppedKept => t!("cleaning.tools.area_editor.cancelled_run_kept_status").to_string(),
     }
 }
 
@@ -1604,11 +1969,16 @@ impl CleaningTool for RegionEditHost {
     ///    polled AFTER the engine poll (`poll_postprocess`): the pass must see this frame's
     ///    settling flag, and a raw answer from this frame's engine poll starts its derivation
     ///    at once.
+    /// 5. the variant row is pushed BEFORE the pass, so its hitbox, rows and touch holes all
+    ///    come from one answer; a pick is performed after the pass, before any apply.
+    /// 6. the next variant of a sequence starts last, after everything that can land one.
     fn draw_overlay_ui(&mut self, ctx: &egui::Context, canvas: &mut CanvasView, project: &ProjectData, input: &InputFrame) {
         self.push_engine_rules();
+        self.push_variant_budget(canvas);
         // Before the pass too: a post-process change made in this frame's panel closes
         // «Применить» before the pass folds or draws an apply (see `request_postprocess`).
-        self.request_postprocess();
+        self.request_postprocess(ctx);
+        self.frame.set_variant_row(self.variants.row());
 
         let host = FrameHost {
             panel_rects: &self.panel_rects,
@@ -1631,23 +2001,33 @@ impl CleaningTool for RegionEditHost {
         }
 
         if outcome.clear_mask_requested {
-            self.frame.masks_mut().clear_all();
+            self.clear_requested_mask();
         }
-        if outcome.cancel_requested {
-            // Read BEFORE `cancel_run` clears it: what the cancel threw away picks the sentence.
-            let had_result = self.frame.result().is_some();
-            self.cancel_run();
-            self.report_info(cancel_status_text(had_result));
+        // «Обработать» stands open beside «Применить» and «Отменить» while a result is held, so
+        // two surfaces can ask for both in one frame: exactly the resolved ones run, in this
+        // order. A pick goes before apply so its settling is in place.
+        let work_in_flight = self.frame.lock() == FrameLock::Processing;
+        let actions = resolve_actions(outcome, work_in_flight);
+        if actions.cancel {
+            // Read BEFORE the cancel changes them: what it did picks the sentence.
+            let sentence = cancel_sentence(work_in_flight, self.frame.result().is_some());
+            if work_in_flight {
+                self.cancel_work();
+            } else {
+                self.cancel_run();
+            }
+            self.report_info(cancel_status_text(sentence));
         }
-        // Process before apply: the two are mutually exclusive by `FrameButtons`, and running
-        // first keeps the order the buttons sit in.
-        if outcome.process_requested {
-            self.start_run(canvas, project);
+        if let Some(pick) = actions.pick {
+            self.apply_pick(ctx, pick);
         }
-        if outcome.apply_requested {
+        if actions.apply {
             self.apply_result(canvas);
         }
-        // Last of the queued actions: `cancel_run` clears the flag, so a cancel and a generate
+        if actions.process {
+            self.start_run(canvas, project);
+        }
+        // Last of the queued actions: `cancel_work` clears the flag, so a cancel and a generate
         // clicked in the same frame resolve as the cancel.
         if self.generate_mask_requested {
             self.generate_mask_requested = false;
@@ -1658,7 +2038,9 @@ impl CleaningTool for RegionEditHost {
         self.poll_mask_generation(ctx);
         self.poll_engine(ctx);
         // After the engine poll: a raw answer that landed this frame starts its derivation now.
-        self.poll_postprocess();
+        self.poll_postprocess(ctx);
+        // Last: a landing of this frame, from either poll above, starts the next variant now.
+        self.advance_sequence();
     }
 
     /// The frame's context (its gestures, marks-rectangle mode, stroke undo) and
@@ -1690,7 +2072,6 @@ mod tests {
     use super::super::frame::PaintTarget;
     use super::super::geometry::SizeViolation;
     use crate::tools::mask_generation::{MaskGenerationMessage, MaskGenerationParams, WatermarkProgress};
-    use ms_region_postprocess::PostprocessSettings;
     use egui::Color32;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -1699,13 +2080,16 @@ mod tests {
         OverlayRectPx { x, y, w, h }
     }
 
-    /// A cancel says "result discarded" only when a result was pending; a cancel that only
-    /// stopped work in flight says the processing was cancelled.
+    /// A cancel says "result discarded" only when it discarded results; a cancel that only
+    /// stopped work in flight says the processing was cancelled, and whether results stayed.
     #[test]
     fn the_cancel_line_names_what_was_thrown_away() {
-        assert_eq!(cancel_status_text(true), t!("cleaning.tools.area_editor.cancelled_status"));
-        assert_eq!(cancel_status_text(false), t!("cleaning.mask_editor.processing_cancelled_status"));
-        assert_ne!(cancel_status_text(true), cancel_status_text(false));
+        assert_eq!(cancel_sentence(false, true), CancelSentence::Discarded);
+        assert_eq!(cancel_sentence(true, false), CancelSentence::Stopped);
+        assert_eq!(cancel_sentence(true, true), CancelSentence::StoppedKept, "a run stopped over results keeps them");
+        assert_eq!(cancel_status_text(CancelSentence::Discarded), t!("cleaning.tools.area_editor.cancelled_status"));
+        assert_eq!(cancel_status_text(CancelSentence::Stopped), t!("cleaning.mask_editor.processing_cancelled_status"));
+        assert_eq!(cancel_status_text(CancelSentence::StoppedKept), t!("cleaning.tools.area_editor.cancelled_run_kept_status"));
     }
 
     /// The spec every host test builds from. Its catalog is two idle [`RecordingEngine`]s, not
@@ -1856,6 +2240,7 @@ mod tests {
             marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
             postprocess: Arc::new(Mutex::new(None)),
             gate: RunGate::default(),
+            script: Arc::default(),
         })];
         tool.selected = 0;
         tool.frame.place_for_test(0, rect(0, 0, 12, 20));
@@ -1996,11 +2381,13 @@ mod tests {
     fn the_panel_can_queue_the_actions_that_resolve_a_pending_result() {
         let mut tool = test_host();
         assert!(!tool.frame.buttons().apply, "nothing to apply on a fresh frame");
+        tool.frame.place_for_test(0, rect(0, 0, 2, 2));
+        tool.frame.masks_mut().paint_segment((0, 0), (1, 1), 2, false);
         tool.frame
             .set_result(Some(ResultLayer::new(egui::ColorImage::filled([2, 2], Color32::WHITE))));
         let buttons = tool.frame.buttons();
         assert!(buttons.apply && buttons.cancel, "both must be offered while a result waits");
-        assert!(!buttons.process, "a second run must not be able to replace the pending result");
+        assert!(buttons.process, "a further run adds a generation");
         tool.frame.request_apply();
         tool.frame.request_cancel();
     }
@@ -2303,6 +2690,8 @@ mod tests {
         /// What the last `set_region` push reported about the frame's gesture state.
         geometry_settled: Option<bool>,
         started: Option<(usize, usize, usize)>,
+        /// The `variant_index` of every started run, in order.
+        variant_indices: Vec<u32>,
         /// The region and the marks of the last started run.
         run_region: Option<egui::ColorImage>,
         run_marks: Option<RunMarks>,
@@ -2344,6 +2733,21 @@ mod tests {
         /// What it answers to the run-gate questions. Torch-free and never refusing
         /// ([`RunGate::default`]) everywhere but the gate tests.
         gate: RunGate,
+        /// What a sequence test scripts; empty everywhere else.
+        script: Arc<Mutex<EngineScript>>,
+    }
+
+    /// The scripted half of a [`RecordingEngine`], shared so a test can change it mid-run.
+    #[derive(Debug, Default)]
+    struct EngineScript {
+        /// Answered one per poll, before `answer`.
+        answers: std::collections::VecDeque<EnginePoll>,
+        /// What `variant_count()` answers; `0` is the trait's default.
+        count: u32,
+        /// What `run_block_reason()` adds to `RunGate::refusal`.
+        gate_closed: Option<String>,
+        /// A refusal `start` answers with.
+        start_refused: Option<String>,
     }
 
     /// The run-gate answers of one [`RecordingEngine`]: `requires_torch()`, whether it also
@@ -2367,6 +2771,7 @@ mod tests {
                 marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
                 postprocess: Arc::new(Mutex::new(None)),
                 gate: RunGate::default(),
+                script: Arc::default(),
             }
         }
 
@@ -2381,6 +2786,7 @@ mod tests {
                 marks: Arc::clone(&marks),
                 postprocess: Arc::new(Mutex::new(None)),
                 gate: RunGate::default(),
+                script: Arc::default(),
             };
             (engine, marks)
         }
@@ -2428,7 +2834,7 @@ mod tests {
             recorded(&self.calls).run_options.push(ctx);
         }
         fn run_block_reason(&self) -> Option<String> {
-            self.gate.refusal.clone()
+            self.gate.refusal.clone().or_else(|| recorded(&self.script).gate_closed.clone())
         }
         fn switch_block_reason(&self) -> Option<String> {
             self.switch_block.clone()
@@ -2439,8 +2845,15 @@ mod tests {
         fn postprocess_settings(&self) -> Option<PostprocessSettings> {
             *recorded(&self.postprocess)
         }
+        fn variant_count(&self) -> u32 {
+            recorded(&self.script).count.max(1)
+        }
         fn start(&mut self, request: EngineRunRequest) -> Result<(), String> {
+            if let Some(refusal) = recorded(&self.script).start_refused.clone() {
+                return Err(refusal);
+            }
             let mut calls = recorded(&self.calls);
+            calls.variant_indices.push(request.variant_index);
             calls.started = Some((request.page_idx, request.region.size[0], request.masks.len()));
             calls.run_region = Some(request.region);
             calls.run_marks = Some(request.marks);
@@ -2448,7 +2861,10 @@ mod tests {
         }
         fn poll(&mut self, _ctx: &egui::Context) -> EnginePoll {
             recorded(&self.calls).polls += 1;
-            std::mem::replace(&mut self.answer, EnginePoll::Idle)
+            match recorded(&self.script).answers.pop_front() {
+                Some(answer) => answer,
+                None => std::mem::replace(&mut self.answer, EnginePoll::Idle),
+            }
         }
         fn cancel(&mut self) {
             recorded(&self.calls).cancels += 1;
@@ -2479,6 +2895,7 @@ mod tests {
             marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
             postprocess: Arc::new(Mutex::new(None)),
             gate: RunGate::default(),
+            script: Arc::default(),
         })];
         tool.selected = 0;
         (tool, calls)
@@ -2498,6 +2915,7 @@ mod tests {
             marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
             postprocess: Arc::new(Mutex::new(None)),
             gate: RunGate::default(),
+            script: Arc::default(),
         };
         let mut tool = test_host();
         tool.engines = vec![Box::new(busy(Some("downloading"))), Box::new(busy(None))];
@@ -2584,6 +3002,7 @@ mod tests {
             marks: Arc::clone(&marks),
             postprocess: Arc::new(Mutex::new(None)),
             gate: RunGate::default(),
+            script: Arc::default(),
         })];
         tool.selected = 0;
         tool.marks_mode = MarksMode::SeparateReference;
@@ -2630,7 +3049,7 @@ mod tests {
     fn an_engine_answer_of_the_wrong_size_is_refused() {
         let mut tool = test_host();
         tool.frame.set_processing(true);
-        tool.accept_result(egui::ColorImage::filled([8, 8], Color32::WHITE));
+        tool.accept_result(&egui::Context::default(), egui::ColorImage::filled([8, 8], Color32::WHITE));
         assert!(tool.frame.result().is_none(), "an unplaced frame has no rectangle to match");
         assert!(tool.message.as_ref().is_some_and(|message| message.error));
     }
@@ -2814,7 +3233,7 @@ mod tests {
         assert_eq!(answer.pixels[0], Color32::RED, "the engine saw the marks");
         // The engine repaints pixel 1 and leaves pixel 0 as it got it.
         answer.pixels[1] = Color32::BLUE;
-        tool.accept_result(answer);
+        tool.accept_result(&egui::Context::default(), answer);
 
         let result = tool.frame.result().expect("the result is pending").image();
         assert_eq!(result.pixels[0], Color32::WHITE, "an untouched mark is taken back out");
@@ -2888,6 +3307,7 @@ mod tests {
             marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
             postprocess: Arc::clone(postprocess),
             gate: RunGate::default(),
+            script: Arc::default(),
         }
     }
 
@@ -2915,16 +3335,16 @@ mod tests {
 
     /// One frame's post-process drive, in `draw_overlay_ui`'s order: the request half before
     /// the pass, the poll half after the engine poll.
-    fn drive(tool: &mut RegionEditHost) {
-        tool.request_postprocess();
-        tool.poll_postprocess();
+    fn drive(tool: &mut RegionEditHost, ctx: &egui::Context) {
+        tool.request_postprocess(ctx);
+        tool.poll_postprocess(ctx);
     }
 
     /// Drives the post-process until no derivation is in flight and a result is shown.
-    fn settle(tool: &mut RegionEditHost) {
+    fn settle(tool: &mut RegionEditHost, ctx: &egui::Context) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            drive(tool);
+            drive(tool, ctx);
             if tool.pending_raw.as_ref().is_none_or(|pending| !pending.settling()) && tool.frame.result().is_some() {
                 return;
             }
@@ -2944,7 +3364,7 @@ mod tests {
         assert!(tool.pending_raw.is_some(), "the raw answer started the post-process");
         assert!(tool.run_capture.is_none(), "the capture moved into the worker");
         assert_eq!(tool.frame.lock(), FrameLock::Processing, "no result before the first derivation");
-        settle(&mut tool);
+        settle(&mut tool, &ctx);
         assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
         assert!(tool.frame.buttons().apply);
         let shown = tool.frame.result().expect("the derived result is pending").image();
@@ -2961,19 +3381,19 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer(mask.clone()));
-        settle(&mut tool);
+        settle(&mut tool, &ctx);
         let before = tool.frame.result().expect("pending").image().clone();
 
         *recorded(&postprocess) = Some(PostprocessSettings { mask_feather_px: 3, ..HARD_EDGE });
-        drive(&mut tool);
+        drive(&mut tool, &ctx);
         assert!(tool.frame.result_settling(), "the change is being derived");
         let buttons = tool.frame.buttons();
         assert!(!buttons.apply && buttons.compare && buttons.cancel, "{buttons:?}");
         assert_eq!(tool.frame.lock(), FrameLock::ResultPending, "a re-derivation never toggles `processing`");
         assert!(tool.frame.status_text() == t!("cleaning.region_frame.status.result_settling"));
 
-        settle(&mut tool);
-        drive(&mut tool);
+        settle(&mut tool, &ctx);
+        drive(&mut tool, &ctx);
         assert!(!tool.frame.result_settling());
         assert!(tool.frame.buttons().apply);
         let after = tool.frame.result().expect("still pending").image();
@@ -2993,14 +3413,14 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer(mask));
-        settle(&mut tool);
+        settle(&mut tool, &ctx);
         assert!(tool.frame.buttons().apply, "the settled result can be applied");
 
         // This frame's panel body: a dial changes and «Применить» is queued.
         *recorded(&postprocess) = Some(PostprocessSettings { mask_feather_px: 5, ..HARD_EDGE });
         tool.frame.request_apply();
         // `draw_overlay_ui` before the pass.
-        tool.request_postprocess();
+        tool.request_postprocess(&ctx);
         assert!(tool.frame.result_settling(), "the change is in flight before the pass runs");
         assert!(!tool.frame.buttons().apply, "the pass folds the queued apply against a closed button");
     }
@@ -3011,12 +3431,12 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer(mask));
-        settle(&mut tool);
+        settle(&mut tool, &ctx);
         tool.cancel_run();
         assert!(tool.pending_raw.is_none() && tool.run_capture.is_none());
         assert!(!tool.frame.result_settling());
         assert!(tool.frame.result().is_none());
-        drive(&mut tool);
+        drive(&mut tool, &ctx);
         assert!(tool.frame.result().is_none(), "nothing comes back after a cancel");
     }
 
@@ -3050,7 +3470,7 @@ mod tests {
             }
         }
         tool.accept_raw_result(&ctx, RawRegionResult { image, mask: mask.clone(), sample_mask: None, whole_region: false });
-        settle(&mut tool);
+        settle(&mut tool, &ctx);
         let shown = tool.frame.result().expect("pending").image();
         for (idx, pixel) in shown.pixels.iter().enumerate() {
             let expected = if mask[idx] == 0 { GREY } else { MODEL_RED };
@@ -3078,5 +3498,709 @@ mod tests {
         assert!(tool.run_capture.is_none());
         assert!(tool.message.as_ref().is_some_and(|message| message.error));
         assert_ne!(tool.frame.lock(), FrameLock::Processing, "the refusal releases the frame");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Generation variants
+    // -----------------------------------------------------------------------------------
+
+    const MODEL_BLUE: Color32 = Color32::from_rgb(0, 0, 200);
+
+    /// A raw answer of `colour` everywhere for `mask`.
+    fn raw_answer_of(colour: Color32, mask: Vec<u8>) -> RawRegionResult {
+        RawRegionResult { image: egui::ColorImage::filled([8, 8], colour), mask, sample_mask: None, whole_region: false }
+    }
+
+    /// Hands one more run over a grey region, as «Обработать» does after its load.
+    fn run_again(tool: &mut RegionEditHost) {
+        tool.frame.set_processing(true);
+        tool.hand_region_to_engine(PendingLoad { job_id: 2, page_idx: 0, rect: rect(0, 0, 8, 8), purpose: LoadPurpose::Run }, egui::ColorImage::filled([8, 8], GREY));
+    }
+
+    /// A settled raw frame holding two variants, red (0) and blue (1), blue shown.
+    fn two_raw_variants(ctx: &egui::Context) -> (RegionEditHost, Arc<Mutex<Option<PostprocessSettings>>>, Vec<u8>) {
+        let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
+        tool.accept_raw_result(ctx, raw_answer_of(MODEL_RED, mask.clone()));
+        settle(&mut tool, ctx);
+        run_again(&mut tool);
+        tool.accept_raw_result(ctx, raw_answer_of(MODEL_BLUE, mask.clone()));
+        settle(&mut tool, ctx);
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        (tool, postprocess, mask)
+    }
+
+    /// The pixel in the middle of the mask of the shown result.
+    fn shown_centre(tool: &RegionEditHost) -> Color32 {
+        tool.frame.result().expect("a result is shown").image().pixels[4 * 8 + 4]
+    }
+
+    /// A frame of final pixels: two runs make two variants, the row appears and either result
+    /// can be brought back.
+    #[test]
+    fn a_second_run_keeps_the_first_result() {
+        let ctx = egui::Context::default();
+        let mut tool = test_host();
+        tool.frame.place_for_test(0, rect(0, 0, 8, 8));
+        tool.accept_result(&ctx, egui::ColorImage::filled([8, 8], MODEL_RED));
+        assert!(tool.variants.row().is_none(), "one variant needs no switcher");
+        tool.frame.set_processing(true);
+        tool.accept_result(&ctx, egui::ColorImage::filled([8, 8], MODEL_BLUE));
+
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert_eq!(tool.variants.row().map(|row| row.shown), Some(1), "the new generation is jumped to");
+        assert_eq!(shown_centre(&tool), MODEL_BLUE);
+        tool.apply_pick(&ctx, VariantPick::Prev);
+        assert_eq!(shown_centre(&tool), MODEL_RED, "the first result is still there");
+        tool.apply_pick(&ctx, VariantPick::Prev);
+        assert_eq!(shown_centre(&tool), MODEL_BLUE, "the arrows wrap");
+    }
+
+    /// The `result().is_none()` trap: with a result already shown, a further raw answer must
+    /// still end `Processing`, and must land beside the first result, not over it.
+    #[test]
+    fn a_second_raw_answer_lands_and_ends_processing() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask.clone()));
+        settle(&mut tool, &ctx);
+
+        run_again(&mut tool);
+        assert_eq!(tool.frame.lock(), FrameLock::Processing);
+        assert!(tool.frame.result().is_some(), "the first result stays on screen under the run");
+        assert_eq!(shown_centre(&tool), MODEL_RED);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_BLUE, mask));
+        assert_eq!(tool.frame.lock(), FrameLock::Processing, "the landing derivation is part of the run");
+        settle(&mut tool, &ctx);
+
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert_eq!(shown_centre(&tool), MODEL_BLUE);
+        assert_eq!(tool.variants.row().map(|row| row.order.len()), Some(2));
+        assert!(tool.frame.buttons().apply);
+    }
+
+    /// The second half of the trap: a landing that fails must release the frame too, keep what
+    /// was there, and consume no generation number.
+    #[test]
+    fn a_failed_second_derivation_releases_processing() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask.clone()));
+        settle(&mut tool, &ctx);
+        run_again(&mut tool);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_BLUE, mask));
+
+        tool.fail_postprocess(&PostprocessFailure::WorkerGone { generation: 1 });
+
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert!(tool.pending_raw.is_none());
+        assert_eq!(shown_centre(&tool), MODEL_RED);
+        assert!(tool.variants.row().is_none(), "the failed run added nothing");
+        assert!(tool.message.as_ref().is_some_and(|message| message.error));
+    }
+
+    /// An engine failure on a further run leaves every result and releases the frame.
+    #[test]
+    fn a_failed_run_keeps_every_result() {
+        let ctx = egui::Context::default();
+        let (mut tool, postprocess, _mask) = two_raw_variants(&ctx);
+        run_again(&mut tool);
+        tool.engines = vec![Box::new(raw_engine(EnginePoll::Failed("no".to_string()), &postprocess))];
+        tool.poll_engine(&ctx);
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert_eq!(tool.variants.row().map(|row| row.order.len()), Some(2));
+        assert!(tool.run_capture.is_none());
+    }
+
+    /// «Отменить» under a further run stops the run alone, and a landing derivation with it.
+    #[test]
+    fn cancelling_a_second_run_keeps_the_first() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask.clone()));
+        settle(&mut tool, &ctx);
+        run_again(&mut tool);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_BLUE, mask));
+        assert!(tool.landing_worker());
+
+        tool.cancel_work();
+
+        assert!(tool.pending_raw.is_none(), "the landing is dropped");
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending, "the frame falls back to the held result");
+        assert!(!tool.variants.is_empty());
+        assert_eq!(shown_centre(&tool), MODEL_RED);
+        drive(&mut tool, &ctx);
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending, "nothing comes back after a cancel");
+    }
+
+    /// A worker on a stored variant is no work of the run: it survives a run's cancel.
+    #[test]
+    fn cancelling_a_run_leaves_the_worker_of_a_stored_variant() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask));
+        settle(&mut tool, &ctx);
+        run_again(&mut tool);
+        tool.cancel_work();
+        assert!(tool.pending_raw.is_some());
+    }
+
+    /// «Отменить» with nothing running drops every variant, keeps the mask, and frees the row.
+    #[test]
+    fn cancelling_without_a_run_drops_every_variant() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        tool.cancel_run();
+        assert!(tool.variants.is_empty() && tool.pending_raw.is_none());
+        assert!(tool.frame.result().is_none());
+        assert_eq!(tool.frame.lock(), FrameLock::MaskPainted, "the mask stays for the next run");
+        drive(&mut tool, &ctx);
+        assert!(tool.frame.result().is_none(), "nothing comes back after a cancel");
+    }
+
+    /// A pick onto a variant derived with other settings closes «Применить» in the very call:
+    /// no frame sees that image as current.
+    #[test]
+    fn switching_to_a_stale_variant_settles_synchronously() {
+        let ctx = egui::Context::default();
+        let (mut tool, postprocess, _mask) = two_raw_variants(&ctx);
+        *recorded(&postprocess) = Some(PostprocessSettings { mask_feather_px: 2, ..HARD_EDGE });
+        settle_shown(&mut tool, &ctx);
+
+        tool.apply_pick(&ctx, VariantPick::At(0));
+
+        assert_eq!(shown_centre(&tool), MODEL_RED, "the pick shows the variant at once");
+        assert!(tool.frame.result_settling());
+        assert!(!tool.frame.buttons().apply);
+        let lineage = tool.variants.shown().and_then(Variant::lineage);
+        assert_eq!(tool.pending_raw.as_ref().map(PendingRaw::lineage), lineage, "the worker moved to it");
+        settle_shown(&mut tool, &ctx);
+        assert!(tool.frame.buttons().apply, "and «Применить» opens when it is derived");
+    }
+
+    /// Drives until the shown variant describes the live settings.
+    fn settle_shown(tool: &mut RegionEditHost, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            drive(tool, ctx);
+            if !tool.frame.result_settling() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "the shown variant never settled: {:?}", tool.message);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A pick onto a variant that already describes the live settings is free: full upload, no
+    /// worker, «Применить» open at once.
+    #[test]
+    fn switching_to_a_current_variant_starts_no_worker() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        tool.pending_raw = None;
+        tool.apply_pick(&ctx, VariantPick::At(0));
+        assert!(tool.pending_raw.is_none());
+        assert!(!tool.frame.result_settling());
+        assert!(tool.frame.buttons().apply);
+    }
+
+    /// A dial moved while a raw answer lands: the landing follows the dial, and the variant it
+    /// makes is current. The variant shown under the run is stale meanwhile; that shuts nothing
+    /// more than `Processing` already does, and it is derived when it is next shown.
+    #[test]
+    fn a_dial_during_a_landing_retargets_after_it() {
+        let ctx = egui::Context::default();
+        let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask.clone()));
+        settle(&mut tool, &ctx);
+        run_again(&mut tool);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_BLUE, mask));
+        let landing = tool.pending_raw.as_ref().map(PendingRaw::lineage);
+        let dial = PostprocessSettings { mask_feather_px: 4, ..HARD_EDGE };
+        *recorded(&postprocess) = Some(dial);
+        tool.request_postprocess(&ctx);
+        assert_eq!(tool.pending_raw.as_ref().map(PendingRaw::lineage), landing, "the landing outranks a re-derivation");
+        assert_eq!(tool.pending_raw.as_ref().map(PendingRaw::effective), Some(dial.effective()), "and follows the dial");
+
+        settle(&mut tool, &ctx);
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert!(!tool.frame.result_settling(), "the new variant describes the dial");
+        tool.apply_pick(&ctx, VariantPick::At(0));
+        assert!(tool.frame.result_settling(), "the older one catches up when shown");
+        assert!(tool.pending_raw.is_some());
+    }
+
+    /// A failed re-derivation makes that one variant final: the frame stops settling, the
+    /// others keep following the dials.
+    #[test]
+    fn a_later_failure_makes_only_that_variant_final() {
+        let ctx = egui::Context::default();
+        let (mut tool, postprocess, _mask) = two_raw_variants(&ctx);
+        *recorded(&postprocess) = Some(PostprocessSettings { mask_feather_px: 2, ..HARD_EDGE });
+        drive(&mut tool, &ctx);
+        assert!(tool.frame.result_settling());
+
+        tool.fail_postprocess(&PostprocessFailure::WorkerGone { generation: 2 });
+        tool.reconcile_postprocess(&ctx);
+
+        assert!(!tool.frame.result_settling(), "a final variant has nothing to settle");
+        assert!(tool.frame.buttons().apply);
+        assert!(tool.pending_raw.is_none());
+        tool.apply_pick(&ctx, VariantPick::At(0));
+        assert!(tool.frame.result_settling(), "the other variant still follows the settings");
+    }
+
+    /// The frame's result, which is what «Применить» merges, is the shown variant, and a merge
+    /// releases all of them.
+    #[test]
+    fn apply_merges_the_shown_variant() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        tool.apply_pick(&ctx, VariantPick::At(0));
+        let shown = tool.variants.shown().map(|variant| Arc::clone(variant.image())).expect("a variant is shown");
+        assert_eq!(tool.frame.result().expect("shown").image().pixels, shown.pixels);
+        assert_eq!(shown_centre(&tool), MODEL_RED);
+
+        tool.release_after_apply();
+
+        assert!(tool.variants.is_empty() && tool.pending_raw.is_none());
+        assert_eq!(tool.frame.lock(), FrameLock::Free);
+    }
+
+    /// A tool switch throws everything away, as it always did with one result.
+    #[test]
+    fn deactivate_drops_every_variant() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        let mut canvas = CanvasView::default();
+        tool.deactivate(&mut canvas);
+        assert!(tool.variants.is_empty() && tool.pending_raw.is_none());
+        assert_eq!(tool.frame.lock(), FrameLock::Free);
+    }
+
+    /// A store at its budget refuses the next run by name and keeps what it holds; the first
+    /// run of a frame is never refused.
+    #[test]
+    fn the_budget_refuses_a_new_run_and_keeps_the_results() {
+        let ctx = egui::Context::default();
+        let mut tool = test_host();
+        tool.engines = vec![Box::new(RecordingEngine::idle())];
+        tool.selected = 0;
+        tool.frame.place_for_test(0, rect(0, 0, 8, 8));
+        tool.variant_budget_bytes = 16;
+        assert_eq!(tool.run_block_reason(), None, "a first single run always fits");
+
+        tool.accept_result(&ctx, egui::ColorImage::filled([8, 8], MODEL_RED));
+        let reason = tf!("cleaning.tools.area_editor.variants_budget_error", used = 0, budget = 0);
+        assert_eq!(tool.run_block_reason(), Some(reason));
+        assert!(!tool.variants.is_empty(), "the budget never drops a variant");
+        tool.variant_budget_bytes = usize::MAX;
+        assert_eq!(tool.run_block_reason(), None);
+    }
+
+    /// `FrameButtons` closes it; the path restates it, as it does for settling: a reset under a
+    /// run would strand the run.
+    #[test]
+    fn an_apply_is_refused_while_a_run_is_in_flight() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        run_again(&mut tool);
+        let mut canvas = CanvasView::default();
+        tool.apply_result(&mut canvas);
+        assert_eq!(tool.frame.lock(), FrameLock::Processing);
+        assert!(!tool.variants.is_empty());
+        assert_eq!(tool.message.as_ref().map(|message| message.text.clone()), Some(t!("cleaning.region_frame.status.processing").to_string()));
+    }
+
+    /// The chrome's «Стереть маску» is closed under a result and its host half re-checks, so a
+    /// result or a run in the load phase can never lose the mask it was made from.
+    #[test]
+    fn the_chrome_clear_is_refused_while_a_result_is_held() {
+        let ctx = egui::Context::default();
+        let (mut tool, _postprocess, mask) = two_raw_variants(&ctx);
+        let painted = mask.iter().filter(|byte| **byte != 0).count();
+        assert!(!tool.frame.buttons().clear_mask);
+        tool.clear_requested_mask();
+        let active = tool.frame.masks().active();
+        assert_eq!(tool.frame.masks().layer_set_px(active), painted);
+        tool.cancel_run();
+        tool.clear_requested_mask();
+        assert!(tool.frame.masks().is_empty(), "a released frame clears as ever");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Sequences: several variants from one «Обработать»
+    // -----------------------------------------------------------------------------------
+
+    /// A frame over a scripted final-pixels engine whose `variant_count()` answers `count`, with a
+    /// painted mask. Returns the tool, the call record and the script.
+    fn sequence_host(count: u32) -> (RegionEditHost, Arc<Mutex<EngineCalls>>, Arc<Mutex<EngineScript>>) {
+        let engine = RecordingEngine::idle();
+        let (calls, script) = (Arc::clone(&engine.calls), Arc::clone(&engine.script));
+        recorded(&script).count = count;
+        let mut tool = test_host();
+        tool.engines = vec![Box::new(engine)];
+        tool.selected = 0;
+        tool.frame.place_for_test(0, rect(0, 0, 8, 8));
+        assert!(tool.frame.masks_mut().set_active_from_alpha(&[255u8; 64]));
+        (tool, calls, script)
+    }
+
+    /// «Обработать» up to the hand-off: the count is frozen, the region arrives.
+    fn press_process(tool: &mut RegionEditHost) {
+        tool.frame.set_processing(true);
+        tool.open_sequence();
+        tool.hand_region_to_engine(PendingLoad { job_id: 9, page_idx: 0, rect: rect(0, 0, 8, 8), purpose: LoadPurpose::Run }, egui::ColorImage::filled([8, 8], GREY));
+    }
+
+    /// One frame's polls, in `draw_overlay_ui`'s order.
+    fn sequence_frame(tool: &mut RegionEditHost, ctx: &egui::Context) {
+        tool.poll_engine(ctx);
+        tool.poll_postprocess(ctx);
+        tool.advance_sequence();
+    }
+
+    /// Scripts one answer, then runs the frame that takes it.
+    fn answer_with(tool: &mut RegionEditHost, ctx: &egui::Context, script: &Arc<Mutex<EngineScript>>, answer: EnginePoll) {
+        recorded(script).answers.push_back(answer);
+        sequence_frame(tool, ctx);
+    }
+
+    fn final_answer(colour: Color32) -> EnginePoll {
+        EnginePoll::Done(egui::ColorImage::filled([8, 8], colour))
+    }
+
+    /// The label position of a flat index, as the row reads it.
+    fn label_of(tool: &RegionEditHost, flat: usize) -> Option<(usize, usize, usize)> {
+        tool.variants.row()?.order.pos(flat).map(|pos| (pos.generation, pos.n, pos.of))
+    }
+
+    /// Each run starts in the frame the last one landed, with the next index, and the frame
+    /// stays `Processing` until the last one.
+    #[test]
+    fn a_sequence_starts_each_variant_after_the_last_landed() {
+        let ctx = egui::Context::default();
+        let (mut tool, calls, script) = sequence_host(3);
+        press_process(&mut tool);
+        assert_eq!(recorded(&calls).variant_indices, vec![0]);
+
+        answer_with(&mut tool, &ctx, &script, EnginePoll::Running);
+        assert_eq!(recorded(&calls).variant_indices, vec![0], "nothing starts before a landing");
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        assert_eq!(recorded(&calls).variant_indices, vec![0, 1]);
+        assert_eq!(tool.frame.lock(), FrameLock::Processing, "the gap is held");
+        assert!(tool.message.as_ref().is_some_and(|message| message.text == tf!("cleaning.tools.area_editor.variant_progress_status", n = 1, of = 3)));
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
+        assert_eq!(recorded(&calls).variant_indices, vec![0, 1, 2]);
+        answer_with(&mut tool, &ctx, &script, final_answer(GREY));
+        assert_eq!(recorded(&calls).variant_indices, vec![0, 1, 2], "three planned, three run");
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert!(tool.sequence.is_none());
+        assert_eq!(label_of(&tool, 2), Some((1, 3, 3)));
+    }
+
+    /// The later runs reuse the first run's input: no second region load, and each gets the same
+    /// pixels even when the frame's stack could change.
+    #[test]
+    fn a_sequence_loads_the_region_once() {
+        let ctx = egui::Context::default();
+        let (mut tool, calls, script) = sequence_host(2);
+        let first_job = tool.next_job_id;
+        press_process(&mut tool);
+        let first_region = recorded(&calls).run_region.clone().expect("started");
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        assert_eq!(tool.next_job_id, first_job, "no load job was queued for the second variant");
+        assert!(tool.pending_load.is_none());
+        assert_eq!(recorded(&calls).run_region.as_ref().map(|region| region.pixels.clone()), Some(first_region.pixels));
+    }
+
+    /// A raw variant counts as landed only after its derivation, so at most one landing exists.
+    #[test]
+    fn a_raw_sequence_waits_for_the_landing() {
+        let ctx = egui::Context::default();
+        let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
+        let engine = raw_engine(EnginePoll::Idle, &postprocess);
+        let (calls, script) = (Arc::clone(&engine.calls), Arc::clone(&engine.script));
+        recorded(&script).count = 2;
+        tool.engines = vec![Box::new(engine)];
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, EnginePoll::DoneRaw(raw_answer_of(MODEL_RED, mask.clone())));
+        assert!(tool.landing_worker());
+        assert_eq!(recorded(&calls).variant_indices, vec![0], "the next run waits for the derivation");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while recorded(&calls).variant_indices.len() < 2 {
+            sequence_frame(&mut tool, &ctx);
+            assert!(std::time::Instant::now() < deadline, "the second variant never started");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(tool.frame.lock(), FrameLock::Processing);
+        assert!(tool.run_capture.is_some(), "the second run shares the generation's capture");
+        answer_with(&mut tool, &ctx, &script, EnginePoll::DoneRaw(raw_answer_of(MODEL_BLUE, mask)));
+        settle(&mut tool, &ctx);
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert_eq!(shown_centre(&tool), MODEL_RED, "the first variant stays on screen");
+        assert_eq!(label_of(&tool, 1), Some((1, 2, 2)));
+    }
+
+    #[test]
+    fn the_second_variant_of_a_generation_does_not_jump() {
+        let ctx = egui::Context::default();
+        let (mut tool, _calls, script) = sequence_host(3);
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        assert!(tool.variants.row().is_none(), "one variant shows no row, whatever is planned");
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
+        assert_eq!(tool.variants.row().map(|row| row.shown), Some(0));
+        assert_eq!(shown_centre(&tool), MODEL_RED);
+        assert_eq!(label_of(&tool, 0), Some((1, 1, 3)), "Y is the plan while the sequence runs");
+    }
+
+    /// The first variant of a new generation is jumped to from wherever the user stands.
+    #[test]
+    fn a_new_generation_jumps_to_its_first_variant() {
+        let ctx = egui::Context::default();
+        let (mut tool, _calls, script) = sequence_host(2);
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, final_answer(GREY));
+        assert_eq!(tool.variants.row().map(|row| row.shown), Some(2));
+        assert_eq!(shown_centre(&tool), GREY);
+        assert_eq!(label_of(&tool, 2), Some((2, 1, 2)));
+    }
+
+    /// Variant 3 of 4 fails: what landed stays, Y shrinks to it, the error shows, nothing goes on.
+    #[test]
+    fn a_failed_variant_stops_the_sequence_and_keeps_what_landed() {
+        let ctx = egui::Context::default();
+        let (mut tool, calls, script) = sequence_host(4);
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
+        answer_with(&mut tool, &ctx, &script, EnginePoll::Failed("no".to_string()));
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert!(tool.sequence.is_none());
+        assert_eq!(label_of(&tool, 1), Some((1, 2, 2)));
+        assert_eq!(recorded(&calls).variant_indices.len(), 3);
+        assert!(tool.message.as_ref().is_some_and(|message| message.error));
+    }
+
+    #[test]
+    fn a_refused_start_stops_the_sequence() {
+        let ctx = egui::Context::default();
+        let (mut tool, _calls, script) = sequence_host(3);
+        press_process(&mut tool);
+        recorded(&script).start_refused = Some("refused".to_string());
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending, "never stuck in Processing");
+        assert!(tool.sequence.is_none());
+        assert_eq!(tool.message.as_ref().map(|message| (message.text.clone(), message.error)), Some(("refused".to_string(), true)));
+        assert!(tool.frame.buttons().apply, "the variant that landed can be applied");
+    }
+
+    #[test]
+    fn a_gate_closing_between_variants_stops_the_sequence() {
+        let ctx = egui::Context::default();
+        let (mut tool, calls, script) = sequence_host(3);
+        press_process(&mut tool);
+        recorded(&script).gate_closed = Some("closed".to_string());
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        assert_eq!(recorded(&calls).variant_indices, vec![0]);
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert_eq!(tool.message.as_ref().map(|message| message.text.clone()), Some("closed".to_string()));
+    }
+
+    /// «Отменить» at variant 2 of 4 stops the run and the rest, keeps what landed, and shrinks Y.
+    /// The engine's cancel ends its run for the host, so nothing more can land.
+    #[test]
+    fn cancelling_mid_sequence_seals_the_generation() {
+        let ctx = egui::Context::default();
+        let (mut tool, calls, script) = sequence_host(4);
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
+        tool.cancel_work();
+        assert_eq!(recorded(&calls).cancels, 1);
+        assert!(tool.sequence.is_none());
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert_eq!(label_of(&tool, 1), Some((1, 2, 2)));
+        sequence_frame(&mut tool, &ctx);
+        assert_eq!(recorded(&calls).variant_indices, vec![0, 1, 2], "nothing starts after the cancel");
+    }
+
+    /// The count is read once, at the press: a dial moved during the sequence waits for the next.
+    #[test]
+    fn the_count_is_frozen_for_the_sequence() {
+        let ctx = egui::Context::default();
+        let (mut tool, calls, script) = sequence_host(2);
+        press_process(&mut tool);
+        recorded(&script).count = 8;
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
+        assert_eq!(recorded(&calls).variant_indices, vec![0, 1]);
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+    }
+
+    /// The budget charges the whole count; with nothing held the sentence names the count, and
+    /// a single variant stays exempt.
+    #[test]
+    fn the_budget_charges_the_whole_count() {
+        let ctx = egui::Context::default();
+        let (mut tool, _calls, script) = sequence_host(4);
+        tool.variant_budget_bytes = 16 * 1024 * 1024;
+        tool.frame.place_for_test(0, rect(0, 0, 2048, 2048));
+        assert_eq!(tool.run_block_reason(), Some(tf!("cleaning.tools.area_editor.variants_budget_count_error", count = 4, budget = 16)));
+        recorded(&script).count = 1;
+        assert_eq!(tool.run_block_reason(), None);
+        tool.frame.place_for_test(0, rect(0, 0, 8, 8));
+        recorded(&script).count = 4;
+        assert_eq!(tool.run_block_reason(), None, "a small frame fits");
+        tool.accept_result(&ctx, egui::ColorImage::filled([8, 8], MODEL_RED));
+        tool.variant_budget_bytes = 16;
+        assert_eq!(tool.run_block_reason(), Some(tf!("cleaning.tools.area_editor.variants_budget_error", used = 0, budget = 0)), "with something held the sentence is the held bytes");
+    }
+
+    /// An overlay-marks raw generation keeps a second capture image, and the budget charges it:
+    /// the same frame that fits unmarked is refused marked, and a single first run still fits.
+    #[test]
+    fn the_budget_charges_the_marked_capture_of_a_raw_generation() {
+        let postprocess = Arc::new(Mutex::new(Some(HARD_EDGE)));
+        let engine = raw_engine(EnginePoll::Idle, &postprocess);
+        let script = Arc::clone(&engine.script);
+        let marks = Arc::clone(&engine.marks);
+        recorded(&script).count = 2;
+        let mut tool = test_host();
+        tool.engines = vec![Box::new(engine)];
+        tool.selected = 0;
+        tool.frame.place_for_test(0, rect(0, 0, 8, 8));
+        // Two variants at 640 B each, one capture image of 256 B: 1536 B unmarked, 1792 B marked.
+        tool.variant_budget_bytes = 1600;
+        tool.marks_mode = MarksMode::OverlayOnRegion;
+        assert_eq!(tool.run_keeps(), RunKeeps::Raw, "no marks drawn: one capture image");
+        assert_eq!(tool.run_block_reason(), None);
+
+        tool.frame.masks_mut().paint_marks_boxes(&[(0, 0, 2, 1)], Color32::RED, false);
+        assert_eq!(tool.run_keeps(), RunKeeps::RawMarked);
+        assert_eq!(tool.run_block_reason(), Some(tf!("cleaning.tools.area_editor.variants_budget_count_error", count = 2, budget = 0)));
+
+        *recorded(&marks) = MarksSupport::new(MarksMode::SeparateReference);
+        tool.marks_mode = MarksMode::SeparateReference;
+        assert_eq!(tool.run_keeps(), RunKeeps::Raw, "a separate reference is not kept by the host");
+        *recorded(&marks) = MarksSupport::OVERLAY_ONLY;
+        tool.marks_mode = MarksMode::OverlayOnRegion;
+
+        recorded(&script).count = 1;
+        tool.variant_budget_bytes = 1;
+        assert_eq!(tool.run_block_reason(), None, "a first single run is never refused");
+    }
+
+    /// The estimate is exactly what such a run holds once landed, with its sample mask.
+    #[test]
+    fn the_marked_estimate_counts_the_two_images_the_capture_holds() {
+        let ctx = egui::Context::default();
+        let postprocess = Arc::new(Mutex::new(Some(HARD_EDGE)));
+        let mut tool = test_host();
+        tool.engines = vec![Box::new(raw_engine(EnginePoll::Idle, &postprocess))];
+        tool.selected = 0;
+        tool.marks_mode = MarksMode::OverlayOnRegion;
+        tool.frame.place_for_test(0, rect(0, 0, 8, 8));
+        tool.frame.masks_mut().paint_marks_boxes(&[(0, 0, 2, 1)], Color32::RED, false);
+        let estimate = next_run_bytes(8, 8, tool.run_keeps(), 1);
+        tool.frame.set_processing(true);
+        tool.hand_region_to_engine(PendingLoad { job_id: 1, page_idx: 0, rect: rect(0, 0, 8, 8), purpose: LoadPurpose::Run }, egui::ColorImage::filled([8, 8], GREY));
+        tool.accept_raw_result(&ctx, RawRegionResult { image: egui::ColorImage::filled([8, 8], MODEL_RED), mask: vec![255; 64], sample_mask: Some(vec![255; 64]), whole_region: false });
+        settle(&mut tool, &ctx);
+        assert_eq!(tool.variants.bytes(), estimate);
+    }
+
+    /// A model a worker holds neither blocks the GUI thread nor moves the budget, and the wait
+    /// is no error; the next free frame reads the profile. (Same-thread guard: a blocking `lock`
+    /// here would never return.)
+    #[test]
+    fn a_held_model_neither_blocks_nor_changes_the_budget() {
+        let model = Mutex::new(CleanOverlaysModel::new_from_pages(&[]));
+        recorded(&model).set_memory_profile(MemoryProfile::Maximum);
+        let mut tool = test_host();
+        let before = tool.variant_budget_bytes;
+        let held = recorded(&model);
+        tool.read_variant_budget(&model);
+        assert_eq!(tool.variant_budget_bytes, before);
+        assert!(!tool.budget_poison_logged, "a busy model is no failure");
+        drop(held);
+        tool.read_variant_budget(&model);
+        assert_eq!(tool.variant_budget_bytes, MemoryBudget::for_profile(MemoryProfile::Maximum).region_variant_bytes_usize());
+    }
+
+    /// A poisoned model keeps the last value and says so once.
+    #[test]
+    fn a_poisoned_model_keeps_the_budget() {
+        let model = Arc::new(Mutex::new(CleanOverlaysModel::new_from_pages(&[])));
+        recorded(&model).set_memory_profile(MemoryProfile::Maximum);
+        let poisoner = Arc::clone(&model);
+        let panicked = std::thread::spawn(move || {
+            let _held = poisoner.lock();
+            std::panic::resume_unwind(Box::new("poison the lock"));
+        })
+        .join();
+        assert!(panicked.is_err(), "the thread died holding the lock");
+        let mut tool = test_host();
+        let before = tool.variant_budget_bytes;
+        tool.read_variant_budget(&model);
+        assert_eq!(tool.variant_budget_bytes, before);
+        assert!(tool.budget_poison_logged);
+    }
+
+    /// Overlay marks go into the region once; every variant's answer has its untouched marks
+    /// taken back out.
+    #[test]
+    fn the_marks_stay_out_of_every_variant() {
+        let ctx = egui::Context::default();
+        let (mut tool, calls, script) = sequence_host(2);
+        tool.marks_mode = MarksMode::OverlayOnRegion;
+        tool.frame.masks_mut().paint_marks_boxes(&[(0, 0, 2, 1)], Color32::RED, false);
+        press_process(&mut tool);
+        let sent = recorded(&calls).run_region.clone().expect("started");
+        assert_eq!(sent.pixels[0], Color32::RED, "the engine saw the marks");
+        answer_with(&mut tool, &ctx, &script, EnginePoll::Done(sent.clone()));
+        assert!(tool.marks_restore.is_some(), "the second run took the shared restore");
+        answer_with(&mut tool, &ctx, &script, EnginePoll::Done(sent));
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        for flat in 0..2 {
+            tool.apply_pick(&ctx, VariantPick::At(flat));
+            assert_eq!(tool.frame.result().expect("shown").image().pixels[0], GREY, "variant {flat}");
+        }
+    }
+
+    /// A first variant that fails leaves nothing: no generation, no number.
+    #[test]
+    fn a_failed_first_variant_consumes_no_number() {
+        let ctx = egui::Context::default();
+        let (mut tool, _calls, script) = sequence_host(3);
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, EnginePoll::Failed("no".to_string()));
+        assert!(tool.variants.is_empty() && tool.sequence.is_none());
+        assert_eq!(tool.frame.lock(), FrameLock::MaskPainted);
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        recorded(&script).answers.clear();
+        tool.cancel_work();
+        assert_eq!(tool.variants.shown_index(), Some(0), "the next run is generation 1");
+    }
+
+    /// A pick during a sequence moves the view and leaves the sequence alone.
+    #[test]
+    fn a_pick_during_a_sequence_does_not_stop_it() {
+        let ctx = egui::Context::default();
+        let (mut tool, calls, script) = sequence_host(3);
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
+        tool.apply_pick(&ctx, VariantPick::At(1));
+        assert_eq!(shown_centre(&tool), MODEL_BLUE);
+        assert_eq!(tool.frame.lock(), FrameLock::Processing);
+        answer_with(&mut tool, &ctx, &script, final_answer(GREY));
+        assert_eq!(tool.variants.shown_index(), Some(1), "a later variant does not jump");
+        assert_eq!(recorded(&calls).variant_indices.len(), 3);
     }
 }
