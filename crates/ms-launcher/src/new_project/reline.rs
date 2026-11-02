@@ -10,6 +10,8 @@ Main responsibilities:
   on a worker; offline the list still holds what is installed;
 - make the chosen model present (a missing one goes through the model job service with visible
   progress) and send its absolute path as `params.upscale.model_path`;
+- stop in front of `reline.process` for a checkpoint that can run code when loaded
+  (`reline_code_gate`): the question goes to the window and the worker waits for its answer;
 - call the already running Python AI backend `reline.process` method;
 - load processed PNG output back into ribbon pages;
 - keep Reline inference and model downloads away from the egui thread.
@@ -29,6 +31,7 @@ The download is a job of `ms_model_store::jobs`: it outlives this window and sho
 
 use ms_backend_ipc::{self as backend_ipc, CallError};
 use ms_config as config;
+use crate::new_project::reline_code_gate::{CodeModelAnswer, CodeModelRefusal, ensure_model_allowed};
 use ms_model_store::controller::DownloadNotice;
 use ms_model_store::display::reline_error_message;
 use ms_model_store::jobs::{JobKind, JobPhase, JobProgress, JobService, JobTarget};
@@ -150,6 +153,9 @@ pub struct RelineCvtColorOptions {
 #[derive(Debug)]
 struct PendingReline {
     rx: Receiver<RelineWorkerEvent>,
+    /// The waiting worker's answer channel while a question stands open. Dropping it, the
+    /// controller's drop included, answers that nobody can be asked.
+    question: Option<Sender<CodeModelAnswer>>,
 }
 
 pub struct RelineController {
@@ -167,6 +173,8 @@ pub struct RelineModelCatalogEntry {
     pub name: String,
     pub filename: String,
     pub downloaded: bool,
+    /// `RelineRow::runs_code_on_load`: the row carries the warning.
+    pub runs_code: bool,
 }
 
 pub enum RelineEvent {
@@ -174,6 +182,15 @@ pub enum RelineEvent {
         stage: String,
         current: usize,
         total: usize,
+    },
+    /// The checkpoint `file` can run code when loaded and its content is not trusted: the worker
+    /// waits for [`RelineController::answer_code_model`].
+    CodeModelQuestion {
+        file: String,
+    },
+    /// The user declined `file`: nothing was sent to the backend, the pages are as they were.
+    Declined {
+        file: String,
     },
     Completed(RelineSuccess),
     Failed {
@@ -189,7 +206,42 @@ enum RelineWorkerEvent {
         current: usize,
         total: usize,
     },
-    Finished(Result<RelineSuccess, RelineError>),
+    /// See [`RelineEvent::CodeModelQuestion`]; the answer goes back through `reply`.
+    CodeModelQuestion {
+        file: String,
+        reply: Sender<CodeModelAnswer>,
+    },
+    Finished(Result<RelineSuccess, RelineStop>),
+}
+
+/// Why a run ended without a result.
+#[derive(Debug)]
+enum RelineStop {
+    Failed(RelineError),
+    /// The user's choice, not a failure: see [`RelineEvent::Declined`].
+    Declined { file: String },
+}
+
+impl From<RelineError> for RelineStop {
+    fn from(error: RelineError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<CodeModelRefusal> for RelineStop {
+    fn from(refusal: CodeModelRefusal) -> Self {
+        match refusal {
+            CodeModelRefusal::Declined { file } => Self::Declined { file },
+            CodeModelRefusal::NoDialog { file } => Self::Failed(RelineError {
+                user_message: tf!("launcher.new_project.reline.code_model_no_dialog_error", file = file),
+                log_message: format!("Reline model '{file}' can run code, is not trusted and nobody could be asked"),
+            }),
+            CodeModelRefusal::Unreadable { path, source } => Self::Failed(RelineError {
+                user_message: tf!("launcher.new_project.reline.code_model_unreadable_error", path = path.display()),
+                log_message: format!("Reline model '{}' could not be hashed: {source}", path.display()),
+            }),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -244,11 +296,23 @@ impl RelineController {
     pub fn begin(&mut self, images: Vec<RelineInputImage>, options: RelineOptions) {
         self.pending = Some(PendingReline {
             rx: spawn_reline_worker(images, options),
+            question: None,
         });
     }
 
+    /// Answers the open [`RelineEvent::CodeModelQuestion`]: `run` loads the file and remembers its
+    /// content, anything else ends the run with [`RelineEvent::Declined`]. No open question: no-op.
+    pub fn answer_code_model(&mut self, run: bool) {
+        let Some(reply) = self.pending.as_mut().and_then(|pending| pending.question.take()) else {
+            return;
+        };
+        if reply.send(if run { CodeModelAnswer::Run } else { CodeModelAnswer::Cancel }).is_err() {
+            ms_log::runtime_log::log_warn("[new-project] the Reline worker left before the answer about its model");
+        }
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<RelineEvent> {
-        let pending = self.pending.take()?;
+        let mut pending = self.pending.take()?;
         let mut last_progress = None;
         loop {
             match pending.rx.try_recv() {
@@ -264,12 +328,22 @@ impl RelineController {
                         total,
                     });
                 }
+                Ok(RelineWorkerEvent::CodeModelQuestion { file, reply }) => {
+                    ctx.request_repaint();
+                    pending.question = Some(reply);
+                    self.pending = Some(pending);
+                    return Some(RelineEvent::CodeModelQuestion { file });
+                }
                 Ok(RelineWorkerEvent::Finished(result)) => match result {
                     Ok(success) => {
                         ctx.request_repaint();
                         return Some(RelineEvent::Completed(success));
                     }
-                    Err(err) => {
+                    Err(RelineStop::Declined { file }) => {
+                        ctx.request_repaint();
+                        return Some(RelineEvent::Declined { file });
+                    }
+                    Err(RelineStop::Failed(err)) => {
                         return Some(RelineEvent::Failed {
                             user_message: err.user_message,
                             log_message: err.log_message,
@@ -390,7 +464,7 @@ fn fetch_reline_model_catalog() -> RelineModelList {
 fn model_list_rows(catalog: &[RelineCatalogEntry], installed: Vec<RelineInstalled>) -> Vec<RelineModelCatalogEntry> {
     model_store::merge_rows(catalog, installed)
         .into_iter()
-        .map(|row| RelineModelCatalogEntry { downloaded: row.installed.is_some(), name: row.entry.name, filename: row.entry.filename })
+        .map(|row| RelineModelCatalogEntry { runs_code: row.runs_code_on_load(), downloaded: row.installed.is_some(), name: row.entry.name, filename: row.entry.filename })
         .collect()
 }
 
@@ -434,10 +508,10 @@ fn spawn_reline_worker(
                 "[new-project] failed to spawn Reline worker: {err}"
             ));
             if tx
-                .send(RelineWorkerEvent::Finished(Err(RelineError {
+                .send(RelineWorkerEvent::Finished(Err(RelineStop::Failed(RelineError {
                     user_message: t!("launcher.new_project.reline.start_error").to_string(),
                     log_message: format!("failed to spawn Reline worker: {err}"),
-                })))
+                }))))
                 .is_err()
             {
                 ms_log::runtime_log::log_warn("[new-project] failed to deliver Reline spawn error");
@@ -570,16 +644,36 @@ fn download_model_job(entry: RelineCatalogEntry, root: &Path, progress_tx: &Send
     })
 }
 
+/// Asks the window about `file` and waits for the answer. The window's controller gone, or a window
+/// that never answers before it closes, is [`CodeModelAnswer::NoDialog`]: the wait ends with it.
+fn ask_window_about_model(progress_tx: &Sender<RelineWorkerEvent>, file: &str) -> CodeModelAnswer {
+    let (reply, answer) = mpsc::channel();
+    if progress_tx.send(RelineWorkerEvent::CodeModelQuestion { file: file.to_owned(), reply }).is_err() {
+        return CodeModelAnswer::NoDialog;
+    }
+    answer.recv().unwrap_or(CodeModelAnswer::NoDialog)
+}
+
+/// The gate in front of the backend for the resolved `upscale`: a disabled upscale loads no model,
+/// whatever path it names. `store` is the `user_config` document. Blocking, may wait for the user.
+fn check_upscale_model(upscale: &RelineUpscaleOptions, store: &Path, ask: &mut dyn FnMut(&str) -> CodeModelAnswer) -> Result<(), CodeModelRefusal> {
+    if !upscale.enabled {
+        return Ok(());
+    }
+    ensure_model_allowed(Path::new(&upscale.model_path), store, ask)
+}
+
 fn run_reline(
     images: Vec<RelineInputImage>,
     mut options: RelineOptions,
     progress_tx: &Sender<RelineWorkerEvent>,
-) -> Result<RelineSuccess, RelineError> {
+) -> Result<RelineSuccess, RelineStop> {
     if images.is_empty() {
         return Err(RelineError {
             user_message: t!("launcher.new_project.open_or_download_first_error").to_string(),
             log_message: "Reline started without input images".to_string(),
-        });
+        }
+        .into());
     }
 
     check_ai_backend_health().map_err(|err| RelineError {
@@ -593,6 +687,9 @@ fn run_reline(
     let models_root = config::reline_models_dir();
     let model_choice = options.model_choice.clone();
     resolve_upscale_model(&mut options.upscale, &model_choice, &models_root, &read_catalog, &mut |entry| download_model_job(entry, &models_root, progress_tx))?;
+    // After the resolve: only a finished download names the final file, and before the first temp
+    // file: a refusal leaves nothing behind.
+    check_upscale_model(&options.upscale, &config::user_config_path(), &mut |file| ask_window_about_model(progress_tx, file))?;
     let work_dir = create_work_dir()?;
     // Display-only label: AF_UNIX socket path plus the Reline endpoint.
     let endpoint = format!(
@@ -601,7 +698,7 @@ fn run_reline(
     );
     let mut processed = Vec::with_capacity(total);
 
-    let result = (|| {
+    let result: Result<(), RelineError> = (|| {
         for (index, input) in images.iter().enumerate() {
             send_progress(progress_tx, "reline", index + 1, total);
             let stem = format!("{:04}_{}", index + 1, sanitize_file_stem(&input.name));
@@ -976,6 +1073,74 @@ mod tests {
 
         let offline = model_list_rows(&[], vec![installed("mine")]);
         assert_eq!((offline[0].name.as_str(), offline[0].filename.as_str(), offline[0].downloaded), ("mine", "mine.pth", true));
+    }
+
+    #[test]
+    fn the_model_list_says_which_files_run_code() {
+        let installed = |file: &str| RelineInstalled { name: "4x_model".to_string(), path: Path::new("/models").join(file), bytes: 1 };
+        let catalog = catalog_with_model().expect("the fixture");
+        assert!(!model_list_rows(&catalog, Vec::new())[0].runs_code, "an archive of unknown content");
+        assert!(!model_list_rows(&catalog, vec![installed("4x_model.pth")])[0].runs_code);
+        assert!(model_list_rows(&catalog, vec![installed("4x_model.pt")])[0].runs_code, "decided on the final file");
+    }
+
+    #[test]
+    fn a_disabled_upscale_loads_nothing_so_nothing_is_asked() {
+        let root = temp_root();
+        let mut off = upscale(root.path().join("absent.pt").to_str().expect("a UTF-8 temp path"));
+        off.enabled = false;
+        check_upscale_model(&off, &root.path().join("user_config.json"), &mut |file| panic!("{file}")).expect("no gate");
+    }
+
+    /// A typed path and a resolved catalog or URL model reach the gate the same way.
+    #[test]
+    fn an_enabled_upscale_of_a_pt_goes_through_the_gate() {
+        let root = temp_root();
+        let file = root.path().join("typed.pt");
+        fs::write(&file, b"weights").expect("the fixture");
+        let wanted = upscale(file.to_str().expect("a UTF-8 temp path"));
+        let refused = check_upscale_model(&wanted, &root.path().join("user_config.json"), &mut |_| CodeModelAnswer::Cancel).expect_err("refused");
+        assert!(matches!(RelineStop::from(refused), RelineStop::Declined { file } if file == "typed.pt"));
+    }
+
+    /// A flow without a dialog gets a typed error saying where to allow the file, never a run.
+    #[test]
+    fn a_refusal_without_a_dialog_says_to_run_it_in_the_window() {
+        let stop = RelineStop::from(CodeModelRefusal::NoDialog { file: "typed.pt".to_string() });
+        let RelineStop::Failed(err) = stop else { panic!("{stop:?}") };
+        assert_eq!(err.user_message, tf!("launcher.new_project.reline.code_model_no_dialog_error", file = "typed.pt"));
+    }
+
+    #[test]
+    fn the_question_waits_for_the_window_and_a_dropped_window_ends_the_wait() {
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || ask_window_about_model(&tx, "model.pt"));
+        let Ok(RelineWorkerEvent::CodeModelQuestion { file, reply }) = rx.recv() else { panic!("no question") };
+        assert_eq!(file, "model.pt");
+        reply.send(CodeModelAnswer::Run).expect("the worker waits");
+        assert_eq!(worker.join().expect("the worker"), CodeModelAnswer::Run);
+
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || ask_window_about_model(&tx, "model.pt"));
+        let question = rx.recv().expect("the question");
+        drop(question);
+        assert_eq!(worker.join().expect("the worker"), CodeModelAnswer::NoDialog);
+    }
+
+    #[test]
+    fn the_controller_answers_an_open_question_once_and_closing_it_refuses() {
+        let (reply, answer) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
+        let mut controller = RelineController { pending: Some(PendingReline { rx, question: Some(reply) }) };
+        controller.answer_code_model(false);
+        assert_eq!(answer.try_recv().ok(), Some(CodeModelAnswer::Cancel));
+        controller.answer_code_model(true);
+        assert!(answer.try_recv().is_err(), "no second answer");
+
+        let (reply, answer) = mpsc::channel::<CodeModelAnswer>();
+        let (_tx, rx) = mpsc::channel();
+        drop(RelineController { pending: Some(PendingReline { rx, question: Some(reply) }) });
+        assert!(answer.recv().is_err(), "a closed window answers nothing, so the worker stops");
     }
 
     #[test]

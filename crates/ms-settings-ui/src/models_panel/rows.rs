@@ -12,18 +12,26 @@ Key items:
 - `finished_message()`: the line a finished job leaves.
 
 Notes:
-- A leaf a sibling's shared file makes `Partial` reads as not downloaded, and a file several specs
-  list counts once in every total (`Piece`). The EasyOCR scripts are the case.
-- Display names are not here: `ms_model_store::display`.
+- A leaf a sibling's shared file makes `Partial` reads as not downloaded, and a physical file counts
+  once in every total, however many specs, links or names reach it (`Piece`). The EasyOCR scripts
+  and linked model folders are the cases.
+- A leaf with every file on disk and no marker is `RowStatus::Unverified`: not downloaded until the
+  user accepts its files, which hashes them through a job.
+- Display names are not here: `ms_model_store::display`. A row shows the short name, its tooltip
+  and every sentence the full one.
+- A button says what it does and the size column says how much, so a caption carries no size;
+  what a download would still transfer is in the button's tooltip (`DownloadOffer::hover_text`).
 - Reline is the one model whose variants are not registry leaves: `reline_model_row` builds one row
   per model of the live catalog and the disk. waifu2x is an ordinary leaf with a store of its own.
+- A Reline model that can run code when loaded carries `LeafRow::code_warning`, and an offered
+  download says the same; `RelineRow::runs_code_on_load` decides, on the final file when there is one.
 */
 
 use std::collections::HashSet;
 
 use ms_local_ai::local_ai::{LocalAiAvailability, model_runtime_availability};
-use ms_model_store::controller::{DownloadNotice, access_status_key, download_button_label, download_label_for_statuses, resume_button_label};
-use ms_model_store::display::{external_model_display_name, format_bytes, main_repo_display_name, model_display_name};
+use ms_model_store::controller::{DownloadNotice, access_status_key};
+use ms_model_store::display::{external_model_display_name, external_model_short_name, format_bytes, main_repo_display_name, main_repo_short_name, model_display_name};
 use ms_model_store::jobs::{FinishedJob, JobKind, JobProgress, JobTarget, RunningJob};
 use ms_model_store::status_view::job_progress_view;
 use ms_sysprobe::ai_models::external::{ExternalModelSpec, ExternalModelStatus};
@@ -32,7 +40,7 @@ use ms_sysprobe::ai_models::reline::{RelineRow, merge_rows};
 use ms_sysprobe::ai_models::waifu2x;
 use ms_sysprobe::ai_models::{MainRepoStatus, main_repo_manifest_size};
 
-use super::scan::{LeafFacts, RelineCatalogState, StoreSnapshot, is_hidden_entry};
+use super::scan::{DiskFile, LeafFacts, RelineCatalogState, StoreSnapshot, is_hidden_entry};
 
 /// The registry leaf of the waifu2x package.
 const WAIFU2X_LEAF_ID: &str = "waifu2x";
@@ -123,6 +131,10 @@ pub(super) enum RowStatus {
     Installed,
     /// Some of it is on disk.
     Partial,
+    /// All of it is on disk with no marker: an adoption can verify it without a download.
+    Unverified,
+    /// A package of an older build sits there, which nothing reads; a download replaces it.
+    Legacy,
     /// Nothing of its own is on disk.
     Missing,
     /// The running job works on it: progress fraction (when known) and text.
@@ -138,8 +150,18 @@ pub(super) struct DownloadOffer {
     pub(super) target: JobTarget,
     /// Why it is closed (`--no-ai`); `None`: it is open.
     pub(super) disabled_reason: Option<String>,
+    /// What the click would transfer; `None` when that is not known.
+    pub(super) transfer: Option<String>,
     /// What else the click takes, or what else the model needs.
     pub(super) tooltip: Option<String>,
+}
+
+impl DownloadOffer {
+    /// The tooltip of the button: what it transfers, then what else it takes.
+    pub(super) fn hover_text(&self) -> Option<String> {
+        let lines: Vec<&str> = self.transfer.iter().chain(&self.tooltip).map(String::as_str).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
 }
 
 /// A variant row.
@@ -147,8 +169,10 @@ pub(super) struct DownloadOffer {
 pub(super) struct LeafRow {
     /// The registry leaf id, or a Reline model's own id; salts every widget of the row.
     pub(super) leaf_id: String,
-    /// The name.
+    /// The name under its parents: short, or the model's on a one-variant model.
     pub(super) name: String,
+    /// The name on its own, for the tooltip.
+    pub(super) full_name: String,
     /// Which runtimes read it.
     pub(super) runtimes: String,
     /// Its size: exact for a pinned leaf, approximate or "size unknown" for the main repository.
@@ -159,10 +183,14 @@ pub(super) struct LeafRow {
     pub(super) download: Option<DownloadOffer>,
     /// What Verify checks, when offered (pinned and installed).
     pub(super) verify: Option<JobTarget>,
+    /// What "Accept files" adopts, when offered (`RowStatus::Unverified`).
+    pub(super) adopt: Option<JobTarget>,
     /// What Delete removes, when offered.
     pub(super) delete: Option<JobTarget>,
     /// Shown before a delete; never blocks one.
     pub(super) delete_warning: Option<String>,
+    /// The hover text of the warning mark of a file that can run code when loaded.
+    pub(super) code_warning: Option<String>,
 }
 
 /// A Type, Model or Part row.
@@ -186,6 +214,9 @@ pub(super) struct GroupRow {
     pub(super) gated_repos: Vec<&'static str>,
     /// Whether opening this row reads the live Reline list.
     pub(super) reads_reline_catalog: bool,
+    /// The several `Unverified` variants below a Model or Part row, adopted as one bundle; empty
+    /// when there is no such offer.
+    pub(super) adopt_all: Vec<&'static ExternalModelSpec>,
     /// The rows below it.
     pub(super) children: Vec<RowView>,
 }
@@ -199,25 +230,23 @@ pub(super) enum RowView {
     Leaf(Box<LeafRow>),
 }
 
-/// One thing on disk. A set of these is what makes a total count a shared file once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// One thing on disk. A set of these is what makes a total count a physical file once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Piece {
-    /// A published file of a pinned spec, keyed by where it lives.
-    File { dir: &'static str, path: &'static str, size: u64 },
+    /// A file of a pinned spec, a main-repository entry or Reline.
+    File(DiskFile),
     /// A spec's staging.
     Staged { id: &'static str, bytes: u64 },
-    /// A main-repository entry, or the waifu2x root.
-    Entry { id: &'static str, bytes: u64 },
-    /// Every Reline checkpoint on disk.
-    Reline { bytes: u64 },
+    /// The waifu2x root, measured as a whole.
+    Root { id: &'static str, bytes: u64 },
 }
 
 /// Sum of a set of pieces.
 fn total_bytes(pieces: &HashSet<Piece>) -> u64 {
     pieces.iter().fold(0_u64, |total, piece| {
         let bytes = match piece {
-            Piece::File { size, .. } => *size,
-            Piece::Staged { bytes, .. } | Piece::Entry { bytes, .. } | Piece::Reline { bytes } => *bytes,
+            Piece::File(file) => file.size,
+            Piece::Staged { bytes, .. } | Piece::Root { bytes, .. } => *bytes,
         };
         total.saturating_add(bytes)
     })
@@ -226,21 +255,16 @@ fn total_bytes(pieces: &HashSet<Piece>) -> u64 {
 /// The pieces `leaf_entry` accounts for.
 fn leaf_pieces(leaf_entry: &LeafEntry, store: &StoreSnapshot) -> Vec<Piece> {
     match (leaf_entry.artifact, store.leaves.get(leaf_entry.id)) {
-        (Artifact::Pinned(spec), Some(LeafFacts::Pinned { disk, .. })) => {
-            let files = disk.published.iter().map(|(path, size)| Piece::File { dir: spec.dir, path, size: *size });
-            files.chain((disk.staged_bytes > 0).then_some(Piece::Staged { id: spec.id, bytes: disk.staged_bytes })).collect()
+        (Artifact::Pinned(spec), Some(LeafFacts::Pinned { disk, files, .. })) => {
+            files.iter().cloned().map(Piece::File).chain((disk.staged_bytes > 0).then_some(Piece::Staged { id: spec.id, bytes: disk.staged_bytes })).collect()
         }
         (Artifact::MainRepo(entry), _) => {
             let mut ids = Vec::new();
             add_entry_ids(entry, &mut ids);
             // A required entry with a leaf of its own has its own row.
-            ids.into_iter()
-                .filter(|id| *id == entry.id || is_hidden_entry(id))
-                .map(|id| Piece::Entry { id, bytes: store.entry_bytes.get(id).copied().unwrap_or(0) })
-                .filter(|piece| matches!(piece, Piece::Entry { bytes, .. } if *bytes > 0))
-                .collect()
+            ids.into_iter().filter(|id| *id == entry.id || is_hidden_entry(id)).filter_map(|id| store.entry_files.get(id)).flatten().cloned().map(Piece::File).collect()
         }
-        (Artifact::Waifu2x, Some(LeafFacts::Waifu2x { bytes, .. })) if *bytes > 0 => vec![Piece::Entry { id: leaf_entry.id, bytes: *bytes }],
+        (Artifact::Waifu2x, Some(LeafFacts::Waifu2x { bytes, .. })) if *bytes > 0 => vec![Piece::Root { id: leaf_entry.id, bytes: *bytes }],
         (Artifact::Pinned(_) | Artifact::Reline | Artifact::Waifu2x, _) => Vec::new(),
     }
 }
@@ -249,18 +273,19 @@ fn leaf_pieces(leaf_entry: &LeafEntry, store: &StoreSnapshot) -> Vec<Piece> {
 fn disk_status(leaf_entry: &LeafEntry, store: &StoreSnapshot) -> RowStatus {
     match store.leaves.get(leaf_entry.id) {
         Some(LeafFacts::Pinned { status: ExternalModelStatus::Installed, .. }) => RowStatus::Installed,
+        Some(LeafFacts::Pinned { adoptable: true, .. }) => RowStatus::Unverified,
         // Bytes of its own, or a download of its own: what the catalog's `Partial` also says for a
-        // script that only sees a sibling's shared detector. Files present without a marker
-        // (`Missing`, adoptable) and what a failed delete left count as well: a download adopts
-        // them and a delete removes them.
+        // script that only sees a sibling's shared detector. What a failed delete left counts as
+        // well: a download finishes it and a delete removes it.
         Some(LeafFacts::Pinned { disk, own_bytes, delete_leftovers, .. }) if *own_bytes > 0 || *delete_leftovers > 0 || disk.download_started => RowStatus::Partial,
         Some(LeafFacts::Pinned { .. }) | None => RowStatus::Missing,
         Some(LeafFacts::MainRepo { status: MainRepoStatus::Present }) => RowStatus::Installed,
         Some(LeafFacts::MainRepo { status: MainRepoStatus::Partial { .. } }) => RowStatus::Partial,
         Some(LeafFacts::MainRepo { status: MainRepoStatus::Missing }) => RowStatus::Missing,
         Some(LeafFacts::Waifu2x { available: true, .. }) => RowStatus::Installed,
+        Some(LeafFacts::Waifu2x { available: false, legacy: true, .. }) => RowStatus::Legacy,
         // Files of an unfinished install: a download finishes it and a delete removes them.
-        Some(LeafFacts::Waifu2x { available: false, bytes }) => {
+        Some(LeafFacts::Waifu2x { available: false, legacy: false, bytes }) => {
             if *bytes > 0 {
                 RowStatus::Partial
             } else {
@@ -276,8 +301,18 @@ fn download_block(leaf_entry: &LeafEntry, local_ai: &LocalAiAvailability) -> Opt
     leaf_entry.runtimes.iter().all(|runtime| model_runtime_availability(*runtime, local_ai).is_err()).then(|| first_refusal.user_message())
 }
 
+/// The leaf's name under its model's and part's rows. The stores with one leaf are named as a
+/// model, so they have no shorter form.
+fn leaf_short_name(leaf_entry: &LeafEntry) -> String {
+    match leaf_entry.artifact {
+        Artifact::Pinned(spec) => external_model_short_name(spec),
+        Artifact::MainRepo(entry) => main_repo_short_name(entry),
+        Artifact::Reline | Artifact::Waifu2x => leaf_name(leaf_entry),
+    }
+}
+
 /// The leaf's display name.
-pub(super) fn leaf_name(leaf_entry: &LeafEntry) -> String {
+fn leaf_name(leaf_entry: &LeafEntry) -> String {
     match leaf_entry.artifact {
         Artifact::Pinned(spec) => external_model_display_name(spec),
         Artifact::MainRepo(entry) => main_repo_display_name(entry),
@@ -359,30 +394,37 @@ fn joined_names<'a>(leaves: impl Iterator<Item = &'a LeafEntry>) -> String {
     leaves.map(leaf_name).collect::<Vec<_>>().join(", ")
 }
 
+/// What a click transfers, as a sentence.
+fn transfer_text(size: &str) -> String {
+    tf!("settings.models.download_size_tooltip", size = size)
+}
+
 /// The Download / Resume offer of a leaf whose state on disk is `status`.
 fn download_offer(leaf_entry: &'static LeafEntry, status: &RowStatus, ctx: &RowContext<'_>) -> Option<DownloadOffer> {
-    if leaf_entry.show == Show::WhenPresent || !matches!(status, RowStatus::Partial | RowStatus::Missing) {
+    if leaf_entry.show == Show::WhenPresent || !matches!(status, RowStatus::Partial | RowStatus::Missing | RowStatus::Unverified | RowStatus::Legacy) {
         return None;
     }
-    let resume = *status == RowStatus::Partial;
+    // What is on disk stays and only the rest travels.
+    let resume = matches!(status, RowStatus::Partial | RowStatus::Unverified);
+    let caption = match status {
+        RowStatus::Legacy => t!("settings.models.update_button"),
+        _ if resume => t!("settings.models.resume_button"),
+        _ => t!("settings.models.download_button"),
+    };
     let unmet = unmet_dependencies(leaf_entry, ctx.store);
     let (pinned_deps, other_deps): (Vec<&'static LeafEntry>, Vec<&'static LeafEntry>) = unmet.into_iter().partition(|dep| matches!(dep.artifact, Artifact::Pinned(_)));
-    let (caption, target) = match leaf_entry.artifact {
+    let (transfer, target) = match leaf_entry.artifact {
         Artifact::Pinned(spec) => {
             let specs: Vec<&'static ExternalModelSpec> = pinned_deps.iter().filter_map(|dep| pinned_spec(dep)).chain([spec]).collect();
             let missing = pinned_deps.iter().filter_map(|dep| pinned_spec(dep).map(|dep_spec| missing_bytes(dep_spec, dep.id, ctx.store))).fold(missing_bytes(spec, leaf_entry.id, ctx.store), u64::saturating_add);
-            (if resume { resume_button_label(missing) } else { download_button_label(missing) }, JobTarget::Pinned(specs))
+            let transfer = if missing == 0 { t!("settings.models.download_repair_tooltip").to_string() } else { transfer_text(&format_bytes(missing)) };
+            (Some(transfer), JobTarget::Pinned(specs))
         }
         Artifact::MainRepo(entry) => {
-            let caption = match (resume, main_repo_estimate(entry)) {
-                (true, _) => t!("settings.models.resume_button").to_string(),
-                (false, Some(size)) => tf!("settings.models.download_estimate_button", size = format_bytes(size)),
-                (false, None) => t!("settings.models.download_button").to_string(),
-            };
-            (caption, JobTarget::MainRepo(entry))
+            let estimate = main_repo_estimate(entry).filter(|_| !resume);
+            (estimate.map(|size| transfer_text(&tf!("settings.models.size_estimate_label", size = format_bytes(size)))), JobTarget::MainRepo(entry))
         }
-        // The archive unpacks into a new generation, so nothing resumes but the transfer.
-        Artifact::Waifu2x => (download_button_label(waifu2x_size()?), JobTarget::Waifu2x),
+        Artifact::Waifu2x => (Some(transfer_text(&format_bytes(waifu2x_size()?))), JobTarget::Waifu2x),
         Artifact::Reline => return None,
     };
     // A main-repository target fetches its `requires`; only a pinned one takes dependencies here.
@@ -393,7 +435,7 @@ fn download_offer(leaf_entry: &'static LeafEntry, status: &RowStatus, ctx: &RowC
         (None, false) => Some(tf!("settings.models.download_also_needs_tooltip", names = needed)),
         (None, true) => None,
     };
-    Some(DownloadOffer { caption, target, disabled_reason: download_block(leaf_entry, ctx.local_ai), tooltip })
+    Some(DownloadOffer { caption: caption.to_owned(), target, disabled_reason: download_block(leaf_entry, ctx.local_ai), transfer, tooltip })
 }
 
 /// The spec of a pinned leaf.
@@ -426,7 +468,7 @@ fn delete_warning(leaf_entry: &LeafEntry, model: &ModelEntry, store: &StoreSnaps
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// The row of one leaf. `title` replaces its name on a one-variant model.
+/// The row of one leaf. `title` replaces its short name on a one-variant model.
 fn leaf_row(leaf_entry: &'static LeafEntry, model: &ModelEntry, title: Option<&str>, ctx: &RowContext<'_>) -> LeafRow {
     let on_disk = disk_status(leaf_entry, ctx.store);
     let done = ctx.running.is_some_and(|running| running.done_ids.contains(&leaf_entry.id));
@@ -441,15 +483,20 @@ fn leaf_row(leaf_entry: &'static LeafEntry, model: &ModelEntry, title: Option<&s
     );
     let idle = running.is_none();
     let verify = pinned_spec(leaf_entry).filter(|_| idle && shown == RowStatus::Installed).map(|spec| JobTarget::Pinned(vec![spec]));
-    let delete = delete_target(leaf_entry).filter(|_| idle && shown != RowStatus::Missing);
+    let adopt = pinned_spec(leaf_entry).filter(|_| idle && shown == RowStatus::Unverified).map(|spec| JobTarget::Pinned(vec![spec]));
+    // A delete does not reach a legacy tree: only an update removes it.
+    let delete = delete_target(leaf_entry).filter(|_| idle && !matches!(shown, RowStatus::Missing | RowStatus::Legacy));
     LeafRow {
         leaf_id: leaf_entry.id.to_owned(),
-        name: title.map_or_else(|| leaf_name(leaf_entry), str::to_owned),
+        name: title.map_or_else(|| leaf_short_name(leaf_entry), str::to_owned),
+        full_name: leaf_name(leaf_entry),
         runtimes: runtimes_text(leaf_entry),
         size: size_text(leaf_entry),
         download: if idle { download_offer(leaf_entry, &shown, ctx) } else { None },
         verify,
+        adopt,
         delete_warning: delete.as_ref().and_then(|_| delete_warning(leaf_entry, model, ctx.store)),
+        code_warning: None,
         delete,
         status,
     }
@@ -458,6 +505,7 @@ fn leaf_row(leaf_entry: &'static LeafEntry, model: &ModelEntry, title: Option<&s
 /// The row of one Reline model. Its size is the catalog's for a model still to download; a model
 /// the catalog offers no file for can only be placed by hand, which the size text says.
 fn reline_row(leaf_entry: &'static LeafEntry, row: RelineRow, ctx: &RowContext<'_>) -> LeafRow {
+    let code_warning = row.runs_code_on_load().then(|| t!("settings.models.reline_runs_code_tooltip").to_owned());
     let RelineRow { entry, installed } = row;
     let target = JobTarget::Reline(entry.clone());
     let key = target.key();
@@ -477,16 +525,19 @@ fn reline_row(leaf_entry: &'static LeafEntry, row: RelineRow, ctx: &RowContext<'
         (None, None, Some(_)) => t!("settings.models.size_unknown_label").to_string(),
     };
     let offered = running.is_none() && on_disk == RowStatus::Missing && entry.url.is_some();
-    let caption = entry.size.map_or_else(|| t!("settings.models.download_button").to_string(), download_button_label);
+    let transfer = entry.size.map(|size| transfer_text(&format_bytes(size)));
     LeafRow {
         leaf_id: format!("reline.{}", entry.key()),
         runtimes: runtimes_text(leaf_entry),
         size,
         status,
-        download: offered.then(|| DownloadOffer { caption, target: target.clone(), disabled_reason: download_block(leaf_entry, ctx.local_ai), tooltip: None }),
+        download: offered.then(|| DownloadOffer { caption: t!("settings.models.download_button").to_owned(), target: target.clone(), disabled_reason: download_block(leaf_entry, ctx.local_ai), transfer, tooltip: code_warning.clone() }),
         verify: None,
+        adopt: None,
         delete: (running.is_none() && on_disk == RowStatus::Installed).then_some(target),
         delete_warning: None,
+        code_warning,
+        full_name: entry.name.clone(),
         name: entry.name,
     }
 }
@@ -510,8 +561,7 @@ fn reline_model_row(model: &'static ModelEntry, leaf_entry: &'static LeafEntry, 
     let rows: Vec<LeafRow> = merge_rows(catalog, ctx.store.reline.clone()).into_iter().map(|row| reline_row(leaf_entry, row, ctx)).collect();
     let mut tally = Tally { listed: rows.len(), ..Tally::default() };
     tally.downloaded = rows.iter().filter(|row| row.status == RowStatus::Installed).count();
-    let bytes = ctx.store.reline.iter().fold(0_u64, |total, model| total.saturating_add(model.bytes));
-    tally.pieces.extend((bytes > 0).then_some(Piece::Reline { bytes }));
+    tally.pieces.extend(ctx.store.reline_files.iter().cloned().map(Piece::File));
     let mut group = tally.clone().group(model.id.to_owned(), model_display_name(model), false, rows.into_iter().map(|row| RowView::Leaf(Box::new(row))).collect());
     group.notes.extend(reline_catalog_note(ctx.reline_catalog));
     group.reads_reline_catalog = true;
@@ -532,6 +582,8 @@ struct Tally {
     downloaded: usize,
     listed: usize,
     pieces: HashSet<Piece>,
+    /// The specs of the `Unverified` variants, whose row offers an adoption.
+    adoptable: Vec<&'static ExternalModelSpec>,
 }
 
 impl Tally {
@@ -539,6 +591,7 @@ impl Tally {
         self.downloaded = self.downloaded.saturating_add(other.downloaded);
         self.listed = self.listed.saturating_add(other.listed);
         self.pieces.extend(other.pieces);
+        self.adoptable.extend(other.adoptable);
     }
 
     fn add_leaf(&mut self, leaf_entry: &LeafEntry, row: &LeafRow, store: &StoreSnapshot) {
@@ -547,11 +600,13 @@ impl Tally {
             self.downloaded = self.downloaded.saturating_add(1);
         }
         self.pieces.extend(leaf_pieces(leaf_entry, store));
+        self.adoptable.extend(pinned_spec(leaf_entry).filter(|_| row.adopt.is_some()));
     }
 
-    /// `salt` / `title` as a group row with this tally.
+    /// `salt` / `title` as a group row with this tally. A single variant keeps its own button.
     fn group(self, salt: String, title: String, default_open: bool, children: Vec<RowView>) -> GroupRow {
-        GroupRow { salt, title, default_open, downloaded: self.downloaded, listed: self.listed, bytes: total_bytes(&self.pieces), notes: Vec::new(), gated_repos: Vec::new(), reads_reline_catalog: false, children }
+        let adopt_all = if self.adoptable.len() > 1 { self.adoptable } else { Vec::new() };
+        GroupRow { salt, title, default_open, downloaded: self.downloaded, listed: self.listed, bytes: total_bytes(&self.pieces), notes: Vec::new(), gated_repos: Vec::new(), reads_reline_catalog: false, adopt_all, children }
     }
 }
 
@@ -649,7 +704,9 @@ pub(super) fn rows_for(ctx: &RowContext<'_>) -> Vec<RowView> {
             tally.add(model_tally);
         }
         if !children.is_empty() {
-            rows.push(RowView::Group(tally.group(type_salt(kind).to_owned(), type_title(kind).to_owned(), true, children)));
+            // A Type row offers no adoption: it would hash several models in one click.
+            let group = GroupRow { adopt_all: Vec::new(), ..tally.group(type_salt(kind).to_owned(), type_title(kind).to_owned(), true, children) };
+            rows.push(RowView::Group(group));
         }
     }
     rows
@@ -674,10 +731,16 @@ impl PaneMessage {
     }
 }
 
-/// The caption a notice about `job` names: what downloads its specs again.
+/// The caption a notice about `job` names: the button the row offers then. Files stay on disk after
+/// a mismatch or a cancel, and after a verify unless it removed them all.
 fn repair_button(job: &FinishedJob) -> String {
-    let statuses: Vec<(&ExternalModelSpec, ExternalModelStatus)> = job.target.specs().iter().map(|spec| (*spec, ExternalModelStatus::Missing)).collect();
-    download_label_for_statuses(&statuses)
+    let listed = job.target.specs().iter().map(|spec| spec.files.len()).sum::<usize>();
+    repair_caption(job.notice.as_ref(), listed).to_owned()
+}
+
+/// [`repair_button`] of a notice about a target of `listed` files.
+fn repair_caption(notice: Option<&DownloadNotice>, listed: usize) -> &'static str {
+    if matches!(notice, Some(DownloadNotice::VerifyRemoved { files }) if *files >= listed) { t!("settings.models.download_button") } else { t!("settings.models.resume_button") }
 }
 
 /// The line `job` leaves, `None` for a download or verify that needs no comment.

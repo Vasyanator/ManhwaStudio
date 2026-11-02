@@ -43,7 +43,8 @@ overlay, overwrite confirm).
 - `processing_ui.rs`: stitch, image-processing, waifu2x and Reline sections, Reline model catalog
   combo and the simplified Reline gallery.
 - `options.rs`: ribbon-image snapshots for workers, option parsers, `can_start_*` predicates.
-- `jobs.rs`: `start_*` / `poll_*` for every controller, `handle_window_closed`, the test-chapter
+- `jobs.rs`: `start_*` / `poll_*` for every controller, `show_reline_code_confirm` (the question a
+  waiting Reline worker asked, dropped with the window), `handle_window_closed`, the test-chapter
   site check (wasm/native twins), progress stage/operation titles, stitch status names.
 - `save.rs`: save section, project-catalog selection helpers, the save launch flow and the
   overwrite check.

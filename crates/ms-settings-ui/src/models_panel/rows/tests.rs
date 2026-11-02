@@ -2,9 +2,10 @@
 
 use super::super::scan::pinned_own_bytes;
 use super::*;
+use super::super::scan::{DiskFile, FileKey};
 use ms_sysprobe::ai_models::easyocr::{EASYOCR_DETECTOR_FILE, EasyOcrScript, easyocr_spec};
 use ms_sysprobe::ai_models::external::ExternalDiskFacts;
-use ms_sysprobe::ai_models::external_catalog::{FLUX2_KLEIN_9B_BASE, FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q8_0, all_specs};
+use ms_sysprobe::ai_models::external_catalog::{FLUX1_FILL_COMPONENTS, FLUX1_FILL_GGUF_Q8_0, FLUX2_KLEIN_9B_BASE, FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q8_0, all_specs};
 use ms_sysprobe::ai_models::reline::{RelineCatalogEntry, RelineInstalled};
 use serde_json::Value;
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -16,11 +17,26 @@ fn english() -> MutexGuard<'static, ()> {
     guard
 }
 
+/// A file at a fictional place.
+fn file_at(path: &str, size: u64) -> DiskFile {
+    DiskFile { key: FileKey::Path(path.to_owned()), size }
+}
+
 /// The facts a stat of `spec` would give with `published` of its files on disk.
 fn pinned_facts(spec: &'static ExternalModelSpec, status: ExternalModelStatus, published: &[&'static str]) -> LeafFacts {
-    let published = spec.files.iter().filter(|file| published.contains(&file.path)).map(|file| (file.path, file.size)).collect();
+    let published: Vec<(&'static str, u64)> = spec.files.iter().filter(|file| published.contains(&file.path)).map(|file| (file.path, file.size)).collect();
+    let files = published.iter().map(|(path, size)| file_at(&format!("{}/{path}", spec.dir), *size)).collect();
     let disk = ExternalDiskFacts { published, staged_bytes: 0, download_started: false };
-    LeafFacts::Pinned { status, own_bytes: pinned_own_bytes(spec, &disk, &all_specs()), disk, delete_leftovers: 0 }
+    LeafFacts::Pinned { status, files, own_bytes: pinned_own_bytes(spec, &disk, &all_specs()), adoptable: false, disk, delete_leftovers: 0 }
+}
+
+/// [`pinned_facts`] of a spec with every file on disk and no marker.
+fn adoptable(spec: &'static ExternalModelSpec) -> (&'static str, LeafFacts) {
+    let mut facts = pinned_facts(spec, ExternalModelStatus::Missing, &all_files(spec));
+    if let LeafFacts::Pinned { adoptable, .. } = &mut facts {
+        *adoptable = true;
+    }
+    (spec.id, facts)
 }
 
 fn all_files(spec: &'static ExternalModelSpec) -> Vec<&'static str> {
@@ -96,7 +112,7 @@ fn a_leaf_needs_a_runtime_of_this_platform() {
 #[test]
 fn the_reline_row_opens_on_a_catalog_and_keeps_the_disk_offline() {
     let _locale = english();
-    let on_disk = StoreSnapshot { reline: vec![RelineInstalled { name: "mine".to_owned(), path: "/m/mine.pth".into(), bytes: 2048 }], ..StoreSnapshot::default() };
+    let on_disk = StoreSnapshot { reline: vec![RelineInstalled { name: "mine".to_owned(), path: "/m/mine.pth".into(), bytes: 2048 }], reline_files: vec![file_at("/m/mine.pth", 2048)], ..StoreSnapshot::default() };
     let rows = rows_for(&RowContext { store: &on_disk, running: None, reline_catalog: &RelineCatalogState::Unavailable, local_ai: &allowed(), runtime_exists: &every_runtime });
     let group = group_of(&rows, "reline");
     assert!(group.reads_reline_catalog);
@@ -114,6 +130,29 @@ fn the_reline_row_opens_on_a_catalog_and_keeps_the_disk_offline() {
     assert!(group.reads_reline_catalog);
 }
 
+#[test]
+fn a_reline_file_that_runs_code_carries_the_mark_and_its_download_says_so() {
+    let _locale = english();
+    let mut entries = vec![RelineCatalogEntry { filename: "4x_pt.pt".to_owned(), ..reline_entry("4x_pt", Some("https://bucket.invalid/4x_pt.pt"), Some(2048)) }];
+    entries.push(reline_entry("4x_archive", Some("https://bucket.invalid/4x_archive.tar.xz"), Some(2048)));
+    entries.push(reline_entry("4x_held", Some("https://bucket.invalid/4x_held.tar.xz"), Some(2048)));
+    let catalog = RelineCatalogState::Ready(Arc::new(entries));
+    let store = StoreSnapshot { reline: vec![RelineInstalled { name: "4x_held".to_owned(), path: "/m/4x_held.pt".into(), bytes: 2048 }], ..StoreSnapshot::default() };
+    let rows = rows_for(&RowContext { store: &store, running: None, reline_catalog: &catalog, local_ai: &allowed(), runtime_exists: &every_runtime });
+    let warning = t!("settings.models.reline_runs_code_tooltip");
+
+    let plain = leaf_of(&rows, "reline.4x_pt");
+    assert_eq!(plain.code_warning.as_deref(), Some(warning));
+    let offer = plain.download.as_ref().unwrap_or_else(|| panic!("a download is offered"));
+    assert!(offer.hover_text().is_some_and(|text| text.contains(warning)), "{:?}", offer.hover_text());
+
+    let archive = leaf_of(&rows, "reline.4x_archive");
+    assert_eq!(archive.code_warning, None, "its content is unknown before the download");
+    assert!(!archive.download.as_ref().and_then(DownloadOffer::hover_text).is_some_and(|text| text.contains(warning)));
+
+    assert_eq!(leaf_of(&rows, "reline.4x_held").code_warning.as_deref(), Some(warning), "the unpacked file decides");
+}
+
 fn reline_entry(name: &str, url: Option<&str>, size: Option<u64>) -> RelineCatalogEntry {
     RelineCatalogEntry { name: name.to_owned(), filename: format!("{name}.tar.xz"), url: url.map(str::to_owned), source_page: None, size }
 }
@@ -129,7 +168,8 @@ fn a_catalog_model_offers_its_download_at_the_catalogs_size() {
     let row = leaf_of(&rows, "reline.4x_a");
     assert_eq!(row.status, RowStatus::Missing);
     assert_eq!(row.size, format_bytes(2048));
-    assert_eq!(offer(row).caption, download_button_label(2048));
+    assert_eq!(offer(row).caption, t!("settings.models.download_button"));
+    assert!(offer(row).hover_text().unwrap_or_default().contains(&format_bytes(2048)));
     assert!(matches!(&offer(row).target, JobTarget::Reline(entry) if entry.name == "4x_a"));
     assert!(row.delete.is_none());
 
@@ -140,6 +180,7 @@ fn a_catalog_model_offers_its_download_at_the_catalogs_size() {
     let unsized_row = leaf_of(&rows, "reline.4x_c");
     assert_eq!(unsized_row.size, t!("settings.models.size_unknown_label"));
     assert_eq!(offer(unsized_row).caption, t!("settings.models.download_button"));
+    assert_eq!(offer(unsized_row).hover_text(), None);
 }
 
 #[test]
@@ -168,7 +209,7 @@ fn no_ai_closes_a_reline_download() {
 fn the_waifu2x_row_follows_its_probe() {
     let _locale = english();
     let package_size = waifu2x::package().map(|package| package.size).ok();
-    let with = |available, bytes| store(vec![("waifu2x", LeafFacts::Waifu2x { available, bytes })]);
+    let with = |available, bytes| store(vec![("waifu2x", LeafFacts::Waifu2x { available, bytes, legacy: false })]);
     let rows = rows_over(&with(false, 0));
     let row = leaf_of(&rows, "waifu2x");
     assert_eq!(row.status, RowStatus::Missing);
@@ -176,7 +217,8 @@ fn the_waifu2x_row_follows_its_probe() {
     match package_size {
         Some(size) => {
             assert_eq!(row.size, format_bytes(size));
-            assert_eq!(offer(row).caption, download_button_label(size));
+            assert_eq!(offer(row).caption, t!("settings.models.download_button"));
+            assert!(offer(row).hover_text().unwrap_or_default().contains(&format_bytes(size)));
             assert!(matches!(offer(row).target, JobTarget::Waifu2x));
             assert!(offer(row).disabled_reason.is_none());
         }
@@ -190,6 +232,26 @@ fn the_waifu2x_row_follows_its_probe() {
 
     let unfinished = rows_over(&with(false, 10));
     assert_eq!(leaf_of(&unfinished, "waifu2x").status, RowStatus::Partial);
+}
+
+/// The layout of older builds is no unfinished install: nothing reads it, an update replaces it,
+/// and a delete would not reach it.
+#[test]
+fn a_legacy_waifu2x_tree_reads_as_such_and_only_offers_the_update() {
+    let _locale = english();
+    let facts = store(vec![("waifu2x", LeafFacts::Waifu2x { available: false, bytes: 150, legacy: true })]);
+    let rows = rows_over(&facts);
+    let row = leaf_of(&rows, "waifu2x");
+    assert_eq!(row.status, RowStatus::Legacy);
+    assert!(row.delete.is_none() && row.verify.is_none() && row.adopt.is_none());
+    if waifu2x::package().is_ok() {
+        assert_eq!(offer(row).caption, t!("settings.models.update_button"));
+    }
+    assert_eq!(group_of(&rows, "other").downloaded, 0, "not usable, so not downloaded");
+    assert_eq!(group_of(&rows, "other").bytes, 150, "its files still take the space");
+
+    let new_install = store(vec![("waifu2x", LeafFacts::Waifu2x { available: true, bytes: 150, legacy: true })]);
+    assert_eq!(leaf_of(&rows_over(&new_install), "waifu2x").status, RowStatus::Installed, "a working generation wins");
 }
 
 #[test]
@@ -258,7 +320,9 @@ fn a_pinned_download_takes_its_unmet_pinned_dependencies() {
     assert_eq!(target_ids(&download.target), vec![FLUX2_KLEIN_9B_BASE.id, spec.id], "the base first");
     let tooltip = download.tooltip.clone().unwrap_or_default();
     assert!(tooltip.contains(&external_model_display_name(&FLUX2_KLEIN_9B_BASE)), "{tooltip}");
-    assert_eq!(download.caption, download_button_label(FLUX2_KLEIN_9B_BASE.total_bytes().saturating_add(spec.total_bytes())));
+    assert_eq!(download.caption, t!("settings.models.download_button"), "the size is a column");
+    let transfer = format_bytes(FLUX2_KLEIN_9B_BASE.total_bytes().saturating_add(spec.total_bytes()));
+    assert!(download.hover_text().unwrap_or_default().contains(&transfer), "the base counts in what is transferred");
 
     let rows = rows_over(&store(vec![installed(&FLUX2_KLEIN_9B_BASE)]));
     let download = offer(leaf_of(&rows, spec.id));
@@ -328,7 +392,8 @@ fn a_script_that_only_sees_the_shared_detector_is_not_downloaded() {
     let row = leaf_of(&rows, second.id);
     assert_eq!(row.status, RowStatus::Missing);
     assert!(row.delete.is_none(), "a delete would have nothing of its own to take");
-    assert_eq!(offer(row).caption, download_button_label(second.total_bytes().saturating_sub(detector.download_size())), "only the rest is transferred");
+    let rest = format_bytes(second.total_bytes().saturating_sub(detector.download_size()));
+    assert!(offer(row).hover_text().unwrap_or_default().contains(&rest), "only the rest is transferred");
 
     let group = group_of(&rows, "easyocr");
     assert_eq!((group.downloaded, group.listed), (1, 14));
@@ -353,18 +418,115 @@ fn a_started_download_of_a_script_stays_partial() {
     assert!(row.delete.is_some());
 }
 
-/// Files without a marker read `Missing` in the catalog; a download adopts them by hash, a delete
-/// removes them. So does what a failed delete left.
+/// Files without a marker read `Missing` in the catalog: the row says what they are and offers the
+/// explicit adoption, next to the download that repairs a file a mismatch names, and a delete.
 #[test]
-fn own_files_without_a_marker_can_be_finished_or_removed() {
+fn files_without_a_marker_are_unverified_and_not_downloaded() {
     let _locale = english();
-    let spec = &FLUX2_KLEIN_9B_BASE;
-    let facts = store(vec![(spec.id, pinned_facts(spec, ExternalModelStatus::Missing, &all_files(spec)))]);
-    let rows = rows_over(&facts);
+    let spec = &FLUX1_FILL_COMPONENTS;
+    let rows = rows_over(&store(vec![adoptable(spec)]));
+    let row = leaf_of(&rows, spec.id);
+    assert_eq!(row.status, RowStatus::Unverified);
+    assert_eq!(row.adopt.as_ref().map(target_ids), Some(vec![spec.id]));
+    assert!(row.verify.is_none() && row.delete.is_some());
+    assert_eq!(offer(row).caption, t!("settings.models.resume_button"));
+    assert_eq!(offer(row).hover_text().as_deref(), Some(t!("settings.models.download_repair_tooltip")));
+
+    let group = group_of(&rows, "flux1_fill");
+    assert_eq!(group.downloaded, 0, "unverified files are not a download");
+    assert_eq!(group.bytes, spec.files.iter().map(|file| file.size).sum::<u64>(), "but they take the space");
+    assert!(group.adopt_all.is_empty(), "one variant keeps its own button");
+}
+
+/// A tombstoned spec is never adoptable, whatever is still there: the probe says so.
+#[test]
+fn what_a_delete_left_has_no_adoption() {
+    let _locale = english();
+    let spec = &FLUX1_FILL_COMPONENTS;
+    let rows = rows_over(&store(vec![(spec.id, pinned_facts(spec, ExternalModelStatus::Missing, &all_files(spec)))]));
     let row = leaf_of(&rows, spec.id);
     assert_eq!(row.status, RowStatus::Partial);
+    assert!(row.adopt.is_none());
     assert!(row.delete.is_some());
-    assert_eq!(offer(row).caption, resume_button_label(0));
+    assert_eq!(offer(row).caption, t!("settings.models.resume_button"));
+}
+
+#[test]
+fn several_unverified_variants_are_one_adoption_below_a_model_and_none_on_a_type() {
+    let _locale = english();
+    let rows = rows_over(&store(vec![adoptable(&FLUX1_FILL_COMPONENTS), adoptable(&FLUX1_FILL_GGUF_Q8_0)]));
+    let ids: Vec<&str> = group_of(&rows, "flux1_fill").adopt_all.iter().map(|spec| spec.id).collect();
+    assert_eq!(ids, vec![FLUX1_FILL_COMPONENTS.id, FLUX1_FILL_GGUF_Q8_0.id]);
+    assert!(group_of(&rows, "inpaint").adopt_all.is_empty());
+}
+
+#[test]
+fn a_running_adoption_takes_the_button_and_no_bundle_is_left() {
+    let _locale = english();
+    let running = RunningRef { key: String::new(), seq: 1, kind: JobKind::Adopt, name: "x".to_owned(), target_ids: vec![FLUX1_FILL_COMPONENTS.id], done_ids: Vec::new(), progress: None, cancel_requested: false };
+    let facts = store(vec![adoptable(&FLUX1_FILL_COMPONENTS), adoptable(&FLUX1_FILL_GGUF_Q8_0)]);
+    let rows = rows_for(&RowContext { store: &facts, running: Some(&running), reline_catalog: &RelineCatalogState::NotRead, local_ai: &allowed(), runtime_exists: &every_runtime });
+    assert!(matches!(leaf_of(&rows, FLUX1_FILL_COMPONENTS.id).status, RowStatus::Running(..)));
+    assert!(leaf_of(&rows, FLUX1_FILL_COMPONENTS.id).adopt.is_none());
+    assert!(group_of(&rows, "flux1_fill").adopt_all.is_empty());
+}
+
+/// A file two rows reach through links counts once on the row above both.
+#[test]
+fn one_physical_file_counts_once_in_every_total() {
+    let _locale = english();
+    let mut first = pinned_facts(&FLUX1_FILL_COMPONENTS, ExternalModelStatus::Installed, &[]);
+    let mut second = pinned_facts(&FLUX1_FILL_GGUF_Q8_0, ExternalModelStatus::Installed, &[]);
+    for facts in [&mut first, &mut second] {
+        if let LeafFacts::Pinned { files, .. } = facts {
+            files.push(file_at("/models/the_one_file.bin", 1000));
+        }
+    }
+    let rows = rows_over(&store(vec![(FLUX1_FILL_COMPONENTS.id, first), (FLUX1_FILL_GGUF_Q8_0.id, second)]));
+    assert_eq!(group_of(&rows, "flux1_fill").bytes, 1000);
+    assert_eq!(group_of(&rows, "inpaint").bytes, 1000);
+}
+
+/// Everything the columns show, and the name that leaves the parents' words to the parents.
+#[test]
+fn a_variant_row_carries_its_columns_and_a_short_name() {
+    let _locale = english();
+    let rows = rows_over(&StoreSnapshot::default());
+    let row = leaf_of(&rows, FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q8_0.id);
+    assert_eq!(row.name, "GGUF Q8_0");
+    assert_eq!(row.full_name, external_model_display_name(&FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q8_0));
+    assert_eq!(row.size, format_bytes(FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q8_0.total_bytes()));
+    assert!(row.runtimes.contains(t!("settings.models.runtime.sdcpp")));
+    assert_eq!(offer(row).caption, t!("settings.models.download_button"));
+    assert_eq!(leaf_of(&rows, "lama_best").name, "best");
+    assert_eq!(leaf_of(&rows, "paddle_rec_korean").name, t!("settings.models.short.paddle_korean"));
+}
+
+/// Short names lean on their parents, so they must tell the siblings apart.
+#[test]
+fn short_names_are_distinct_among_siblings() {
+    fn check(rows: &[RowView]) {
+        let mut seen = HashSet::new();
+        for row in rows {
+            match row {
+                RowView::Leaf(leaf) => assert!(seen.insert(leaf.name.clone()), "{} repeats", leaf.name),
+                RowView::Group(group) => check(&group.children),
+            }
+        }
+    }
+    let _locale = english();
+    let on_disk = all_leaves().filter_map(|leaf_entry| pinned_spec(leaf_entry).map(installed)).collect();
+    check(&rows_over(&store(on_disk)));
+}
+
+/// A verify that left files names the Resume button the row then offers, one that took everything
+/// the Download button.
+#[test]
+fn a_notice_names_the_button_the_row_offers() {
+    let _locale = english();
+    assert_eq!(repair_caption(Some(&DownloadNotice::VerifyRemoved { files: 1 }), 3), t!("settings.models.resume_button"));
+    assert_eq!(repair_caption(Some(&DownloadNotice::VerifyRemoved { files: 3 }), 3), t!("settings.models.download_button"));
+    assert_eq!(repair_caption(Some(&DownloadNotice::AdoptCancelled), 3), t!("settings.models.resume_button"));
 }
 
 #[test]
@@ -375,7 +537,7 @@ fn a_hidden_requirement_counts_with_its_rows_and_a_listed_one_on_its_own_row() {
         ("lama_large_512px", LeafFacts::MainRepo { status: MainRepoStatus::Present }),
         ("paddle_detector", LeafFacts::MainRepo { status: MainRepoStatus::Present }),
     ]);
-    facts.entry_bytes = [("lama_best", 100), ("lama_large_512px", 10), ("lama_v2_config", 1), ("paddle_detector", 50)].into_iter().collect();
+    facts.entry_files = [("lama_best", 100), ("lama_large_512px", 10), ("lama_v2_config", 1), ("paddle_detector", 50)].into_iter().map(|(id, size)| (id, vec![file_at(id, size)])).collect();
     let rows = rows_over(&facts);
     assert_eq!(group_of(&rows, "lama").bytes, 111, "the hidden config counts once");
     assert_eq!(group_of(&rows, "paddle_ocr.recognizers").bytes, 0, "the detector has its own row");
@@ -413,6 +575,7 @@ fn a_one_variant_model_is_one_row_and_a_gated_model_is_a_group_with_one_token_ro
     let rows = rows_over(&StoreSnapshot::default());
     assert!(find_group(&rows, "aot").is_none());
     assert_eq!(leaf_of(&rows, "aot").name, "AOT");
+    assert_eq!(leaf_of(&rows, "waifu2x").name, "waifu2x");
     assert!(group_of(&rows, "inpaint").default_open, "types start open");
     assert!(!group_of(&rows, "lama").default_open, "models start closed");
 

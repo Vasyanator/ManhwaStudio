@@ -18,10 +18,11 @@ Main responsibilities:
 - robust to client disconnect: BrokenPipe/ConnectionReset/clean EOF drop the
   connection quietly (quiet disconnect handling);
 - sanitize the outbound error text of a failed handler
-  (`runtime.error_text.sanitize_torch_error`) while the untouched text stays in
-  the process log via `traceback.print_exc()`. The call is unconditional; what
-  it actually rewrites is decided inside `error_text`, which is ROCm-gated and
-  a pass-through by default.
+  (`runtime.error_text.sanitize_torch_error`) while the untouched text and its
+  traceback stay in the process log through `log.exception`, which the
+  entrypoint also persists (`ai_backend.py`, `backend-errors.log`). The call is
+  unconditional; what it actually rewrites is decided inside `error_text`, which
+  is ROCm-gated and a pass-through by default.
 
 Notes:
 One `Dispatcher` instance serves one connection. It is constructed with the
@@ -33,6 +34,7 @@ events fan out to it.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -61,6 +63,8 @@ from .protocol import (
     STATUS_OK,
 )
 from .registry import HandlerContext, Interrupted, get_handler
+
+log = logging.getLogger(__name__)
 
 # Connection-drop errors that must be swallowed quietly (a client closing
 # mid-request is normal, not a bug — quiet disconnect handling).
@@ -318,9 +322,12 @@ class Dispatcher:
                 if cancel_event.is_set():
                     self._send_response(request_id, STATUS_INTERRUPTED, {})
                 else:
-                    # `print_exc` puts the UNTOUCHED exception text and traceback
-                    # in the process log, which is the detailed technical half of
-                    # the error contract. Only the OUTBOUND copy below is
+                    # `log.exception` puts the UNTOUCHED exception text and
+                    # traceback in the process log, which is the detailed technical
+                    # half of the error contract, and it is what reaches the
+                    # on-disk error log. It names the method and the id only: the
+                    # header can carry a per-request token and the user's text.
+                    # Only the OUTBOUND copy below is
                     # sanitized, and only to drop Torch's
                     # `expandable_segments:True` OOM advice, which silently
                     # corrupts computation on this project's ROCm build. Do not
@@ -332,7 +339,11 @@ class Dispatcher:
                     # `configure_rocm_runtime()` - it returns the text
                     # byte-identical). Adding a platform test here would put the
                     # same rule in two places.
-                    traceback.print_exc()
+                    log.exception(
+                        "IPC request failed: method=%s id=%s",
+                        header.get(HEADER_METHOD),
+                        request_id,
+                    )
                     self._send_response(
                         request_id,
                         STATUS_ERROR,

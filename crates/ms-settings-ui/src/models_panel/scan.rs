@@ -7,6 +7,7 @@ never touches the filesystem or `ms_config` paths (uncached, they stat).
 
 Key items:
 - `StoreSnapshot` + `LeafFacts`: the stat-only facts of every registry leaf at one moment.
+- `DiskFile` + `FileKey`: one file as a total counts it, the physical file behind its path.
 - `probe_store()`: builds that snapshot (blocking).
 - `StoreScanner`: the latest-wins worker: a new request cancels the running one, and a superseded
   worker's answer is dropped.
@@ -17,6 +18,8 @@ Notes:
 - A scan keeps the previous answers on screen until the new ones arrive.
 - `own_bytes` is computed here, not while drawing: it compares a spec's files with the whole
   catalog, and the status it decides is read every frame.
+- `adoptable` is the stat-only `unmarked_files_present`: nothing here hashes. Only a click on the
+  row does, through a job.
 */
 
 use std::collections::HashMap;
@@ -28,12 +31,42 @@ use ms_config as config;
 use ms_sysprobe::ai_models::reline::{self, RelineCatalogEntry, RelineError, RelineInstalled};
 use ms_sysprobe::ai_models::waifu2x;
 use ms_model_store::jobs::disk_scan_roots;
-use ms_sysprobe::ai_models::disk_usage::{self, DiskUsage};
-use ms_sysprobe::ai_models::external::{ExternalDiskFacts, ExternalModelSpec, ExternalModelStatus, delete_leftovers, external_model_disk_facts, external_model_status};
+use ms_sysprobe::ai_models::disk_usage::{self, DiskUsage, PhysicalFileId};
+use ms_sysprobe::ai_models::external::{ExternalDiskFacts, ExternalModelSpec, ExternalModelStatus, delete_leftovers, external_model_disk_facts, external_model_status, unmarked_files_present};
 use ms_sysprobe::ai_models::external_catalog::all_specs;
 use ms_sysprobe::ai_models::registry::{Artifact, MainRepoEntry, all_leaves, leaf};
-use ms_sysprobe::ai_models::{MainRepoStatus, main_repo_on_disk_bytes, main_repo_status};
+use ms_sysprobe::ai_models::{MainRepoStatus, main_repo_own_paths, main_repo_status};
 use ms_thread as thread;
+
+/// What tells one file from another in a total.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum FileKey {
+    /// The physical file: a link or a second name of it is the same key.
+    Physical(PhysicalFileId),
+    /// Where it lies, when its identity could not be read: it lost a race with a delete.
+    Path(String),
+}
+
+/// One file as a total counts it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct DiskFile {
+    /// Which file it is.
+    pub(super) key: FileKey,
+    /// Its size in bytes.
+    pub(super) size: u64,
+}
+
+/// The file at `path`, followed through links, of a size the caller knows.
+fn disk_file_of_size(path: &Path, size: u64) -> DiskFile {
+    let key = PhysicalFileId::of(path).map_or_else(|_gone| FileKey::Path(path.display().to_string()), FileKey::Physical);
+    DiskFile { key, size }
+}
+
+/// The regular file at `path`, followed through links; `None` when there is none.
+fn disk_file(path: &Path) -> Option<DiskFile> {
+    let metadata = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    Some(disk_file_of_size(path, metadata.len()))
+}
 
 /// Stat-only facts of one registry leaf.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +77,13 @@ pub(super) enum LeafFacts {
         status: ExternalModelStatus,
         /// What it has on disk.
         disk: ExternalDiskFacts,
+        /// The published files of `disk`, as totals count them.
+        files: Vec<DiskFile>,
         /// The bytes only this spec accounts for ([`pinned_own_bytes`]).
         own_bytes: u64,
+        /// Every file is on disk at its exact size and no marker exists: an adoption can mark it
+        /// without a download (`unmarked_files_present`; a tombstone rules it out).
+        adoptable: bool,
         /// Files a failed delete left behind.
         delete_leftovers: usize,
     },
@@ -60,6 +98,8 @@ pub(super) enum LeafFacts {
         available: bool,
         /// What its root holds, an unfinished install included.
         bytes: u64,
+        /// The package sits there in the layout of older builds, which nothing reads.
+        legacy: bool,
     },
 }
 
@@ -68,10 +108,12 @@ pub(super) enum LeafFacts {
 pub(super) struct StoreSnapshot {
     /// Facts by leaf id.
     pub(super) leaves: HashMap<&'static str, LeafFacts>,
-    /// On-disk bytes by main-repository entry id: every leaf's entry and what it `requires`.
-    pub(super) entry_bytes: HashMap<&'static str, u64>,
+    /// Files on disk by main-repository entry id: every leaf's entry and what it `requires`.
+    pub(super) entry_files: HashMap<&'static str, Vec<DiskFile>>,
     /// The Reline checkpoints on disk.
     pub(super) reline: Vec<RelineInstalled>,
+    /// Those checkpoints, as totals count them.
+    pub(super) reline_files: Vec<DiskFile>,
 }
 
 /// Where the stores live. Uncached `ms_config` paths: resolved on the worker.
@@ -96,14 +138,21 @@ pub(super) fn pinned_own_bytes(spec: &ExternalModelSpec, disk: &ExternalDiskFact
         .fold(disk.staged_bytes, |total, (_path, size)| total.saturating_add(*size))
 }
 
-/// Adds `entry` and whatever it `requires` to `sizes`.
-fn add_entry_bytes(models_root: &Path, entry: &'static MainRepoEntry, sizes: &mut HashMap<&'static str, u64>) {
-    if !sizes.contains_key(entry.id) {
-        sizes.insert(entry.id, main_repo_on_disk_bytes(models_root, entry));
+/// Adds `entry` and whatever it `requires` to `files`.
+fn add_entry_files(models_root: &Path, entry: &'static MainRepoEntry, files: &mut HashMap<&'static str, Vec<DiskFile>>) {
+    if !files.contains_key(entry.id) {
+        files.insert(entry.id, main_repo_own_paths(models_root, entry).iter().filter_map(|path| disk_file(path)).collect());
         for required in entry.requires {
-            add_entry_bytes(models_root, required, sizes);
+            add_entry_files(models_root, required, files);
         }
     }
+}
+
+/// The published files of `spec` as totals count them. A file that vanished since the stat of
+/// `disk` keeps its place, under its path.
+fn pinned_files(side_models_root: &Path, spec: &ExternalModelSpec, disk: &ExternalDiskFacts) -> Vec<DiskFile> {
+    let dir = spec.local_dir(side_models_root);
+    disk.published.iter().map(|(path, size)| disk_file_of_size(&dir.join(path), *size)).collect()
 }
 
 /// Stats every leaf. `None` when `cancel` was set meanwhile. Blocking, worker threads only.
@@ -120,20 +169,23 @@ pub(super) fn probe_store(roots: &ScanRoots, cancel: &AtomicBool) -> Option<Stor
                 let disk = external_model_disk_facts(side_models_root, spec);
                 LeafFacts::Pinned {
                     status: external_model_status(side_models_root, spec),
+                    files: pinned_files(side_models_root, spec, &disk),
                     own_bytes: pinned_own_bytes(spec, &disk, &catalog),
+                    adoptable: unmarked_files_present(side_models_root, spec),
                     delete_leftovers: delete_leftovers(side_models_root, spec, &catalog).len(),
                     disk,
                 }
             }
             Artifact::MainRepo(repo_entry) => {
-                add_entry_bytes(models_root, repo_entry, &mut snapshot.entry_bytes);
+                add_entry_files(models_root, repo_entry, &mut snapshot.entry_files);
                 LeafFacts::MainRepo { status: main_repo_status(models_root, repo_entry) }
             }
             Artifact::Reline => {
                 snapshot.reline = reline::installed_models(&roots.reline);
+                snapshot.reline_files = snapshot.reline.iter().map(|model| disk_file_of_size(&model.path, model.bytes)).collect();
                 continue;
             }
-            Artifact::Waifu2x => LeafFacts::Waifu2x { available: waifu2x::probe(&roots.waifu2x).is_available(), bytes: root_bytes(&roots.waifu2x, cancel)? },
+            Artifact::Waifu2x => LeafFacts::Waifu2x { available: waifu2x::probe(&roots.waifu2x).is_available(), bytes: root_bytes(&roots.waifu2x, cancel)?, legacy: waifu2x::legacy_install_present(&roots.waifu2x) },
         };
         snapshot.leaves.insert(entry.id, facts);
     }
@@ -381,7 +433,60 @@ mod tests {
 
         let snapshot = probe_store(&roots_in(root.path()), &AtomicBool::new(false)).unwrap_or_else(|| panic!("not cancelled"));
         assert_eq!(snapshot.reline.iter().map(|model| model.name.as_str()).collect::<Vec<_>>(), ["4x_model"]);
-        assert_eq!(snapshot.leaves.get("waifu2x"), Some(&LeafFacts::Waifu2x { available: false, bytes: 3 }));
+        assert_eq!(snapshot.leaves.get("waifu2x"), Some(&LeafFacts::Waifu2x { available: false, bytes: 3, legacy: false }));
+    }
+
+    /// Sparse files of every path of `spec`: only the lengths are read.
+    fn put_files_of(root: &Path, spec: &ExternalModelSpec) {
+        for file in spec.files {
+            let path = spec.local_dir(root).join(file.path);
+            std::fs::create_dir_all(path.parent().unwrap_or(root)).unwrap_or_else(|err| panic!("{err}"));
+            std::fs::File::create(&path).and_then(|created| created.set_len(file.size)).unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+
+    #[test]
+    fn every_file_without_a_marker_is_adoptable_until_a_tombstone_says_otherwise() {
+        let root = temp_root();
+        let spec = &ms_sysprobe::ai_models::external_catalog::FLUX2_KLEIN_9B_BASE;
+        let adoptable = |root: &Path| {
+            let snapshot = probe_store(&roots_in(root), &AtomicBool::new(false)).unwrap_or_else(|| panic!("not cancelled"));
+            matches!(snapshot.leaves.get(spec.id), Some(LeafFacts::Pinned { adoptable: true, .. }))
+        };
+        assert!(!adoptable(root.path()), "nothing on disk");
+        put_files_of(root.path(), spec);
+        assert!(adoptable(root.path()));
+        // The tombstone of a `Shared` directory; the name is the delete's own.
+        std::fs::write(spec.local_dir(root.path()).join(format!(".ms_model_deleted.{}.json", spec.id)), b"{}").unwrap_or_else(|err| panic!("{err}"));
+        assert!(!adoptable(root.path()), "the user deleted it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_and_a_symlink_of_a_checkpoint_are_one_file() {
+        let root = temp_root();
+        let reline_dir = root.path().join("Reline");
+        std::fs::create_dir_all(&reline_dir).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(reline_dir.join("a.pth"), b"weights").unwrap_or_else(|err| panic!("{err}"));
+        std::fs::hard_link(reline_dir.join("a.pth"), reline_dir.join("b.pth")).unwrap_or_else(|err| panic!("{err}"));
+        std::os::unix::fs::symlink(reline_dir.join("a.pth"), reline_dir.join("c.pth")).unwrap_or_else(|err| panic!("{err}"));
+
+        let snapshot = probe_store(&roots_in(root.path()), &AtomicBool::new(false)).unwrap_or_else(|| panic!("not cancelled"));
+        let keys: std::collections::HashSet<_> = snapshot.reline_files.iter().map(|file| file.key.clone()).collect();
+        assert!(snapshot.reline_files.len() >= 2, "{:?}", snapshot.reline_files);
+        assert_eq!(keys.len(), 1);
+    }
+
+    #[test]
+    fn a_legacy_waifu2x_tree_is_reported() {
+        let root = temp_root();
+        let Ok(package) = waifu2x::package() else { return };
+        let dir = root.path().join("waifu2x").join(package.dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(dir.join(package.library), b"lib").unwrap_or_else(|err| panic!("{err}"));
+
+        let snapshot = probe_store(&roots_in(root.path()), &AtomicBool::new(false)).unwrap_or_else(|| panic!("not cancelled"));
+        assert_eq!(snapshot.leaves.get("waifu2x"), Some(&LeafFacts::Waifu2x { available: false, bytes: 3, legacy: true }));
     }
 
     #[test]

@@ -10,6 +10,8 @@ Key items:
 - `open_folder_dialog` / `open_file_dialog`, `start_quick_download`, `start_test_chapter_download`,
   `start_waifu2x`, `start_reline`, `start_image_processing`.
 - `poll_*` for every controller (called from `NewProjectWindowState::poll`).
+- `show_reline_code_confirm`, `reline_code_modal`: the question before a Reline model that can run
+  code.
 - `handle_window_closed`, `cancel_quick_download_slot`.
 - `check_test_chapter_site_availability` (wasm and native twins), `progress_stage_title`.
 
@@ -766,6 +768,15 @@ impl NewProjectWindowState {
                     });
                     self.import_status = progress_status_label(&stage, current, total);
                 }
+                RelineEvent::CodeModelQuestion { file } => {
+                    self.reline_code_confirm = Some(reline_code_modal(&file));
+                }
+                RelineEvent::Declined { file } => {
+                    ms_log::runtime_log::log_info(format!("[new-project] Reline declined: file={file}"));
+                    self.active_progress = None;
+                    self.last_error = None;
+                    self.import_status = tf!("launcher.new_project.reline.code_model_declined_status", file = file);
+                }
                 RelineEvent::Completed(result) => {
                     let page_count = result.pages.len();
                     self.ribbon.replace_current(result.pages);
@@ -800,6 +811,24 @@ impl NewProjectWindowState {
                     self.last_error =
                         Some(t!("launcher.new_project.reline_bg_error").to_string());
                 }
+            }
+        }
+    }
+
+    /// Draws the open question about a Reline checkpoint and hands the answer to the waiting worker.
+    pub(super) fn show_reline_code_confirm(&mut self, ctx: &egui::Context) {
+        let Some(modal) = &self.reline_code_confirm else {
+            return;
+        };
+        match modal.show(ctx) {
+            ConfirmAnswer::Pending => {}
+            ConfirmAnswer::Yes => {
+                self.reline_code_confirm = None;
+                self.reline.answer_code_model(true);
+            }
+            ConfirmAnswer::No => {
+                self.reline_code_confirm = None;
+                self.reline.answer_code_model(false);
             }
         }
     }
@@ -850,6 +879,8 @@ impl NewProjectWindowState {
         // A question or a picker answer belongs to the session that asked; never carry it into
         // the next opening of the window.
         self.overwrite_confirm = None;
+        // The worker behind it stops when `self.reline` is replaced below: nobody answers it now.
+        self.reline_code_confirm = None;
         self.cut_like_folder_dialog = None;
         self.save_folder_dialog = None;
         // A quick download — and the test-chapter check that would start one — must not outlive
@@ -865,6 +896,17 @@ impl NewProjectWindowState {
         self.reline = RelineController::new();
         self.reline_model_catalog = RelineModelCatalogController::new();
     }
+}
+
+/// The question before a Reline checkpoint that can run code is loaded.
+fn reline_code_modal(file: &str) -> ConfirmModal {
+    let run = t!("launcher.new_project.reline.code_model_run_button");
+    ConfirmModal::new(
+        "launcher.new_project.reline.code_model_confirm_title",
+        t!("launcher.new_project.reline.code_model_confirm_title"),
+        tf!("launcher.new_project.reline.code_model_confirm_prompt", file = file, button = run),
+    )
+    .cautious(run, t!("launcher.new_project.reline.code_model_cancel_button"))
 }
 
 /// Cancels whatever holds the shared "quick_download" progress slot when the window closes: the

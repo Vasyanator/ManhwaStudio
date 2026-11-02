@@ -16,6 +16,8 @@ Key items:
 - `main_repo_display_name()`: the name of a main-repository entry.
 - `model_display_name()`: the name of a registry model row: its product name, or the localized
   name of a row that has none (the one reader of `ModelEntry::name` a UI uses).
+- `external_model_short_name()`, `main_repo_short_name()`: the same names for a list that already
+  shows the model and the part above them.
 - `format_bytes()`: integer-only, localized byte-size formatter.
 - `reline_error_message()`, `waifu2x_install_error_message()`: what a failure of those two stores
   says; a job's notice and a launcher run read the same text.
@@ -140,6 +142,131 @@ pub fn model_display_name(model: &ModelEntry) -> String {
     match model.id {
         "watermark_removal" => t!("translation.ocr_model.watermark_removal_model_name").to_owned(),
         _ => model.name.to_owned(),
+    }
+}
+
+/// A main-repository entry's name under its model's row, where the model's name would only repeat.
+/// The entry's full name for one without a shorter form. Version tokens and checkpoint names stay
+/// literal (i18n exclusions), a PaddleOCR language is translated.
+#[must_use]
+pub fn main_repo_short_name(entry: &MainRepoEntry) -> String {
+    let short = match entry.id {
+        "manga_base_onnx" => "base",
+        "manga_2025_onnx" => "2025",
+        "lama_best" => "best",
+        "lama_large_512px" => "large 512px",
+        "lama_anime_manga_big" => "anime-manga-big",
+        "lama_1anime_manga_big" => "1anime-manga-big",
+        "lama_mpe" => "MPE",
+        "paddle_detector" => t!("settings.models.short.paddle_detector"),
+        "paddle_rec_english" => t!("settings.models.short.paddle_english"),
+        "paddle_rec_latin" => t!("settings.models.short.paddle_latin"),
+        "paddle_rec_eslav" => t!("settings.models.short.paddle_eslav"),
+        "paddle_rec_korean" => t!("settings.models.short.paddle_korean"),
+        "paddle_rec_chinese" => t!("settings.models.short.paddle_chinese"),
+        "paddle_rec_thai" => t!("settings.models.short.paddle_thai"),
+        "paddle_rec_greek" => t!("settings.models.short.paddle_greek"),
+        "paddle_rec_arabic" => t!("settings.models.short.paddle_arabic"),
+        "paddle_rec_hindi" => t!("settings.models.short.paddle_hindi"),
+        "paddle_rec_telugu" => t!("settings.models.short.paddle_telugu"),
+        "paddle_rec_tamil" => t!("settings.models.short.paddle_tamil"),
+        _ => return main_repo_display_name(entry),
+    };
+    short.to_owned()
+}
+
+/// A catalog spec's name under its model's and part's rows: "GGUF Q8_0", not the whole
+/// [`external_model_display_name`], which stays the name of tooltips and job texts. A spec without
+/// a shorter form keeps its full name: the watermark networks, whose product name is all they have.
+#[must_use]
+pub fn external_model_short_name(spec: &ExternalModelSpec) -> String {
+    if let Some(name) = flux2_klein_short_name(spec).or_else(|| flux3_klein_short_name(spec)) {
+        return name;
+    }
+    if let Some(role) = flux1_fill_spec_role(spec.id) {
+        return match role {
+            Flux1FillSpecRole::Components => t!("settings.models.short.components").to_owned(),
+            Flux1FillSpecRole::Gguf(quant) => gguf_short_name(quant.wire()),
+        };
+    }
+    if let Some(variant) = PaddleVlVariant::ALL.into_iter().find(|variant| variant.spec().id == spec.id) {
+        return paddle_vl_short_name(variant).to_owned();
+    }
+    if let Some(script) = EasyOcrScript::ALL.into_iter().find(|script| easyocr_spec(*script).id == spec.id) {
+        return easyocr_script_name(script).to_owned();
+    }
+    let short = match spec.id {
+        id if id == SURYA_DETECTION_2025_05_07.id => t!("settings.models.short.surya_detection"),
+        id if id == SURYA_RECOGNITION_2025_09_23.id => t!("settings.models.short.surya_recognition"),
+        // Product and technical tokens, i18n exclusions.
+        id if id == SDXL_CONFIG_BASE.id => "base",
+        id if id == SDXL_CONFIG_INPAINT.id => "inpainting",
+        id if id == SDXL_INPAINT_FP16.id => "inpainting, fp16",
+        id if id == MANGA_OCR_BASE_TORCH.id => "base (PyTorch)",
+        _ => return external_model_display_name(spec),
+    };
+    short.to_owned()
+}
+
+/// The short name of a GGUF file: format and quant, technical literals (i18n exclusions).
+fn gguf_short_name(quant: &str) -> String {
+    format!("GGUF {quant}")
+}
+
+/// [`external_model_short_name`] of a FLUX.2 klein spec, `None` for any other spec. The dtype and
+/// quant tokens are literals, as in [`flux2_klein_display_name`].
+fn flux2_klein_short_name(spec: &ExternalModelSpec) -> Option<String> {
+    let name = match flux2_klein_spec_role(spec.id)? {
+        Flux2SpecRole::Base { .. } => t!("settings.models.short.base_files").to_owned(),
+        Flux2SpecRole::TextEncoderConfig { .. } => t!("settings.models.short.config_files").to_owned(),
+        Flux2SpecRole::SingleFileTransformer { .. } => t!("settings.models.short.single_file_sdcpp").to_owned(),
+        Flux2SpecRole::LegacyTransformer { .. } => t!("settings.models.short.diffusers_format").to_owned(),
+        Flux2SpecRole::Weights { axis, source, format, .. } => match (axis, format.quant_token()) {
+            (_, Some(quant)) => gguf_short_name(quant),
+            (Flux2WeightAxis::Transformer, None) => "bf16".to_owned(),
+            (Flux2WeightAxis::TextEncoder, None) => source.unquantized_token().to_owned(),
+        },
+    };
+    Some(name)
+}
+
+/// [`external_model_short_name`] of a FLUX.3 klein spec, `None` for any other spec.
+fn flux3_klein_short_name(spec: &ExternalModelSpec) -> Option<String> {
+    let name = match flux3_klein_spec_role(spec.id)? {
+        Flux3SpecRole::Base => t!("settings.models.short.base_files").to_owned(),
+        Flux3SpecRole::DitConfig => t!("settings.models.short.config_files").to_owned(),
+        Flux3SpecRole::Dit(format) => format.quant_token().map_or_else(|| format.wire().to_owned(), gguf_short_name),
+        Flux3SpecRole::TextEncoder(format) => format.quant_token().map_or_else(|| format.wire().to_owned(), gguf_short_name),
+    };
+    Some(name)
+}
+
+/// The short label of a PaddleOCR-VL weight variant.
+fn paddle_vl_short_name(variant: PaddleVlVariant) -> &'static str {
+    match variant {
+        PaddleVlVariant::Official16 => t!("settings.models.short.paddle_vl_1_6"),
+        PaddleVlVariant::Official15 => t!("settings.models.short.paddle_vl_1_5"),
+        PaddleVlVariant::MangaJa => t!("settings.models.short.paddle_vl_manga_ja"),
+    }
+}
+
+/// The localized name of an EasyOCR script.
+fn easyocr_script_name(script: EasyOcrScript) -> &'static str {
+    match script {
+        EasyOcrScript::English => t!("settings.models.short.easyocr_english"),
+        EasyOcrScript::Thai => t!("settings.models.short.easyocr_thai"),
+        EasyOcrScript::ChineseTra => t!("settings.models.short.easyocr_chinese_tra"),
+        EasyOcrScript::ChineseSim => t!("settings.models.short.easyocr_chinese_sim"),
+        EasyOcrScript::Japanese => t!("settings.models.short.easyocr_japanese"),
+        EasyOcrScript::Korean => t!("settings.models.short.easyocr_korean"),
+        EasyOcrScript::Tamil => t!("settings.models.short.easyocr_tamil"),
+        EasyOcrScript::Telugu => t!("settings.models.short.easyocr_telugu"),
+        EasyOcrScript::Kannada => t!("settings.models.short.easyocr_kannada"),
+        EasyOcrScript::Bengali => t!("settings.models.short.easyocr_bengali"),
+        EasyOcrScript::Arabic => t!("settings.models.short.easyocr_arabic"),
+        EasyOcrScript::Devanagari => t!("settings.models.short.easyocr_devanagari"),
+        EasyOcrScript::Cyrillic => t!("settings.models.short.easyocr_cyrillic"),
+        EasyOcrScript::Latin => t!("settings.models.short.easyocr_latin"),
     }
 }
 
@@ -432,6 +559,19 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), count, "names must be distinct: {names:?}");
+    }
+
+    /// A short name never repeats what the rows above it say, and the tooltip keeps the full one.
+    #[test]
+    fn short_names_drop_the_model_and_the_part() {
+        use ms_sysprobe::ai_models::external_catalog::{FLUX1_FILL_GGUF_Q8_0, FLUX2_KLEIN_4B_TRANSFORMER_BF16, FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE, FLUX2_KLEIN_4B_TRANSFORMER_GGUF_Q8_0};
+        let _locale = crate::english_locale_for_test();
+        assert_eq!(external_model_short_name(&FLUX2_KLEIN_4B_TRANSFORMER_GGUF_Q8_0), "GGUF Q8_0");
+        assert_eq!(external_model_short_name(&FLUX2_KLEIN_4B_TRANSFORMER_BF16), "bf16");
+        assert_eq!(external_model_short_name(&FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE), t!("settings.models.short.single_file_sdcpp"));
+        assert_eq!(external_model_short_name(&FLUX1_FILL_GGUF_Q8_0), "GGUF Q8_0");
+        assert_eq!(external_model_short_name(easyocr_spec(EasyOcrScript::Korean)), t!("settings.models.short.easyocr_korean"));
+        assert!(external_model_display_name(&FLUX2_KLEIN_4B_TRANSFORMER_GGUF_Q8_0).contains("FLUX.2 klein 4B"), "the full name is untouched");
     }
 
     #[test]

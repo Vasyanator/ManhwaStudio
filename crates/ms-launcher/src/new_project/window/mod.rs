@@ -688,6 +688,8 @@ pub struct NewProjectWindowState {
     save_folder_dialog: Option<PendingDialog>,
     /// Save waiting for the overwrite confirmation modal.
     overwrite_confirm: Option<PendingOverwrite>,
+    /// The open question about a Reline checkpoint that can run code: the worker waits for it.
+    reline_code_confirm: Option<ConfirmModal>,
     pending_open_wiki_guide: bool,
     /// The batch-processing window, a child of this one (`show_children`).
     batch_window: EmbeddedWindowState,
@@ -860,6 +862,7 @@ impl NewProjectWindowState {
             cut_like_folder_dialog: None,
             save_folder_dialog: None,
             overwrite_confirm: None,
+            reline_code_confirm: None,
             pending_open_wiki_guide: false,
             batch_window: EmbeddedWindowState::new(),
             batch_processing: BatchProcessingWindowState::new(),
@@ -981,6 +984,7 @@ impl NewProjectWindowState {
         self.show_advanced_auto_review_window(ctx);
         self.show_screen_capture_overlay(ctx);
         self.show_overwrite_confirm(ctx);
+        self.show_reline_code_confirm(ctx);
         // Overlay last so it draws on top within THIS window.
         #[cfg(feature = "tutorial")]
         self.tutorial.render(ctx);

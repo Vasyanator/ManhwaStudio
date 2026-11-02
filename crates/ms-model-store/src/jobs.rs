@@ -74,7 +74,8 @@ pub enum JobKind {
     Download,
     /// Hashing the target's files against their pins.
     Verify,
-    /// Adopting files found on disk without their markers (automatic; pinned targets only).
+    /// Adopting files found on disk without their markers: automatic in a tool's panel, on request
+    /// in the Models pane. Pinned targets only.
     Adopt,
     /// Removing the target's files. Not cancellable.
     Delete,
@@ -788,8 +789,8 @@ impl JobService {
             (JobTarget::Pinned(specs), JobKind::Adopt) => {
                 let result = run_bundle_adopt(self.bodies.adopt, specs, cancel, &mut report, &mut installed);
                 match &result {
-                    Ok(()) => ms_log::runtime_log::log_info(format!("[model-job] automatic adoption of '{key}' finished")),
-                    Err(err) => ms_log::runtime_log::log_warn(format!("[model-job] automatic adoption of '{key}' ended: {err}")),
+                    Ok(()) => ms_log::runtime_log::log_info(format!("[model-job] adoption of '{key}' finished")),
+                    Err(err) => ms_log::runtime_log::log_warn(format!("[model-job] adoption of '{key}' ended: {err}")),
                 }
                 JobOutcome::with_notice(notice_from_adopt_result(result))
             }

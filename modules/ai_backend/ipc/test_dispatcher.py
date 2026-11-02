@@ -468,6 +468,33 @@ def test_handler_raising_yields_response_error(ctx, pool, events) -> None:
         conn.close()
 
 
+def test_failed_request_logs_its_traceback_without_the_request_fields(ctx, pool, events, caplog) -> None:
+    # The on-disk error log is fed by this record, so it must carry the traceback
+    # and the untouched text, and must never carry a request field (a per-request
+    # token, the user's text).
+    def boom(ctx_, header, blob, cancel_event):
+        raise RuntimeError("handler blew up with the raw text")
+
+    registry.register("test.logged", boom)
+    conn = _Conn(ctx, pool, events)
+    try:
+        _hello(conn)
+        with caplog.at_level("ERROR", logger=Dispatcher.__module__):
+            conn.send({"v": 1, "id": 8, "kind": "request", "method": "test.logged", "hf_token": "SECRET-TOKEN"})
+            header, _ = conn.recv()
+        assert header["status"] == "error"
+    finally:
+        conn.close()
+    records = [record for record in caplog.records if record.name == Dispatcher.__module__]
+    assert len(records) == 1
+    assert records[0].levelname == "ERROR"
+    assert records[0].exc_info is not None
+    assert "method=test.logged id=8" in records[0].getMessage()
+    assert "handler blew up with the raw text" in caplog.text
+    assert "Traceback" in caplog.text
+    assert "SECRET-TOKEN" not in caplog.text
+
+
 _TORCH_OOM_TEXT = (
     "HIP out of memory. Tried to allocate 9.00 GiB. If reserved but unallocated "
     "memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
@@ -499,7 +526,7 @@ def test_handler_error_text_is_sanitized_outbound(ctx, pool, events) -> None:
     # that allocator mode corrupts computation and yields black images
     # (`runtime/error_text.py`). Everything else Torch said must survive, because
     # it is the diagnostic the user forwards. The untouched text stays in the
-    # process log via the dispatcher's `traceback.print_exc()`.
+    # process log via the dispatcher's `log.exception`.
     # The rewrite is ROCm-gated, so this test turns it on the way
     # `rocm_runtime.configure_rocm_runtime()` does on a real ROCm backend.
     previous = rocm_advice_rewrite_enabled()

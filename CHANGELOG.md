@@ -211,7 +211,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 - **Bubble order belongs to the canvas** — the order switch in the Composition panel now sets a canvas parameter of the title, and titles keep the order they had. Composition presets no longer store the order: selecting a preset leaves it as it is, and the order no longer counts as a difference from the preset.
 - **Model downloads continue across screens** — a download started anywhere keeps running when you switch between the launcher and the studio, and any screen can show or cancel it. One model job runs at a time.
 - **FLUX.1 Fill, watermark removal and MangaOCR (PyTorch) download explicitly** — these models no longer download by themselves on the first run: their panels have the same download block as FLUX.2 and SDXL, and a run with missing files tells you which button to press. Files already on disk are recognized without downloading them again.
-- **Reline** — the model list is read by the app itself: downloaded models stay visible offline, and a typed model path must be absolute (`~` is no longer expanded).
+- **Reline** — the model list is read by the app itself: downloaded models stay visible offline, and a typed model path must be absolute (`~` is no longer expanded). A `.pt` model can execute code when it is loaded: such a model carries a warning mark, and before its first run a dialog asks you to confirm it. The answer is remembered for that exact file, so a replaced file asks again.
 - **AI backend works offline** — the backend no longer contacts the network for models; all model downloads go through the app.
 
 ### Fixes
@@ -221,6 +221,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 - **LaMa-MPE in the region editor** — the model no longer stops with the error that the `lama_modernised` folder was not found: it works without this folder, and there is nothing extra to install.
 - **FLUX.1 Fill and Hugging Face access** — loading the model no longer contacts a gated Hugging Face repository for its configuration, so it works without a login.
 - **MangaOCR (PyTorch)** — the option now works: its model can be downloaded, previously nothing could supply it.
+- **Random `cannot import name` error when starting an AI model** — the first run of a model right after the AI backend started could fail with this error and work on the next try, because two tasks were loading the AI libraries at the same time. They now load them one after another. The details of any AI backend error are also kept in `backend-errors.log` next to the program.
 
 ---
 
@@ -439,7 +440,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 - **Порядок пузырей стал параметром холста** — переключатель порядка на панели компоновки теперь меняет параметр холста тайтла, а тайтлы сохраняют свой порядок. Пресеты компоновки больше не хранят порядок: выбор пресета его не меняет, и порядок не считается отличием от пресета.
 - **Скачивание моделей переживает смену экрана** — начатая загрузка продолжается при переходе между лаунчером и студией, показать или отменить её можно с любого экрана. Одновременно выполняется одна задача над моделями.
 - **FLUX.1 Fill, удаление водяных знаков и MangaOCR (PyTorch) скачиваются явно** — эти модели больше не загружаются сами при первом запуске: в их панелях появился тот же блок скачивания, что у FLUX.2 и SDXL, а запуск без файлов подскажет, какую кнопку нажать. Уже лежащие на диске файлы распознаются без повторной загрузки.
-- **Reline** — список моделей читает само приложение: скачанные модели видны и без сети, а введённый вручную путь к модели должен быть абсолютным (`~` больше не раскрывается).
+- **Reline** — список моделей читает само приложение: скачанные модели видны и без сети, а введённый вручную путь к модели должен быть абсолютным (`~` больше не раскрывается). Модель `.pt` при загрузке может выполнить код: такая модель помечена значком предупреждения, а перед первым запуском окно просит подтвердить его. Ответ запоминается для этого самого файла, поэтому заменённый файл спросит снова.
 - **ИИ бэкенд работает без сети** — бэкенд больше не обращается в сеть за моделями, все загрузки идут через приложение.
 
 ### Исправления
@@ -449,3 +450,4 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 - **LaMa-MPE в редакторе области** — модель больше не останавливается с ошибкой о ненайденной папке `lama_modernised`: она работает без этой папки, ничего дополнительно устанавливать не нужно.
 - **FLUX.1 Fill и доступ к Hugging Face** — загрузка модели больше не обращается к закрытому репозиторию Hugging Face за конфигурацией, поэтому вход в аккаунт не нужен.
 - **MangaOCR (PyTorch)** — вариант заработал: его модель теперь можно скачать, раньше её неоткуда было взять.
+- **Случайная ошибка `cannot import name` при запуске ИИ-модели** — первый запуск модели сразу после старта ИИ-бэкенда мог завершиться этой ошибкой и сработать со второй попытки, потому что две задачи одновременно загружали библиотеки ИИ. Теперь они загружают их по очереди. Подробности любой ошибки ИИ-бэкенда также сохраняются в файле `backend-errors.log` рядом с программой.

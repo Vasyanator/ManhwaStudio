@@ -60,6 +60,9 @@ crate's `[dev-dependencies]`, so no production build carries them.
   `install` exactly once (the demos in `../examples/` do not).
 - `bubble_status.rs`: the egui half of the bubble-status feature — it paints a rule's border
   with a bare `Painter` and re-exports the GUI-free rule model from `ms_config::bubble_status`.
+- `warning_mark.rs`: a painted warning triangle with a hover text, hover-only, for a row that
+  must warn without a word of its own (`warning_mark`). Painted because `fonts/ui` need not hold
+  U+26A0.
 - `ai_button.rs`: AI-tool button gating itself on the process-global AI capabilities
   (`ai_backend_capabilities`: backend/torch/onnxruntime, plus sd.cpp = that module's route slot
   combined with `ms_sdcpp::ready`; a fixed `Some(false)` where the runtime is not linked) via

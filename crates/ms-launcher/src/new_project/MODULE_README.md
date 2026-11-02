@@ -67,6 +67,8 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
   be read), and turns the chosen model into the absolute `params.upscale.model_path`: a model that
   is not on disk is downloaded first through `ms_model_store::jobs` (`resolve_upscale_model`,
   `download_model_job`), shown as the `download_reline_model` stage.
+- `reline_code_gate.rs`: the gate in front of `reline.process` for a checkpoint that can run code
+  when loaded: hashes it, reads and writes the trust list, asks through a callback.
 - `reline_models.rs`: pure, offline classification of catalog model names into gallery categories
   with friendly titles, capability descriptions, and recommendations (curated table plus a
   name-derived heuristic fallback). No UI, no network; consumed by the simplified Reline gallery in
@@ -131,6 +133,17 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
 - The backend downloads no Reline model and lists none: `RelineModelChoice` (name, URL) never
   reaches the wire, and `params.upscale.model_path` is absolute whenever upscaling is on (a typed
   relative or `~` path is refused before the request).
+- A Reline checkpoint that can run code when loaded (`ai_models::reline::model_runs_code_on_load`,
+  today `.pt`) reaches the backend only through `reline_code_gate::ensure_model_allowed`, which
+  `run_reline` calls after the model is resolved (only then is the final file known, whether a
+  catalog model, a typed URL or a typed path) and before the first temp file. Trust is the file's
+  sha256 in `user_config` (`Reline.trusted_code_models`), never its name. The worker sends
+  `RelineEvent::CodeModelQuestion` and blocks on a reply channel; the window shows a cautious
+  `ConfirmModal` (`window/jobs.rs`) and answers with `RelineController::answer_code_model`. A cancel
+  is `RelineEvent::Declined`, a status and not an error; a dropped controller answers `NoDialog`,
+  so a closed window ends the wait. `process_one_image` is the only sender of `reline.process`,
+  and a flow without a dialog (`CodeModelAnswer::NoDialog`) gets a typed refusal, never a run and
+  never a dialog from its worker. `batch_processing/` has no Reline node today.
 - Reline processing depends on an externally running AI backend reached through
   `ms_backend_ipc::shared_client()` (framed IPC). The launcher must not start that backend from `new_project`; it should report connectivity
   or backend errors clearly.
@@ -151,6 +164,8 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
   install and delete are `ms-sysprobe`'s `ai_models/waifu2x.rs`.
 - To change Reline backend request shape, temporary file handoff, model-catalog loading, or
   response parsing, edit `reline.rs`.
+- To change which file counts as running code, edit `ai_models/reline.rs`; how trust is stored or
+  when the question is asked, `reline_code_gate.rs`; the question's text, `window/jobs.rs`.
 - The Reline section in `window/processing_ui.rs` has two modes behind a persisted toggle (simplified by
   default, full/expert behind it). To change model categories, descriptions, or recommendations
   shown in the simplified gallery, edit `reline_models.rs`; to change the simplified controls or
@@ -163,4 +178,5 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
   `show_ribbon`/`apply_ribbon_resize` in `window/ribbon_view.rs`. Every page rect derives from one
   `(width_scale, image_size)` pair, so downstream tile painting, manual-cut guides, page-boundary
   markers and the gutter arrows follow any scale change without their own math.
-- To change batch graph editing or execution, edit `batch_processing/`.
+- To change batch graph editing or execution, edit `batch_processing/`. A Reline node added there
+  calls the gate with `CodeModelAnswer::NoDialog`: an untrusted `.pt` is its typed refusal.

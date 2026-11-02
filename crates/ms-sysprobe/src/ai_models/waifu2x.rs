@@ -9,6 +9,7 @@ install and delete. Loading the library and running it stay with `ms-launcher`.
 Key items:
 - `Waifu2xPackage`, `package()`: the pin of this platform, or the capability table's typed "no".
 - `probe()` + `Waifu2xProbe` / `Waifu2xProbeState`: stat-only, no network.
+- `legacy_install_present()`: whether a pre-generation install sits under the root.
 - `install()` + `Waifu2xInstallError` / `Waifu2xInstallProgress`, `delete()`: see `waifu2x/install.rs`.
 
 Notes:
@@ -136,6 +137,20 @@ pub fn probe(root: &Path) -> Waifu2xProbe {
         Ok(package) => probe_package(root, package),
         Err(unavailable) => Waifu2xProbe { library_path: root.to_path_buf(), model_dir: root.to_path_buf(), state: Waifu2xProbeState::PlatformUnsupported(unavailable) },
     }
+}
+
+/// Whether `root` holds this platform's package in the unversioned layout of older builds
+/// (`<root>/<dir>/<library>`, no generation). Such a tree is never [`Waifu2xProbeState::Available`]:
+/// a run or a download replaces it, and [`delete`] does not reach it. `false` on a platform without
+/// a package. Stat-only, worker threads only.
+#[must_use]
+pub fn legacy_install_present(root: &Path) -> bool {
+    package().is_ok_and(|package| legacy_tree_present(root, package))
+}
+
+/// [`legacy_install_present`] of `package`.
+fn legacy_tree_present(root: &Path, package: &Waifu2xPackage) -> bool {
+    root.join(package.dir).join(package.library).is_file()
 }
 
 /// [`probe`] of a supported platform's `package`; see the file header for "available".

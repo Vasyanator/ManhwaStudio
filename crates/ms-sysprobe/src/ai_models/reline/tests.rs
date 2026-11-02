@@ -10,7 +10,8 @@ Notes:
 - No network. The tar.xz fixtures are inline bytes made once with Python's `tarfile` and `lzma`
   (USTAR, CRC32 check, zero mtime): `WITH_CHECKPOINT` holds, in order, a directory, a symbolic link
   `pkg/link.pth`, `pkg/readme.txt`, a hidden `pkg/.pth`, `pkg/first.PTH` and `pkg/second.pth`;
-  `NO_CHECKPOINT` holds only the text file; `UNSAFE_MEMBER` holds `../evil.pth`. An encoder here
+  `NO_CHECKPOINT` holds only the text file; `UNSAFE_MEMBER` holds `../evil.pth`; `WITH_PT` holds
+  only `pkg/model.PT`. An encoder here
   would need `lzma-rust2` in a second manifest for three short constants.
 */
 
@@ -42,6 +43,18 @@ const WITH_CHECKPOINT: &[u8] = &[
     201, 8, 2, 194, 128, 57, 120, 238, 54, 213, 2, 63, 178, 119, 25, 229, 229, 97, 76, 50, 99, 78,
     21, 247, 136, 53, 15, 118, 76, 198, 85, 120, 242, 182, 148, 0, 0, 0, 12, 152, 129, 63, 0, 1,
     243, 1, 128, 80, 0, 0, 81, 14, 214, 236, 62, 48, 13, 139, 2, 0, 0, 0, 0, 1, 89, 90,
+];
+
+/// See the file header.
+const WITH_PT: &[u8] = &[
+    253, 55, 122, 88, 90, 0, 0, 1, 105, 34, 222, 54, 2, 0, 33, 1, 22, 0, 0, 0, 116, 47, 229, 163,
+    224, 39, 255, 0, 112, 93, 0, 56, 26, 201, 21, 156, 124, 192, 251, 211, 112, 214, 153, 234, 61, 150, 74, 85,
+    31, 216, 165, 216, 45, 27, 142, 146, 124, 168, 14, 121, 21, 250, 60, 31, 57, 0, 106, 52, 32, 113, 169, 14,
+    79, 3, 14, 56, 224, 192, 201, 4, 117, 102, 211, 135, 214, 224, 152, 164, 170, 167, 48, 80, 71, 212, 89, 112,
+    125, 124, 122, 73, 85, 49, 242, 49, 36, 158, 4, 24, 136, 136, 200, 68, 30, 85, 239, 93, 163, 216, 182, 20,
+    73, 128, 143, 81, 97, 81, 108, 194, 220, 16, 90, 48, 234, 225, 227, 135, 177, 161, 252, 130, 19, 48, 0, 0,
+    235, 98, 171, 48, 0, 1, 136, 1, 128, 80, 0, 0, 83, 243, 51, 141, 62, 48, 13, 139, 2, 0, 0, 0,
+    0, 1, 89, 90,
 ];
 
 /// See the file header.
@@ -311,6 +324,43 @@ fn a_tar_xz_yields_its_first_checkpoint_under_the_archive_stem() {
     let idle = ScriptedFetcher::new(WITH_CHECKPOINT, &[]);
     assert_eq!(download(&idle, root.path(), &entry("2x-Model.tar.xz")).ok(), Some(path));
     assert!(idle.urls().is_empty());
+}
+
+#[test]
+fn only_a_pt_runs_code_on_load_in_any_case_and_as_a_path_too() {
+    for name in ["model.pt", "MODEL.PT", "4x_x.Pt", "/models/deep/model.pt", "a.b.pt"] {
+        assert!(model_runs_code_on_load(name), "{name}");
+    }
+    for name in ["model.pth", "model.ckpt", "model.safetensors", "model.tar.xz", "model.txz", "model.pt.tar.xz", "model", ".pt", "pt"] {
+        assert!(!model_runs_code_on_load(name), "{name}");
+    }
+    assert!(model_runs_code_on_load(Path::new("/models/model.pt")));
+}
+
+/// The name of the archive says nothing; what it published decides.
+#[test]
+fn a_tar_xz_holding_a_pt_is_decided_on_the_published_file() {
+    let root = temp_root();
+    let model = entry("hidden.tar.xz");
+    let undownloaded = RelineRow { entry: model.clone(), installed: None };
+    assert!(!undownloaded.runs_code_on_load());
+
+    let fetcher = ScriptedFetcher::new(WITH_PT, &[]);
+    let path = download(&fetcher, root.path(), &model).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(path, root.path().join("hidden.pt"));
+    assert!(model_runs_code_on_load(&path));
+
+    let rows = merge_rows(std::slice::from_ref(&model), installed_models(root.path()));
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].runs_code_on_load());
+}
+
+#[test]
+fn a_row_of_a_pt_says_so_before_the_download() {
+    let row = RelineRow { entry: entry("plain.pt"), installed: None };
+    assert!(row.runs_code_on_load());
+    let safe = RelineRow { entry: entry("plain.pth"), installed: None };
+    assert!(!safe.runs_code_on_load());
 }
 
 #[test]

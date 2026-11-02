@@ -4,7 +4,7 @@ File: crates/ms-settings-ui/src/models_panel/mod.rs
 Purpose:
 The Settings › Models pane, shared by the launcher and the studio (double-interface pattern,
 `egui-docs/04-widgets.md` §7): every app-managed model with its state, size and Download / Resume /
-Verify / Delete, plus what the model folder really occupies. Map: `MODULE_README.md`.
+Verify / Accept files / Delete, plus what the model folders really occupy. Map: `MODULE_README.md`.
 
 Key items:
 - `ModelsPanelState`: view state only. The job belongs to `ms_model_store::jobs::JobService`, so
@@ -18,6 +18,7 @@ Notes:
 - The launcher repaints at 60 FPS and `rows_for` is not cheap, so `RowsCache` keeps the tree until
   its inputs change; a running job's bare progress refreshes it at most every `PROGRESS_REBUILD_SECS`.
 - The pane has no vertical `ScrollArea`: both surfaces wrap it.
+- The tree stops at `TREE_MAX_WIDTH`, left-aligned: on a wide window a button stays near its name.
 */
 
 mod rows;
@@ -39,7 +40,7 @@ use crate::ai_backend_supervisor::AiBackendHandle;
 
 use rows::{PaneMessage, RowContext, RowView, RunningRef, finished_message, rows_for};
 use scan::{DiskState, RelineCatalogReader, RelineCatalogState, StoreScanner, StoreSnapshot};
-use tree::{PaneAction, TreeState, draw_progress, draw_rows};
+use tree::{PaneAction, TREE_MAX_WIDTH, TreeColumns, TreeState, draw_progress, draw_rows};
 
 /// The armed-delete id of the "Remove leftovers" button.
 const LEFTOVERS_ARM_ID: &str = "settings.models.remove_leftovers";
@@ -173,7 +174,10 @@ fn draw_disk_header(ui: &mut egui::Ui, disk: &DiskState, armed: &mut Option<Stri
             ui.colored_label(ms_theme::status::ERROR, t!("settings.models.disk_scan_failed_error"));
         }
         DiskState::Ready(usage) => {
-            ui.label(tf!("settings.models.disk_total_with_waifu2x_status", size = format_bytes(usage.total_bytes)));
+            ui.label(tf!("settings.models.disk_total_status", size = format_bytes(usage.total_bytes)));
+            if usage.linked_outside_bytes > 0 {
+                ui.label(tf!("settings.models.disk_linked_outside_status", size = format_bytes(usage.linked_outside_bytes)));
+            }
             if usage.leftover_bytes > 0 {
                 draw_leftovers(ui, usage, armed, action);
             }
@@ -231,8 +235,13 @@ fn draw_tree(ui: &mut egui::Ui, state: &mut ModelsPanelState, store: &Arc<StoreS
     }
     let rows = state.rows.as_ref().map_or(&[][..], |cache| &cache.rows);
     let mut reline_row_open = false;
-    let mut tree = TreeState { delete_armed: &mut state.delete_armed, tokens: &mut state.tokens, action, reline_row_open: &mut reline_row_open };
-    draw_rows(ui, rows, &mut tree);
+    let width = ui.available_width().min(TREE_MAX_WIDTH);
+    ui.vertical(|ui| {
+        ui.set_max_width(width);
+        let columns = TreeColumns::for_width(ui.cursor().left(), width);
+        let mut tree = TreeState { columns, delete_armed: &mut state.delete_armed, tokens: &mut state.tokens, action, reline_row_open: &mut reline_row_open };
+        draw_rows(ui, rows, &mut tree);
+    });
     if reline_row_open {
         state.reline_catalog.ensure(state.just_opened);
     }

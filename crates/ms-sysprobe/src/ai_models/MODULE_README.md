@@ -117,7 +117,8 @@ that are not file lists of a catalog: `reline.rs` (a third party's live model li
   (`Expected::Announced` into `.staging/<lowercase stem>/`, bound to its source; a `.tar.xz` / `.txz` is listed, its first
   checkpoint member staged and renamed to `<stem><suffix>`), `merge_rows` (catalog + installed as one
   list: launcher and Settings pane both read it), `find_catalog_entry`, `entry_from_url`,
-  `delete_model`. Rule of the Reline root:
+  `model_runs_code_on_load` + `RelineRow::runs_code_on_load` (the one owner of "this file can run
+  code when loaded"), `delete_model`. Rule of the Reline root:
   a model is a checkpoint file directly in it.
 - `waifu2x.rs` + `waifu2x/install.rs`: the pin table, `probe` (every target), and on native builds
   `install` (fetch, unpack through `.staging/`, rename to `gen-<sha256 prefix>/`, atomic `active`
@@ -194,10 +195,13 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
 - `reline.rs` + `reline/tests.rs`: catalog parse, file-name rules, download, tar.xz, scan, delete.
   Edit when the catalog's shape or the host changes. The tests hold inline tar.xz fixtures.
 - `waifu2x.rs` + `waifu2x/install.rs` + `waifu2x/tests.rs`: the package. Edit `PLATFORM_PACKAGE` to
-  move a pin; a new pin is a new generation folder.
-- `disk_usage.rs`: `scan` over the roots (links never followed), `LEGACY_LEFTOVER_GLOBS` (the
-  one list of what the former Python downloader leaves), `remove_leftovers`. Edit when a
-  leftover name changes.
+  move a pin; a new pin is a new generation folder. `legacy_install_present` tells the unversioned
+  layout of older builds, which `probe` rightly calls unavailable, from an unfinished install.
+- `disk_usage.rs`: `scan` over the roots (each physical file once, `PhysicalFileId`; links
+  followed to measure, after the real trees, so `linked_outside_bytes` is what lies outside every
+  root), `LEGACY_LEFTOVER_GLOBS` (the one list of what the former Python downloader leaves),
+  `remove_leftovers`. Edit when a leftover name changes. A leftover is never reported through a
+  link, and no delete goes through one.
 - `store_revision.rs`: the revision counter. Edit never for a new caller: call `bump` after a
   change of the files.
 - `external/tests.rs`: downloader tests over an in-memory fetcher in a self-removing temp
@@ -306,8 +310,11 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
   server never announces is refused (`DownloadError::Http`, `.part` kept). Only `https` URLs are
   requested, nothing is ever authenticated, and the catalog's file names are hostile input
   (`safe_filename`: one component, no `..`, no `:`, no control character). What a checkpoint may do
-  when loaded is the backend adapter's business (resselt: allow-listing unpickler for `.pth` /
-  `.ckpt`, `torch.jit.load` first for `.pt`).
+  when loaded is decided by the loader (resselt: allow-listing unpickler for `.pth` / `.ckpt`,
+  `torch.jit.load` first for `.pt`), so `model_runs_code_on_load` is true for `.pt` in any case, on
+  the final file: an archive is judged by what it published. It only states the fact: the marks
+  read it, and the launcher's Reline flow confirms such a file before the first run
+  (`new_project/reline_code_gate.rs`, trust by sha256 in `user_config`; this module reads no config).
 - Reline delete: only a checkpoint directly in the root (`InvalidSpec` otherwise), with its staging
   directory, under a busy key per model shared with the download. A stopped download of a model
   that was never installed goes by the same call, naming the file it would have become.

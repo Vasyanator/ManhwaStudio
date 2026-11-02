@@ -6,19 +6,25 @@ What the model roots really occupy on disk, measured by walking them, and the on
 counts as a stale leftover of the former Python downloader.
 
 Key items:
-- `scan()` + `DiskUsage`: total bytes under the roots, staging included, plus the leftovers found.
+- `scan()` + `DiskUsage`: what the roots occupy, staging included: every physical file once, the
+  targets of links inside a root too, plus the leftovers found.
+- `PhysicalFileId`: what makes two paths one file on disk.
 - `LEGACY_LEFTOVER_GLOBS`: the patterns of those leftovers.
 - `RELINE_STAGING_DIR`: where the Rust Reline download stages, reserved here.
 - `remove_leftovers()` + `LeftoverRemoval`: the explicit removal; refuses any other path.
 
 Notes:
 - Worker threads only: every function here touches the filesystem.
+- A link is followed only to measure. A leftover is never reported through one, and
+  `remove_leftovers` refuses a path with a link on the way.
 - Leftovers are never resumed and never removed on their own: only an explicit user action
   reaches `remove_leftovers`. Complete files are adopted by hash, so they are not leftovers.
 - A pattern never reaches into the `.download/` of a pinned model directory: those are the
   downloader's own staging, resumable, not leftovers. `Reline/.download/` is named literally.
 */
 
+use std::collections::HashSet;
+use std::fs::{Metadata, ReadDir};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -50,8 +56,11 @@ pub const RELINE_STAGING_DIR: &str = ".staging";
 /// Result of [`scan`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiskUsage {
-    /// Bytes of every regular file under the roots, `.download/` and leftovers included.
+    /// Bytes of every physical file under the roots, `.download/`, leftovers and the targets of
+    /// links included. A file reached by several names or links counts once.
     pub total_bytes: u64,
+    /// The part of `total_bytes` that only a link reaches: it lies outside every root.
+    pub linked_outside_bytes: u64,
     /// The part of `total_bytes` that is leftovers.
     pub leftover_bytes: u64,
     /// The leftover files, sorted: what [`remove_leftovers`] takes, with the same roots.
@@ -69,9 +78,49 @@ pub struct LeftoverRemoval {
     pub failed: Vec<(PathBuf, std::io::Error)>,
 }
 
-/// Walks `roots` and adds up every regular file. Symbolic links (and Windows junctions) inside a
-/// root are neither followed nor counted; a root that is itself a link is walked, being the
-/// caller's own choice. A root inside another one is walked once, as part of the outer one.
+/// The physical file behind a path, whatever name or link reaches it. Two paths with equal ids are
+/// one file on disk.
+///
+/// Unix: device + inode, so hard links are one file too. Elsewhere the canonical path: links and
+/// junctions resolve to one id, NTFS hard links do not (std's file index is unstable, and a hard
+/// link in a model folder is rare enough to cost at most a double count of a size).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PhysicalFileId {
+    #[cfg(unix)]
+    device_and_inode: (u64, u64),
+    #[cfg(not(unix))]
+    canonical: PathBuf,
+}
+
+impl PhysicalFileId {
+    /// The id of what `path` reaches, following links. Stat-only, worker threads only.
+    ///
+    /// # Errors
+    /// The error of reading `path`'s metadata or canonical form.
+    pub fn of(path: &Path) -> Result<Self, std::io::Error> {
+        Self::from_metadata(path, &std::fs::metadata(path)?)
+    }
+
+    /// The id of `path`, whose followed metadata is `metadata`.
+    #[cfg(unix)]
+    fn from_metadata(_path: &Path, metadata: &Metadata) -> Result<Self, std::io::Error> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self { device_and_inode: (metadata.dev(), metadata.ino()) })
+    }
+
+    /// The id of `path`; the metadata is the unix twin's business.
+    #[cfg(not(unix))]
+    fn from_metadata(path: &Path, _metadata: &Metadata) -> Result<Self, std::io::Error> {
+        Ok(Self { canonical: std::fs::canonicalize(path)? })
+    }
+}
+
+/// Measures `roots`: every physical file once, however many names or links reach it. The links
+/// inside a root (Windows junctions included) are followed after every root was walked, so a target
+/// inside a root counts as part of that root and only what lies outside all of them lands in
+/// [`DiskUsage::linked_outside_bytes`]. A broken link counts for nothing and a cycle ends at the
+/// directory seen before. A root that is itself a link is walked, being the caller's own choice. A
+/// root inside another one is walked once, as part of the outer one.
 ///
 /// An absent root is skipped. A subdirectory that cannot be read or vanishes during the walk is
 /// skipped too (logged when it is not a plain disappearance): the number is an estimate of a live
@@ -83,7 +132,7 @@ pub struct LeftoverRemoval {
 /// be listed.
 pub fn scan(roots: &[&Path], cancel: &AtomicBool) -> Result<DiskUsage, std::io::Error> {
     ms_log::runtime_log::log_info(format!("{LOG_TAG} scan start: roots={roots:?}"));
-    let mut usage = DiskUsage::default();
+    let mut walk = Walk::default();
     for (index, root) in roots.iter().enumerate() {
         let covered = roots.iter().enumerate().any(|(other, outer)| other != index && root.starts_with(outer) && (*root != *outer || other < index));
         if covered {
@@ -94,43 +143,123 @@ pub fn scan(roots: &[&Path], cancel: &AtomicBool) -> Result<DiskUsage, std::io::
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        usage.scanned_roots.push(root.to_path_buf());
-        scan_root(root, entries, cancel, &mut usage)?;
+        walk.usage.scanned_roots.push(root.to_path_buf());
+        walk.enter_dir(root);
+        walk.walk_tree(entries, Some(root), cancel)?;
     }
+    walk.follow_links(cancel)?;
+    let mut usage = walk.usage;
     usage.leftovers.sort_unstable();
-    ms_log::runtime_log::log_info(format!("{LOG_TAG} scan finished: roots={:?} total_bytes={} leftover_bytes={} leftovers={}", usage.scanned_roots, usage.total_bytes, usage.leftover_bytes, usage.leftovers.len()));
+    ms_log::runtime_log::log_info(format!(
+        "{LOG_TAG} scan finished: roots={:?} total_bytes={} linked_outside_bytes={} leftover_bytes={} leftovers={}",
+        usage.scanned_roots,
+        usage.total_bytes,
+        usage.linked_outside_bytes,
+        usage.leftover_bytes,
+        usage.leftovers.len()
+    ));
     Ok(usage)
 }
 
-/// Adds everything under `root` to `usage`; `entries` is its already opened listing.
-fn scan_root(root: &Path, entries: std::fs::ReadDir, cancel: &AtomicBool, usage: &mut DiskUsage) -> Result<(), std::io::Error> {
-    let mut pending = vec![entries];
-    while let Some(listing) = pending.pop() {
-        for entry in listing {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "disk scan cancelled"));
-            }
-            let Some(entry) = readable(entry, root) else { continue };
-            // `DirEntry::file_type` and `DirEntry::metadata` describe the entry itself, never
-            // what a link points at.
-            let Some(kind) = readable(entry.file_type(), &entry.path()) else { continue };
-            if kind.is_dir() {
-                if let Some(listing) = readable(std::fs::read_dir(entry.path()), &entry.path()) {
-                    pending.push(listing);
+/// The state of one [`scan`].
+#[derive(Debug, Default)]
+struct Walk {
+    usage: DiskUsage,
+    /// Files already counted.
+    files: HashSet<PhysicalFileId>,
+    /// Directories already entered: what ends a cycle of links.
+    dirs: HashSet<PhysicalFileId>,
+    /// Links met and not followed yet.
+    links: Vec<PathBuf>,
+}
+
+impl Walk {
+    /// Whether `dir` is entered for the first time.
+    fn enter_dir(&mut self, dir: &Path) -> bool {
+        readable(PhysicalFileId::of(dir), dir).is_some_and(|id| self.dirs.insert(id))
+    }
+
+    /// Adds `path` to the total unless it is counted already; `true` when it was added.
+    fn count_file(&mut self, path: &Path, metadata: &Metadata) -> bool {
+        let fresh = readable(PhysicalFileId::from_metadata(path, metadata), path).is_some_and(|id| self.files.insert(id));
+        if fresh {
+            self.usage.total_bytes = self.usage.total_bytes.saturating_add(metadata.len());
+        }
+        fresh
+    }
+
+    /// Adds everything below an opened listing and queues the links met. `root` is the scanned
+    /// root it lies in; `None` means it was reached through a link, so what is new there lies
+    /// outside the roots and no leftover is looked for.
+    fn walk_tree(&mut self, entries: ReadDir, root: Option<&Path>, cancel: &AtomicBool) -> Result<(), std::io::Error> {
+        let mut pending = vec![entries];
+        while let Some(listing) = pending.pop() {
+            for entry in listing {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
                 }
-            } else if kind.is_file()
-                && let Some(metadata) = readable(entry.metadata(), &entry.path())
-            {
-                usage.total_bytes = usage.total_bytes.saturating_add(metadata.len());
+                let Some(entry) = readable(entry, root.unwrap_or(Path::new("<behind a link>"))) else { continue };
                 let path = entry.path();
-                if is_leftover(path.strip_prefix(root).unwrap_or(&path)) {
-                    usage.leftover_bytes = usage.leftover_bytes.saturating_add(metadata.len());
-                    usage.leftovers.push(path);
+                // `DirEntry::file_type` and `DirEntry::metadata` describe the entry itself, never
+                // what a link points at.
+                let Some(kind) = readable(entry.file_type(), &path) else { continue };
+                if kind.is_dir() {
+                    if self.enter_dir(&path)
+                        && let Some(listing) = readable(std::fs::read_dir(&path), &path)
+                    {
+                        pending.push(listing);
+                    }
+                } else if kind.is_file() {
+                    if let Some(metadata) = readable(entry.metadata(), &path) {
+                        self.count_regular(&path, &metadata, root);
+                    }
+                } else if kind.is_symlink() {
+                    self.links.push(path);
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Accounts one regular file met by [`Self::walk_tree`].
+    fn count_regular(&mut self, path: &Path, metadata: &Metadata, root: Option<&Path>) {
+        let fresh = self.count_file(path, metadata);
+        match root {
+            None if fresh => self.usage.linked_outside_bytes = self.usage.linked_outside_bytes.saturating_add(metadata.len()),
+            None => {}
+            Some(root) if is_leftover(path.strip_prefix(root).unwrap_or(path)) => {
+                if fresh {
+                    self.usage.leftover_bytes = self.usage.leftover_bytes.saturating_add(metadata.len());
+                }
+                self.usage.leftovers.push(path.to_path_buf());
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Follows every queued link, and the links found behind them, once each.
+    fn follow_links(&mut self, cancel: &AtomicBool) -> Result<(), std::io::Error> {
+        while let Some(link) = self.links.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            let Some(target) = readable(std::fs::metadata(&link), &link) else { continue };
+            if target.is_file() {
+                self.count_regular(&link, &target, None);
+            } else if target.is_dir()
+                && self.enter_dir(&link)
+                && let Some(entries) = readable(std::fs::read_dir(&link), &link)
+            {
+                self.walk_tree(entries, None, cancel)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The error of a walk that was told to stop.
+fn cancelled() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "disk scan cancelled")
 }
 
 /// `result`'s value; an error skips the item, with a log line unless it just disappeared.
@@ -287,19 +416,107 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn symlink(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn a_symlink_is_neither_followed_nor_counted() {
+    fn a_link_target_outside_the_root_counts_once_and_is_reported() {
         let (root, outside) = (temp_root(), temp_root());
         put(root.path(), "model.bin", 10);
-        put(outside.path(), "huge.bin", 5000);
-        let link_to_dir = root.path().join("linked_dir");
-        let link_to_file = root.path().join("linked_file");
-        std::os::unix::fs::symlink(outside.path(), &link_to_dir).unwrap_or_else(|err| panic!("{err}"));
-        std::os::unix::fs::symlink(outside.path().join("huge.bin"), &link_to_file).unwrap_or_else(|err| panic!("{err}"));
-        // A cycle would never end if links were followed.
-        std::os::unix::fs::symlink(root.path(), root.path().join("cycle")).unwrap_or_else(|err| panic!("{err}"));
+        let target = put(outside.path(), "dir/weights.bin", 5000);
+        put(outside.path(), "dir/config.json", 7);
+        symlink(&target, &root.path().join("linked_file"));
+        symlink(&target, &root.path().join("linked_again"));
+        symlink(&outside.path().join("dir"), &root.path().join("linked_dir"));
 
-        assert_eq!(scan_of(&[root.path()]).total_bytes, 10);
+        let usage = scan_of(&[root.path()]);
+        assert_eq!(usage.total_bytes, 5017, "the file behind two links and a linked directory counts once");
+        assert_eq!(usage.linked_outside_bytes, 5007);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_inside_the_root_is_not_outside_and_counts_once() {
+        let root = temp_root();
+        let real = put(root.path(), "z/real.bin", 100);
+        symlink(&real, &root.path().join("a_link"));
+        symlink(&root.path().join("z"), &root.path().join("b_dir_link"));
+
+        let usage = scan_of(&[root.path()]);
+        assert_eq!(usage.total_bytes, 100);
+        assert_eq!(usage.linked_outside_bytes, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_from_one_root_into_another_counts_with_that_root() {
+        let (first, second) = (temp_root(), temp_root());
+        let target = put(second.path(), "w.bin", 30);
+        symlink(&target, &first.path().join("link"));
+
+        let usage = scan_of(&[first.path(), second.path()]);
+        assert_eq!(usage.total_bytes, 30);
+        assert_eq!(usage.linked_outside_bytes, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_links_are_one_file() {
+        let root = temp_root();
+        let first = put(root.path(), "a/one.bin", 64);
+        std::fs::create_dir_all(root.path().join("b")).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::hard_link(&first, root.path().join("b/two.bin")).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(scan_of(&[root.path()]).total_bytes, 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cycles_and_broken_links_end_the_walk_and_count_nothing() {
+        let (root, outside) = (temp_root(), temp_root());
+        put(root.path(), "model.bin", 10);
+        put(outside.path(), "x.bin", 3);
+        symlink(root.path(), &root.path().join("cycle"));
+        symlink(&outside.path().join("nowhere"), &root.path().join("broken"));
+        symlink(Path::new("self"), &root.path().join("self"));
+        symlink(outside.path(), &root.path().join("out"));
+        symlink(root.path(), &outside.path().join("back"));
+
+        let usage = scan_of(&[root.path()]);
+        assert_eq!(usage.total_bytes, 13);
+        assert_eq!(usage.linked_outside_bytes, 3);
+    }
+
+    /// Removal refuses a path behind a link, so a scan must not offer one.
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_is_never_reported_through_a_link() {
+        let (root, outside) = (temp_root(), temp_root());
+        put(outside.path(), "Reline/.download/x.part", 4);
+        symlink(&outside.path().join("Reline"), &root.path().join("Reline"));
+
+        let usage = scan_of(&[root.path()]);
+        assert_eq!(usage.total_bytes, 4);
+        assert!(usage.leftovers.is_empty());
+        assert_eq!(usage.leftover_bytes, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_physical_id_sees_through_names_and_links() {
+        let root = temp_root();
+        let file = put(root.path(), "a.bin", 1);
+        let (hard, soft) = (root.path().join("hard.bin"), root.path().join("soft.bin"));
+        std::fs::hard_link(&file, &hard).unwrap_or_else(|err| panic!("{err}"));
+        symlink(&file, &soft);
+        let other = put(root.path(), "b.bin", 1);
+
+        let id = |path: &Path| PhysicalFileId::of(path).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(id(&file), id(&hard));
+        assert_eq!(id(&file), id(&soft));
+        assert_ne!(id(&file), id(&other));
     }
 
     #[test]

@@ -172,8 +172,9 @@ live in `handlers/MODULE_README.md`.
 - A `cancel{id}` sets that id's `threading.Event`; the handler observes it and raises `Interrupted`
   to emit `response{status:"interrupted"}`.
 - **Outbound error text is sanitized; the log keeps the original.** `_run_handler` calls
-  `traceback.print_exc()` first — that puts the UNTOUCHED exception text and traceback in the process
-  log, which is the detailed technical half of the error contract — and only then passes `str(exc)`
+  `log.exception` first — that puts the UNTOUCHED exception text and traceback in the process log and
+  in the on-disk `backend-errors.log`, which is the detailed technical half of the error contract;
+  the record names the method and the id, never a request field — and only then passes `str(exc)`
   through `runtime.error_text.sanitize_torch_error` for the `HEADER_ERROR` field. The one thing it
   currently removes is Torch's out-of-memory advice to set
   `PYTORCH_{CUDA,HIP}_ALLOC_CONF=expandable_segments:True`, which corrupts computation on this

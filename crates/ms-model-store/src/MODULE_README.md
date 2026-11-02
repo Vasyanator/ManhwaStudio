@@ -50,6 +50,7 @@ whoever started it, and dropping a controller leaves the job running. A screen w
 - `download_block.rs`: `ModelDownloadAction`, `draw_ocr_model_download`, `load_blocked_reason`,
   the pure `download_block_view`.
 - `display.rs`: `external_model_display_name`, `bundle_display_name`, `main_repo_display_name`,
+  `external_model_short_name` / `main_repo_short_name` (the name under a model's and part's rows),
   `model_display_name` (a registry row's name: every UI reads it instead of `ModelEntry::name`),
   `paddle_vl_variant_label`, `format_bytes`, `reline_error_message`,
   `waifu2x_install_error_message` (the two stores' failure texts, shared with the launcher).

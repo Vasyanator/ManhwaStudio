@@ -14,7 +14,8 @@ This file is the **map and boundary document** for the package. Per-domain detai
 The package is layered. Every arrow points downwards; there are no cycles.
 
 ```
-ai_backend.py (repo root)          — process entrypoint: offline fence, puts <repo>/modules on sys.path
+ai_backend.py (repo root)          — process entrypoint: offline fence, puts <repo>/modules on sys.path,
+        │                            logging, import guard
         │
         ▼
    server.py                       — COMPOSITION ROOT: constructs services, fills AppState,
@@ -56,10 +57,12 @@ ai_backend.py (repo root)          — process entrypoint: offline fence, puts <
   `ipc.framing`) never drags in the AI stack.
 - `test_no_model_downloads.py`: the one guard of "the backend downloads nothing": AST scan of the
   model domains (allowlist with reasons) and of the offline fence in `ai_backend.py`.
+- `test_entrypoint_logging.py`: pins the error log of `ai_backend.py` `_configure_logging` (traceback
+  kept, errors only, an unwritable file never fails the process).
 - `test_health_snapshot.py`: covers `server._build_health_snapshot` (a raising service, a build
   while every real service's instance lock is held, the additive `model_manager` payload) and
   `build_app_state` wiring; lives here because `server.py` does.
-- `runtime/`: program root (`paths.program_root()`), Torch availability, device/provider selection,
+- `runtime/`: program root (`paths.program_root()`), the import guard (`import_guard.py`), Torch availability, device/provider selection,
   the memory budget (`memory_budget.py`), the residency arbiter (`residency/`), the two model pools
   (`SmallModelManager`, `large_models/` `LargeModelManager`), and the two ROCm workarounds. See `runtime/MODULE_README.md`.
 - `engines/`: cross-domain model-family runtime (`paddle_onnx`, `surya_checkpoints`). See
@@ -91,6 +94,17 @@ Tests live next to the code they cover (`runtime/test_*.py`, `ipc/handlers/test_
 the convention `browser/` already used.
 
 ## Contracts and invariants
+- **The entrypoint installs `runtime.import_guard` before anything else is imported from the
+  package.** The AI libraries are first imported on IPC workers; the guard is what makes that safe,
+  and it only works when it precedes the first such thread (`runtime/MODULE_README.md`).
+- **A failed request's traceback is on disk whoever started the backend.** `ipc/dispatcher.py` logs
+  it through `log.exception`, naming only the method and the id; `ai_backend.py` sends ERROR and up to
+  `backend-errors.log` next to the program (5 MiB, one rotation, opened on the first error) on top of
+  stderr. stderr reaches `last.log` only through the application's supervisor pipe, so a backend
+  started by hand had no other copy. A failure to write the file is reported on stderr and is never
+  fatal: on an install directory the process cannot write (a macOS bundle, for one, whose
+  `data_dir` Python does not know) the file stays absent and stderr is the only copy. The handlers'
+  own `traceback.print_exc()` calls reach stderr only.
 - **Two import roots, both must keep working.** The running backend imports this package as
   top-level `ai_backend.*` (repo-root `ai_backend.py` puts `<repo>/modules` on `sys.path`); the test
   suite imports it as `modules.ai_backend.*`. Intra-package imports must therefore always be

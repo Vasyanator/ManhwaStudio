@@ -10,6 +10,8 @@ Key items:
 - `installed_models()` + `RelineInstalled`, `find_installed()`: the local answer, no network.
 - `merge_rows()` + `RelineRow`: catalog and installed files as one list, the one owner of that
   join; `find_catalog_entry()` and `entry_from_url()` pick the entry a run downloads.
+- `model_runs_code_on_load()` + `RelineRow::runs_code_on_load()`: whether a checkpoint can execute
+  code when the backend loads it, the one owner of that decision.
 - `download_model()`: one model into the root; a `.tar.xz` / `.txz` yields its first checkpoint.
 - `delete_model()`: one checkpoint and whatever is staged for it.
 - `RelineError`: every failure of the catalog and of a download.
@@ -22,7 +24,9 @@ Notes:
   and an archive member are refused (`RelineError::TooLarge`). Trust: such a file is as trustworthy as that host. `.pth` / `.ckpt` are pickles, read by
   the backend's `reline` adapter through resselt's allow-listing unpickler (`torch.load` with a
   restricted `pickle_module`, no `weights_only`); `.pt` goes to `torch.jit.load` first, which that
-  allow-list does not cover; `.safetensors` holds data only. Nothing here reads a model.
+  allow-list does not cover, so such a file can run code when loaded (`model_runs_code_on_load`; the
+  flow that sends a run asks the user first); `.safetensors` holds data only. Nothing here reads a
+  model.
 - No token is ever sent, and a catalog URL must be `https`: the host is not ours, and a redirect
   back to `http` is refused by the fetcher.
 - A catalog failure says nothing about the disk: the installed list needs no network, so a UI keeps
@@ -69,6 +73,9 @@ const CATALOG_MAX_BYTES: u64 = 16 << 20;
 const MAX_MODEL_BYTES: u64 = 8 << 30;
 /// File name suffixes of a checkpoint, lowercase.
 const MODEL_SUFFIXES: [&str; 4] = [".pt", ".pth", ".ckpt", ".safetensors"];
+/// The one file extension resselt's `load_from_file` hands to `torch.jit.load`, outside its
+/// allow-listing unpickler.
+const CODE_ON_LOAD_EXTENSION: &str = "pt";
 /// File name suffixes of an archive holding a checkpoint, lowercase.
 const ARCHIVE_SUFFIXES: [&str; 2] = [".tar.xz", ".txz"];
 /// The record, in a model's staging directory, of the URL its bytes came from (see the file header).
@@ -135,6 +142,29 @@ pub struct RelineRow {
     pub entry: RelineCatalogEntry,
     /// The checkpoint in the root, `None` while it is not downloaded.
     pub installed: Option<RelineInstalled>,
+}
+
+impl RelineRow {
+    /// Whether this model can execute code when loaded, as far as the row knows: the installed
+    /// file decides, else the file a download would publish. An archive's content is unknown until
+    /// it is unpacked, so a row of an undownloaded archive says no and the installed file says yes.
+    #[must_use]
+    pub fn runs_code_on_load(&self) -> bool {
+        match &self.installed {
+            Some(file) => model_runs_code_on_load(&file.path),
+            None => model_runs_code_on_load(&self.entry.filename),
+        }
+    }
+}
+
+/// Whether the checkpoint `path_or_name` (a path or a file name) can execute code on this computer
+/// when the backend loads it: a `.pt` in any case. resselt picks its loader by the lowered
+/// `os.path.splitext` extension and tries `torch.jit.load` on a `.pt` first, outside the allow-list
+/// that covers `.pth` / `.ckpt`, and `Path::extension` reads the same extension (a hidden `.pt` has
+/// none in both). Decide on the final file: an archive says nothing about what it holds. Pure.
+#[must_use]
+pub fn model_runs_code_on_load(path_or_name: impl AsRef<Path>) -> bool {
+    path_or_name.as_ref().extension().is_some_and(|extension| extension.eq_ignore_ascii_case(CODE_ON_LOAD_EXTENSION))
 }
 
 /// Failure of [`fetch_catalog`] or [`download_model`]. `Display` is English diagnostic text for

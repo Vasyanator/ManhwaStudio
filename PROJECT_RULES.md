@@ -185,6 +185,9 @@ the file-size calibration of global §2.5 (recalibrated counts).
 - ROCm PyTorch comes only from AMD's whl-next index in its OWN uv call (`--index-url` alone):
   PyPI squats AMD's package names, so the two are never resolved together; every later PyPI
   install passes the `-c` torch constraints file (`ms_installer::torch::constraints`).
+- Backend imports of `transformers`, `diffusers`, `accelerate`, `peft`, `kornia` from worker threads
+  are serialized by one lock (`modules/ai_backend/runtime/import_guard.py`, installed in `ai_backend.py`
+  before any worker). A dependency update repeats its lock-order audit (`runtime/MODULE_README.md`).
 - Python backend on ROCm: never advise or enable `expandable_segments:True`; checkpoint weights
   move to the GPU only via `modules/ai_backend/runtime/rocm_mmap_transfer.py`; every
   user-facing backend error text passes through `runtime/error_text.py::sanitize_torch_error`.

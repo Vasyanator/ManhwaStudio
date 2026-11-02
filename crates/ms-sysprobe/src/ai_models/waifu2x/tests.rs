@@ -24,7 +24,7 @@ use zip::ZipArchive;
 use zip::write::SimpleFileOptions;
 
 use super::install::{delete_package, download_package, extract_package, install_with, publish_generation};
-use super::{ACTIVE_MARKER, PLATFORM_PACKAGE, Waifu2xInstallError, Waifu2xInstallProgress, Waifu2xPackage, Waifu2xProbeState, generation_name, package, probe, probe_package};
+use super::{ACTIVE_MARKER, PLATFORM_PACKAGE, Waifu2xInstallError, Waifu2xInstallProgress, Waifu2xPackage, Waifu2xProbeState, generation_name, legacy_tree_present, package, probe, probe_package};
 use crate::ai_models::external::{DeleteError, DeleteTarget};
 use crate::ai_models::store_revision;
 
@@ -231,6 +231,22 @@ fn a_failed_rename_keeps_the_old_generation_usable_and_the_next_run_repairs() {
     extract_package(&archive, root.path(), &generation_name(&new), &AtomicBool::new(false), &mut no_progress).unwrap_or_else(|err| panic!("{err}"));
     assert!(probe_package(root.path(), &new).is_available());
     assert!(!root.path().join(generation_name(&old)).exists());
+}
+
+/// The layout of older builds: the package folder right under the root.
+#[test]
+fn a_legacy_tree_is_told_from_a_generation_and_from_leftovers() {
+    let root = temp_root();
+    let package = package_for(b"x", None);
+    assert!(!legacy_tree_present(root.path(), &package));
+    install_by_hand(root.path(), &package);
+    assert!(!legacy_tree_present(root.path(), &package), "a generation is no legacy tree");
+
+    let legacy = temp_root();
+    fs::create_dir_all(legacy.path().join(package.dir)).unwrap_or_else(|err| panic!("{err}"));
+    fs::write(legacy.path().join(package.dir).join(package.library), b"lib").unwrap_or_else(|err| panic!("{err}"));
+    assert!(legacy_tree_present(legacy.path(), &package));
+    assert!(!probe_package(legacy.path(), &package).is_available(), "and it never reads as available");
 }
 
 #[test]

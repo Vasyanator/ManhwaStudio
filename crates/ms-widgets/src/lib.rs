@@ -157,6 +157,7 @@ mod seed_spin_box;
 mod spellchecked_line;
 mod text_edit_plus;
 mod viewport_color_selector;
+mod warning_mark;
 mod wheel_combo_box;
 mod wheel_input_guard;
 mod wheel_slider;
@@ -222,6 +223,9 @@ pub use spellchecked_line::{
 pub use text_edit_plus::{TextEditPlus, TextEditPlusBackground, TextEditPlusTextColor};
 #[allow(unused_imports)]
 pub use viewport_color_selector::ViewportColorSelector;
+
+// A painted warning triangle with a hover text.
+pub use warning_mark::warning_mark;
 #[allow(unused_imports)]
 pub use wheel_combo_box::WheelComboBox;
 pub use wheel_input_guard::{combo_popup_open, cycle_wrapped_index};

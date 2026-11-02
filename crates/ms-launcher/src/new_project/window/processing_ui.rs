@@ -367,7 +367,13 @@ impl NewProjectWindowState {
                 );
             } else {
                 let meta = classify(&self.reline_model_name);
-                ui.label(RichText::new(meta.display_title()).strong());
+                let runs_code = self.reline_model_catalog_entries.iter().any(|entry| entry.runs_code && entry.name == self.reline_model_name);
+                ui.horizontal(|ui| {
+                    if runs_code {
+                        ms_widgets::warning_mark(ui, t!("settings.models.reline_runs_code_tooltip"));
+                    }
+                    ui.label(RichText::new(meta.display_title()).strong());
+                });
                 ui.label(RichText::new(&self.reline_model_name).small().weak());
                 ui.label(RichText::new(meta.description).small());
             }
@@ -400,6 +406,7 @@ impl NewProjectWindowState {
                         let entry = &self.reline_model_catalog_entries[index];
                         let name = entry.name.clone();
                         let downloaded = entry.downloaded;
+                        let runs_code = entry.runs_code;
                         let meta = classify(&name);
                         let selected = self.reline_model_name == name;
 
@@ -408,8 +415,14 @@ impl NewProjectWindowState {
                         } else {
                             meta.display_title()
                         };
-                        let response =
-                            ui.selectable_label(selected, RichText::new(header).strong());
+                        let response = ui
+                            .horizontal(|ui| {
+                                if runs_code {
+                                    ms_widgets::warning_mark(ui, t!("settings.models.reline_runs_code_tooltip"));
+                                }
+                                ui.selectable_label(selected, RichText::new(header).strong())
+                            })
+                            .inner;
                         ui.label(RichText::new(&name).small().weak());
                         ui.label(RichText::new(&meta.description).small());
                         if let Some(recommendation) = &meta.recommendation {
@@ -707,7 +720,7 @@ impl NewProjectWindowState {
     }
 
     pub(super) fn show_reline_model_combo(&mut self, ui: &mut Ui) {
-        let mut options: Vec<(String, String, String)> = self
+        let mut options: Vec<(String, String, String, bool)> = self
             .reline_model_catalog_entries
             .iter()
             .map(|entry| {
@@ -716,18 +729,19 @@ impl NewProjectWindowState {
                 } else {
                     entry.name.clone()
                 };
-                (entry.name.clone(), label, entry.filename.clone())
+                (entry.name.clone(), label, entry.filename.clone(), entry.runs_code)
             })
             .collect();
 
         let current_model = self.reline_model_name.trim();
-        if !current_model.is_empty() && !options.iter().any(|(name, _, _)| name == current_model) {
+        if !current_model.is_empty() && !options.iter().any(|(name, ..)| name == current_model) {
             options.insert(
                 0,
                 (
                     current_model.to_string(),
                     tf!("launcher.new_project.reline_current_value_marker", current_model = current_model),
                     String::new(),
+                    false,
                 ),
             );
         }
@@ -753,15 +767,20 @@ impl NewProjectWindowState {
                     if options.is_empty() {
                         ui.label(t!("launcher.new_project.reline_models_not_loaded"));
                     } else {
-                        for (name, label, filename) in &options {
-                            let response = ui.selectable_value(
-                                &mut self.reline_model_name,
-                                name.clone(),
-                                label,
-                            );
-                            if !filename.trim().is_empty() {
-                                response.on_hover_text(tf!("launcher.new_project.reline_file_label", filename = filename));
-                            }
+                        for (name, label, filename, runs_code) in &options {
+                            ui.horizontal(|ui| {
+                                if *runs_code {
+                                    ms_widgets::warning_mark(ui, t!("settings.models.reline_runs_code_tooltip"));
+                                }
+                                let response = ui.selectable_value(
+                                    &mut self.reline_model_name,
+                                    name.clone(),
+                                    label,
+                                );
+                                if !filename.trim().is_empty() {
+                                    response.on_hover_text(tf!("launcher.new_project.reline_file_label", filename = filename));
+                                }
+                            });
                         }
                     }
                 });

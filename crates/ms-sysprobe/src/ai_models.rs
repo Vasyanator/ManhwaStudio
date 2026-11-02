@@ -5,7 +5,8 @@ Application-managed AI model resolver and lazy Hugging Face downloader.
 Main responsibilities:
 - Resolve the ManhwaStudio_AI_Models file layout (the file tables are `registry::MainRepoEntry`
   statics) for Rust callers: `ensure_main_repo_entry` and its thin `ensure_*` wrappers.
-- `main_repo_status` / `main_repo_on_disk_bytes` (stat-only, worker threads) and
+- `main_repo_status` / `main_repo_on_disk_bytes` (stat-only, worker threads), `main_repo_own_paths`
+  and
   `main_repo_manifest_size` (the generated size listing `ai_models/main_repo_manifest.json`).
 - `delete_main_repo_entry`: removes one entry's files and the hidden entries only it needed.
 - Download missing files of the `main` revision directly into ManhwaStudio_AI_Models (no HF
@@ -377,12 +378,23 @@ pub fn main_repo_status(models_root: &Path, entry: &MainRepoEntry) -> MainRepoSt
 /// shared file once. Stat-only; worker threads only, never the GUI thread.
 #[must_use]
 pub fn main_repo_on_disk_bytes(models_root: &Path, entry: &MainRepoEntry) -> u64 {
-    let on_disk = |path: &Path| external::file_len(path).unwrap_or(0);
-    entry.files.iter().fold(0_u64, |total, remote| {
-        let local = models_root.join(remote);
-        let staged = part_path_for(&local).map_or(0, |part| on_disk(&part));
-        total.saturating_add(on_disk(&local)).saturating_add(staged).saturating_add(on_disk(&verified_marker_path(&local)))
-    })
+    main_repo_own_paths(models_root, entry).iter().fold(0_u64, |total, path| total.saturating_add(external::file_len(path).unwrap_or(0)))
+}
+
+/// Every path where `entry`'s OWN bytes can lie under `models_root`: each file, its `.part` and its
+/// `.verified.json`. The paths need not exist. Touches no file, so any thread may call it.
+#[must_use]
+pub fn main_repo_own_paths(models_root: &Path, entry: &MainRepoEntry) -> Vec<PathBuf> {
+    entry
+        .files
+        .iter()
+        .flat_map(|remote| {
+            let local = models_root.join(remote);
+            let (staged, verified) = (part_path_for(&local), verified_marker_path(&local));
+            [Some(local), staged, Some(verified)]
+        })
+        .flatten()
+        .collect()
 }
 
 /// Deletes `entry` from `models_root`: every file of it with its `.part`, the `.part`'s identity

@@ -8,7 +8,9 @@ Entrypoint for the local Python AI backend process used by the Rust application.
 Main responsibilities:
 - fence the process off the Hugging Face network before any third-party import;
 - bootstrap the project-local Python modules path;
-- configure backend logging and Torch availability mode;
+- configure backend logging (stream, plus the on-disk error log) and Torch
+  availability mode;
+- install the import guard before any worker thread exists;
 - apply ROCm/MIOpen immediate-mode runtime settings before any inference;
 - resolve the AF_UNIX listening socket path (default standard path or `--socket`);
 - pass the Python-side application version into the backend health contract.
@@ -31,6 +33,7 @@ import logging
 import os
 import sys
 import tempfile
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 # OFFLINE FENCE. The backend never fetches a model: the application downloads
@@ -45,6 +48,11 @@ from pathlib import Path
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+
+# On-disk error log next to the program, rotated once. Only `_configure_logging`
+# uses these; the size bounds a failing loop, not a useful history.
+ERROR_LOG_NAME = "backend-errors.log"
+ERROR_LOG_MAX_BYTES = 5 * 1024 * 1024
 
 
 def _bootstrap_python_modules() -> None:
@@ -154,22 +162,50 @@ def _env_ws_port() -> int:
         return 0
 
 
-def _configure_logging() -> None:
+def _configure_logging(error_log_path: Path) -> None:
+    """Configure the root logger: everything to stderr, ERROR and up also to a file.
+
+    stderr reaches `last.log` only when the application started the backend (the
+    supervisor reads the pipe). A backend started by hand writes to its terminal,
+    so a traceback would otherwise reach no disk. The file opens on the first error
+    (`delay`), and a failure to write it (a read-only install) is reported on stderr
+    by `logging`, so it never fails a request and never blocks startup.
+    """
+    error_log = RotatingFileHandler(
+        error_log_path,
+        maxBytes=ERROR_LOG_MAX_BYTES,
+        backupCount=1,
+        encoding="utf-8",
+        delay=True,
+    )
+    error_log.setLevel(logging.ERROR)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[logging.StreamHandler(), error_log],
     )
 
 
 def main() -> int:
     _bootstrap_python_modules()
-    _configure_logging()
+    _configure_logging(Path(__file__).resolve().parent / ERROR_LOG_NAME)
     # The package is imported under its TOP-LEVEL name (`ai_backend.*`) because
     # `_bootstrap_python_modules` put `<repo>/modules` on sys.path. The test
     # suite instead imports the same code as `modules.ai_backend.*` (pytest puts
     # the repo root on sys.path). Both import roots are live, so never rely on
     # module identity across them and always use package-relative imports inside
     # the package itself.
+    #
+    # The import guard comes first: `transformers` and `diffusers` are first
+    # imported on IPC workers, and two of them racing there fail with
+    # `cannot import name X` (they replace their `sys.modules` entry at the end of
+    # a slow init). It must be in place before any thread can import them; see
+    # `modules/ai_backend/runtime/import_guard.py`, which also says what it does
+    # not cover.
+    from ai_backend.runtime import import_guard
+
+    import_guard.install()
+
     from config import VERSION
     from ai_backend.runtime.torch_support import configure_torch_support
     from ai_backend.runtime.rocm_runtime import configure_rocm_runtime

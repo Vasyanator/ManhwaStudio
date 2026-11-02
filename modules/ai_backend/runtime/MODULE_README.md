@@ -35,6 +35,13 @@ a ROCm startup tweak from pulling cv2/onnxruntime into a Torch-only install.
   `ManhwaStudio_AI_Models/side_models` under it. Stdlib only; imported freely by any layer.
 - `test_paths.py`: pins every side-model consumer directory (FLUX.1-Fill, FLUX.2 klein variants,
   watermark removal, Reline) to `side_models_root()` and to the root `config.py` constants.
+- `import_guard.py`: `install()`, called once by the entrypoint before any worker exists — wraps
+  `builtins.__import__` and `importlib.import_module` so every import under `GUARDED_ROOTS`
+  (`transformers`, `diffusers`, `accelerate`, `peft`, `kornia`) takes one process-wide `RLock`.
+  Stdlib only.
+  `test_import_guard.py`: root resolution, the lock's reach, idempotence across both import names,
+  deterministic controls of both race shapes (subprocess, fake package in a temp directory), a
+  many-thread stress, the real `transformers` (skips if absent or over 60 s), the entrypoint order.
 - `torch_support.py`: `is_torch_available()` cached import probe, a debug override that simulates a
   missing Torch (`configure_torch_support(simulate_disabled=...)`), and the stable user-facing
   message for Torch-gated endpoints.
@@ -207,6 +214,17 @@ a ROCm startup tweak from pulling cv2/onnxruntime into a Torch-only install.
   are forced via monkeypatch.
 
 ## Contracts and invariants
+- **First imports of the AI libraries are serialized by `import_guard`, never by a retry or a
+  preload.** `transformers` and `diffusers` replace their `sys.modules` entry at the end of a slow
+  init, and their nested lazy packages do the same, so a thread arriving meanwhile continues with
+  the old object and fails with `cannot import name X`; importing the top packages early leaves the
+  nested ones open (tested). Three rules keep the guard correct, the header of `import_guard.py`
+  has the reasons: it is installed before the first thread that can import a root; both entry
+  points stay wrapped (the libraries' lazy machinery uses `importlib.import_module`, and guarding
+  only statements deadlocks against it); the lock order is guard then module lock, so a package
+  outside the set that is imported by a root AND imports one at module level must join
+  `GUARDED_ROOTS` (`peft`, `accelerate`, `kornia`). Not covered: code bound to `import_module` before
+  `install()`, direct `importlib._bootstrap` calls, C-level `PyImport_ImportModuleLevelObject`.
 - **`paths.program_root()` is the single owner of the package's directory-depth assumption.** No
   other module in `modules/ai_backend` may compute a root with `Path(__file__).resolve().parents[N]`.
   Moving a file between package directories must not require a matching constant edit anywhere else.
@@ -431,6 +449,8 @@ a ROCm startup tweak from pulling cv2/onnxruntime into a Torch-only install.
   are the caller's. It has no patch point: callers and tests call its functions directly.
 
 ## Editing map
+- To change which packages import one at a time, edit `GUARDED_ROOTS` in `import_guard.py` and
+  re-check the lock-order rule above against the installed versions after a dependency update.
 - To change how the installation root is found, edit `paths.py` — and only `paths.py`.
 - To place a new on-demand side model, use `side_models_root() / "<dir>"` and add its consumer to
   `test_paths.py`.
