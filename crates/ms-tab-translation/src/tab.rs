@@ -88,7 +88,8 @@ Key TranslationTabState field groups:
   `ai_backend_health*`,
   `mt_controller`, `mt_panel_options`, `text_detector_controller`,
   `text_detector_options`, `composition_panel_options`, `composition_panel_state`,
-  `composition_text_order` (the canvas' bubble order the composed text was built in),
+  `composition_text_order` + `composition_text_bubbles` (the canvas' bubble order and the
+  `project.bubbles` allocation the composed text was built from),
   `composition_presets` (app-wide presets; per-title selection).
 - Detector runtime/cache: `text_detector_results`, `text_detector_mask_textures`,
   shared `text_mask_model`, `text_mask_synced_revision`,
@@ -112,8 +113,8 @@ Key TranslationTabState field groups:
   `characters_file_signature`, `character_names_watch_last_check_s`,
   `pending_characters_refresh`, `footer_bootstrapped`,
   `footer_tracking_synced_key`, `footer_known_ids`,
-  `footer_overrides`, `pending_footer_patches`, `pending_footer_patch_changed_at`,
-  `footer_character_autocomplete`,
+  `footer_overrides`, `footer_overrides_in_flight`, `pending_footer_patches`,
+  `pending_footer_patch_changed_at`, `footer_character_autocomplete`,
   `last_*` defaults.
 - Settings persistence: dirty flags, `*_settings_loaded_for`, `settings_save_tx`,
   `settings_save_thread`.
@@ -125,7 +126,7 @@ use crate::input::{ContextFacts, TranslationInputLabels};
 use ms_memory::{CacheEvictionReport, CacheEvictionRequest, CacheReloadCost, CacheResourceInfo, CacheResourceKind, select_eviction_candidates};
 use ms_models::SessionCapabilities;
 use ms_models::text_mask_model::TextMaskModel;
-use ms_project::{BubbleOrderMode, ProjectData};
+use ms_project::{Bubble, BubbleOrderMode, ProjectData};
 use crate::adv_rec::AdvancedRecognitionWindow;
 use ms_local_ai::backend_health::{AiBackendHealthSnapshot, AiBackendProbeCommand};
 use ms_local_ai::local_ai::LocalAiAvailability;
@@ -585,7 +586,14 @@ pub struct TranslationTabState {
     /// Scrollbar status entries, rebuilt only when the bubble set or the page layout changed.
     scrollbar_status_cache: scrollbar_marks::ScrollbarStatusCache,
     footer_known_ids: HashSet<i64>,
+    /// Footer edits not yet visible in `project.bubbles`, by bubble id: an entry exists only
+    /// while the bubble's patch is queued in `pending_footer_patches`
+    /// (`keep_footer_override_while_queued`) or was flushed on this frame
+    /// (`footer_overrides_in_flight`), so a model change reaches every reader otherwise.
     footer_overrides: HashMap<i64, BubbleFooterState>,
+    /// Bubbles whose footer patch went to the model on the last flush; their overrides end on
+    /// the next frame (`settle_footer_overrides`), once the project copy caught up.
+    footer_overrides_in_flight: HashSet<i64>,
     /// The one open «choose file» dialog of an external image bubble, started by the canvas
     /// footer or a bubbles-panel card and resolved by [`Self::poll_image_bubble_pick`].
     image_bubble_pick: Option<ImageBubbleFilePick>,
@@ -606,6 +614,10 @@ pub struct TranslationTabState {
     /// The bubble order `composition_panel_state.composed_text` was built in; `None` before the
     /// first build.
     composition_text_order: Option<BubbleOrderMode>,
+    /// The `project.bubbles` allocation the text was built from; `None` before the first build.
+    /// Held, not just its address, so a freed allocation cannot alias a new one (same reasoning
+    /// as `HookBubblesKey`).
+    composition_text_bubbles: Option<Arc<Vec<Bubble>>>,
     /// This frame's binding texts (`TranslationInputLabels::from_registry`), set by the host.
     input_labels: TranslationInputLabels,
     /// This frame's input, set by the host for its draw (`begin_input_frame`) and cleared after
@@ -750,6 +762,7 @@ impl TranslationTabState {
             scrollbar_status_cache: scrollbar_marks::ScrollbarStatusCache::default(),
             footer_known_ids: HashSet::new(),
             footer_overrides: HashMap::new(),
+            footer_overrides_in_flight: HashSet::new(),
             image_bubble_pick: None,
             image_bubble_save: None,
             pending_footer_patches: HashMap::new(),
@@ -761,6 +774,7 @@ impl TranslationTabState {
             composition_presets: CompositionPresets::default(),
             composition_rebuild_requested: true,
             composition_text_order: None,
+            composition_text_bubbles: None,
             input_labels: TranslationInputLabels::default(),
             input_frame: None,
             last_is_known_character: true,

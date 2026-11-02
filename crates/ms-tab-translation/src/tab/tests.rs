@@ -1,13 +1,19 @@
 //! Tests of the footer character data (`tab/characters.rs`): footer tracking recompute, the
-//! chapter-typed names, the autocomplete base order and its reassembly on roster reloads.
+//! chapter-typed names, the autocomplete base order and its reassembly on roster reloads, the
+//! life of a footer override around its patch.
 
-use super::{Map, TranslationTabState, Value, footer_additional_character_names};
+use super::{Map, RecentCharacterEntry, TranslationTabState, Value, footer_additional_character_names};
 use super::characters::{
     build_translation_character_names, collect_chapter_character_names, footer_autocomplete_candidates,
     footer_tracking_should_recompute,
 };
-use crate::panels::bubbles::{footer_no_character, footer_no_characters};
-use ms_project::Bubble;
+use crate::panels::bubbles::{BubbleFooterState, footer_no_character, footer_no_characters};
+use crate::panels::composition::tests::test_project;
+use ms_canvas::CanvasView;
+use ms_models::bubbles_model::{BubblesModel, SharedCanvasSettings};
+use ms_project::{Bubble, ProjectData};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn footer_tracking_not_bootstrapped_always_recomputes() {
@@ -222,4 +228,106 @@ fn a_roster_reload_keeps_the_chapter_collected_names() {
         tab.character_names[2], "Секретарша",
         "the chapter-collected names survived the reload"
     );
+}
+
+/// A canvas bound to a model of one text bubble #1 named "Ann" (documents under `dir`), and the
+/// project copy the studio would hold of it.
+fn canvas_over_one_bubble(dir: &Path) -> (CanvasView, Arc<Mutex<BubblesModel>>, ProjectData) {
+    let bubble = character_bubble(1, Some("text"), "Ann");
+    let model = BubblesModel::new_with_staging_probe(vec![bubble.clone()], dir.join("bubbles.json"), dir.join("unsaved_bubbles.json"), SharedCanvasSettings::default(), None, false);
+    let model = Arc::new(Mutex::new(model));
+    let project = test_project(vec![bubble]);
+    let mut canvas = CanvasView::default();
+    canvas.set_bubbles_model(Arc::clone(&model));
+    canvas.sync_shared_models_while_hidden(&project);
+    (canvas, model, project)
+}
+
+fn model_character(model: &Mutex<BubblesModel>) -> Option<String> {
+    let model = model.lock().expect("model lock");
+    model.extra_of(1)?.get("character_name")?.as_str().map(str::to_string)
+}
+
+/// What the studio does at the start of a frame.
+fn sync_project_copy(project: &mut ProjectData, model: &Mutex<BubblesModel>) {
+    project.bubbles = model.lock().expect("model lock").snapshot_shared();
+}
+
+/// The whole life of an override: it survives the frame of the flush (the project copy is one
+/// frame behind, so without it the panel would read the old record), and it is gone on the next
+/// frame, so a later model change is not shadowed.
+#[test]
+fn a_footer_override_ends_the_frame_after_its_patch_reached_the_model() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (mut canvas, model, mut project) = canvas_over_one_bubble(dir.path());
+    let mut tab = TranslationTabState::default();
+    tab.queue_footer_patch(1, "character_name", Value::String("Bob".to_string()), 0.0);
+    let edited = BubbleFooterState { bubble_order: 0, is_known_character: true, character_name: "Bob".to_string(), clarification: String::new() };
+    tab.footer_overrides.insert(1, edited);
+
+    tab.flush_footer_patches(&mut canvas, &project, 0.0);
+    assert!(tab.pending_footer_patches.contains_key(&1), "inside the debounce");
+    assert!(tab.footer_overrides.contains_key(&1));
+
+    tab.flush_footer_patches(&mut canvas, &project, 10.0);
+    assert_eq!(model_character(&model).as_deref(), Some("Bob"));
+    assert!(tab.pending_footer_patches.is_empty());
+    assert_eq!(tab.footer_state_for(&project.bubbles[0]).character_name, "Bob", "the stale record stays shadowed on the flush frame");
+
+    sync_project_copy(&mut project, &model);
+    tab.flush_footer_patches(&mut canvas, &project, 10.1);
+    assert!(tab.footer_overrides.is_empty());
+    assert!(tab.footer_overrides_in_flight.is_empty());
+    assert_eq!(tab.footer_state_for(&project.bubbles[0]).character_name, "Bob");
+}
+
+/// A patch that writes nothing (the record already has its values) moves no allocation; the
+/// override must end all the same, or it would shadow the record for good.
+#[test]
+fn a_patch_that_wrote_nothing_does_not_leave_its_override_behind() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (mut canvas, model, project) = canvas_over_one_bubble(dir.path());
+    let revision = model.lock().expect("model lock").revision();
+    let mut tab = TranslationTabState::default();
+    tab.queue_footer_patch(1, "character_name", Value::String("Ann".to_string()), 0.0);
+    let same = BubbleFooterState { bubble_order: 7, is_known_character: true, character_name: "Ann".to_string(), clarification: String::new() };
+    tab.footer_overrides.insert(1, same);
+
+    tab.flush_footer_patches(&mut canvas, &project, 10.0);
+    assert_eq!(model.lock().expect("model lock").revision(), revision, "nothing written");
+    tab.flush_footer_patches(&mut canvas, &project, 10.1);
+    assert!(tab.footer_overrides.is_empty());
+}
+
+/// An edit queued on the frame of a flush keeps the override: it now bridges the newer patch.
+#[test]
+fn a_newer_patch_keeps_the_override_past_the_flush() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (mut canvas, model, mut project) = canvas_over_one_bubble(dir.path());
+    let mut tab = TranslationTabState::default();
+    tab.queue_footer_patch(1, "character_name", Value::String("Bob".to_string()), 0.0);
+    let edited = BubbleFooterState { bubble_order: 0, is_known_character: true, character_name: "Bobby".to_string(), clarification: String::new() };
+    tab.footer_overrides.insert(1, edited);
+    tab.flush_footer_patches(&mut canvas, &project, 10.0);
+    tab.queue_footer_patch(1, "character_name", Value::String("Bobby".to_string()), 10.0);
+
+    sync_project_copy(&mut project, &model);
+    tab.flush_footer_patches(&mut canvas, &project, 10.05);
+    assert_eq!(tab.footer_state_for(&project.bubbles[0]).character_name, "Bobby");
+    assert!(tab.footer_overrides.contains_key(&1));
+}
+
+/// A recent character goes straight to the model and leaves no override: nothing would ever
+/// end it, and it would shadow a later undo (and an order the record does not have).
+#[test]
+fn a_recent_character_rank_leaves_no_override() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (mut canvas, model, project) = canvas_over_one_bubble(dir.path());
+    let mut tab = TranslationTabState::default();
+    tab.last_bubble_order = 9;
+    tab.recent_characters.push_back(RecentCharacterEntry { is_known_character: true, character_name: "Bob".to_string(), clarification: String::new() });
+
+    assert!(tab.apply_recent_character_rank_to_latest_bubble(&mut canvas, &project, 1));
+    assert_eq!(model_character(&model).as_deref(), Some("Bob"));
+    assert!(tab.footer_overrides.is_empty());
 }

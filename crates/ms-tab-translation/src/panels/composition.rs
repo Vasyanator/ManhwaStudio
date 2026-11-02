@@ -2024,7 +2024,7 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         BubbleOrderMode, CharacterNameFormat, CharacterNamePosition, ComposedItem, CompositionPanelOptions, CompositionSourceMode, EmitParams, compose_plain,
         ExportFormat, emit_composition_items, image_bubble_area_translations, is_hint_bubble,
@@ -2379,7 +2379,7 @@ mod tests {
 
     /// Minimal `ProjectData` for the `compose_plain` end-to-end tests. Every path points at the
     /// same non-existent directory: composition never touches the filesystem.
-    fn test_project(bubbles: Vec<Bubble>) -> ProjectData {
+    pub(crate) fn test_project(bubbles: Vec<Bubble>) -> ProjectData {
         let dir = PathBuf::from("composition-test-project");
         ProjectData {
             project_dir: dir.clone(),
@@ -2419,7 +2419,7 @@ mod tests {
         }
     }
 
-    fn text_bubble(id: i64, img_v: f32, original: &str, translation: &str) -> Bubble {
+    pub(crate) fn text_bubble(id: i64, img_v: f32, original: &str, translation: &str) -> Bubble {
         Bubble {
             id,
             img_idx: 0,
@@ -2450,7 +2450,7 @@ mod tests {
     }
 
     /// Plain-path options with every flag that would obscure the hint attachment turned off.
-    fn plain_options() -> CompositionPanelOptions {
+    pub(crate) fn plain_options() -> CompositionPanelOptions {
         CompositionPanelOptions {
             source_mode: CompositionSourceMode::Original,
             ignore_translated_lines: true,

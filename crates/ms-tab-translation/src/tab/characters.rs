@@ -12,6 +12,7 @@ Key functions:
   rebuild_character_names / sync_chapter_character_names / maybe_refresh_character_names_by_watch.
 - sync_footer_tracking / init_last_footer_values / apply_defaults_for_new_bubble: footer
   bookkeeping over the canvas bubbles.
+- settle_footer_overrides: ends the overrides of patches flushed on an earlier frame.
 - queue_footer_patch / flush_footer_patches: debounced footer writes through
   `CanvasView::patch_bubble_extra_fields`.
 - create_bubble_at_pointer_shortcut / create_hint_bubble_at_pointer_shortcut (pub, host input)
@@ -307,15 +308,6 @@ impl TranslationTabState {
         if !canvas.patch_bubble_extra_fields(project, bubble_id, &patch) {
             return false;
         }
-        self.footer_overrides.insert(
-            bubble_id,
-            BubbleFooterState {
-                bubble_order: self.last_bubble_order.max(0),
-                is_known_character: entry.is_known_character,
-                character_name: entry.character_name.clone(),
-                clarification: entry.clarification.clone(),
-            },
-        );
         self.last_is_known_character = entry.is_known_character;
         self.last_character_name = entry.character_name;
         self.last_clarification = entry.clarification;
@@ -433,7 +425,30 @@ impl TranslationTabState {
             .insert(bubble_id, now_s);
     }
 
+    /// Drops the overrides of the patches flushed on an earlier frame, unless a newer patch of
+    /// that bubble is queued by now.
+    ///
+    /// The studio copies the model into `project.bubbles` at the start of every frame, so a
+    /// write of an earlier frame is in the records every reader sees from here on; a patch that
+    /// wrote nothing (the record already had its values) has nothing to wait for either. Only
+    /// the frame of the flush itself needs the override, see [`Self::flush_footer_patches`].
+    pub(super) fn settle_footer_overrides(&mut self) {
+        for bubble_id in self.footer_overrides_in_flight.drain() {
+            if !self.pending_footer_patches.contains_key(&bubble_id) {
+                self.footer_overrides.remove(&bubble_id);
+            }
+        }
+    }
+
+    /// Writes the patches past their debounce through the canvas into the model.
+    ///
+    /// An override must outlive its patch by exactly this frame: the flush runs in the overlay
+    /// hook before the dock, and `project.bubbles` is one frame behind the model, so without
+    /// the override the panel and the footer would read the OLD record now and the editor would
+    /// revert. The flushed ids wait in `footer_overrides_in_flight` for
+    /// [`Self::settle_footer_overrides`] on the next frame, which this method runs first.
     pub(super) fn flush_footer_patches(&mut self, canvas: &mut CanvasView, project: &ProjectData, now_s: f64) {
+        self.settle_footer_overrides();
         if self.pending_footer_patches.is_empty() {
             return;
         }
@@ -454,9 +469,8 @@ impl TranslationTabState {
         for bubble_id in done {
             self.pending_footer_patches.remove(&bubble_id);
             self.pending_footer_patch_changed_at.remove(&bubble_id);
+            self.footer_overrides_in_flight.insert(bubble_id);
         }
-        self.footer_overrides
-            .retain(|bid, _| self.pending_footer_patches.contains_key(bid));
     }
 
     pub(super) fn footer_state_for(&self, bubble: &Bubble) -> BubbleFooterState {

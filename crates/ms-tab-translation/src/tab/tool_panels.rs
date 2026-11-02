@@ -801,10 +801,12 @@ impl TranslationTabState {
 #[cfg(test)]
 mod tests {
     use super::{TRANSLATION_TOOLS_TAB, ToolToggles, TranslationTabState, TranslationTool, tools_bar_outer_widths};
+    use crate::panels::composition::tests::{plain_options, test_project, text_bubble};
     use crate::tab::translation_default_dock_layout;
     use ms_config::app_tab::AppTab;
     use ms_project::BubbleOrderMode;
     use ms_widgets::panel_dock::{PanelDockState, PanelId};
+    use std::sync::Arc;
 
     /// A dock state holding the «Перевод» default arrangement, with nothing dirty.
     fn dock_with_default_layout() -> PanelDockState {
@@ -869,13 +871,31 @@ mod tests {
     #[test]
     fn an_order_change_behind_the_panel_makes_a_rebuild_due() {
         let mut tab = TranslationTabState::default();
-        assert!(tab.composition_rebuild_due(BubbleOrderMode::Height), "never built");
-        tab.composition_rebuild_requested = false;
-        tab.composition_text_order = Some(BubbleOrderMode::Height);
-        assert!(!tab.composition_rebuild_due(BubbleOrderMode::Height));
-        assert!(tab.composition_rebuild_due(BubbleOrderMode::Order));
+        let project = test_project(Vec::new());
+        assert!(tab.composition_rebuild_due(BubbleOrderMode::Height, &project.bubbles), "never built");
+        tab.rebuild_composition_text(&project, BubbleOrderMode::Height);
+        assert!(!tab.composition_rebuild_due(BubbleOrderMode::Height, &project.bubbles));
+        assert!(tab.composition_rebuild_due(BubbleOrderMode::Order, &project.bubbles));
         tab.composition_rebuild_requested = true;
-        assert!(tab.composition_rebuild_due(BubbleOrderMode::Height));
+        assert!(tab.composition_rebuild_due(BubbleOrderMode::Height, &project.bubbles));
+    }
+
+    /// A new `project.bubbles` allocation (any model change reaching the project copy) makes a
+    /// rebuild due even with equal contents, the rebuild reads it and settles the question.
+    #[test]
+    fn a_new_bubble_list_makes_a_rebuild_due_and_the_rebuild_settles_it() {
+        let mut tab = TranslationTabState::default();
+        tab.composition_panel_options = plain_options();
+        let mut project = test_project(vec![text_bubble(1, 0.5, "before", "")]);
+        tab.rebuild_composition_text(&project, BubbleOrderMode::Height);
+        assert!(tab.composition_panel_state.composed_text.contains("before"));
+        assert!(!tab.composition_rebuild_due(BubbleOrderMode::Height, &project.bubbles));
+
+        project.bubbles = Arc::new(vec![text_bubble(1, 0.5, "after", "")]);
+        assert!(tab.composition_rebuild_due(BubbleOrderMode::Height, &project.bubbles));
+        tab.rebuild_composition_text(&project, BubbleOrderMode::Height);
+        assert!(tab.composition_panel_state.composed_text.contains("after"));
+        assert!(!tab.composition_rebuild_due(BubbleOrderMode::Height, &project.bubbles));
     }
 
     /// A tool switched on comes to the FRONT of its (shared) panel, which is expanded; a tool

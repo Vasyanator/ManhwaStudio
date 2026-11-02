@@ -9,7 +9,8 @@ Main types:
 - `BubblePanelEditorState`: per-bubble editor mirror for text/footer fields and lowercase caches.
 - `BubbleCardBody`: the exhaustive `BubbleClass` -> card-shape decision (single-line hint text vs
   translation+original, image controls, character controls, «Перевести» action).
-- `BubblesPanelState`: panel runtime state (filters, editor cache, pending flushes, visible list cache).
+- `SentPanelTexts`: the texts of a flushed bubble while `project.bubbles` does not show them yet.
+- `BubblesPanelState`: panel runtime state (filters, editor cache, pending flushes, sent texts, visible list cache).
 - `BubblesPanelContext`: shared tab state links (footer overrides, pending patches, character refresh flags,
   the tab's image-bubble file-dialog and file-save slots, this frame's input).
 - `ImageBubbleFilePick`: a pending «choose file» dialog for one external image bubble; started here
@@ -17,10 +18,12 @@ Main types:
 
 Main flow:
 - `draw_bubbles_panel` -> `BubblesPanelState::draw`: renders controls, applies filters, draws card list.
-- `flush_text_updates`: debounced write-through of text/original text into `CanvasView`.
+- `flush_text_updates`: debounced write-through of text/original text into `CanvasView`; the editor
+  stays protected from the older record until the sent text arrived (`SentPanelTexts`).
 - `draw_card`: renders one bubble card, queues footer/ImageBubble patches, and exposes card-level context menu actions
   (the card senses clicks behind its widgets; the menu opens on the `translation.bubble_card.menu` gesture).
-- filter/cache helpers: `sync_editor_from_project`, `character_options`, `ensure_visible_cache`, `matches_filters`.
+- filter/cache helpers: `sync_editor_from_project` (the per-draw follow of `project.bubbles`: editors plus
+  cache invalidation on a new allocation), `character_options`, `ensure_visible_cache`, `matches_filters`.
 
 Utilities:
 - footer parsing helpers: `footer_state_for_bubble`, `bubble_footer_state_from_record`,
@@ -30,7 +33,8 @@ Utilities:
   shared with the canvas footer), `image_bubbles_dir`,
   `default_image_crop_rect` (the one default page-crop rect, from known page sizes) and
   `image_bubble_file_request` (the one «choose file» dialog request).
-- patch helper: `queue_footer_patch`.
+- patch helpers: `queue_footer_patch`, `keep_footer_override_while_queued` (the one gate of the
+  "an override lives only while its patch is queued" contract).
 */
 
 use ms_canvas::{BubbleClass, BubbleTextField, CanvasView};
@@ -229,6 +233,10 @@ pub fn footer_no_characters() -> &'static str {
     t!("translation.bubbles.footer_no_characters")
 }
 const BUBBLES_PANEL_TEXT_DEBOUNCE_SECS: f64 = 0.30;
+/// How long a flushed text may take to show in `project.bubbles` before the record wins. A normal
+/// write takes two frames, so this only ends the cases that cannot be told apart from "not
+/// arrived yet", see [`SentPanelTexts`].
+const BUBBLES_PANEL_SENT_TEXT_TIMEOUT_SECS: f64 = 0.5;
 
 #[derive(Debug, Clone)]
 pub struct BubbleFooterState {
@@ -353,6 +361,43 @@ impl BubblePanelEditorState {
     }
 }
 
+/// The texts `flush_text_updates` sent for one bubble, kept while `project.bubbles` is behind.
+///
+/// A flushed text reaches the model on the canvas' next draw and the project copy on the frame
+/// after that. Until then the record is OLDER than the editor, and following it would revert the
+/// user's text and let a keystroke build on the old one. The protection ends by itself: the record
+/// shows the sent texts, the bubble is gone, the record differs from BOTH the sent texts and the
+/// record seen at the flush (a newer write, such as an undo past the edit or a merge into the
+/// bubble, which wins at once), or the timeout passed. The record seen at the flush is what tells
+/// "not arrived yet" from "overwritten": only it can mean the former. It cannot tell an undo back
+/// to exactly that record, or a write that never lands (the canvas holds its upsert, an image
+/// bubble's canonical text lives in its areas); the bound
+/// [`BUBBLES_PANEL_SENT_TEXT_TIMEOUT_SECS`] gives those to the record. A bound in time rather than
+/// an allocation change, because any other bubble's edit moves the allocation too.
+#[derive(Debug, Clone)]
+struct SentPanelTexts {
+    text: String,
+    original_text: String,
+    record_text: String,
+    record_original_text: String,
+    /// `egui::InputState::time` of the flush, seconds.
+    sent_at_s: f64,
+}
+
+impl SentPanelTexts {
+    /// Whether the editor must still wait for this send, given the bubble's current `record`
+    /// (`None` = gone) at time `now_s`.
+    #[must_use]
+    fn still_awaited(&self, record: Option<&Bubble>, now_s: f64) -> bool {
+        let Some(record) = record else {
+            return false;
+        };
+        let arrived = record.text == self.text && record.original_text == self.original_text;
+        let unchanged = record.text == self.record_text && record.original_text == self.record_original_text;
+        !arrived && unchanged && now_s - self.sent_at_s < BUBBLES_PANEL_SENT_TEXT_TIMEOUT_SECS
+    }
+}
+
 #[derive(Debug)]
 pub struct BubblesPanelState {
     filters_draft: BubblesPanelFilters,
@@ -361,6 +406,13 @@ pub struct BubblesPanelState {
     filters_applied_character_lc: Option<String>,
     editor: HashMap<i64, BubblePanelEditorState>,
     pending_text_flush_at: HashMap<i64, f64>,
+    /// Flushed texts `project.bubbles` does not show yet; a bubble here keeps its editor text.
+    sent_texts: HashMap<i64, SentPanelTexts>,
+    /// The `project.bubbles` allocation the editors were last synced from. Held, not just its
+    /// address, so a freed allocation cannot alias a new one (same reasoning as
+    /// `ms_canvas::HookBubblesKey`). A different allocation means the shared list changed in any
+    /// way (page, order, ids): both caches below are derived from it and go dirty.
+    synced_bubbles: Option<Arc<Vec<Bubble>>>,
     visible_cache: Vec<usize>,
     visible_cache_dirty: bool,
     character_options_cache: Vec<String>,
@@ -376,6 +428,8 @@ impl Default for BubblesPanelState {
             filters_applied_character_lc: None,
             editor: HashMap::new(),
             pending_text_flush_at: HashMap::new(),
+            sent_texts: HashMap::new(),
+            synced_bubbles: None,
             visible_cache: Vec::new(),
             visible_cache_dirty: true,
             character_options_cache: Vec::new(),
@@ -477,7 +531,14 @@ pub fn draw_bubbles_panel(
 }
 
 impl BubblesPanelState {
-    pub fn flush_text_updates(&mut self, canvas: &mut CanvasView, now_s: f64) {
+    /// Ends the protection of the sent texts that no longer wait for `bubbles` (the project's
+    /// list), then writes the texts past their debounce through `canvas`.
+    ///
+    /// A bubble whose write `canvas` refused (it no longer holds the bubble) is logged and gets
+    /// no protection: nothing is on its way, so the record stays the truth. Runs every frame the
+    /// tab is drawn, panel drawn or not, so a protection always ends within its timeout.
+    pub fn flush_text_updates(&mut self, canvas: &mut CanvasView, bubbles: &[Bubble], now_s: f64) {
+        self.sent_texts.retain(|bubble_id, sent| sent.still_awaited(bubbles.iter().find(|bubble| bubble.id == *bubble_id), now_s));
         if self.pending_text_flush_at.is_empty() {
             return;
         }
@@ -493,21 +554,36 @@ impl BubblesPanelState {
             })
             .collect::<Vec<_>>();
         for bubble_id in ready {
-            if let Some(editor) = self.editor.get(&bubble_id) {
-                let _ = canvas.set_bubble_texts_from_panel(
-                    bubble_id,
-                    Some(editor.text.clone()),
-                    Some(editor.original_text.clone()),
-                    now_s,
-                    true,
-                );
-            }
             self.pending_text_flush_at.remove(&bubble_id);
+            let Some(editor) = self.editor.get(&bubble_id) else {
+                continue;
+            };
+            if !canvas.set_bubble_texts_from_panel(bubble_id, Some(editor.text.clone()), Some(editor.original_text.clone()), now_s, true) {
+                ms_log::runtime_log::log_warn(format!("[translation::bubbles_panel] text flush refused: the canvas no longer holds bubble {bubble_id}"));
+                continue;
+            }
+            if let Some(record) = bubbles.iter().find(|bubble| bubble.id == bubble_id) {
+                let sent = SentPanelTexts {
+                    text: editor.text.clone(),
+                    original_text: editor.original_text.clone(),
+                    record_text: record.text.clone(),
+                    record_original_text: record.original_text.clone(),
+                    sent_at_s: now_s,
+                };
+                self.sent_texts.insert(bubble_id, sent);
+            }
         }
     }
 
     pub fn has_pending_text_updates(&self) -> bool {
         !self.pending_text_flush_at.is_empty()
+    }
+
+    /// Whether a flushed text still waits for its record. Bounded in time, so a repaint driven
+    /// by this ends by itself (see [`Self::flush_text_updates`]).
+    #[must_use]
+    pub fn has_sent_texts_awaiting_record(&self) -> bool {
+        !self.sent_texts.is_empty()
     }
 
     fn draw(
@@ -518,21 +594,16 @@ impl BubblesPanelState {
         project: &ProjectData,
         panel_ctx: &mut BubblesPanelContext<'_>,
     ) {
-        if self.sync_editor_from_project(project, panel_ctx.footer_overrides) {
-            self.visible_cache_dirty = true;
-            self.character_options_dirty = true;
-        }
+        self.sync_editor_from_project(&project.bubbles, panel_ctx.footer_overrides);
 
         ui.horizontal(|ui| {
             if ui.button(t!("translation.common.refresh_button")).clicked() {
                 self.editor.clear();
                 self.pending_text_flush_at.clear();
+                self.sent_texts.clear();
                 self.visible_cache_dirty = true;
                 self.character_options_dirty = true;
-                if self.sync_editor_from_project(project, panel_ctx.footer_overrides) {
-                    self.visible_cache_dirty = true;
-                    self.character_options_dirty = true;
-                }
+                self.sync_editor_from_project(&project.bubbles, panel_ctx.footer_overrides);
             }
         });
 
@@ -1082,6 +1153,7 @@ impl BubblesPanelState {
 
         if translation_changed || original_changed {
             self.pending_text_flush_at.insert(bubble_id, now_s);
+            self.sent_texts.remove(&bubble_id);
         }
         if text_search_dirty {
             self.visible_cache_dirty = true;
@@ -1146,7 +1218,7 @@ impl BubblesPanelState {
             self.character_options_dirty = true;
         }
 
-        panel_ctx.footer_overrides.insert(bubble_id, footer_state);
+        keep_footer_override_while_queued(panel_ctx.footer_overrides, panel_ctx.pending_footer_patches, bubble_id, footer_state);
     }
 
     fn draw_image_bubble_controls(
@@ -1287,19 +1359,29 @@ impl BubblesPanelState {
         }
     }
 
+    /// Follows `bubbles` (the project's shared list), called once per drawn frame: creates and
+    /// removes editors, copies texts (unless a debounced text flush of that bubble is pending or
+    /// its flushed text has not arrived, [`SentPanelTexts`]: the user's draft wins) and footer fields (through `footer_overrides`, so a queued footer
+    /// patch wins) into them, and marks the filter and character caches dirty when any of that
+    /// changed or `bubbles` is a new allocation. A new allocation alone can matter: a move to
+    /// another page or a reindexed list leaves every editor equal.
     fn sync_editor_from_project(
         &mut self,
-        project: &ProjectData,
+        bubbles: &Arc<Vec<Bubble>>,
         footer_overrides: &HashMap<i64, BubbleFooterState>,
-    ) -> bool {
-        let mut changed = false;
-        let mut alive = HashSet::with_capacity(project.bubbles.len());
-        for bubble in project.bubbles.iter() {
+    ) {
+        let mut changed = !self.synced_bubbles.as_ref().is_some_and(|held| Arc::ptr_eq(held, bubbles));
+        if changed {
+            self.synced_bubbles = Some(Arc::clone(bubbles));
+        }
+        let mut alive = HashSet::with_capacity(bubbles.len());
+        for bubble in bubbles.iter() {
             let bubble_id = bubble.id;
             alive.insert(bubble_id);
             let footer = footer_state_for_bubble(footer_overrides, bubble);
             if let Some(editor) = self.editor.get_mut(&bubble_id) {
                 if !self.pending_text_flush_at.contains_key(&bubble_id)
+                    && !self.sent_texts.contains_key(&bubble_id)
                     && editor.sync_texts_from_project(&bubble.text, &bubble.original_text)
                 {
                     changed = true;
@@ -1328,7 +1410,10 @@ impl BubblesPanelState {
         if self.pending_text_flush_at.len() != pending_len_before {
             changed = true;
         }
-        changed
+        if changed {
+            self.visible_cache_dirty = true;
+            self.character_options_dirty = true;
+        }
     }
 
     fn character_options(&mut self, project: &ProjectData) -> &[String] {
@@ -1428,6 +1513,27 @@ fn queue_footer_patch(
     pending_footer_patch_changed_at.insert(bubble_id, now_s);
 }
 
+/// Stores `state` as the footer override of `bubble_id` if a footer patch of that bubble is
+/// queued, else leaves the map alone.
+///
+/// The one gate of the override contract: an override only bridges the gap between an edit and
+/// its record in `project.bubbles`. While no patch is queued the record is the truth, so a model
+/// change (undo, a merge, a direct `extra` patch) reaches every reader; an override stored
+/// unconditionally would shadow it for good. An override whose patch was just flushed is not
+/// touched here: `TranslationTabState::settle_footer_overrides` drops it.
+pub(crate) fn keep_footer_override_while_queued(
+    footer_overrides: &mut HashMap<i64, BubbleFooterState>,
+    pending_footer_patches: &HashMap<i64, Map<String, Value>>,
+    bubble_id: i64,
+    state: BubbleFooterState,
+) {
+    if pending_footer_patches.contains_key(&bubble_id) {
+        footer_overrides.insert(bubble_id, state);
+    }
+}
+
+/// The footer state readers show for `bubble`: its override while one exists (see
+/// [`keep_footer_override_while_queued`]), else what the record says.
 pub fn footer_state_for_bubble(
     footer_overrides: &HashMap<i64, BubbleFooterState>,
     bubble: &Bubble,
@@ -1500,10 +1606,16 @@ pub(crate) fn image_bubbles_dir(project: &ProjectData) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageBubbleSave, copy_image_bubble_file, default_image_crop_rect, write_image_bubble_png};
+    use super::{BUBBLES_PANEL_SENT_TEXT_TIMEOUT_SECS, BubbleFooterState, BubblesPanelState, ImageBubbleSave, bubble_footer_state_from_record, copy_image_bubble_file, default_image_crop_rect, keep_footer_override_while_queued, write_image_bubble_png};
+    use crate::panels::composition::tests::{test_project, text_bubble};
+    use ms_canvas::CanvasView;
+    use ms_models::bubbles_model::{BubblesModel, SharedCanvasSettings};
     use ms_sysprobe::paste_image::ClipboardImage;
     use ms_project::Bubble;
     use serde_json::{Map, Value};
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
 
     fn bubble_at(img_u: f32, img_v: f32) -> Bubble {
         Bubble {
@@ -1518,6 +1630,230 @@ mod tests {
             original_text: String::new(),
             extra: Map::new(),
         }
+    }
+
+    /// A text bubble of page `img_idx` whose record names `character`.
+    fn spoken_bubble(id: i64, img_idx: usize, character: &str) -> Bubble {
+        let mut bubble = bubble_at(0.5, 0.5);
+        bubble.id = id;
+        bubble.img_idx = img_idx;
+        bubble.bubble_class = Some("text".to_string());
+        bubble.extra.insert("character_name".to_string(), Value::String(character.to_string()));
+        bubble
+    }
+
+    fn footer_named(character: &str) -> BubbleFooterState {
+        BubbleFooterState { bubble_order: 0, is_known_character: true, character_name: character.to_string(), clarification: String::new() }
+    }
+
+    fn editor_character(panel: &BubblesPanelState, id: i64) -> Option<&str> {
+        panel.editor.get(&id).map(|editor| editor.character_name.as_str())
+    }
+
+    /// A list that leaves every editor equal but moves a bubble to another page still reaches
+    /// the page filter: the new allocation alone dirties the caches, and the same allocation
+    /// synced again does not.
+    #[test]
+    fn a_new_allocation_refreshes_the_filter_cache_with_equal_editors() {
+        let mut panel = BubblesPanelState::default();
+        panel.filters_applied.page = Some(0);
+        let mut project = test_project(vec![spoken_bubble(1, 0, "Ann")]);
+        let overrides = HashMap::new();
+        panel.sync_editor_from_project(&project.bubbles, &overrides);
+        panel.ensure_visible_cache(&project);
+        panel.character_options(&project);
+        assert_eq!(panel.visible_cache, vec![0]);
+
+        panel.sync_editor_from_project(&project.bubbles, &overrides);
+        assert!(!panel.visible_cache_dirty, "same allocation, nothing changed");
+        assert!(!panel.character_options_dirty);
+
+        project.bubbles = Arc::new(vec![spoken_bubble(1, 1, "Ann")]);
+        panel.sync_editor_from_project(&project.bubbles, &overrides);
+        assert!(panel.visible_cache_dirty);
+        assert!(panel.character_options_dirty);
+        panel.ensure_visible_cache(&project);
+        assert!(panel.visible_cache.is_empty(), "the bubble left the filtered page");
+    }
+
+    /// The list shrinks: the card index of the old list is gone before anything draws with it.
+    #[test]
+    fn a_shorter_list_never_leaves_a_stale_card_index() {
+        let mut panel = BubblesPanelState::default();
+        let mut project = test_project(vec![spoken_bubble(1, 0, ""), spoken_bubble(2, 0, "")]);
+        let overrides = HashMap::new();
+        panel.sync_editor_from_project(&project.bubbles, &overrides);
+        panel.ensure_visible_cache(&project);
+        assert_eq!(panel.visible_cache, vec![0, 1]);
+        project.bubbles = Arc::new(vec![spoken_bubble(2, 0, "")]);
+        panel.sync_editor_from_project(&project.bubbles, &overrides);
+        panel.ensure_visible_cache(&project);
+        assert_eq!(panel.visible_cache, vec![0]);
+        assert!(!panel.editor.contains_key(&1));
+    }
+
+    /// With no patch queued the record is the truth: a card leaves no override behind, so a
+    /// model-side change of the character reaches the editor.
+    #[test]
+    fn a_model_side_footer_change_reaches_the_editor_when_no_patch_is_queued() {
+        let mut panel = BubblesPanelState::default();
+        let mut overrides = HashMap::new();
+        let pending: HashMap<i64, Map<String, Value>> = HashMap::new();
+        let before = Arc::new(vec![spoken_bubble(1, 0, "Ann")]);
+        panel.sync_editor_from_project(&before, &overrides);
+        keep_footer_override_while_queued(&mut overrides, &pending, 1, footer_named("Ann"));
+        assert!(overrides.is_empty(), "no queued patch, no override");
+
+        panel.sync_editor_from_project(&Arc::new(vec![spoken_bubble(1, 0, "Bob")]), &overrides);
+        assert_eq!(editor_character(&panel, 1), Some("Bob"));
+    }
+
+    /// A queued patch is the user's newest edit: a model change must not overwrite it, the same
+    /// way `pending_text_flush_at` protects the text.
+    #[test]
+    fn a_queued_patch_is_not_overwritten_by_a_model_change() {
+        let mut panel = BubblesPanelState::default();
+        let mut overrides = HashMap::new();
+        let mut pending: HashMap<i64, Map<String, Value>> = HashMap::new();
+        panel.sync_editor_from_project(&Arc::new(vec![spoken_bubble(1, 0, "Ann")]), &overrides);
+        pending.entry(1).or_default().insert("character_name".to_string(), Value::String("Typed".to_string()));
+        keep_footer_override_while_queued(&mut overrides, &pending, 1, footer_named("Typed"));
+
+        panel.sync_editor_from_project(&Arc::new(vec![spoken_bubble(1, 0, "Bob")]), &overrides);
+        assert_eq!(editor_character(&panel, 1), Some("Typed"));
+    }
+
+    /// The flush frame: the patch left the queue and went to the model, `project.bubbles` is one
+    /// frame behind. The override must survive the card (no queued patch, no store) and keep the
+    /// editor on the edit; next frame the record has it and the override is gone.
+    #[test]
+    fn the_flush_frame_does_not_revert_the_editor_to_the_stale_record() {
+        let mut panel = BubblesPanelState::default();
+        let mut overrides = HashMap::from([(1, footer_named("Typed"))]);
+        let pending: HashMap<i64, Map<String, Value>> = HashMap::new();
+        let stale = Arc::new(vec![spoken_bubble(1, 0, "Ann")]);
+        panel.sync_editor_from_project(&stale, &overrides);
+        keep_footer_override_while_queued(&mut overrides, &pending, 1, footer_named("Typed"));
+        assert_eq!(editor_character(&panel, 1), Some("Typed"));
+        assert_eq!(overrides.get(&1).map(|state| state.character_name.as_str()), Some("Typed"), "not rewritten, not dropped");
+
+        overrides.clear();
+        let written = spoken_bubble(1, 0, "Typed");
+        assert_eq!(bubble_footer_state_from_record(&written).character_name, "Typed");
+        panel.sync_editor_from_project(&Arc::new(vec![written]), &overrides);
+        assert_eq!(editor_character(&panel, 1), Some("Typed"));
+    }
+
+    /// One translated bubble #1, as a record.
+    fn translated(text: &str) -> Bubble {
+        text_bubble(1, 0.5, "source", text)
+    }
+
+    /// A canvas holding the bubbles of `bubbles` (documents under `dir`).
+    fn canvas_holding(dir: &Path, bubbles: &[Bubble]) -> CanvasView {
+        let model = BubblesModel::new_with_staging_probe(bubbles.to_vec(), dir.join("bubbles.json"), dir.join("unsaved_bubbles.json"), SharedCanvasSettings::default(), None, false);
+        let mut canvas = CanvasView::default();
+        canvas.set_bubbles_model(Arc::new(Mutex::new(model)));
+        canvas.sync_shared_models_while_hidden(&test_project(bubbles.to_vec()));
+        canvas
+    }
+
+    /// A panel synced from `record` with "typed" in the editor and its debounce over at 0.3 s.
+    fn panel_with_typed_text(record: &Bubble) -> BubblesPanelState {
+        let mut panel = BubblesPanelState::default();
+        panel.sync_editor_from_project(&Arc::new(vec![record.clone()]), &HashMap::new());
+        panel.editor.get_mut(&record.id).expect("synced editor").text = "typed".to_string();
+        panel.pending_text_flush_at.insert(record.id, 0.0);
+        panel
+    }
+
+    fn editor_text(panel: &BubblesPanelState) -> Option<&str> {
+        panel.editor.get(&1).map(|editor| editor.text.as_str())
+    }
+
+    /// One frame of the hook and the dock over the list `bubbles` at `now_s`.
+    fn frame(panel: &mut BubblesPanelState, canvas: &mut CanvasView, bubbles: &[Bubble], now_s: f64) {
+        panel.flush_text_updates(canvas, bubbles, now_s);
+        panel.sync_editor_from_project(&Arc::new(bubbles.to_vec()), &HashMap::new());
+    }
+
+    /// The frames between the flush and the record showing it keep the editor, whatever else
+    /// moves the allocation; the arrived record ends the protection.
+    #[test]
+    fn the_flush_frames_do_not_revert_and_the_arrived_record_ends_the_protection() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let old = translated("old");
+        let mut canvas = canvas_holding(dir.path(), std::slice::from_ref(&old));
+        let mut panel = panel_with_typed_text(&old);
+
+        frame(&mut panel, &mut canvas, std::slice::from_ref(&old), 0.3);
+        assert_eq!(editor_text(&panel), Some("typed"), "the flush frame");
+        assert!(panel.has_sent_texts_awaiting_record());
+        frame(&mut panel, &mut canvas, &[old, text_bubble(2, 0.6, "other", "")], 0.32);
+        assert_eq!(editor_text(&panel), Some("typed"), "another bubble's edit is no arrival");
+        assert!(panel.has_sent_texts_awaiting_record());
+
+        frame(&mut panel, &mut canvas, &[translated("typed")], 0.34);
+        assert!(!panel.has_sent_texts_awaiting_record());
+        assert_eq!(editor_text(&panel), Some("typed"));
+    }
+
+    /// A record that is neither the sent text nor the one seen at the flush is a newer write
+    /// (an undo past the edit, a merge): it wins on the first frame it shows.
+    #[test]
+    fn a_newer_write_after_the_flush_wins_at_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let old = translated("old");
+        let mut canvas = canvas_holding(dir.path(), std::slice::from_ref(&old));
+        let mut panel = panel_with_typed_text(&old);
+        frame(&mut panel, &mut canvas, std::slice::from_ref(&old), 0.3);
+
+        frame(&mut panel, &mut canvas, &[translated("merged")], 0.32);
+        assert!(!panel.has_sent_texts_awaiting_record());
+        assert_eq!(editor_text(&panel), Some("merged"));
+    }
+
+    /// An undo back to exactly the record seen at the flush reads as "not arrived"; the timeout
+    /// hands it to the record, so neither it nor a write that never lands stays shadowed.
+    #[test]
+    fn an_undo_to_the_old_record_wins_at_the_timeout() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let old = translated("old");
+        let mut canvas = canvas_holding(dir.path(), std::slice::from_ref(&old));
+        let mut panel = panel_with_typed_text(&old);
+        frame(&mut panel, &mut canvas, std::slice::from_ref(&old), 0.3);
+
+        frame(&mut panel, &mut canvas, std::slice::from_ref(&old), 0.3 + BUBBLES_PANEL_SENT_TEXT_TIMEOUT_SECS * 0.5);
+        assert_eq!(editor_text(&panel), Some("typed"));
+        frame(&mut panel, &mut canvas, std::slice::from_ref(&old), 0.3 + BUBBLES_PANEL_SENT_TEXT_TIMEOUT_SECS);
+        assert!(!panel.has_sent_texts_awaiting_record());
+        assert_eq!(editor_text(&panel), Some("old"));
+    }
+
+    /// A write the canvas refused is not on its way: no protection, the record stays the truth.
+    #[test]
+    fn a_refused_write_does_not_protect() {
+        let old = translated("old");
+        let mut canvas = CanvasView::default();
+        let mut panel = panel_with_typed_text(&old);
+        frame(&mut panel, &mut canvas, std::slice::from_ref(&old), 0.3);
+        assert!(!panel.has_sent_texts_awaiting_record());
+        assert!(!panel.has_pending_text_updates());
+        assert_eq!(editor_text(&panel), Some("old"));
+    }
+
+    /// A deleted bubble ends the protection even while the panel is not drawn: the tab's flush
+    /// alone settles it, so a repaint driven by it cannot run on.
+    #[test]
+    fn a_gone_bubble_ends_the_protection_without_a_panel_draw() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let old = translated("old");
+        let mut canvas = canvas_holding(dir.path(), std::slice::from_ref(&old));
+        let mut panel = panel_with_typed_text(&old);
+        panel.flush_text_updates(&mut canvas, std::slice::from_ref(&old), 0.3);
+        assert!(panel.has_sent_texts_awaiting_record());
+        panel.flush_text_updates(&mut canvas, &[], 0.32);
+        assert!(!panel.has_sent_texts_awaiting_record());
     }
 
     fn as_f64s(values: &[Value]) -> Vec<f64> {

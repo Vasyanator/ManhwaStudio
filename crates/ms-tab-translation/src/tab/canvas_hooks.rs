@@ -21,7 +21,7 @@ Key functions:
 use ms_widgets::bubble_status::{BubbleBorderStyle, BubbleStatusContext, evaluate_bubble_status_rules};
 use ms_canvas::{BubbleAction, BubbleClass, BubbleMergeRefusal, CanvasHooks, CanvasScrollbarContext, CanvasUiStatus, CanvasView};
 use ms_project::{Bubble, ProjectData};
-use crate::panels::bubbles::{ImageBubbleFilePick, ImageBubbleSave, ImageBubbleSource, bubble_extra_bool, bubble_extra_string, default_image_crop_rect};
+use crate::panels::bubbles::{ImageBubbleFilePick, ImageBubbleSave, ImageBubbleSource, bubble_extra_bool, bubble_extra_string, default_image_crop_rect, keep_footer_override_while_queued};
 use ms_widgets::panel_dock::PanelDockState;
 use ms_widgets::{AutocompleteLine, ScrollMark, WheelComboBox, WheelSlider, WheelSpinBox};
 use eframe::egui;
@@ -342,16 +342,21 @@ impl CanvasHooks for TranslationTabState {
         self.poll_image_bubble_pick(ctx, project);
         self.poll_image_bubble_save(ctx, project, now_s);
         self.flush_footer_patches(canvas, project, now_s);
-        self.bubbles_panel.flush_text_updates(canvas, now_s);
+        // Sampled before the flush: a flushed text only queues a canvas upsert, written to the
+        // model by the canvas' next draw, so this frame must not be the last one.
+        let panel_text_updates_pending = self.bubbles_panel.has_pending_text_updates();
+        self.bubbles_panel.flush_text_updates(canvas, project.bubbles.as_slice(), now_s);
         // The MT request preview outlives its tool body: polled and drawn on every frame, so it
         // keeps working while the MT tab is behind a sibling or switched off.
         self.poll_ai_mt_request_preview(ctx);
         self.draw_ai_mt_request_preview_window(ctx);
-        // A pending rebuild (tool just switched on, settings just loaded) is done here rather
-        // than in the body: the body runs only while its tab is in front, and the dock below
-        // must see the fresh text on this very frame.
+        // A pending rebuild (tool just switched on, settings just loaded, a new bubble list) is
+        // done here rather than in the body: the body runs only while its tab is in front, and
+        // the dock below must see the fresh text on this very frame. The text is read-only, so
+        // following the list loses nothing, and the model is not written per frame during a
+        // bubble drag (`positional_drag_gesture_active`), so this needs no debounce.
         let order_mode = canvas.state.bubble_order_mode;
-        if self.tools.is_on(TranslationTool::Composition) && self.composition_rebuild_due(order_mode) {
+        if self.tools.is_on(TranslationTool::Composition) && self.composition_rebuild_due(order_mode, &project.bubbles) {
             self.rebuild_composition_text(project, order_mode);
         }
 
@@ -430,7 +435,9 @@ impl CanvasHooks for TranslationTabState {
             || self.text_detector_mask_stroke_state.is_some()
             || self.text_detector_line_drag_state.is_some()
             || !self.pending_footer_patches.is_empty()
-            || self.bubbles_panel.has_pending_text_updates()
+            || !self.footer_overrides_in_flight.is_empty()
+            || panel_text_updates_pending
+            || self.bubbles_panel.has_sent_texts_awaiting_record()
         {
             ctx.request_repaint();
         }
@@ -541,7 +548,7 @@ impl CanvasHooks for TranslationTabState {
             }
         });
 
-        self.footer_overrides.insert(bubble_id, state);
+        keep_footer_override_while_queued(&mut self.footer_overrides, &self.pending_footer_patches, bubble_id, state);
     }
 
     fn bubble_status_style(

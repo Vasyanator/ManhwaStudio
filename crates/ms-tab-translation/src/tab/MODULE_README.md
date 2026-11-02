@@ -44,8 +44,10 @@ wrapper that the studio root holds is `host.rs` (`TranslationTab`); the panels i
   saver thread and its `ms_docstore::update` write, settings key parsers, and the composed text
   rebuild. The text is built in the canvas' `bubble_order_mode`: the Composition body flips that
   field directly (inside the overlay hook, before the canvas publishes), and the overlay hook
-  recomposes when the order differs from the one the text was built in
-  (`composition_rebuild_due`), which also covers an order pulled from another canvas.
+  recomposes when the order differs from the one the text was built in or `project.bubbles` is
+  another allocation than it was built from (`composition_rebuild_due`), which covers an order
+  pulled from another canvas and every bubble model change. Gated on the tool being on, not on
+  its tab being in front.
 - `tool_panels.rs`: the five tools (`TranslationTool`, `ToolToggles`), the toolbar, the per-tool
   dock bodies, restore / toggle / focus and persistence of the on-set.
 - `dock.rs`: the tab's panel dock (`translation_default_dock_layout`, re-exported by `tab.rs` for
@@ -78,6 +80,16 @@ wrapper that the studio root holds is `host.rs` (`TranslationTab`); the panels i
 - `SessionCapabilities`: without `title_documents` the character roster is empty with no I/O;
   without `chapter_storage` there is no detector storage load and no Save.
 - The footer character field is fed `footer_autocomplete_candidates` (the sentinel-free slice).
+- `footer_overrides` bridge a footer edit and its record in `project.bubbles`, nothing else: an
+  entry exists only while the bubble's patch is queued (stored through
+  `keep_footer_override_while_queued`) and on the frame its flush went to the model
+  (`footer_overrides_in_flight`, ended by `settle_footer_overrides` on the next frame, once the
+  studio's frame-start copy shows the write). So a queued edit beats a model change, and any model
+  change reaches the panel, the canvas footer and the status rules otherwise.
+- `project.bubbles` is a frame behind the model. A write on a frame without input gets its
+  follow-up frame from the studio (`request_repaint_for_unsynced_bubbles`); the overlay hook keeps
+  frames for a panel text flush, which reaches the model only on the canvas' next draw, until the
+  panel's sent text settled (`has_sent_texts_awaiting_record`, bounded in time).
 - Toast and detector status colours come only from `ms_theme::Severity`.
 - cfg twins (`gate_over_ocr_route_inputs` native / wasm) stay together in `ocr_routing.rs`; the
   desktop-only items (`route_inputs`, `OCR_ROUTE_INPUTS_CACHE_TTL`) keep their wasm gating.

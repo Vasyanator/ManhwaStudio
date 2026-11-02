@@ -843,6 +843,21 @@ impl StudioApp {
         self.session.note_unsaved();
     }
 
+    /// Asks for one more frame when the model moved past the project copy during this frame.
+    ///
+    /// The copy is taken only at frame start (`sync_project_from_bubbles_model`), and egui runs a
+    /// follow-up frame only after input. A write from an input-less frame (a debounced flush, a
+    /// worker result polled by a tab) would otherwise stay invisible to everything reading
+    /// `project.bubbles` until the next input. A poisoned lock is skipped: the sync logged it
+    /// and copies nothing anyway.
+    fn request_repaint_for_unsynced_bubbles(&self, ctx: &egui::Context) {
+        if let Ok(model) = self.bubbles_model.lock()
+            && model.revision() != self.applied_bubbles_revision
+        {
+            ctx.request_repaint();
+        }
+    }
+
     fn draw_tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for tab in AppTab::ALL {
@@ -1089,6 +1104,7 @@ impl eframe::App for StudioApp {
         let view_tab = self.active_tab;
         let (view_sync, tabs, _) = self.view_sync_parts();
         view_sync.after_draw(&tabs, view_tab);
+        self.request_repaint_for_unsynced_bubbles(ctx);
 
         // Frame profiler window (feature-gated). F11 toggles visibility; `profiler_window`
         // returns false when the user closes the window, which we mirror into the field.

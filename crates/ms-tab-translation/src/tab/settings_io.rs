@@ -20,7 +20,7 @@ Notes:
 - The saver is started by `TranslationTabState::new` and joined by its `Drop` (`tab.rs`).
 */
 
-use ms_project::{BubbleOrderMode, ProjectData};
+use ms_project::{Bubble, BubbleOrderMode, ProjectData};
 use crate::machine_translation::{AiMtContextSource, AiMtImageDetail, AiMtImageMode, AiMtReasoning, AiMtSortMode, MtService};
 use crate::ocr::OcrEngine;
 use ms_sysprobe::ai_models::external_catalog::PaddleVlVariant;
@@ -33,28 +33,35 @@ use crate::panels::text_detector::{TextDetectorAlgorithm, TextDetectorPanelOptio
 use crate::neurolate::NeurolateSettings;
 use serde_json::{Map, Value};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use ms_thread::{self as thread, JoinHandle};
 use super::{TranslationSettingsSaveRequest, TranslationTabState};
 use super::ocr_flow::parse_char_replacement_rules;
 
 impl TranslationTabState {
-    /// Recomposes the panel's text in the canvas' bubble order `order_mode` and remembers that
-    /// order, see [`Self::composition_rebuild_due`].
+    /// Recomposes the panel's text from `project.bubbles` in the canvas' bubble order `order_mode`
+    /// and remembers both inputs, see [`Self::composition_rebuild_due`].
     pub(super) fn rebuild_composition_text(&mut self, project: &ProjectData, order_mode: BubbleOrderMode) {
         self.composition_panel_options.normalize();
         self.composition_panel_state.composed_text =
             compose_translation_text(project, &self.composition_panel_options, order_mode);
         self.composition_rebuild_requested = false;
         self.composition_text_order = Some(order_mode);
+        self.composition_text_bubbles = Some(Arc::clone(&project.bubbles));
     }
 
-    /// Whether the overlay hook must recompose for the canvas' current `order_mode`: a rebuild
-    /// was requested, or the order changed behind the panel (a shared snapshot another canvas
-    /// published), which raises no request of its own.
+    /// Whether the overlay hook must recompose for the canvas' current `order_mode` and the
+    /// project's current `bubbles`: a rebuild was requested, the order changed behind the panel
+    /// (a shared snapshot another canvas published), or `bubbles` is another allocation than the
+    /// text was built from. The last two raise no request of their own. The allocation is the
+    /// composer's exact input: the model revision would also move for edits the project copy
+    /// does not show yet, and the canvas key for runtime-only bubbles the composer never reads.
     #[must_use]
-    pub(super) fn composition_rebuild_due(&self, order_mode: BubbleOrderMode) -> bool {
-        self.composition_rebuild_requested || self.composition_text_order != Some(order_mode)
+    pub(super) fn composition_rebuild_due(&self, order_mode: BubbleOrderMode, bubbles: &Arc<Vec<Bubble>>) -> bool {
+        self.composition_rebuild_requested
+            || self.composition_text_order != Some(order_mode)
+            || !self.composition_text_bubbles.as_ref().is_some_and(|built_from| Arc::ptr_eq(built_from, bubbles))
     }
 
     pub(super) fn ensure_ocr_settings_loaded(&mut self, project: &ProjectData) {

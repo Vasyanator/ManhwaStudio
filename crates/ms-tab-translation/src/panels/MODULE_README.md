@@ -21,7 +21,12 @@ PanelDock::end (tool tab in front of a drawn, expanded panel)
 ```
 
 `bubbles.rs` is the exception with more local runtime state: it mirrors editable bubble card text
-and footer fields, then flushes text changes back through `CanvasView` after a debounce.
+and footer fields, then flushes text changes back through `CanvasView` after a debounce. While
+drawn it follows the shared bubble list on its own: `sync_editor_from_project` runs every drawn
+frame and a new `project.bubbles` allocation invalidates its filter and character caches. The
+«Обновить» button only drops the editors. A text the panel flushed stays in its editor until the
+record shows it (`SentPanelTexts`: arrived, bubble gone, a newer write, or a short timeout), since
+`project.bubbles` is behind the flush by about two frames.
 
 ## Files and submodules
 - `mod.rs`: panel module declarations.

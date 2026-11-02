@@ -35,6 +35,10 @@ Root responsibilities that stay in `studio.rs`:
   `Tabs::input_declarations`, `SessionMode::input_declarations`, then the bootstrap's overrides;
   invalid declarations fall back to an empty, logged registry) and the panel-dock restore are
   built from `Tabs` after every tab exists. It reads nothing from disk (see `bootstrap.rs`).
+- **Project bubble copy.** `sync_project_from_bubbles_model` replaces `project.bubbles` at frame
+  start, so a model write is visible to the tabs on the next frame; the end of `ui` asks for that
+  frame when the revision moved (`request_repaint_for_unsynced_bubbles`), since egui itself only
+  follows up a frame with input.
 - **Input frame.** `InputRouter::begin_frame` runs ONCE per frame in `ui`, after the session tick,
   the worker polls and `sync_project_from_bubbles_model`, and BEFORE the top bar and the tab draw:
   matched keys are consumed before any widget sees them, and every consumer of the frame reads
