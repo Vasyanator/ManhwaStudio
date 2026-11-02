@@ -50,7 +50,8 @@ Callers own the threading: nothing here spawns a worker for you.
   `ms_sdcpp::ready`), so a gate is an atomic load rather than an IPC round trip. `Unknown`
   (never probed) is a distinct state and must not be rendered as "absent". No I/O at all — it lives here
   because it is the cached answer to a host question the rest of the modules ask directly.
-- `ai_models.rs`: the app-managed model catalog (`Vasyanator2/ManhwaStudio_AI_Models`).
+- `ai_models.rs`: the resolver of the app-managed model repository
+  (`Vasyanator2/ManhwaStudio_AI_Models`; its file tables are `ai_models/registry.rs`).
   Resolves the files a given model needs, then STREAMS each one straight into a
   caller-supplied model root — no Hugging Face cache blobs, no symlinks — through a
   `<file>.part` next to the target with `ms_download::fetch_verified` (`Expected::Announced`:
@@ -143,7 +144,7 @@ Callers own the threading: nothing here spawns a worker for you.
   `ms-config` (the `AiInstallType` level and the `torch_choice::GfxArch` vocabulary only), `ms-thread` (the AI probe's worker),
   `ms-memory` (`system_facts`' RAM, the workspace's one RAM probe),
   `image` (the capture contract), `serde`/`serde_json` (probe output, model markers),
-  `sha2` + `thiserror` (`ai_models::external`), `ms-download` (`ai_models`, native-only: the resumable HTTP stream and the busy guard), `keyring` (`hf_token`, not wasm/Android), `ms-platform` (clipboard reads, capability table), `libc` on
+  `sha2` + `thiserror` (`ai_models::external`), `ms-download` (`ai_models`, native-only: the resumable HTTP stream and the busy guard), `zip` (`ai_models::waifu2x`, native-only), `keyring` (`hf_token`, not wasm/Android), `ms-platform` (clipboard reads, capability table), `libc` on
   macOS / Android (`system_facts`: `sysctlbyname`, `__system_property_get`), and `windows-sys` on
   Windows. No probe may READ OR WRITE a config document, and the crate must NOT gain a
   dependency on the application's upper layers (`project`, `studio`, the tabs) or on egui —
@@ -163,7 +164,7 @@ Callers own the threading: nothing here spawns a worker for you.
 - To support a new compositor or capture tool, see `screen_capture.rs`.
 - To probe another AI package, or to change what makes an install `Base` rather than `Full`,
   see `ai_install_probe.rs` (the snippet and `detect_ai_install_type_from_report`).
-- To add a model or change which files one needs, see `ai_models.rs`; a new caller must go
+- To add a model or change which files one needs, see `ai_models/registry.rs`; a new caller must go
   through it rather than downloading into the model tree itself.
 - To add or re-pin an external third-party model, see `ai_models/external_catalog.rs`;
   pinned download mechanics live in `ai_models/external.rs`, resolve URLs in

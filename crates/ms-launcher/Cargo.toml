@@ -46,8 +46,11 @@ ms-theme = { path = "../ms-theme" }
 ms-settings-ui = { path = "../ms-settings-ui" }
 # Host probes: the System info tab's hardware fact sheet (`system_facts`), app-local Python
 # discovery (settings page console), desktop region capture (new-project screenshot source),
-# clipboard paste and the AI install probe.
+# clipboard paste, the AI install probe and the waifu2x package (`ai_models::waifu2x`).
 ms-sysprobe = { path = "../ms-sysprobe" }
+# The model job service (a Reline run downloads its model through it, so the download shows in
+# Settings and outlives this window) and the failure texts of the Reline and waifu2x stores.
+ms-model-store = { path = "../ms-model-store" }
 # Framed IPC with the Python AI backend: reline and the advanced download / batch nodes
 # call backend methods directly.
 ms-backend-ipc = { path = "../ms-backend-ipc" }
@@ -113,13 +116,6 @@ ag-psd.workspace = true
 chrono.workspace = true
 # waifu2x/upscaler dylib loading.
 libloading.workspace = true
-# The waifu2x package download (`new_project/waifu2x.rs`, `fetch_verified`): pinned size +
-# sha256, retry with capped backoff, `.part` resume, cancel.
-ms-download = { path = "../ms-download" }
-# The waifu2x `active` generation marker is replaced through the one atomic-write owner
-# (`write_atomic`), and the published trees' directories are fsynced with its
-# `sync_directory`. A level-0 leaf (std + thiserror).
-ms-atomic-file = { path = "../ms-atomic-file" }
 # The system UI-locale probe that preselects a language in the first-run modal.
 sys-locale.workspace = true
 # The System info tab (`pages/system_info/`): the native ONNX runtime's hardware facts and
@@ -129,6 +125,8 @@ ms-native-runtime = { path = "../ms-native-runtime" }
 ms-onnx-runtime = { path = "../ms-onnx-runtime" }
 
 [dev-dependencies]
+# `DownloadError` of the waifu2x install error test (`new_project/waifu2x.rs`).
+ms-download = { path = "../ms-download" }
 # Isolated on-disk fixtures for the catalogue/import tests.
 tempfile.workspace = true
 # Same crate as in `[dependencies]`, re-declared only to switch on `test-support` for test
@@ -141,7 +139,3 @@ ms-config = { path = "../ms-config", features = ["test-support"] }
 # `test-support` exposes `PendingDialog::ready` / `SaveTarget::for_test` for the tests of the
 # launcher's pending-dialog state machines and export commit ordering.
 ms-platform = { path = "../ms-platform", features = ["test-support"] }
-# `test_support::ScriptedFetcher`: the in-memory server of the waifu2x download tests.
-ms-download = { path = "../ms-download", features = ["test-support"] }
-# `test-support` exposes `arm_fault`: the waifu2x publish test fails the marker switch there.
-ms-atomic-file = { path = "../ms-atomic-file", features = ["test-support"] }

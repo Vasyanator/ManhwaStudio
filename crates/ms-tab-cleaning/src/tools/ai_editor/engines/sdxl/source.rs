@@ -97,7 +97,7 @@ impl SdxlSourceRefusal {
 pub(super) fn curated_repo_id() -> Option<&'static str> {
     match SDXL_INPAINT_FP16.source {
         ExternalSource::HuggingFace { repo_id, .. } => Some(repo_id),
-        ExternalSource::Url { .. } => None,
+        ExternalSource::Url { .. } | ExternalSource::GoogleDrive { .. } => None,
     }
 }
 

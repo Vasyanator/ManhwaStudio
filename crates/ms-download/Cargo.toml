@@ -5,7 +5,7 @@ edition = "2024"
 
 # Resumable, retrying, cancellable HTTP download engine (one file into a `.part`, verified
 # publishing, small in-memory bodies, atomic zip-member extraction, all-or-nothing staging of
-# several zip / tar.gz / tar.zst members) and the process-wide busy guard. GUI-free, no i18n,
+# several zip / tar.gz / tar.zst / tar.xz members) and the process-wide busy guard. GUI-free, no i18n,
 # no config: consumers own the worker thread, the URL, the staging and destination paths, the
 # pins and all user-facing text.
 # Native-only: `lib.rs` is `#![cfg(not(target_arch = "wasm32"))]`, so on wasm the crate is
@@ -31,7 +31,13 @@ zip.workspace = true
 flate2.workspace = true
 tar.workspace = true
 zstd.workspace = true
+# xz + tar of `stage_members` / `list_members`. Local (one manifest, root table's rule). Pure
+# Rust, so no C toolchain on any target; a `Read` decoder bounded by the dictionary size.
+# `lzma-rs` is not an alternative: it holds a whole xz block in memory, without a limit.
+lzma-rust2 = { version = "=0.22.0", default-features = false, features = ["std", "xz"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Unique, self-removing scratch directories for the stream tests.
 tempfile.workspace = true
+# The encoder writes the tar.xz fixtures of the `unpack` tests; production stays decoder-only.
+lzma-rust2 = { version = "=0.22.0", default-features = false, features = ["encoder"] }

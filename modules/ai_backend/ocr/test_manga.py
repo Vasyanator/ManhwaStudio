@@ -2,9 +2,14 @@
 File: modules/ai_backend/ocr/test_manga.py
 
 Purpose:
-Unit tests for the MangaOCR PyTorch runtime's device placement contract.
+Unit tests for the MangaOCR PyTorch runtime's model directory and device placement
+contracts.
 
 Main responsibilities:
+- verify `base_torch` requires `manga_torch_dir` (absent, relative and missing are
+  refused before any lease) and that all three `from_pretrained` load that
+  directory with `local_files_only=True`, never a repository id; the ONNX variants
+  ignore the field;
 - verify the CUDA/ROCm placement goes through
   `runtime.rocm_mmap_transfer.move_module_to`
   instead of `Module.cuda()`, because `MangaOcrModel.from_pretrained` requests no
@@ -23,8 +28,10 @@ heavy packages are required.
 from __future__ import annotations
 
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -58,8 +65,22 @@ class _FakeModel:
         )
 
 
-def _fake_modules(model: _FakeModel, *, cuda: bool, mps: bool) -> dict[str, Any]:
-    """Build the lazy-import substitutes `_TorchMangaOcrRuntime.__init__` needs."""
+def _fake_modules(
+    model: _FakeModel, *, cuda: bool, mps: bool, loads: list[tuple[Any, dict[str, Any]]] | None = None
+) -> dict[str, Any]:
+    """Build the lazy-import substitutes `_TorchMangaOcrRuntime.__init__` needs.
+
+    Every `from_pretrained` call is appended to `loads` as `(source, kwargs)`.
+    """
+    recorded = loads if loads is not None else []
+
+    def from_pretrained(result: Any):
+        def load(source: Any, **kwargs: Any) -> Any:
+            recorded.append((source, kwargs))
+            return result
+
+        return load
+
     torch_module = types.ModuleType("torch")
     torch_module.cuda = types.SimpleNamespace(is_available=lambda: cuda)
     torch_module.backends = types.SimpleNamespace(
@@ -71,19 +92,13 @@ def _fake_modules(model: _FakeModel, *, cuda: bool, mps: bool) -> dict[str, Any]
 
     manga_ocr_module = types.ModuleType("manga_ocr")
     ocr_module = types.ModuleType("manga_ocr.ocr")
-    ocr_module.MangaOcrModel = types.SimpleNamespace(
-        from_pretrained=lambda *_a, **_kw: model
-    )
+    ocr_module.MangaOcrModel = types.SimpleNamespace(from_pretrained=from_pretrained(model))
     ocr_module.post_process = lambda text: text
     manga_ocr_module.ocr = ocr_module
 
     transformers_module = types.ModuleType("transformers")
-    transformers_module.AutoTokenizer = types.SimpleNamespace(
-        from_pretrained=lambda *_a, **_kw: object()
-    )
-    transformers_module.ViTImageProcessor = types.SimpleNamespace(
-        from_pretrained=lambda *_a, **_kw: object()
-    )
+    transformers_module.AutoTokenizer = types.SimpleNamespace(from_pretrained=from_pretrained(object()))
+    transformers_module.ViTImageProcessor = types.SimpleNamespace(from_pretrained=from_pretrained(object()))
 
     return {
         "torch": torch_module,
@@ -110,7 +125,7 @@ class TorchRuntimePlacementTests(unittest.TestCase):
         with mock.patch.dict(
             sys.modules, _fake_modules(model, cuda=cuda, mps=mps)
         ), mock.patch.object(service_module, "move_module_to", spy_move):
-            runtime = service_module._TorchMangaOcrRuntime(force_cpu=force_cpu)
+            runtime = service_module._TorchMangaOcrRuntime(force_cpu=force_cpu, model_dir=Path("/m/manga"))
         return runtime, model, moves
 
     def test_cuda_move_uses_the_staging_helper(self) -> None:
@@ -153,6 +168,59 @@ class TorchRuntimePlacementTests(unittest.TestCase):
         # service's own RuntimeError, not as a raw TypeError from `None(...)`.
         with self.assertRaises(RuntimeError):
             runtime.recognize(_FakeImage())
+
+
+class TorchModelDirectoryTests(unittest.TestCase):
+    """`base_torch` loads Rust's download; a missing one is refused, never fetched."""
+
+    def setUp(self) -> None:
+        self.manga = _import_service_module()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.manager = mock.Mock()
+        device_service = mock.Mock()
+        device_service.get_state.return_value = {"selected_device": "cpu"}
+        self.service = self.manga.MangaOcrService(self.manager, device_service)
+
+    def test_all_three_loads_read_the_directory_offline(self) -> None:
+        loads: list[tuple[Any, dict[str, Any]]] = []
+        with mock.patch.dict(sys.modules, _fake_modules(_FakeModel(), cuda=False, mps=False, loads=loads)):
+            self.manga._TorchMangaOcrRuntime(force_cpu=True, model_dir=self.root)
+
+        self.assertEqual(loads, [(str(self.root), {"local_files_only": True})] * 3)
+
+    def test_absent_directory_is_refused_naming_the_field(self) -> None:
+        for value in (None, "", "   "):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "manga_torch_dir"):
+                    self.service.recognize_image_bytes(b"image", manga_model="base_torch", manga_torch_dir=value)
+        self.manager.begin_model_use.assert_not_called()
+
+    def test_a_pytorch_alias_needs_the_directory_too(self) -> None:
+        with self.assertRaisesRegex(ValueError, "manga_torch_dir"):
+            self.service.recognize_image_bytes(b"image", manga_model="pytorch")
+
+    def test_a_relative_directory_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            self.service.recognize_image_bytes(b"image", manga_model="base_torch", manga_torch_dir="MangaOCR-torch/base")
+        self.manager.begin_model_use.assert_not_called()
+
+    def test_a_missing_directory_is_not_downloaded(self) -> None:
+        missing = self.root / "absent"
+        with self.assertRaisesRegex(FileNotFoundError, "not downloaded"):
+            self.service.recognize_image_bytes(b"image", manga_model="base_torch", manga_torch_dir=str(missing))
+        self.manager.begin_model_use.assert_not_called()
+
+    def test_the_lease_carries_the_directory_to_the_load(self) -> None:
+        with mock.patch.object(self.manga, "_require_torch_model_dir", return_value=self.root):
+            lease_ctx = self.service._begin_model_use("base_torch", str(self.root))
+
+        self.assertEqual(lease_ctx.torch_model_dir, self.root)
+
+    def test_the_onnx_variants_ignore_the_field(self) -> None:
+        lease_ctx = self.service._begin_model_use("base_onnx", None)
+        self.assertIsNone(lease_ctx.torch_model_dir)
 
 
 if __name__ == "__main__":

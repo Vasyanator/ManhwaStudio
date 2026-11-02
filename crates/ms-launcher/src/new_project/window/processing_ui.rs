@@ -341,7 +341,7 @@ impl NewProjectWindowState {
                     !self.reline_model_catalog.is_loading(),
                     Button::new(refresh_label),
                 )
-                .on_hover_text(t!("launcher.new_project.reline_refresh_models_tooltip"))
+                .on_hover_text(t!("launcher.new_project.reline_refresh_catalog_tooltip"))
                 .clicked()
             {
                 self.refresh_reline_model_catalog();
@@ -350,7 +350,7 @@ impl NewProjectWindowState {
 
         if self.reline_model_catalog_entries.is_empty() {
             ui.label(
-                RichText::new(t!("launcher.new_project.reline_models_empty_hint"))
+                RichText::new(tf!("launcher.new_project.reline_models_empty_offline_hint", button = t!("launcher.common.refresh_button")))
                     .small()
                     .weak(),
             );
@@ -776,7 +776,7 @@ impl NewProjectWindowState {
                     !self.reline_model_catalog.is_loading(),
                     Button::new(refresh_label).min_size(egui::vec2(refresh_width, 28.0)),
                 )
-                .on_hover_text(t!("launcher.new_project.reline_refresh_models_tooltip"))
+                .on_hover_text(t!("launcher.new_project.reline_refresh_catalog_tooltip"))
                 .clicked()
             {
                 self.refresh_reline_model_catalog();

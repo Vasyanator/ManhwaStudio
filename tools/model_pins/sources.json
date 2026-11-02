@@ -132,7 +132,7 @@
       "file_id": "1uTCzubnWZtu3HIXaK8xsXX-7x302ss13",
       "file_name": "model_best.pth.tar",
       "approx_size": 85674000,
-      "note": "modules/ai_backend/watermark/service.py WEIGHTS"
+      "note": "modules/ai_backend/watermark/checkpoint_sizes.json + the sha256 in the Rust catalog"
     },
     {
       "id": "watermark/wdnet",
@@ -140,7 +140,7 @@
       "file_id": "1Tv0iM3ZbM0j3akP9uI1myC18IUnyDNjL",
       "file_name": "WDNet_G.pkl",
       "approx_size": 80400000,
-      "note": "modules/ai_backend/watermark/service.py WEIGHTS"
+      "note": "modules/ai_backend/watermark/checkpoint_sizes.json + the sha256 in the Rust catalog"
     },
     {
       "id": "watermark/splitnet",
@@ -148,7 +148,7 @@
       "file_id": "1KpSJ6385CHN6WlAINqB3CYrJdleQTJBc",
       "file_name": "27kpng_model_best.pth.tar",
       "approx_size": 130600000,
-      "note": "modules/ai_backend/watermark/service.py WEIGHTS"
+      "note": "modules/ai_backend/watermark/checkpoint_sizes.json + the sha256 in the Rust catalog"
     },
     {
       "id": "waifu2x/win",
@@ -609,6 +609,73 @@
       "url": "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/inpainting_lama_mpe.ckpt",
       "expected_sha256": "d625aa1b3e0d0408acfd6928aa84f005867aa8dbb9162480346a4e20660786cc",
       "note": "modules/ai_backend/inpaint/lama_mpe.py _LAMA_MPE_URL / _LAMA_MPE_SHA256"
+    },
+    {
+      "id": "flux1-fill/YarvixPA/FLUX.1-Fill-dev-GGUF",
+      "kind": "hf_repo",
+      "repo": "YarvixPA/FLUX.1-Fill-dev-GGUF",
+      "revision": "78b83f1da140a4dcd6466580516544e1f6effe3e",
+      "sha_from_tree": true,
+      "paths": [
+        "flux1-fill-dev-Q3_K_S.gguf",
+        "flux1-fill-dev-Q4_0.gguf",
+        "flux1-fill-dev-Q4_1.gguf",
+        "flux1-fill-dev-Q4_K_S.gguf",
+        "flux1-fill-dev-Q5_0.gguf",
+        "flux1-fill-dev-Q5_1.gguf",
+        "flux1-fill-dev-Q5_K_S.gguf",
+        "flux1-fill-dev-Q6_K.gguf",
+        "flux1-fill-dev-Q8_0.gguf"
+      ],
+      "note": "ms_sysprobe external_catalog FLUX1_FILL_GGUF_* (one per ms_config::Flux1FillQuant); listing-only, the multi-GB files are never fetched"
+    },
+    {
+      "id": "flux1-fill/ostris/Flex.1-alpha",
+      "kind": "hf_repo",
+      "repo": "ostris/Flex.1-alpha",
+      "revision": "5dd0b1bc2a9421b891abcf7c9218993f696dd550",
+      "sha_from_tree": true,
+      "allow_patterns": [
+        "model_index.json",
+        "scheduler/*",
+        "vae/*",
+        "text_encoder/*",
+        "text_encoder_2/*",
+        "tokenizer/*",
+        "tokenizer_2/*"
+      ],
+      "note": "ms_sysprobe external_catalog FLUX1_FILL_COMPONENTS (the COMPONENT_PREFIXES of modules/ai_backend/inpaint/flux_fill.py; no transformer/, the GGUF replaces it); listing-only for LFS files"
+    },
+    {
+      "id": "manga-ocr/kha-white/manga-ocr-base",
+      "kind": "hf_repo",
+      "repo": "kha-white/manga-ocr-base",
+      "revision": "aa6573bd10b0d446cbf622e29c3e084914df9741",
+      "sha_from_tree": true,
+      "paths": [
+        "config.json",
+        "preprocessor_config.json",
+        "pytorch_model.bin",
+        "special_tokens_map.json",
+        "tokenizer_config.json",
+        "vocab.txt"
+      ],
+      "note": "ms_sysprobe external_catalog MANGA_OCR_BASE_TORCH: what ViTImageProcessor / AutoTokenizer / MangaOcrModel.from_pretrained (modules/ai_backend/ocr/manga.py, transformers 4.57.1) read from a local directory"
+    },
+    {
+      "id": "main-repo/Vasyanator2/ManhwaStudio_AI_Models",
+      "kind": "hf_tree_sizes",
+      "repo": "Vasyanator2/ManhwaStudio_AI_Models",
+      "revision": "main",
+      "allow_patterns": [
+        "ONNX/MangaOCR/*",
+        "ONNX/PaddleOCR/*",
+        "Torch/AOT/*",
+        "Torch/ComicTextDetector/comictextdetector.pt",
+        "Torch/LaMa/*",
+        "Torch/LaMa_MPE/*"
+      ],
+      "note": "crates/ms-sysprobe/src/ai_models/main_repo_manifest.json (--sizes-out): the repository paths ai_models::registry lists; the repository is unpinned, so sizes are approximate and regenerated when it changes"
     }
   ]
 }

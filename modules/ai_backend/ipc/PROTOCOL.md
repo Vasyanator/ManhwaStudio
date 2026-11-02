@@ -9,7 +9,7 @@ This document is the single source of truth. Both sides are implemented purely
 from it. The Python constants live in `protocol.py`; the Rust side mirrors the
 same string/number values. Any field listed here is part of the contract.
 
-- **Protocol version:** `25` (`PROTOCOL_VERSION`). This is the ONLY compatibility
+- **Protocol version:** `26` (`PROTOCOL_VERSION`). This is the ONLY compatibility
   gate between the two halves: it is compared in the `hello` handshake and lives in
   `protocol.py` mirrored by `crates/ms-backend-ipc/src/protocol.rs`. It MUST be bumped in BOTH
   files on ANY change to this contract, not only on one judged breaking — a new method,
@@ -78,7 +78,7 @@ WebSocket is only a carrier.
 
 | Field             | Type   | Required on            | Meaning                                                                 |
 |-------------------|--------|------------------------|-------------------------------------------------------------------------|
-| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 25. Optional/ignored on others.  |
+| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 26. Optional/ignored on others.  |
 | `id`              | u64    | all framed messages    | Correlation id. `0` means a server-initiated frame (events, hello).     |
 | `kind`            | string | all                    | One of `hello`,`request`,`response`,`progress`,`event`,`cancel`,`error`.|
 | `method`          | string | `request`              | Method name, e.g. `ocr.manga`. See §5.                                  |
@@ -241,7 +241,7 @@ becomes explicit cancel).
 
 | HTTP path        | method            | request fields (inline)                                                                                                                                                                                 | blob(req)       | response fields (status=ok)                                 | blob(resp) | stream | cancel |
 |------------------|-------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------|-------------------------------------------------------------|------------|--------|--------|
-| POST /ocr/manga  | `ocr.manga`       | `join_newlines: bool=true`, `reflect_strings: bool=false`, `manga_model: string\|null`                                                                                                                   | input image PNG | `engine:"mangaocr"`, `lines: string[]`, `text: string`      | none       | no     | yes    |
+| POST /ocr/manga  | `ocr.manga`       | `join_newlines: bool=true`, `reflect_strings: bool=false`, `manga_model: string\|null`, `manga_torch_dir: string` (required for `manga_model` `base_torch`, absolute directory; ignored otherwise)          | input image PNG | `engine:"mangaocr"`, `lines: string[]`, `text: string`      | none       | no     | yes    |
 | POST /ocr/easy   | `ocr.easy`        | `easyocr_model_dir: string` (required, absolute directory), `join_newlines: bool=true`, `reflect_strings: bool=false`, `easy_langs: string="ko"` (canonical EasyOCR codes, comma-separated, used verbatim) | input image PNG | `engine:"easyocr"`, `lines: string[]`, `text: string`       | none       | no     | yes    |
 | POST /ocr/paddle | `ocr.paddle`      | `join_newlines: bool=true`, `reflect_strings: bool=false`, `paddle_lang: string="korean_v5"`                                                                                                             | input image PNG | `engine:"paddleocr"`, `lines: string[]`, `text: string`     | none       | no     | yes    |
 | POST /ocr/paddle_vl | `ocr.paddle_vl`| `paddle_vl_model: string` (required, `^[a-z0-9_]{1,64}$`), `paddle_vl_model_dir: string` (required, absolute directory), `join_newlines: bool=true`, `reflect_strings: bool=false`, `paddle_vl_script: string\|null` (lowercased) | input image PNG | `engine:"paddleocrvl"`, `lines: string[]`, `text: string`   | none       | no     | yes    |
@@ -250,7 +250,10 @@ becomes explicit cancel).
 |                  | `ocr.baberu`      | `baberu_model_files: {vision, prefill, step, vocab}` (required; each an absolute file path), `join_newlines: bool=true`, `reflect_strings: bool=false`                                                    | input image PNG | `engine:"baberuocr"`, `lines: string[]`, `text: string`     | none       | no     | yes    |
 
 Notes:
-- `manga_model` value `base_torch` requires Torch (see §6 Torch gate).
+- `manga_model` value `base_torch` requires Torch (see §6 Torch gate) and `manga_torch_dir`
+  (v26), the directory of Rust's pinned download of `kha-white/manga-ocr-base`, loaded with
+  `local_files_only=True`; the Hugging Face cache is not read. Absent, empty or relative: a
+  `ValueError` naming the field; a missing directory: a "not downloaded" error naming the path.
 - `easy`, `paddle_vl`, `surya` require Torch. `paddle`, `paddle_onnx` and `baberu`
   run on the ONNX runtime and do not require Torch; `baberu` runs its vision graph on
   the selected ONNX provider (TensorRT -> CUDA; CPU when the provider is unusable) and
@@ -396,17 +399,21 @@ PNG in the response blob, or `status:"error"` with `error`).
 
 | method                       | request fields (inline)                                                                 | blob(req)             | response fields (status=ok)                                                          | blob(resp) | stream  | cancel |
 |------------------------------|------------------------------------------------------------------------------------------|-----------------------|----------------------------------------------------------------------------------------|------------|---------|--------|
-| `inpaint.flux_fill`          | `image_len: int`, `mask_len: int`, `params: object` (`mode, quant, prompt, steps, guidance, seed, max_seq, max_side, dilate, feather, seamless, vae_tiling, cpu_offload, miopen_fast, dtype`) | image PNG ++ mask PNG | `engine:"flux_fill"`, `source_size: [w,h]`, `device: string`, `mode: string`, `quant: string` | result PNG | **yes** | yes    |
+| `inpaint.flux_fill`          | `image_len: int`, `mask_len: int`, `gguf_path: string` (required, absolute `.gguf` file), `components_dir: string` (required, absolute directory), `params: object` (`mode, prompt, steps, guidance, seed, max_seq, max_side, dilate, feather, seamless, vae_tiling, cpu_offload, miopen_fast, dtype`) | image PNG ++ mask PNG | `engine:"flux_fill"`, `source_size: [w,h]`, `device: string`, `mode: string` | result PNG | **yes** | yes    |
 | `inpaint.flux_fill.unload`   | (none)                                                                                     | none                  | `unloaded: bool`                                                                       | none       | no      | no     |
-| `inpaint.flux_fill.status`   | (none)                                                                                     | none                  | `quants: string[]`, `default_quant: string`, `downloaded_quants: string[]`, `components_ready: bool`, `gguf_repo: string`, `components_repo: string` | none | no | no |
+**Model files are Rust's (v26).** The backend never downloads FLUX.1 Fill, and the quant list is the
+Rust catalog's: `gguf_path` is the transformer quant the user picked and `components_dir` the
+diffusers components (`model_index.json`, VAE, CLIP-L, T5-XXL, scheduler, tokenizers). A missing
+field is a `ValueError` naming it; a relative path or a file without the `.gguf` suffix is a
+`ValueError`; a missing file or an incomplete components directory is a "not downloaded" error
+naming the path. The client refuses such a run itself first, with the label of its download button.
 
-**FLUX streaming detail**: unlike SDXL, FLUX reports TWO phases, distinguished
-by a `phase` header field, and never carries a preview blob:
+**FLUX streaming detail**: like every streaming inpaint method FLUX carries a `phase` header field;
+it never carries a preview blob, and there is one phase:
 
 ```json
-{ "v":1, "id":42, "kind":"progress", "phase":"download", "step":10485760, "total":25165824, "label":"flux1-fill-dev-Q4_K_S.gguf" }
+{ "v":1, "id":42, "kind":"progress", "phase":"generate", "step":3, "total":28, "label":"Генерация" }
 ```
-- `phase:"download"` — `step`/`total` are BYTES, `label` names the file.
 - `phase:"generate"` — `step`/`total` are diffusion steps.
 
 **FLUX.2 klein 9B region editing** (no HTTP predecessor; same blob convention):
@@ -984,7 +991,6 @@ Notes:
 
 | HTTP path           | method            | request fields (inline)                                                                 | blob(req) | response fields (status=ok)                                                                  | blob(resp) | stream | cancel |
 |---------------------|-------------------|-----------------------------------------------------------------------------------------|-----------|----------------------------------------------------------------------------------------------|------------|--------|--------|
-| GET /reline/models  | `reline.models`   | (none)                                                                                   | none      | `models: object[]` (each `{name, filename, downloaded}`)                                      | none       | no     | no     |
 | POST /reline/process | `reline.process` | `image_path: string` (required, on-disk), `output_path: string\|null`, `params: object` (RelineOptions) | none | full Reline service result object passed through verbatim (includes at least `ok`); output written to `output_path` on disk | none | no | no |
 
 Notes:
@@ -992,7 +998,12 @@ Notes:
   written to `output_path`. No image bytes cross the socket.
 - `params` mirrors the Rust `RelineOptions` (`reader_mode`, `upscale`, `sharp`,
   `halftone`, `resize`, `level`, `cvt_color`); `upscale.enabled == true`
-  requires Torch.
+  requires Torch and `upscale.model_path`.
+- **Model files are Rust's (v26).** Rust reads the Reline model catalog, downloads and extracts the
+  chosen model before processing, and sends the checkpoint's absolute path as
+  `params.upscale.model_path` (`.pt`, `.pth`, `.ckpt` or `.safetensors`). The backend never fetches
+  one: absent, relative or another suffix is a `ValueError`, a missing file a "not downloaded"
+  error naming it.
 - `reline.process` returns the backend service result object verbatim (the HTTP
   endpoint forwards `result` unchanged).
 
@@ -1036,9 +1047,8 @@ flow — the predicted mask is handed to the existing inpaint engines — and
 
 | method              | request fields (inline)                                                  | blob(req)       | response fields (status=ok)                                                                                                             | blob(resp)             | stream  | cancel |
 |---------------------|--------------------------------------------------------------------------|-----------------|-------------------------------------------------------------------------------------------------------------------------------------------|------------------------|---------|--------|
-| `watermark.detect`  | `params: object={}` (`model, downscale_to, threshold, dilate_px`)         | input image PNG | `model: string`, `device: string`, `source_size: [w,h]`, `mask_coverage: float`                                                              | L8 mask PNG            | **yes** | yes    |
-| `watermark.remove`  | `params: object={}` (`model, tile, overlap, …`)                          | input image PNG | `model: string`, `device: string`, `source_size: [w,h]`, `image_len: int`, `mask_len: int`                                                   | clean PNG ++ mask PNG  | **yes** | yes    |
-| `watermark.status`  | (none)                                                                    | none            | `models: object[]` (each `{id, weights_ready, code_ready}`), `default_model: string`, `downloaded_models: string[]`, `code_ready_models: string[]` | none                   | no      | no     |
+| `watermark.detect`  | `model_dir: string` (required, absolute directory), `params: object={}` (`model, downscale_to, threshold, dilate_px`) | input image PNG | `model: string`, `device: string`, `source_size: [w,h]`, `mask_coverage: float`                                                              | L8 mask PNG            | **yes** | yes    |
+| `watermark.remove`  | `model_dir: string` (required, absolute directory), `params: object={}` (`model, tile, overlap, …`) | input image PNG | `model: string`, `device: string`, `source_size: [w,h]`, `image_len: int`, `mask_len: int`                                                   | clean PNG ++ mask PNG  | **yes** | yes    |
 | `watermark.unload`  | (none)                                                                    | none            | `unloaded: bool`                                                                                                                            | none                   | no      | no     |
 
 Notes:
@@ -1051,22 +1061,23 @@ Notes:
   is base64-encoded, and neither travels in the header.
 - `params` is optional; `null` means "absent" and any non-object value is a
   request error. Its keys are owned by the service, not by this protocol.
-- `watermark.detect` and `watermark.remove` require Torch. `watermark.status`
-  and `watermark.unload` do not (status only inspects the disk).
-- Weights and the network code are downloaded on demand into
-  `ManhwaStudio_AI_Models/side_models/WatermarkRemoval/`, so a first call can
-  include a large download — hence the `download` progress phase below and a
-  generous client-side timeout.
+- `watermark.detect` and `watermark.remove` require Torch. `watermark.unload` does
+  not.
+- **Model files are Rust's (v26).** The backend never downloads a checkpoint or the
+  network code. `model_dir` is the selected model's directory, holding its checkpoint
+  and the code checkout `src/`; it is the directory of `params.model` (or of the
+  default model when that is absent). A missing field is a `ValueError` naming it; a
+  relative path is a `ValueError`; a missing directory, a code file that does not
+  match `watermark/code_manifest.json` (the pin table Rust shares) or a checkpoint at
+  another size is a "not downloaded" error naming the path.
 
-**Watermark streaming detail**: identical to the FLUX two-phase contract — a
-`phase` header field, `step`/`total`, a human `label`, and never a blob:
+**Watermark streaming detail**: a `phase` header field, `step`/`total`, a human
+`label`, and never a blob:
 
 ```json
-{ "v":1, "id":42, "kind":"progress", "phase":"download", "step":1048576, "total":85672345, "label":"model_best.pth.tar" }
+{ "v":1, "id":42, "kind":"progress", "phase":"generate", "step":1, "total":12, "label":"Плитка 1/12" }
 ```
-- `phase:"download"` — `step`/`total` are BYTES, `label` names the file.
-- `phase:"generate"` — `step`/`total` are tiles (or detection passes) processed,
-  `label` names the current tile row.
+- `phase:"generate"` — `step`/`total` are tiles (or detection passes) processed.
 
 ### 5.10 Large-model pool (v13)
 

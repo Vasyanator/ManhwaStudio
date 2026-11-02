@@ -109,12 +109,13 @@ impl TranslationTabState {
     /// (`ocr::external_model_specs`); empty for engines without one.
     pub(super) fn selected_ocr_model_specs(&self) -> Vec<&'static ExternalModelSpec> {
         let options = &self.ocr_panel_options;
-        external_model_specs(options.engine, options.paddle_vl_model, &options.easy_langs)
+        external_model_specs(options.engine, &options.manga_model, options.paddle_vl_model, &options.easy_langs)
     }
 
     /// Applies the OCR panel's external-model outcome of one frame: a requested download /
-    /// cancel, a fresh status probe when the selected bundle changed (engine, PaddleOCR-VL
-    /// variant or the EasyOCR languages' script; an earlier "installed" may be stale), and
+    /// cancel, a fresh status probe when the selected bundle changed (engine, MangaOCR model,
+    /// PaddleOCR-VL variant or the EasyOCR languages' script; an earlier "installed" may be
+    /// stale), and
     /// `NotLoaded` for PaddleOCR-VL after a variant switch (the loaded weights are the old
     /// variant's). `specs_before` is the bundle selected at the start of the frame.
     pub(super) fn apply_ocr_model_panel_changes(

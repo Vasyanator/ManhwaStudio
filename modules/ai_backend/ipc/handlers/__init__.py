@@ -31,7 +31,7 @@ from . import ocr          # noqa: F401  — ocr.manga (+ future ocr.* methods)
 from . import textdetector # noqa: F401  — textdetector.{ctd,paddle,surya}.forward
 from . import inpaint      # noqa: F401  — inpaint.lama_v2 / .lama_mpe / .aot (+ unloads)
 from . import sdxl         # noqa: F401  — inpaint.sdxl (+ unload)
-from . import reline       # noqa: F401  — reline.models / reline.process
+from . import reline       # noqa: F401  — reline.process
 from . import device       # noqa: F401  — device.get / .set / .cuda_diagnostics
 from . import translate    # noqa: F401  — translate.deep
 from . import browser      # noqa: F401  — browser.command (Selenium / CloakBrowser)

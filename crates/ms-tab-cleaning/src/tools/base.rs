@@ -104,7 +104,7 @@ use ms_models::SessionCapabilities;
 use ms_models::clean_overlays_model::CleanOverlaysModel;
 use ms_project::ProjectData;
 use super::mask_generation::{
-    self, MaskGenerationJob, MaskGenerationParams, MaskGenerationPoll, MaskGenerationState, MaskSource,
+    self, MaskGenerationJob, MaskGenerationParams, MaskGenerationPoll, MaskGenerationState,
     WatermarkProgress,
 };
 use ms_sysprobe::ai_models::{EnsureCtx, ModelDownloadEvent};
@@ -2304,12 +2304,7 @@ impl RegionMaskInpaintToolBase {
         let mut processing = Self::poll_processing_result(editor, editor_state);
         let mut generating_mask = Self::poll_mask_generation_result(editor, editor_state);
 
-        // The ✓/«скачать» marks come from the backend, so they are fetched lazily:
-        // once when the watermark source is first shown, and once more after a run
-        // that may have downloaded code or weights. A query is never issued while a
-        // detection is running, so the backend is not asked mid-download.
-        mask_generation
-            .refresh_watermark_catalog(ai_backend_available, editor_state.mask_generation_rx.is_some());
+        mask_generation.refresh_watermark_catalog(ui.ctx());
         let watermark_progress = Arc::clone(&mask_generation.watermark_progress);
 
         // Scroll the editor body (brush controls, params, preview, status) so a
@@ -2432,10 +2427,6 @@ impl RegionMaskInpaintToolBase {
                 .on_disabled_hover_text(generate_hint)
                 .clicked()
             {
-                if mask_generation.params.source == MaskSource::Watermark {
-                    // The run may download code/weights; re-query the catalog once it ends.
-                    mask_generation.rearm_watermark_catalog();
-                }
                 Self::run_mask_generation(
                     editor,
                     editor_state,

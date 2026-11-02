@@ -333,9 +333,7 @@ impl NewProjectWindowState {
             reader_mode: reader_mode.to_string(),
             upscale: RelineUpscaleOptions {
                 enabled: self.reline_upscale_enabled,
-                model_name: self.reline_model_name.trim().to_string(),
                 model_path: self.reline_model_path.trim().to_string(),
-                model_url: self.reline_model_url.trim().to_string(),
                 tiler: tiler.to_string(),
                 target_scale,
                 dtype: dtype.to_string(),
@@ -384,6 +382,7 @@ impl NewProjectWindowState {
                 enabled: self.reline_cvt_color_enabled,
                 cvt_type: cvt_type.to_string(),
             },
+            model_choice: RelineModelChoice { name: self.reline_model_name.trim().to_string(), url: self.reline_model_url.trim().to_string() },
         })
     }
 
@@ -433,9 +432,7 @@ impl NewProjectWindowState {
             reader_mode: "rgb".to_string(),
             upscale: RelineUpscaleOptions {
                 enabled: true,
-                model_name: self.reline_model_name.trim().to_string(),
                 model_path: String::new(),
-                model_url: String::new(),
                 tiler: "exact".to_string(),
                 target_scale,
                 dtype: "F32".to_string(),
@@ -484,6 +481,7 @@ impl NewProjectWindowState {
                 enabled: false,
                 cvt_type: "RGB2Gray2020".to_string(),
             },
+            model_choice: RelineModelChoice { name: self.reline_model_name.trim().to_string(), url: String::new() },
         })
     }
 

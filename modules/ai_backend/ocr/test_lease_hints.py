@@ -121,9 +121,12 @@ class MangaLeaseHintTests(_TempDirTestCase):
         hint = service._footprint_hint("base_onnx", ProviderSettings("MIGraphXExecutionProvider", "0"))
         self.assertEqual(hint, FootprintHint(device="cuda:0", device_bytes=1000, host_bytes=256 * MIB, runtime=Runtime.ONNX))
 
-    def test_torch_hint_names_only_the_device(self) -> None:
-        self.assertEqual(self._service("cuda")._footprint_hint("base_torch", ProviderSettings("CPUExecutionProvider")), FootprintHint(device="cuda"))
-        self.assertEqual(self._service("cpu")._footprint_hint("base_torch", ProviderSettings("CPUExecutionProvider")), FootprintHint(device="cpu"))
+    def test_torch_hint_is_the_model_directory_on_the_torch_device(self) -> None:
+        self._write("torch/model.safetensors", 1000)
+        settings = ProviderSettings("CPUExecutionProvider")
+        torch_dir = self.root / "torch"
+        self.assertEqual(self._service("cuda")._footprint_hint("base_torch", settings, torch_dir), FootprintHint(device="cuda:0", device_bytes=1000, host_bytes=256 * MIB))
+        self.assertEqual(self._service("cpu")._footprint_hint("base_torch", settings, torch_dir), FootprintHint(device="cpu", device_bytes=0, host_bytes=1000))
 
 
 class EasyLeaseHintTests(_TempDirTestCase):

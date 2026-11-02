@@ -34,7 +34,9 @@ its vision graph only and keeps both decoders on the CPU provider (see its bulle
   encoder/decoder exports from `ManhwaStudio_AI_Models/ONNX/MangaOCR/{base,2025}` (selected by the
   request's `manga_model`; unknown values fall back to `base_onnx`) and run beam search here rather
   than in transformers. The `base_torch` variant lazily imports the original `manga_ocr` PyTorch
-  package and its locally cached `kha-white/manga-ocr-base` weights and never downloads.
+  package and loads `kha-white/manga-ocr-base` from the request's `manga_torch_dir` with
+  `local_files_only=True` (absent or relative: `ValueError`; missing: `FileNotFoundError` "not
+  downloaded", before any lease) and never downloads.
 - `easy.py`: EasyOCR (`ocr.easy`). Loads `easyocr.Reader(model_storage_directory=<request
   easyocr_model_dir>, download_enabled=False)` and owns the GPU/CPU retry ladder (a missing or
   md5-mismatched weight file is "not downloaded", never retried on the CPU). The language list is
@@ -104,8 +106,8 @@ its vision graph only and keeps both decoders on the CPU provider (see its bulle
   offending path/package in the message. No silent fallback to another engine or another model.
 - Model roots: MangaOCR ONNX weights live under `ManhwaStudio_AI_Models/ONNX/MangaOCR`, PaddleOCR
   ONNX weights under `ManhwaStudio_AI_Models/ONNX/PaddleOCR`.
-- PaddleOCR-VL (`side_models/PaddleOCR-VL/<variant>/`), Baberu (`side_models/BaberuOCR/`), EasyOCR
-  and Surya are downloaded and verified by RUST (`ms_sysprobe::ai_models::external`: pinned
+- PaddleOCR-VL (`side_models/PaddleOCR-VL/<variant>/`), Baberu (`side_models/BaberuOCR/`), EasyOCR,
+  Surya and MangaOCR PyTorch (`side_models/MangaOCR-torch/base/`) are downloaded and verified by RUST (`ms_sysprobe::ai_models::external`: pinned
   source, sha256 per file, completion marker); Rust is the only owner of their sources, file lists
   and directories. The backend receives absolute paths per request, loads them offline
   (`local_files_only=True`, plain ORT sessions, `download_enabled=False`, a local Surya

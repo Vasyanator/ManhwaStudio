@@ -3,16 +3,14 @@ File: modules/ai_backend/watermark/service.py
 
 Purpose:
 `WatermarkRemovalService` — visible-watermark detection and removal for the
-Python AI backend (`watermark.detect` / `.remove` / `.status` / `.unload`).
+Python AI backend (`watermark.detect` / `.remove` / `.unload`).
 Three upstream networks are supported: SLBR (default), WDNet and SplitNet.
 
 Main responsibilities:
-- own the Google-Drive weight download into
-  `ManhwaStudio_AI_Models/side_models/WatermarkRemoval/<model>/`: the Drive
-  confirm-form parsing and the per-file pins (size + SHA-256); the retry with
-  backoff, the `Range` resume, the serialization, the process-private `.part`
-  staging file and the atomic publish come from
-  `engines/model_download.download_http_to_path`;
+- refuse a request whose model is not on disk: this backend never downloads, the
+  Rust model catalog owns the checkpoints and the network code, and every request
+  names the model's absolute directory (`model_dir`, holding the checkpoint and the
+  `src/` code checkout);
 - lazily build one resident network at a time under an `RLock`, leased from the
   shared `SmallModelManager` with key `watermark:<model>:<device>`;
 - `detect_mask_bytes`: a single whole-image pass on a downscaled square copy,
@@ -23,28 +21,29 @@ Main responsibilities:
 
 Key structures:
 - `WatermarkRemovalService`
-- `WEIGHTS` — per-model checkpoint pin (Drive id, file name, exact size, SHA-256).
+- `WEIGHTS` — per-model checkpoint file name; `checkpoint_size()` — its exact
+  size, read from `checkpoint_sizes.json`, which the Rust catalog embeds too.
 
 Key functions:
 - `normalize_detect_params()`, `normalize_remove_params()`
+- `require_model_dir()`, `require_weights()`
 
 Notes:
 - The network code itself is NOT vendored (no upstream repository has a
-  LICENSE); it is downloaded and imported by `code_fetch.py`.
+  LICENSE); it is verified and imported by `code_fetch.py`.
 - Torch is imported lazily, inside the methods that need it.
-- The three checkpoints are pinned by exact size and SHA-256 (hashed from a
-  real download). The magic-byte gate additionally runs on every download and
-  every load, so an HTML page never reaches torch.
-- Weight moves go through `runtime.rocm_mmap_transfer.move_module_to` (Form 1);
-  the download always completes before that call.
+- A checkpoint counts as present only at its exact size; the SHA-256 is checked by
+  the Rust download. The magic-byte gate additionally runs on every load, so an
+  HTML page never reaches torch.
+- Weight moves go through `runtime.rocm_mmap_transfer.move_module_to` (Form 1).
 """
 
 from __future__ import annotations
 
 import functools
 import io
+import json
 import logging
-import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,12 +52,6 @@ from typing import TYPE_CHECKING, Any, Callable
 if TYPE_CHECKING:
     import numpy as np
 
-from ..engines.model_download import (
-    GetFn,
-    RetryEvent,
-    download_http_to_path,
-    retry_progress_label,
-)
 from ..runtime.health_snapshot import HealthSnapshot
 from ..runtime.model_manager import SmallModelManager
 from ..runtime.residency.footprint import hint_from_files
@@ -72,7 +65,7 @@ log = logging.getLogger(__name__)
 #: Owner name of this service's leases in the residency arbiter (owner rule).
 _LEASE_OWNER = "watermark"
 
-#: Progress callback: `(phase, step, total, label)`, phase in {"download", "generate"}.
+#: Progress callback: `(phase, step, total, label)`; the only phase is "generate".
 ProgressCb = Callable[[str, int, int, str], None]
 
 #: Catalog order; `MODEL_IDS[0]` is the default.
@@ -90,46 +83,24 @@ MAX_TILE = 2048
 DEFAULT_TILE = 512
 DEFAULT_OVERLAP = 64
 
-_DRIVE_URL = "https://drive.usercontent.google.com/download?id={file_id}&export=download"
-
 
 @dataclass(frozen=True)
 class _WeightSpec:
-    """Checkpoint of one model: its Drive source, its on-disk name and its pin.
-
-    `size` (bytes) and `sha256` (lowercase hex) are the exact values of the
-    authors' published file, hashed from a real download: a file at another size
-    is not "present" and is refetched, and a completed download whose digest
-    differs is deleted, never published.
-    """
+    """Checkpoint of one model: its on-disk name."""
 
     file_name: str
-    drive_id: str
-    size: int
-    sha256: str
 
 
-#: Per-model checkpoint pins (sources: dev-docs/watermark_removal_plan.md §3.4).
+#: Per-model checkpoints; the download pins (source, SHA-256) are the Rust catalog's.
 WEIGHTS: dict[str, _WeightSpec] = {
-    "slbr": _WeightSpec(
-        "model_best.pth.tar",
-        "1uTCzubnWZtu3HIXaK8xsXX-7x302ss13",
-        85_707_015,
-        "be5c0a89513803c8ce56b1768e0c6296900f6ef76df8cbda12900324f9b1caf9",
-    ),
-    "wdnet": _WeightSpec(
-        "WDNet_G.pkl",
-        "1Tv0iM3ZbM0j3akP9uI1myC18IUnyDNjL",
-        84_295_087,
-        "0156ef376692c911e4804d7226656c9fd395c84ff63ef99411e7b4d5b779686f",
-    ),
-    "splitnet": _WeightSpec(
-        "27kpng_model_best.pth.tar",
-        "1KpSJ6385CHN6WlAINqB3CYrJdleQTJBc",
-        130_581_464,
-        "46de16a8a38e4be2c72ac0d8f9971de885fd83c8e8c498d78d0217c05c500719",
-    ),
+    "slbr": _WeightSpec("model_best.pth.tar"),
+    "wdnet": _WeightSpec("WDNet_G.pkl"),
+    "splitnet": _WeightSpec("27kpng_model_best.pth.tar"),
 }
+
+#: Exact checkpoint sizes in `MODEL_IDS` order, the one table both sides read: Rust
+#: embeds this file. A list, because that is what is both JSON and a Rust expression.
+_SIZES_PATH = Path(__file__).resolve().with_name("checkpoint_sizes.json")
 
 # Accepted first bytes of a Torch checkpoint: the modern zip container, or a
 # protocol>=2 pickle stream (all three of these files are legacy non-zip saves).
@@ -206,25 +177,85 @@ def _normalize_model(value: Any) -> str:
 # =====================================================================
 #  Paths
 # =====================================================================
-def weights_path(model_id: str) -> Path:
-    """On-disk location of `model_id`'s checkpoint."""
+def require_model_dir(model_dir: str) -> Path:
+    """Return `model_dir` as a `Path` when it is an existing absolute directory.
+
+    # Raises
+    `ValueError` for an empty or relative path; `FileNotFoundError` for a missing
+    directory. The user-facing "download it" text and its button are Rust's: it
+    refuses the run before sending the request.
+    """
+    normalized = str(model_dir or "").strip()
+    if not normalized:
+        raise ValueError("Watermark model directory is required.")
+    path = Path(normalized)
+    if not path.is_absolute():
+        raise ValueError(f"Watermark model directory must be absolute: {normalized}")
+    if not path.is_dir():
+        raise FileNotFoundError(f"Watermark model is not downloaded: directory does not exist: {normalized}")
+    return path
+
+
+def weights_path(model_id: str, model_dir: Path) -> Path:
+    """On-disk location of `model_id`'s checkpoint under `model_dir`."""
     if model_id not in WEIGHTS:
         raise ValueError(f"Неизвестная модель удаления водяных знаков: {model_id!r}")
-    return code_fetch.model_dir(model_id) / WEIGHTS[model_id].file_name
+    return model_dir / WEIGHTS[model_id].file_name
 
 
-def are_weights_ready(model_id: str) -> bool:
-    """Whether `model_id`'s checkpoint exists at exactly its pinned size.
+@functools.lru_cache(maxsize=1)
+def _checkpoint_sizes() -> dict[str, int]:
+    """The validated size table, read once per process.
 
-    The same "present" rule the download uses, so the status never reports a
-    file ready that the next run would refetch. The digest is not hashed here
-    (status is queried often; the download verified it before publishing).
+    Read on first use, not at import: a damaged file must refuse the watermark
+    runs, not the backend's start.
+
+    # Raises
+    `RuntimeError` for an unreadable file or one that is not a size per model.
     """
     try:
-        path = weights_path(model_id)
-        return path.is_file() and path.stat().st_size == WEIGHTS[model_id].size
-    except (OSError, ValueError):
-        return False
+        sizes = json.loads(_SIZES_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Watermark checkpoint sizes are unreadable: {_SIZES_PATH}: {exc}") from exc
+    # `bool` is an `int` subclass, and `true` is no size.
+    valid = isinstance(sizes, list) and len(sizes) == len(MODEL_IDS) and all(isinstance(size, int) and not isinstance(size, bool) and size > 0 for size in sizes)
+    if not valid:
+        raise RuntimeError(f"Watermark checkpoint sizes are malformed: {_SIZES_PATH}: {sizes!r}")
+    return dict(zip(MODEL_IDS, sizes))
+
+
+def checkpoint_size(model_id: str) -> int:
+    """Exact size in bytes of `model_id`'s checkpoint.
+
+    A file at another size is not "present": it is a partial or foreign file.
+
+    # Raises
+    `KeyError` for an unknown model; `RuntimeError` as `_checkpoint_sizes`.
+    """
+    return _checkpoint_sizes()[model_id]
+
+
+def require_weights(model_id: str, model_dir: Path) -> None:
+    """Refuse a run unless `model_id`'s checkpoint is on disk at exactly its size.
+
+    The digest is not hashed here: this runs on every request, and the Rust
+    download verified the file before publishing it.
+
+    # Raises
+    `ValueError` for an unknown model; `FileNotFoundError` naming the file;
+    `RuntimeError` when the size table itself is damaged.
+    """
+    path = weights_path(model_id, model_dir)
+    expected = checkpoint_size(model_id)
+    try:
+        actual = path.stat().st_size if path.is_file() else None
+    except OSError as exc:
+        raise FileNotFoundError(f"Watermark checkpoint is unreadable: {path}: {exc}") from exc
+    if actual != expected:
+        raise FileNotFoundError(
+            f"Watermark checkpoint of {model_id!r} is not downloaded: {path} "
+            f"(expected {expected} bytes, found {'no file' if actual is None else actual})"
+        )
 
 
 # =====================================================================
@@ -251,7 +282,7 @@ class WatermarkRemovalService:
         self._health = HealthSnapshot()
         self._publish_health_locked()
 
-    # ---- status / health ----
+    # ---- health ----
     def health(self) -> dict[str, Any]:
         """Current residency snapshot for the `health` IPC method.
 
@@ -269,23 +300,6 @@ class WatermarkRemovalService:
             active_key=self._active_key,
             last_error=self._last_error,
         )
-
-    def status(self) -> dict[str, Any]:
-        """Model catalog plus what is already on disk (weights and network code)."""
-        models = [
-            {
-                "id": model_id,
-                "weights_ready": are_weights_ready(model_id),
-                "code_ready": code_fetch.is_code_ready(model_id),
-            }
-            for model_id in MODEL_IDS
-        ]
-        return {
-            "models": models,
-            "default_model": DEFAULT_MODEL,
-            "downloaded_models": [m["id"] for m in models if m["weights_ready"]],
-            "code_ready_models": [m["id"] for m in models if m["code_ready"]],
-        }
 
     def unload(self) -> bool:
         """Drop the resident network; `False` when nothing was loaded."""
@@ -306,9 +320,9 @@ class WatermarkRemovalService:
     def detect_mask_bytes(
         self,
         image_png: bytes,
+        model_dir: str,
         params: dict[str, Any] | None = None,
         progress_callback: ProgressCb | None = None,
-        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Predict the watermark mask of `image_png` at its SOURCE resolution.
 
@@ -320,25 +334,20 @@ class WatermarkRemovalService:
 
         Returns `{mask_png (L8), model, device, source_size [w, h], mask_coverage}`
         where `mask_coverage` is the fraction of source pixels inside the mask.
-
-        `should_cancel` is polled by the asset downloads (per chunk and during
-        retry waits); the handler passes its cancel event's `is_set`.
+        `model_dir` is the model's absolute directory (checkpoint and `src/`).
 
         # Errors
-        Raises `ValueError` for bad parameters or an undecodable image,
-        `RuntimeError` for a failed download/load, `FileNotFoundError` when the
-        checkpoint is missing after a download attempt, and
-        `engines.model_download.DownloadCancelled` when `should_cancel` stopped a
-        download.
+        Raises `ValueError` for bad parameters, a relative `model_dir` or an
+        undecodable image, `FileNotFoundError` when the checkpoint or the network
+        code is not on disk, and `RuntimeError` for a failed load.
         """
         import numpy as np
 
         normalized = normalize_detect_params(params)
+        model_id = normalized["model"]
+        model_path = self.require_model_assets(model_id, model_dir)
         image_rgb = _decode_image_rgb(image_png)
         source_h, source_w = image_rgb.shape[:2]
-        model_id = normalized["model"]
-
-        self.ensure_model_assets(model_id, progress_callback, should_cancel=should_cancel)
 
         work_rgb = _downscale_long_side(image_rgb, normalized["downscale_to"])
         padded, (crop_h, crop_w) = _pad_square_multiple(
@@ -347,7 +356,7 @@ class WatermarkRemovalService:
 
         _emit(progress_callback, "generate", 0, 1, "Поиск водяного знака")
         _clean, soft_mask = self._lease_and_run(
-            model_id, lambda net: _forward_numpy(net, model_id, padded)
+            model_id, model_path, lambda net: _forward_numpy(net, model_id, padded)
         )
         _emit(progress_callback, "generate", 1, 1, "Поиск водяного знака")
 
@@ -367,9 +376,9 @@ class WatermarkRemovalService:
     def remove_watermark_bytes(
         self,
         image_png: bytes,
+        model_dir: str,
         params: dict[str, Any] | None = None,
         progress_callback: ProgressCb | None = None,
-        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Run the direct (experimental) network cleaning pass over `image_png`.
 
@@ -388,14 +397,14 @@ class WatermarkRemovalService:
         Same as `detect_mask_bytes`.
         """
         normalized = normalize_remove_params(params)
+        model_id = normalized["model"]
+        model_path = self.require_model_assets(model_id, model_dir)
         image_rgb = _decode_image_rgb(image_png)
         source_h, source_w = image_rgb.shape[:2]
-        model_id = normalized["model"]
-
-        self.ensure_model_assets(model_id, progress_callback, should_cancel=should_cancel)
 
         clean_rgb, soft_mask = self._run_tiled(
             model_id,
+            model_path,
             image_rgb,
             tile=normalized["tile"],
             overlap=normalized["overlap"],
@@ -412,135 +421,23 @@ class WatermarkRemovalService:
         }
 
     # ---- assets ----
-    def ensure_model_assets(
-        self,
-        model_id: str,
-        progress_callback: ProgressCb | None = None,
-        *,
-        should_cancel: Callable[[], bool] | None = None,
-    ) -> None:
-        """Make sure both the network code and the checkpoint of `model_id` are on disk.
-
-        Always completes BEFORE any weight is moved to the GPU: the ROCm staging
-        context must never wrap a download. `should_cancel` is polled by both
-        downloads, per chunk and during retry waits.
-
-        # Errors
-        Raises `ValueError` for an unknown model, `RuntimeError` when a
-        download or an integrity check fails, and `DownloadCancelled` when
-        `should_cancel` stopped a download (its bytes stay parked for a resume).
-        """
-        model_id = _normalize_model(model_id)
-        code_fetch.ensure_model_code(model_id, progress_callback, should_cancel=should_cancel)
-        self._ensure_weights(model_id, progress_callback, should_cancel=should_cancel)
-
-    def _ensure_weights(
-        self,
-        model_id: str,
-        progress_callback: ProgressCb | None,
-        *,
-        should_cancel: Callable[[], bool] | None = None,
-        get: GetFn | None = None,
-        sleep: Callable[[float], None] | None = None,
-    ) -> None:
-        """Download `model_id`'s checkpoint from Google Drive unless it is present.
-
-        The transfer is `download_http_to_path`: serialized per destination (the
-        loser of a race skips the 80-130 MiB refetch), staged into a
-        process-private `.part`, retried with backoff and resumed with `Range`
-        on a transient failure — Drive's confirm form is followed INSIDE every
-        attempt — and published only after the pinned size and SHA-256 and
-        `_validate_checkpoint_magic` passed. `get` / `sleep` are the transport
-        and clock seams; `None` means one `requests.Session` (which carries the
-        confirm cookie between the form and the payload) and `time.sleep`.
-        `should_cancel` is polled per chunk and during retry waits.
-
-        # Errors
-        Raises `RuntimeError` on a permanent transport failure, on exhausted
-        retries, on a second HTML page instead of the checkpoint, or on a size /
-        digest / magic-byte mismatch (the staged bytes are then deleted);
-        `DownloadCancelled` when `should_cancel` stopped the transfer.
-        """
-        import requests
-
-        spec = WEIGHTS[model_id]
-        dest = weights_path(model_id)
-        if are_weights_ready(model_id):
-            return
-        label = f"Скачивание {spec.file_name}"
-
-        def on_progress(done: int, expected: int) -> None:
-            _emit(progress_callback, "download", done, max(expected, spec.size), label)
-
-        def on_retry(event: RetryEvent) -> None:
-            _emit(
-                progress_callback,
-                "download",
-                event.staged_bytes,
-                spec.size,
-                retry_progress_label(spec.file_name, event),
-            )
-
-        def verify(staging: Path) -> None:
-            _validate_checkpoint_magic(staging, model_id)
-
-        url = _DRIVE_URL.format(file_id=spec.drive_id)
-        log.info(
-            "watermark: downloading checkpoint %r (%s, %d bytes) from Google Drive id %s",
-            model_id,
-            spec.file_name,
-            spec.size,
-            spec.drive_id,
-        )
-        _emit(progress_callback, "download", 0, spec.size, "Подготовка загрузки весов…")
-        try:
-            if get is not None:
-                ran = self._download_weights(
-                    url, dest, spec, get, sleep, on_progress, on_retry, verify, should_cancel
-                )
-            else:
-                with requests.Session() as session:
-                    ran = self._download_weights(
-                        url, dest, spec, session.get, sleep, on_progress, on_retry, verify,
-                        should_cancel,
-                    )
-        except requests.HTTPError as exc:
-            log.error("watermark: Google Drive refused %s (id %s): %s", spec.file_name, spec.drive_id, exc)
-            raise RuntimeError(
-                f"Не удалось скачать веса модели с Google Drive (id {spec.drive_id}).\nОшибка: {exc}"
-            ) from exc
-        if ran:
-            _emit(progress_callback, "download", spec.size, spec.size, f"Скачано {spec.file_name}")
-
     @staticmethod
-    def _download_weights(
-        url: str,
-        dest: Path,
-        spec: _WeightSpec,
-        get: GetFn,
-        sleep: Callable[[float], None] | None,
-        on_progress: Callable[[int, int], None],
-        on_retry: Callable[[RetryEvent], None],
-        verify: Callable[[Path], None],
-        should_cancel: Callable[[], bool] | None,
-    ) -> bool:
-        """One `download_http_to_path` call for `spec`; returns whether a transfer ran."""
-        return download_http_to_path(
-            url,
-            dest,
-            expected_size=spec.size,
-            expected_sha256=spec.sha256,
-            follow=_drive_confirm_follow(url),
-            verify=verify,
-            should_cancel=should_cancel,
-            on_progress=on_progress,
-            on_retry=on_retry,
-            get=get,
-            sleep=sleep,
-        )
+    def require_model_assets(model_id: str, model_dir: str) -> Path:
+        """Return `model_dir` as a `Path` once the code and the checkpoint are proven there.
+
+        # Errors
+        Raises `ValueError` for an unknown model or a relative directory,
+        `FileNotFoundError` naming what is missing and `RuntimeError` for a refused
+        code manifest.
+        """
+        path = require_model_dir(model_dir)
+        model_id = _normalize_model(model_id)
+        code_fetch.require_model_code(model_id, path)
+        require_weights(model_id, path)
+        return path
 
     # ---- model residency ----
-    def _ensure_model_locked(self, model_id: str, device: str, model_key: str) -> Any:
+    def _ensure_model_locked(self, model_id: str, model_dir: Path, device: str, model_key: str) -> Any:
         """Return the resident network for `model_key`, loading it if needed.
 
         Caller must hold `self._lock`. A network loaded under another key is
@@ -563,14 +460,14 @@ class WatermarkRemovalService:
         if previous is not None:
             self._model_manager.mark_unloaded(previous)
 
-        path = weights_path(model_id)
+        path = weights_path(model_id, model_dir)
         if not (path.is_file() and path.stat().st_size > 0):
             raise FileNotFoundError(
                 f"Не найден checkpoint модели «{model_id}»: {path}. Скачайте веса модели."
             )
         _validate_checkpoint_magic(path, model_id)
 
-        net = code_fetch.build_network(model_id)
+        net = code_fetch.build_network(model_id, model_dir)
         state_dict = _load_state_dict(path, model_id)
         _load_into_network(net, state_dict, model_id)
         net.eval()
@@ -591,7 +488,7 @@ class WatermarkRemovalService:
                 return False
             return self.unload()
 
-    def _lease_and_run(self, model_id: str, run: Callable[[Any], Any]) -> Any:
+    def _lease_and_run(self, model_id: str, model_dir: Path, run: Callable[[Any], Any]) -> Any:
         """Lease `model_id` from the model manager, load it, and call `run(net)`.
 
         The caller must NOT hold `self._lock`: `begin_model_use` may block while
@@ -613,7 +510,7 @@ class WatermarkRemovalService:
         # `model_id` gets an unknown-size hint here, so its `ValueError` is still
         # raised (and recorded) by the load scope below, as before.
         if model_id in WEIGHTS:
-            hint = hint_from_files([weights_path(model_id)], device)
+            hint = hint_from_files([weights_path(model_id, model_dir)], device)
         else:
             hint = FootprintHint(device=device)
         lease = self._model_manager.begin_model_use(
@@ -625,7 +522,7 @@ class WatermarkRemovalService:
         with self._lock:
             try:
                 try:
-                    net = self._ensure_model_locked(model_id, device, model_key)
+                    net = self._ensure_model_locked(model_id, model_dir, device, model_key)
                 except Exception:
                     if lease.needs_load:
                         lease.mark_load_failed()
@@ -646,6 +543,7 @@ class WatermarkRemovalService:
     def _run_tiled(
         self,
         model_id: str,
+        model_dir: Path,
         image_rgb: np.ndarray,
         *,
         tile: int,
@@ -696,7 +594,7 @@ class WatermarkRemovalService:
                 )
 
         _emit(progress_callback, "generate", 0, total, f"Плитка 0/{total}")
-        self._lease_and_run(model_id, run)
+        self._lease_and_run(model_id, model_dir, run)
 
         safe_weight = np.maximum(acc_weight, 1e-6)
         blended = acc_rgb / safe_weight[..., None]
@@ -843,64 +741,13 @@ def _is_restricted_unpickler_error(exc: BaseException) -> bool:
 
 
 # =====================================================================
-#  Weight download (Google Drive)
+#  Checkpoint gate
 # =====================================================================
-def _drive_confirm_follow(base_url: str) -> Callable[[Any, int], str | None]:
-    """The interstitial hook of a Drive transfer from `base_url`.
-
-    Files over Drive's 100 MB virus-scan threshold answer the first GET with an
-    HTML form instead of the payload; the hook parses the `confirm` token and
-    the per-session `uuid` out of it and hands back the confirm URL, which the
-    shared transfer requests over the same session (the cookie). Any non-HTML
-    answer is the payload. A SECOND HTML page (quota exceeded, file removed) is
-    a permanent refusal, never streamed into the checkpoint.
-    """
-
-    def follow(response: Any, hop: int) -> str | None:
-        if not _looks_like_html(response.headers.get("Content-Type", "")):
-            return None
-        if hop >= 1:
-            log.error("watermark: Google Drive answered the confirm request with HTML again")
-            raise RuntimeError(
-                "Google Drive вернул HTML-страницу вместо файла весов. "
-                "Возможно, превышен лимит скачиваний или файл более недоступен."
-            )
-        return _build_confirm_url(base_url, response.text)
-
-    return follow
-
-
-def _build_confirm_url(base_url: str, html: str) -> str:
-    """Append Drive's `confirm` token and per-session `uuid` parsed out of `html`.
-
-    Falls back to `confirm=t` without a uuid when the form cannot be parsed:
-    that is still the documented flow and merely fails one step later, with the
-    HTML check as the backstop.
-    """
-    confirm = _first_group(r'name="confirm"\s+value="([^"]+)"', html) or "t"
-    uuid = _first_group(r'name="uuid"\s+value="([^"]+)"', html)
-    url = f"{base_url}&confirm={confirm}"
-    if uuid:
-        url = f"{url}&uuid={uuid}"
-    return url
-
-
-def _first_group(pattern: str, text: str) -> str | None:
-    """First capture group of `pattern` in `text`, or `None`."""
-    match = re.search(pattern, text)
-    return match.group(1) if match else None
-
-
-def _looks_like_html(content_type: str) -> bool:
-    """Whether a Content-Type header announces an HTML document."""
-    return "text/html" in content_type.lower()
-
-
 def _validate_checkpoint_magic(path: Path, model_id: str) -> None:
     """Reject anything that is not a Torch checkpoint by its first bytes.
 
     This is the guard that catches a Google Drive HTML interstitial saved as a
-    `.pth.tar`, and it runs regardless of whether a SHA-256 is known. Accepted:
+    `.pth.tar`. Accepted:
     the modern zip container (`PK\\x03\\x04`) and a protocol>=2 pickle stream
     (`\\x80`), which is what all three legacy checkpoints are.
 

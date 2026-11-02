@@ -807,8 +807,10 @@ impl NewProjectWindowState {
     pub(super) fn poll_reline_model_catalog(&mut self, ctx: &egui::Context) {
         if let Some(event) = self.reline_model_catalog.poll(ctx) {
             match event {
-                RelineModelCatalogEvent::Loaded(models) => {
-                    self.reline_model_catalog_error = None;
+                RelineModelCatalogEvent::Loaded { models, catalog_unavailable } => {
+                    // Offline the list still holds the installed models: this line says why the
+                    // rest is missing, it is no failure.
+                    self.reline_model_catalog_error = catalog_unavailable;
                     self.reline_model_catalog_entries = models;
                     if self.reline_model_name.trim().is_empty()
                         && let Some(first_model) = self.reline_model_catalog_entries.first()
@@ -978,6 +980,8 @@ pub(super) fn progress_stage_title(stage: &str) -> &'static str {
         "scan" => t!("launcher.new_project.progress_search_source"),
         "parse_html" => t!("launcher.new_project.progress_parse_html"),
         "archive" => t!("launcher.new_project.progress_extract_archive"),
+        "download_reline_model" => t!("launcher.new_project.progress_download_reline_model"),
+        "download_reline_model_retry" => t!("launcher.new_project.progress_download_reline_model_retry"),
         "download_waifu2x" => t!("launcher.new_project.progress_download_waifu2x"),
         "verify_waifu2x" => t!("launcher.new_project.progress_verify_waifu2x"),
         "download_waifu2x_retry" => t!("launcher.new_project.progress_download_waifu2x_retry"),

@@ -87,7 +87,7 @@ impl TranslationTabState {
                             // A load error of an external-model engine may come from its files
                             // (deleted, damaged): refresh the panel's install state too.
                             let options = &self.ocr_panel_options;
-                            let specs = external_model_specs(engine, options.paddle_vl_model, &options.easy_langs);
+                            let specs = external_model_specs(engine, &options.manga_model, options.paddle_vl_model, &options.easy_langs);
                             self.ocr_model_downloads.request_bundle_status(&specs);
                             self.push_toast(
                                 ctx,

@@ -6,13 +6,13 @@ Unit tests for the v2 IPC visible-watermark handlers
 (`modules/ai_backend/ipc/handlers/watermark.py`), exercised by calling the
 registered handlers directly with a fake ``AppState.watermark`` service (NO
 torch, NO models, NO socket). The fake is deliberately a local stand-in rather
-than the real `watermark/service.py`: these tests pin the WIRE shape of the four
+than the real `watermark/service.py`: these tests pin the WIRE shape of the three
 methods, which must hold independently of the service implementation.
 
 Streaming mechanism under test:
 The handler reads its per-request ``ProgressEmitter`` from
 ``HandlerContext.progress_emitter`` (the dispatcher's streaming hook) and pushes
-FLUX-style two-phase frames: header ``{phase, step, total, label}``, empty blob.
+`generate` frames: header ``{phase, step, total, label}``, empty blob.
 The tests attach a real ``dispatcher.ProgressEmitter`` bound to a fake dispatcher
 whose ``_write`` records each frame, so the EXACT on-the-wire progress header is
 asserted. With no emitter attached, emission degrades to a no-op.
@@ -23,15 +23,13 @@ Coverage:
 - `watermark.remove`: response blob = clean_png ++ mask_png split by the
   ``image_len``/``mask_len`` response header ints;
 - progress frames with the exact ``{phase,step,total,label}`` key set and an
-  empty blob, both phases (``download`` bytes / ``generate`` tiles);
+  empty blob;
 - no emitter => no frames, still a correct terminal response;
-- request validation: empty blob, non-object ``params``, ``params`` absent/None;
+- request validation: empty blob, a missing ``model_dir`` (named by the error),
+  non-object ``params``, ``params`` absent/None;
 - error mapping: ValueError / FileNotFoundError / generic Exception propagate;
-- cancel before start and cancel observed after the service returns; the cancel
-  event reaches the service as ``should_cancel`` and a cancelled download
-  becomes ``Interrupted``;
-- `watermark.status` passes the catalog through; `watermark.unload` returns
-  ``{"unloaded": bool}``.
+- cancel before start and cancel observed after the service returns;
+- `watermark.status` is gone; `watermark.unload` returns ``{"unloaded": bool}``.
 """
 
 from __future__ import annotations
@@ -51,7 +49,6 @@ from modules.ai_backend.ipc.protocol import (
     KIND_PROGRESS,
     METHOD_WATERMARK_DETECT,
     METHOD_WATERMARK_REMOVE,
-    METHOD_WATERMARK_STATUS,
     METHOD_WATERMARK_UNLOAD,
 )
 from modules.ai_backend.ipc.registry import HandlerContext, Interrupted, get_handler
@@ -62,10 +59,12 @@ CLEAN_PNG = b"\x89PNG-cleaned-\x02\x03\x04"
 
 REQUEST_ID = 77
 
+# A fictional model directory: the handlers forward it without opening it.
+MODEL_DIR = "/m/WatermarkRemoval/slbr"
+
 # (phase, step, total, label) tuples the fake service replays through the
-# progress callback: one download phase frame and two generate phase frames.
+# progress callback.
 PROGRESS_SCRIPT: list[tuple[str, int, int, str]] = [
-    ("download", 1024, 85_672_345, "model_best.pth.tar"),
     ("generate", 1, 2, "tile row 1/2"),
     ("generate", 2, 2, "tile row 2/2"),
 ]
@@ -103,7 +102,7 @@ class _FakeWatermarkService:
         self._raise_exc = raise_exc
         self.detect_calls: list[tuple[bytes, dict[str, Any]]] = []
         self.remove_calls: list[tuple[bytes, dict[str, Any]]] = []
-        self.status_calls = 0
+        self.model_dirs: list[str] = []
         self.unload_calls = 0
         self.unload_return = True
 
@@ -116,11 +115,11 @@ class _FakeWatermarkService:
     def detect_mask_bytes(
         self,
         image_png: bytes,
+        model_dir: str,
         params: dict[str, Any] | None = None,
         progress_callback: Any = None,
-        should_cancel: Any = None,
     ) -> dict[str, Any]:
-        self.should_cancel = should_cancel
+        self.model_dirs.append(model_dir)
         self.detect_calls.append((image_png, params if params is not None else {}))
         self._replay(progress_callback)
         if self._raise_exc is not None:
@@ -130,20 +129,16 @@ class _FakeWatermarkService:
     def remove_watermark_bytes(
         self,
         image_png: bytes,
+        model_dir: str,
         params: dict[str, Any] | None = None,
         progress_callback: Any = None,
-        should_cancel: Any = None,
     ) -> dict[str, Any]:
-        self.should_cancel = should_cancel
+        self.model_dirs.append(model_dir)
         self.remove_calls.append((image_png, params if params is not None else {}))
         self._replay(progress_callback)
         if self._raise_exc is not None:
             raise self._raise_exc
         return self._remove_result
-
-    def status(self) -> dict[str, Any]:
-        self.status_calls += 1
-        return _default_status()
 
     def unload(self) -> bool:
         self.unload_calls += 1
@@ -181,18 +176,6 @@ def _default_remove_result() -> dict[str, Any]:
     }
 
 
-def _default_status() -> dict[str, Any]:
-    return {
-        "models": [
-            {"id": "slbr", "weights_ready": True, "code_ready": True},
-            {"id": "wdnet", "weights_ready": False, "code_ready": False},
-        ],
-        "default_model": "slbr",
-        "downloaded_models": ["slbr"],
-        "code_ready_models": ["slbr"],
-    }
-
-
 def _ctx(svc: _FakeWatermarkService, *, emitter: Any = None) -> HandlerContext:
     state = SimpleNamespace(watermark=svc)
     ctx = HandlerContext(state=state, events=None, get_health_snapshot=lambda: {})
@@ -216,15 +199,18 @@ def _emitter() -> tuple[ProgressEmitter, _RecordingDispatcher]:
 # ---------------------------------------------------------------------------
 
 
-def test_all_four_methods_are_registered_and_declared() -> None:
+def test_the_three_methods_are_registered_and_declared() -> None:
     for method in (
         METHOD_WATERMARK_DETECT,
         METHOD_WATERMARK_REMOVE,
-        METHOD_WATERMARK_STATUS,
         METHOD_WATERMARK_UNLOAD,
     ):
         assert method in ALL_METHODS
         assert get_handler(method) is not None
+
+
+def test_the_status_method_is_gone() -> None:
+    assert "watermark.status" not in ALL_METHODS
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +224,7 @@ def test_detect_returns_mask_in_blob_and_metadata_in_header() -> None:
     params = {"model": "slbr", "downscale_to": 512, "threshold": 0.5, "dilate_px": 4}
 
     handler = get_handler(METHOD_WATERMARK_DETECT)
-    resp_header, resp_blob = handler(ctx, {"params": params}, IMAGE_PNG, _no_cancel())
+    resp_header, resp_blob = handler(ctx, {"model_dir": MODEL_DIR, "params": params}, IMAGE_PNG, _no_cancel())
 
     assert svc.detect_calls == [(IMAGE_PNG, params)]
     # Mask travels as raw bytes in the RESPONSE BLOB, never in the header.
@@ -253,13 +239,13 @@ def test_detect_returns_mask_in_blob_and_metadata_in_header() -> None:
     assert "mask_png_base64" not in resp_header
 
 
-def test_detect_emits_two_phase_progress_frames() -> None:
+def test_detect_emits_progress_frames() -> None:
     svc = _FakeWatermarkService()
     emitter, disp = _emitter()
     ctx = _ctx(svc, emitter=emitter)
 
     handler = get_handler(METHOD_WATERMARK_DETECT)
-    handler(ctx, {"params": {}}, IMAGE_PNG, _no_cancel())
+    handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, _no_cancel())
 
     assert len(disp.frames) == len(PROGRESS_SCRIPT)
     for (frame_header, frame_blob), (phase, step, total, label) in zip(
@@ -280,7 +266,7 @@ def test_detect_without_emitter_is_a_noop_and_still_answers() -> None:
     svc = _FakeWatermarkService()
     ctx = _ctx(svc)  # no emitter attached
     handler = get_handler(METHOD_WATERMARK_DETECT)
-    resp_header, resp_blob = handler(ctx, {"params": {}}, IMAGE_PNG, _no_cancel())
+    resp_header, resp_blob = handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, _no_cancel())
     assert resp_blob == MASK_PNG
     assert resp_header["model"] == "slbr"
 
@@ -289,8 +275,8 @@ def test_detect_params_absent_or_none_defaults_to_empty_object() -> None:
     svc = _FakeWatermarkService(progress=[])
     ctx = _ctx(svc)
     handler = get_handler(METHOD_WATERMARK_DETECT)
-    handler(ctx, {}, IMAGE_PNG, _no_cancel())
-    handler(ctx, {"params": None}, IMAGE_PNG, _no_cancel())
+    handler(ctx, {"model_dir": MODEL_DIR}, IMAGE_PNG, _no_cancel())
+    handler(ctx, {"model_dir": MODEL_DIR, "params": None}, IMAGE_PNG, _no_cancel())
     assert [params for _, params in svc.detect_calls] == [{}, {}]
 
 
@@ -299,7 +285,7 @@ def test_detect_non_object_params_raises() -> None:
     ctx = _ctx(svc)
     handler = get_handler(METHOD_WATERMARK_DETECT)
     with pytest.raises(ValueError, match="must be an object"):
-        handler(ctx, {"params": ["not", "an", "object"]}, IMAGE_PNG, _no_cancel())
+        handler(ctx, {"model_dir": MODEL_DIR, "params": ["not", "an", "object"]}, IMAGE_PNG, _no_cancel())
     assert svc.detect_calls == []
 
 
@@ -308,7 +294,7 @@ def test_detect_empty_blob_raises() -> None:
     ctx = _ctx(svc)
     handler = get_handler(METHOD_WATERMARK_DETECT)
     with pytest.raises(ValueError, match="watermark.detect requires the input image"):
-        handler(ctx, {"params": {}}, b"", _no_cancel())
+        handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, b"", _no_cancel())
     assert svc.detect_calls == []
 
 
@@ -317,7 +303,7 @@ def test_detect_missing_result_fields_fall_back_to_defaults() -> None:
     svc = _FakeWatermarkService(detect_result={"mask_png": MASK_PNG}, progress=[])
     ctx = _ctx(svc)
     handler = get_handler(METHOD_WATERMARK_DETECT)
-    resp_header, resp_blob = handler(ctx, {"params": {}}, IMAGE_PNG, _no_cancel())
+    resp_header, resp_blob = handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, _no_cancel())
     assert resp_blob == MASK_PNG
     assert resp_header == {
         "model": "",
@@ -338,7 +324,7 @@ def test_remove_concatenates_clean_and_mask_with_lengths() -> None:
     params = {"model": "slbr", "tile": 512, "overlap": 64}
 
     handler = get_handler(METHOD_WATERMARK_REMOVE)
-    resp_header, resp_blob = handler(ctx, {"params": params}, IMAGE_PNG, _no_cancel())
+    resp_header, resp_blob = handler(ctx, {"model_dir": MODEL_DIR, "params": params}, IMAGE_PNG, _no_cancel())
 
     assert svc.remove_calls == [(IMAGE_PNG, params)]
     assert resp_blob == CLEAN_PNG + MASK_PNG
@@ -363,19 +349,19 @@ def test_remove_lengths_stay_consistent_when_mask_is_absent() -> None:
     )
     ctx = _ctx(svc)
     handler = get_handler(METHOD_WATERMARK_REMOVE)
-    resp_header, resp_blob = handler(ctx, {"params": {}}, IMAGE_PNG, _no_cancel())
+    resp_header, resp_blob = handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, _no_cancel())
     assert resp_blob == CLEAN_PNG
     assert resp_header["image_len"] == len(CLEAN_PNG)
     assert resp_header["mask_len"] == 0
     assert resp_header["image_len"] + resp_header["mask_len"] == len(resp_blob)
 
 
-def test_remove_emits_two_phase_progress_frames() -> None:
+def test_remove_emits_progress_frames() -> None:
     svc = _FakeWatermarkService()
     emitter, disp = _emitter()
     ctx = _ctx(svc, emitter=emitter)
     handler = get_handler(METHOD_WATERMARK_REMOVE)
-    handler(ctx, {"params": {}}, IMAGE_PNG, _no_cancel())
+    handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, _no_cancel())
 
     assert [h["phase"] for h, _ in disp.frames] == [p[0] for p in PROGRESS_SCRIPT]
     assert [h["step"] for h, _ in disp.frames] == [p[1] for p in PROGRESS_SCRIPT]
@@ -388,7 +374,7 @@ def test_remove_without_emitter_is_a_noop_and_still_answers() -> None:
     svc = _FakeWatermarkService()
     ctx = _ctx(svc)  # no emitter attached
     handler = get_handler(METHOD_WATERMARK_REMOVE)
-    resp_header, resp_blob = handler(ctx, {"params": {}}, IMAGE_PNG, _no_cancel())
+    resp_header, resp_blob = handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, _no_cancel())
     assert resp_blob == CLEAN_PNG + MASK_PNG
     assert resp_header["model"] == "slbr"
 
@@ -398,7 +384,7 @@ def test_remove_empty_blob_raises() -> None:
     ctx = _ctx(svc)
     handler = get_handler(METHOD_WATERMARK_REMOVE)
     with pytest.raises(ValueError, match="watermark.remove requires the input image"):
-        handler(ctx, {"params": {}}, b"", _no_cancel())
+        handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, b"", _no_cancel())
     assert svc.remove_calls == []
 
 
@@ -407,7 +393,7 @@ def test_remove_non_object_params_raises() -> None:
     ctx = _ctx(svc)
     handler = get_handler(METHOD_WATERMARK_REMOVE)
     with pytest.raises(ValueError, match="must be an object"):
-        handler(ctx, {"params": 7}, IMAGE_PNG, _no_cancel())
+        handler(ctx, {"model_dir": MODEL_DIR, "params": 7}, IMAGE_PNG, _no_cancel())
     assert svc.remove_calls == []
 
 
@@ -424,7 +410,7 @@ def test_value_error_propagates(method: str) -> None:
     ctx = _ctx(svc)
     handler = get_handler(method)
     with pytest.raises(ValueError, match="bad downscale_to"):
-        handler(ctx, {"params": {}}, IMAGE_PNG, _no_cancel())
+        handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, _no_cancel())
 
 
 @pytest.mark.parametrize(
@@ -437,7 +423,7 @@ def test_file_not_found_propagates(method: str) -> None:
     ctx = _ctx(svc)
     handler = get_handler(method)
     with pytest.raises(FileNotFoundError, match="model_best"):
-        handler(ctx, {"params": {}}, IMAGE_PNG, _no_cancel())
+        handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, _no_cancel())
 
 
 @pytest.mark.parametrize(
@@ -448,7 +434,7 @@ def test_generic_exception_propagates(method: str) -> None:
     ctx = _ctx(svc)
     handler = get_handler(method)
     with pytest.raises(RuntimeError, match="hip oom"):
-        handler(ctx, {"params": {}}, IMAGE_PNG, _no_cancel())
+        handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, _no_cancel())
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +452,7 @@ def test_cancel_before_start_raises_interrupted(method: str) -> None:
     cancel.set()
     handler = get_handler(method)
     with pytest.raises(Interrupted):
-        handler(ctx, {"params": {}}, IMAGE_PNG, cancel)
+        handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, cancel)
     # The service is never reached.
     assert svc.detect_calls == []
     assert svc.remove_calls == []
@@ -497,7 +483,7 @@ def test_cancel_after_service_returns_raises_interrupted(
     setattr(svc, service_attr, cancel_then_run)
     handler = get_handler(method)
     with pytest.raises(Interrupted):
-        handler(ctx, {"params": {}}, IMAGE_PNG, cancel)
+        handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, cancel)
 
 
 @pytest.mark.parametrize(
@@ -524,58 +510,34 @@ def test_exception_during_cancel_maps_to_interrupted(
     setattr(svc, service_attr, cancel_then_raise)
     handler = get_handler(method)
     with pytest.raises(Interrupted):
-        handler(ctx, {"params": {}}, IMAGE_PNG, cancel)
+        handler(ctx, {"model_dir": MODEL_DIR, "params": {}}, IMAGE_PNG, cancel)
 
 
-@pytest.mark.parametrize(
-    ("method", "service_attr"),
-    [
-        (METHOD_WATERMARK_DETECT, "detect_mask_bytes"),
-        (METHOD_WATERMARK_REMOVE, "remove_watermark_bytes"),
-    ],
-)
-def test_the_cancel_event_reaches_the_service_and_a_cancelled_download_is_interrupted(
-    method: str, service_attr: str
-) -> None:
-    # The service's downloads poll `should_cancel`; a cancel mid-download raises
-    # `DownloadCancelled` (deliberately not a RuntimeError), which the handler
-    # must report as an interruption.
-    from modules.ai_backend.engines.model_download import DownloadCancelled
+# ---------------------------------------------------------------------------
+# Model location
+# ---------------------------------------------------------------------------
 
+
+@pytest.mark.parametrize("method", [METHOD_WATERMARK_DETECT, METHOD_WATERMARK_REMOVE])
+@pytest.mark.parametrize("header", [{}, {"model_dir": None}, {"model_dir": ""}, {"model_dir": "  "}, {"model_dir": 7}])
+def test_a_missing_model_dir_is_refused_naming_the_field(method: str, header: dict[str, Any]) -> None:
     svc = _FakeWatermarkService(progress=[])
-    ctx = _ctx(svc)
-    cancel = threading.Event()
-    orig = getattr(svc, service_attr)
-    seen: list[bool] = []
-
-    def download_then_cancel(*args: Any, **kwargs: Any) -> Any:
-        orig(*args, **kwargs)
-        should_cancel = kwargs["should_cancel"]
-        seen.append(should_cancel())
-        cancel.set()
-        seen.append(should_cancel())
-        raise DownloadCancelled("Загрузка файла отменена: model_best.pth.tar")
-
-    setattr(svc, service_attr, download_then_cancel)
     handler = get_handler(method)
-    with pytest.raises(Interrupted):
-        handler(ctx, {"params": {}}, IMAGE_PNG, cancel)
-    assert seen == [False, True]
+    with pytest.raises(ValueError, match="model_dir"):
+        handler(_ctx(svc), {"params": {}, **header}, IMAGE_PNG, _no_cancel())
+    assert svc.model_dirs == []
+
+
+@pytest.mark.parametrize("method", [METHOD_WATERMARK_DETECT, METHOD_WATERMARK_REMOVE])
+def test_the_model_dir_reaches_the_service_verbatim(method: str) -> None:
+    svc = _FakeWatermarkService(progress=[])
+    get_handler(method)(_ctx(svc), {"model_dir": MODEL_DIR}, IMAGE_PNG, _no_cancel())
+    assert svc.model_dirs == [MODEL_DIR]
 
 
 # ---------------------------------------------------------------------------
-# Status / unload
+# Unload
 # ---------------------------------------------------------------------------
-
-
-def test_status_passes_the_catalog_through() -> None:
-    svc = _FakeWatermarkService()
-    ctx = _ctx(svc)
-    handler = get_handler(METHOD_WATERMARK_STATUS)
-    resp_header, resp_blob = handler(ctx, {}, b"", _no_cancel())
-    assert resp_header == _default_status()
-    assert resp_blob == b""
-    assert svc.status_calls == 1
 
 
 def test_unload_returns_flag_true() -> None:

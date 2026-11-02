@@ -97,7 +97,7 @@ use crate::tools::base::{
     CleaningTool, RegionLoadRequest, RegionLoadResult, capture_overlay_chunk, overlay_rect_to_scene_rect,
     spawn_region_loader_thread,
 };
-use crate::tools::mask_generation::{self, GeneratedMask, MaskGenerationJob, MaskGenerationPoll, MaskGenerationSpawner, MaskGenerationState, MaskSource};
+use crate::tools::mask_generation::{self, GeneratedMask, MaskGenerationJob, MaskGenerationPoll, MaskGenerationSpawner, MaskGenerationState};
 use crate::input::{self, CleaningLabels};
 use ms_input::{ContextId, InputFrame};
 use ms_canvas::{CanvasView, OverlayRectPx};
@@ -604,10 +604,10 @@ impl RegionEditHost {
     /// Why the selected engine says a switch is unsafe right now; `None` when it is free.
     ///
     /// A SECOND gate beside the frame lock, and an independent one: the lock covers a run,
-    /// this covers work an engine owns that no frame state describes — FLUX.2 klein's model
-    /// download, whose free-space budget is its own and would be doubled by starting the
-    /// other checkpoint's download beside it. Both the picker and [`Self::select_engine`]
-    /// read it, so closing the control and refusing the switch cannot drift apart.
+    /// this covers work an engine owns that no frame state describes — a model job on the FLUX
+    /// klein bundle, whose progress and cancel live in that engine's panel. Both the picker and
+    /// [`Self::select_engine`] read it, so closing the control and refusing the switch cannot
+    /// drift apart.
     #[must_use]
     pub(super) fn switch_block_reason(&self) -> Option<String> {
         self.engine().and_then(AiEngine::switch_block_reason)
@@ -1279,11 +1279,6 @@ impl RegionEditHost {
             return;
         }
         let params = self.mask_generation.params;
-        if params.source == MaskSource::Watermark {
-            // The detection may download network code and weights; re-query the catalog once
-            // it ends, so the ✓/«скачать» marks stop lying.
-            self.mask_generation.rearm_watermark_catalog();
-        }
         // Through the stored spawner, never `mask_generation::spawn_mask_generation` by name:
         // the indirection is this host's only test seam for the detection (see the field).
         self.mask_generation_rx = Some((self.spawn_detection)(
@@ -3385,7 +3380,8 @@ mod tests {
         let before = tool.frame.result().expect("pending").image().clone();
 
         *recorded(&postprocess) = Some(PostprocessSettings { mask_feather_px: 3, ..HARD_EDGE });
-        drive(&mut tool, &ctx);
+        // The request half alone: the poll half could already land a fast worker's answer.
+        tool.request_postprocess(&ctx);
         assert!(tool.frame.result_settling(), "the change is being derived");
         let buttons = tool.frame.buttons();
         assert!(!buttons.apply && buttons.compare && buttons.cancel, "{buttons:?}");

@@ -37,6 +37,7 @@ from modules.ai_backend.ipc.protocol import (
     ALL_METHODS,
     METHOD_OCR_BABERU,
     METHOD_OCR_EASY,
+    METHOD_OCR_MANGA,
     METHOD_OCR_PADDLE,
     METHOD_OCR_PADDLE_ONNX,
     METHOD_OCR_PADDLE_VL,
@@ -96,6 +97,7 @@ def _canceled() -> threading.Event:
 @pytest.mark.parametrize(
     "method",
     [
+        METHOD_OCR_MANGA,
         METHOD_OCR_EASY,
         METHOD_OCR_PADDLE,
         METHOD_OCR_PADDLE_VL,
@@ -106,6 +108,42 @@ def _canceled() -> threading.Event:
 )
 def test_methods_registered(method: str) -> None:
     assert registry.get_handler(method) is not None
+
+
+# ---------------------------------------------------------------------------
+# ocr.manga
+# ---------------------------------------------------------------------------
+
+_MANGA_RESULT = {"lines": ["a"], "text": "a"}
+
+
+def test_manga_forwards_the_torch_dir_to_the_service() -> None:
+    # Fictional directory, forwarded unopened: the service owns the variant names,
+    # so it is the one that requires the field for `base_torch`.
+    fake = _FakeOcr(_MANGA_RESULT)
+    handler = registry.get_handler(METHOD_OCR_MANGA)
+
+    handler(_make_ctx(manga_ocr=fake), {"manga_model": "base_torch", "manga_torch_dir": "/m/MangaOCR-torch/base"}, IMG, _no_cancel())
+
+    assert fake.last_kwargs["manga_model"] == "base_torch"
+    assert fake.last_kwargs["manga_torch_dir"] == "/m/MangaOCR-torch/base"
+
+
+def test_manga_without_the_torch_dir_passes_none() -> None:
+    fake = _FakeOcr(_MANGA_RESULT)
+
+    registry.get_handler(METHOD_OCR_MANGA)(_make_ctx(manga_ocr=fake), {}, IMG, _no_cancel())
+
+    assert fake.last_kwargs["manga_torch_dir"] is None
+
+
+def test_manga_non_string_torch_dir_errors() -> None:
+    fake = _FakeOcr(_MANGA_RESULT)
+
+    with pytest.raises(ValueError, match="manga_torch_dir"):
+        registry.get_handler(METHOD_OCR_MANGA)(_make_ctx(manga_ocr=fake), {"manga_torch_dir": 7}, IMG, _no_cancel())
+
+    assert fake.calls == []
 
 
 # ---------------------------------------------------------------------------

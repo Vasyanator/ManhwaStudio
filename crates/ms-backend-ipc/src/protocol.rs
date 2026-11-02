@@ -184,7 +184,14 @@ use serde_json::{Map, Value, json};
 /// `method` (a stored one is ignored and dropped when the entry is rewritten): the bubble order is
 /// a canvas parameter, stored per title as `composition.method` by the canvas settings writer.
 /// The backend reads none of them.
-pub const PROTOCOL_VERSION: u32 = 25;
+/// 26: Rust downloads every model, the backend downloads nothing and takes absolute paths:
+/// `inpaint.flux_fill` requires [`HEADER_FLUX_GGUF_PATH`] + [`HEADER_FLUX_COMPONENTS_DIR`] and no
+/// longer takes `quant`, `watermark.detect` / `watermark.remove` require [`HEADER_WATERMARK_MODEL_DIR`],
+/// `reline.process` requires `params.upscale.model_path` when upscaling (`model_name` / `model_url`
+/// removed), `ocr.manga` requires [`HEADER_MANGA_TORCH_DIR`] for `manga_model == "base_torch"`. None of
+/// them streams `phase:"download"` frames. Removed methods: `inpaint.flux_fill.status`,
+/// `watermark.status`, `reline.models`.
+pub const PROTOCOL_VERSION: u32 = 26;
 
 // ============================================================================
 // FRAME SIZE GUARDS
@@ -261,7 +268,6 @@ pub const METHOD_INPAINT_SDXL: &str = "inpaint.sdxl";
 pub const METHOD_INPAINT_SDXL_UNLOAD: &str = "inpaint.sdxl.unload";
 pub const METHOD_INPAINT_FLUX_FILL: &str = "inpaint.flux_fill";
 pub const METHOD_INPAINT_FLUX_FILL_UNLOAD: &str = "inpaint.flux_fill.unload";
-pub const METHOD_INPAINT_FLUX_FILL_STATUS: &str = "inpaint.flux_fill.status";
 /// FLUX.2 klein region edit (streaming). Request header carries `image_len`,
 /// `mask_len`, `params` and, only when a marks reference travels, `reference_len`; the
 /// blob is `region.png ++ mask.png [++ reference.png]` (mask L8, reference RGB(A), both
@@ -353,9 +359,6 @@ pub const METHOD_WATERMARK_DETECT: &str = "watermark.detect";
 /// Direct network pass (experimental): responds with the cleaned image PNG
 /// followed by the predicted mask PNG in one blob, delimited by `*_len` headers.
 pub const METHOD_WATERMARK_REMOVE: &str = "watermark.remove";
-/// Reports the model catalog: available models, the ones already downloaded, and
-/// the default choice.
-pub const METHOD_WATERMARK_STATUS: &str = "watermark.status";
 /// Releases the resident watermark model; responds with whether one was loaded.
 pub const METHOD_WATERMARK_UNLOAD: &str = "watermark.unload";
 
@@ -374,7 +377,6 @@ pub const METHOD_DEVICE_SET: &str = "device.set";
 pub const METHOD_DEVICE_CUDA_DIAGNOSTICS: &str = "device.cuda_diagnostics";
 
 // --- Reline ---
-pub const METHOD_RELINE_MODELS: &str = "reline.models";
 pub const METHOD_RELINE_PROCESS: &str = "reline.process";
 
 // --- Browser scraping (Selenium / CloakBrowser) ---
@@ -435,6 +437,16 @@ pub const HEADER_SDXL_CONFIG_DIR: &str = "sdxl_config_dir";
 /// `inpaint.sdxl` (v12): absolute directory of the curated fp16 inpaint model; required iff
 /// `params.model_path` is the curated repo id, otherwise `null`.
 pub const HEADER_SDXL_MODEL_DIR: &str = "sdxl_model_dir";
+/// `inpaint.flux_fill` (v26): absolute path of the selected GGUF transformer; required.
+pub const HEADER_FLUX_GGUF_PATH: &str = "gguf_path";
+/// `inpaint.flux_fill` (v26): absolute directory of the diffusers components; required.
+pub const HEADER_FLUX_COMPONENTS_DIR: &str = "components_dir";
+/// `watermark.detect` / `watermark.remove` (v26): absolute directory holding the model's
+/// checkpoint and its `src/` network code; required.
+pub const HEADER_WATERMARK_MODEL_DIR: &str = "model_dir";
+/// `ocr.manga` (v26): absolute directory of the MangaOCR PyTorch model; required for
+/// `manga_model == "base_torch"`, otherwise `null`.
+pub const HEADER_MANGA_TORCH_DIR: &str = "manga_torch_dir";
 
 /// Builds a `hello` frame header (`{ v, id: 0, kind: "hello" }`).
 #[must_use]

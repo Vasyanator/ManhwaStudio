@@ -6,7 +6,7 @@ Unit tests of `fetch_verified`: fresh and resumed downloads (prefix rehash), has
 deleting the `.part`, an existing destination kept or replaced, a shared destination
 fetched once, cancel during the transfer, the backoff and the busy wait, malformed pins,
 and the resume binding to the remote identity (same identity resumes, a changed or unknown
-one restarts, an announced LFS sha256 is enforced).
+one restarts, an announced LFS sha256 is enforced), and an unannounced size refused.
 
 Notes:
 - `ScriptedFetcher` serves the content; the backoff sleep only records. No network, no real
@@ -360,6 +360,22 @@ fn without_a_strong_identity_an_unpinned_part_of_an_earlier_run_restarts() {
     assert_eq!(result.ok(), Some(len_u64(&body)));
     assert_eq!(second.offsets(), vec![80_000, 0]);
     assert_eq!(read(&dest), body);
+}
+
+/// A server that never announces a size (no `Content-Length`): nothing can verify the bytes,
+/// so the refusal is typed, not retried, and the `.part` stays for a resume that may learn it.
+#[test]
+fn an_unannounced_size_is_refused_and_the_part_kept() {
+    let root = temp_root("ms-download-file-");
+    let body = content(9_000, 38);
+    let (part, dest) = (root.path().join("w.part"), root.path().join("w.bin"));
+    let fetcher = ScriptedFetcher::new(&body, &[Step::Announce(None)]);
+    let req = FileRequest { url: "u", part: &part, dest: &dest, expected: Expected::Announced };
+    let (result, _) = run(&fetcher, &SleepLog::new(None), &AtomicBool::new(false), &req);
+    assert!(matches!(&result, Err(DownloadError::Http { detail, status: None }) if detail.contains("no file size")), "{result:?}");
+    assert_eq!(fetcher.offsets(), vec![0]);
+    assert_eq!(read(&part), body);
+    assert!(!dest.exists());
 }
 
 #[test]

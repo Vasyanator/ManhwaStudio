@@ -5,9 +5,9 @@ studio settings tab).
 
 Why this exists:
 Both surfaces hand-code their own tab enum, tab bar, and dispatch match while sharing
-only three widget-level "double-interface" panels (General, AiBackend, Tutorials).
+only four widget-level "double-interface" panels (General, AiBackend, Models, Tutorials).
 This module adds a thin, shared source of truth for section metadata plus a container
-that owns the three shared panel states, WITHOUT merging the two heavyweight per-surface
+that owns the four shared panel states, WITHOUT merging the two heavyweight per-surface
 state containers.
 
 Key items:
@@ -18,7 +18,7 @@ Key items:
 - `sections_for`: the ordered, surface-filtered section list a tab bar iterates.
 - `title_key`: the EXISTING localization key each surface uses for a section (labels
   differ per surface, so this is a function of `(id, surface)`, not a table column).
-- `SharedSettingsPanels`: owns the three shared panel states so each surface embeds ONE
+- `SharedSettingsPanels`: owns the four shared panel states so each surface embeds ONE
   instance (independent scratch preserved).
 - `SharedSectionOutcome`: the per-surface runtime effects a shared section produced,
   including the `SettingChange`s whose writes landed (the launcher rechecks warnings on
@@ -30,7 +30,7 @@ Contract notes:
 - The `AiBackendHandle` is passed into `draw` BY REFERENCE, not owned here, so the
   existing app-global backend sharing (launcher `ai_backend`, studio `ai_backend_handle`)
   is unchanged.
-- `draw` renders ONLY the shared sections (`General`/`AiBackend`/`Tutorials`); a caller
+- `draw` renders ONLY the shared sections (`General`/`AiBackend`/`Models`/`Tutorials`); a caller
   must not route its own local sections here (debug-asserted).
 - `draw` takes `warnings: Option<&WarningSet>`: the launcher passes its set and gets
   inline item badges; the studio passes `None`, which draws the exact pre-badge widget
@@ -42,6 +42,8 @@ Contract notes:
 use crate::ai_backend_panel::{AiBackendPanelState, draw_ai_backend_panel};
 use crate::ai_backend_supervisor::AiBackendHandle;
 use crate::general_settings_panel::{GeneralSettingsPanelState, draw_general_settings_panel};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::models_panel::{ModelsPanelState, draw_models_panel};
 use crate::settings_warnings::{SettingChange, SettingKey, WarningSet, item_warning_badge};
 use ms_memory::MemoryProfile;
 use std::path::PathBuf;
@@ -71,6 +73,9 @@ pub enum SettingsSectionId {
     General,
     /// AI backend process controls + ONNX provider/device selection (shared widget).
     AiBackend,
+    /// Every app-managed model with its state, size and actions (shared widget). Always declared;
+    /// its `SECTIONS` row exists only on native builds, where the model store has files.
+    Models,
     /// Tutorial progress / reset pane (shared widget). Gated behind the `tutorial`
     /// feature (off by default).
     #[cfg(feature = "tutorial")]
@@ -111,7 +116,7 @@ pub use ms_config::settings_deep_link::SettingsDeepLink;
 ///
 /// `order` is the ascending display order WITHIN a surface. A single value serves both
 /// surfaces because launcher-only and studio-only ids never collide inside one surface;
-/// the shared ids (`General`/`AiBackend`/`Tutorials`) keep the same relative position in
+/// the shared ids (`General`/`AiBackend`/`Models`/`Tutorials`) keep the same relative position in
 /// both. The section's localized title is NOT stored here because it differs per surface;
 /// see [`title_key`].
 #[derive(Debug, Clone, Copy)]
@@ -156,6 +161,12 @@ const SECTIONS: &[SettingsSectionDescriptor] = &[
         id: SettingsSectionId::AiBackend,
         surfaces: &[SettingsSurface::Launcher, SettingsSurface::Studio],
         order: 40,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingsSectionDescriptor {
+        id: SettingsSectionId::Models,
+        surfaces: &[SettingsSurface::Launcher, SettingsSurface::Studio],
+        order: 45,
     },
     SettingsSectionDescriptor {
         id: SettingsSectionId::TorchUpgrade,
@@ -220,6 +231,10 @@ pub fn title_key(id: SettingsSectionId, surface: SettingsSurface) -> &'static st
         SettingsSectionId::AiBackend => match surface {
             SettingsSurface::Launcher => "launcher.settings.tab_ai_backend",
             SettingsSurface::Studio => "settings.nav.ai_backend",
+        },
+        SettingsSectionId::Models => match surface {
+            SettingsSurface::Launcher => "launcher.settings.tab_models",
+            SettingsSurface::Studio => "settings.nav.models",
         },
         #[cfg(feature = "tutorial")]
         SettingsSectionId::Tutorials => match surface {
@@ -286,7 +301,7 @@ pub(crate) fn with_item_badge<R>(
     .inner
 }
 
-/// Owns the three shared "double-interface" panel states so each surface embeds ONE
+/// Owns the four shared "double-interface" panel states so each surface embeds ONE
 /// instance and keeps independent scratch state.
 ///
 /// The `AiBackendHandle` is intentionally NOT owned here: it is passed into [`draw`]
@@ -300,6 +315,9 @@ pub struct SharedSettingsPanels {
     general: GeneralSettingsPanelState,
     /// AI backend panel scratch state.
     ai_backend: AiBackendPanelState,
+    /// Models pane view state; the jobs themselves are process-global.
+    #[cfg(not(target_arch = "wasm32"))]
+    models: ModelsPanelState,
     /// Tutorial progress handle shared with the surface's tutorial controller.
     #[cfg(feature = "tutorial")]
     tutorial_progress: TutorialProgressHandle,
@@ -322,6 +340,8 @@ impl SharedSettingsPanels {
         Self {
             general: GeneralSettingsPanelState::new(),
             ai_backend: AiBackendPanelState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            models: ModelsPanelState::default(),
             #[cfg(feature = "tutorial")]
             tutorial_progress,
         }
@@ -356,7 +376,7 @@ impl SharedSettingsPanels {
 
     /// Renders one SHARED section and returns its runtime effects.
     ///
-    /// Handles only `General` / `AiBackend` / `Tutorials`; `ai_backend` is the caller's
+    /// Handles only `General` / `AiBackend` / `Models` / `Tutorials`; `ai_backend` is the caller's
     /// app-global handle, borrowed for this frame. `warnings` is the launcher's current
     /// warning set (inline item badges); the studio passes `None` and gets no badge and
     /// no layout change. A non-shared `id` returns an empty outcome and debug-asserts,
@@ -364,7 +384,7 @@ impl SharedSettingsPanels {
     /// here.
     ///
     /// The AI pane's completed off-thread writes are drained on every shared section's
-    /// draw, so a write that lands after the user switched to General or Tutorials is
+    /// draw, so a write that lands after the user switched to General, Models or Tutorials is
     /// still reported; a surface that must see the change while a surface-local section
     /// is active drains it with [`take_landed_changes`] every frame.
     ///
@@ -394,6 +414,14 @@ impl SharedSettingsPanels {
             SettingsSectionId::AiBackend => {
                 let outcome = draw_ai_backend_panel(ui, ai_backend, &mut self.ai_backend, warnings);
                 SharedSectionOutcome { changed_settings: outcome.changed_settings, ..SharedSectionOutcome::default() }
+            }
+            SettingsSectionId::Models => {
+                #[cfg(not(target_arch = "wasm32"))]
+                draw_models_panel(ui, &mut self.models, ai_backend);
+                SharedSectionOutcome {
+                    changed_settings: self.ai_backend.append_landed_changes(Vec::new()),
+                    ..SharedSectionOutcome::default()
+                }
             }
             #[cfg(feature = "tutorial")]
             SettingsSectionId::Tutorials => {
@@ -504,6 +532,7 @@ mod tests {
             SettingsSectionId::SystemInfo,
             SettingsSectionId::AiComputations,
             SettingsSectionId::AiBackend,
+            SettingsSectionId::Models,
             SettingsSectionId::TorchUpgrade,
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             SettingsSectionId::SystemRegistration,
@@ -516,6 +545,7 @@ mod tests {
             SettingsSectionId::SystemInfo,
             SettingsSectionId::AiComputations,
             SettingsSectionId::AiBackend,
+            SettingsSectionId::Models,
             SettingsSectionId::TorchUpgrade,
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             SettingsSectionId::SystemRegistration,
@@ -549,6 +579,7 @@ mod tests {
             SettingsSectionId::CanvasRibbon,
             SettingsSectionId::Typesetting,
             SettingsSectionId::AiBackend,
+            SettingsSectionId::Models,
             SettingsSectionId::Hotkeys,
             SettingsSectionId::Tutorials,
         ];
@@ -558,6 +589,7 @@ mod tests {
             SettingsSectionId::CanvasRibbon,
             SettingsSectionId::Typesetting,
             SettingsSectionId::AiBackend,
+            SettingsSectionId::Models,
             SettingsSectionId::Hotkeys,
         ];
         assert_eq!(ids, expected);
@@ -591,6 +623,8 @@ mod tests {
             (Id::General, Studio, "settings.nav.general"),
             (Id::AiBackend, Launcher, "launcher.settings.tab_ai_backend"),
             (Id::AiBackend, Studio, "settings.nav.ai_backend"),
+            (Id::Models, Launcher, "launcher.settings.tab_models"),
+            (Id::Models, Studio, "settings.nav.models"),
             #[cfg(feature = "tutorial")]
             (Id::Tutorials, Launcher, "launcher.settings.tab_tutorial"),
             #[cfg(feature = "tutorial")]

@@ -2,16 +2,17 @@
 FILE HEADER (cleaning/tools/flux_fill.rs)
 - Назначение: инструмент "AI редактирование области (FLUX.1 Fill)" вкладки cleaning
   на базе `RegionMaskInpaintToolBase`. Перерисовывает / удаляет содержимое под маской
-  через Python AI backend (`inpaint.flux_fill`, стриминговый; `.unload`; `.status`).
+  через Python AI backend (`inpaint.flux_fill`, стриминговый; `.unload`).
 - Режимы (`FluxMode`):
   - `ObjectRemoval` (по умолчанию): удаление объекта под маской, фон достраивается.
   - `Inpaint`: генерация по текстовому промпту.
-- Модель: GGUF-квант (выбор из каталога `YarvixPA/FLUX.1-Fill-dev-GGUF`) + diffusers-
-  компоненты — всё качается в `side_models/` бэкендом по требованию.
-- Прогресс: один прогресс-бар на две фазы — `phase:"download"` (байты) и
-  `phase:"generate"` (шаги). Кадры `progress` несут `phase/step/total/label`.
-- UI: все параметры спрятаны в сворачиваемое меню (по умолчанию свёрнуто); прогресс-бар
-  показывается над ним. Каталог квантов и отметка «скачано» подгружаются через `.status`.
+- Модель: a GGUF quant (`ms_config::Flux1FillQuant`) plus the diffusers components, the bundle
+  `flux1_fill_package_specs`. Rust downloads them on the user's explicit request through the shared
+  block (`ms_model_store::download_block`); a run with missing files is refused with that button's
+  caption (`resolve_flux_paths`, stat-only, on the run's worker) and the request carries the
+  absolute `gguf_path` + `components_dir`. The backend downloads nothing.
+- Прогресс: кадры `progress` несут `step/total/label`.
+- UI: the quant picker and its download block stay visible over the collapsed parameters.
 - Хранение настроек: отдельный файл `flux_fill_inpaint_settings.json`
   (см. `config::flux_fill_inpaint_settings_path`).
 */
@@ -20,29 +21,28 @@ use crate::input::CleaningLabels;
 use ms_input::{ContextId, InputFrame};
 use ms_backend_ipc::{self as backend_ipc, CallError};
 use ms_canvas::CanvasView;
-use ms_config as config;
+use ms_config::{self as config, Flux1FillQuant};
+use ms_model_store::controller::{OcrModelDownloadController, OcrModelDownloadState, download_label_for_statuses};
+use ms_model_store::download_block::{ModelDownloadAction, draw_ocr_model_download};
 use ms_project::ProjectData;
 use ms_local_ai::backend_health::ai_backend_offline_error;
+use ms_sysprobe::ai_models::external::{ExternalModelSpec, ExternalModelStatus, external_model_status};
+use ms_sysprobe::ai_models::external_catalog::{FLUX1_FILL_COMPONENTS, flux1_fill_gguf_spec, flux1_fill_package_specs};
 use ms_widgets::{AiRequirement, WheelComboBox, WheelSlider};
 use eframe::egui;
 use super::region_png::{encode_color_image_png_rgba, encode_mask_png_luma};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use ms_thread as thread;
 use web_time::Duration;
 
-// Download (≈22 GB on first use) + diffusion may take a long time; allow a wide window.
+// Loading the weights plus diffusion on a slow device may take a long time; allow a wide window.
 const FLUX_BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
-const FLUX_STATUS_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// GGUF quant catalog (kept in sync with the backend `AVAILABLE_QUANTS`).
-pub const FLUX_QUANTS: [&str; 9] = [
-    "Q3_K_S", "Q4_0", "Q4_1", "Q4_K_S", "Q5_0", "Q5_1", "Q5_K_S", "Q6_K", "Q8_0",
-];
-const DEFAULT_QUANT: &str = "Q8_0";
+const FLUX_UNLOAD_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FluxMode {
@@ -90,7 +90,7 @@ impl Default for FluxSettings {
     fn default() -> Self {
         Self {
             mode: FluxMode::ObjectRemoval.wire().to_string(),
-            quant: DEFAULT_QUANT.to_string(),
+            quant: Flux1FillQuant::default().wire().to_string(),
             prompt: String::new(),
             steps: 28,
             guidance: 30.0,
@@ -113,21 +113,83 @@ struct FluxRunConfig {
     settings: FluxSettings,
 }
 
+/// What a run sends the backend, as wire strings. Resolved on the run's worker, never in draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FluxModelPaths {
+    /// The selected quant's GGUF file.
+    gguf_path: String,
+    /// The diffusers components' directory.
+    components_dir: String,
+}
+
+/// The installed files of `quant_token` under `side_models_root`. Stat-only, worker threads only.
+///
+/// # Errors
+/// See [`flux_paths_with`].
+fn resolve_flux_paths(side_models_root: &Path, quant_token: &str) -> Result<FluxModelPaths, String> {
+    flux_paths_with(side_models_root, quant_token, &|spec| external_model_status(side_models_root, spec))
+}
+
+/// [`resolve_flux_paths`] over injected probe answers.
+///
+/// # Errors
+/// The localized refusal: an unknown persisted quant, a file that is not installed (naming the
+/// exact caption the download block shows for these answers), or a path that is not UTF-8.
+fn flux_paths_with(side_models_root: &Path, quant_token: &str, status: &dyn Fn(&ExternalModelSpec) -> ExternalModelStatus) -> Result<FluxModelPaths, String> {
+    let quant = Flux1FillQuant::from_key(quant_token).ok_or_else(|| tf!("cleaning.tools.flux.unknown_quant_error", quant = quant_token))?;
+    let specs = flux1_fill_package_specs(quant);
+    let statuses: Vec<(&ExternalModelSpec, ExternalModelStatus)> = specs.iter().map(|spec| (*spec, status(spec))).collect();
+    if let Some((spec, answer)) = statuses.iter().find(|(_, answer)| *answer != ExternalModelStatus::Installed) {
+        ms_log::runtime_log::log_info(format!("[cleaning] FLUX.1 Fill run refused, '{}' is not installed ({answer:?})", spec.id));
+        return Err(tf!("cleaning.tools.flux.model_not_downloaded_error", button = download_label_for_statuses(&statuses)));
+    }
+    let gguf = flux1_fill_gguf_spec(quant);
+    let file = gguf.files.first().ok_or_else(|| tf!("cleaning.tools.flux.unknown_quant_error", quant = quant_token))?;
+    Ok(FluxModelPaths { gguf_path: wire_path(&gguf.local_dir(side_models_root).join(file.path))?, components_dir: wire_path(&FLUX1_FILL_COMPONENTS.local_dir(side_models_root))? })
+}
+
+/// A path as a wire string; never lossy.
+fn wire_path(path: &Path) -> Result<String, String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| tf!("translation.ocr.model_path_not_utf8_error", path = path.display()))
+}
+
+/// The bundle of `quant_token`; `None` for a token this build does not know.
+fn selected_specs(quant_token: &str) -> Option<[&'static ExternalModelSpec; 2]> {
+    Flux1FillQuant::from_key(quant_token).map(flux1_fill_package_specs)
+}
+
+/// Builds the `inpaint.flux_fill` request header. `image_len` / `mask_len` split the blob.
+fn flux_run_header(settings: &FluxSettings, mode: FluxMode, paths: &FluxModelPaths, image_len: usize, mask_len: usize) -> Value {
+    json!({
+        "image_len": image_len,
+        "mask_len": mask_len,
+        backend_ipc::protocol::HEADER_FLUX_GGUF_PATH: paths.gguf_path,
+        backend_ipc::protocol::HEADER_FLUX_COMPONENTS_DIR: paths.components_dir,
+        "params": {
+            "mode": mode.wire(),
+            "prompt": settings.prompt,
+            "steps": settings.steps,
+            "guidance": settings.guidance,
+            "seed": settings.seed,
+            "max_seq": settings.max_seq,
+            "max_side": settings.max_side,
+            "dilate": settings.dilate,
+            "feather": settings.feather,
+            "seamless": settings.seamless,
+            "vae_tiling": settings.vae_tiling,
+            "cpu_offload": settings.cpu_offload,
+            "miopen_fast": settings.miopen_fast,
+        },
+    })
+}
+
 /// Live progress shared between the worker run thread and the editor UI.
 #[derive(Default)]
 struct FluxSharedProgress {
     active: bool,
-    phase: String,
     step: u64,
     total: u64,
     label: String,
-}
-
-/// Quant catalog + download state pulled from the backend `.status` method.
-#[derive(Default, Clone)]
-struct FluxStatus {
-    downloaded: Vec<String>,
-    components_ready: bool,
 }
 
 pub struct FluxFillInpaintTool {
@@ -139,8 +201,8 @@ pub struct FluxFillInpaintTool {
     dirty: bool,
     save_rx: Option<Receiver<()>>,
     progress: Arc<Mutex<FluxSharedProgress>>,
-    status: Option<FluxStatus>,
-    status_rx: Option<Receiver<Result<FluxStatus, String>>>,
+    /// Status and download of the quants; the job itself belongs to the job service.
+    downloads: OcrModelDownloadController,
 }
 
 impl Default for FluxFillInpaintTool {
@@ -155,8 +217,7 @@ impl Default for FluxFillInpaintTool {
             dirty: false,
             save_rx: None,
             progress: Arc::new(Mutex::new(FluxSharedProgress::default())),
-            status: None,
-            status_rx: None,
+            downloads: OcrModelDownloadController::new(),
         };
         tool.request_settings_load();
         tool
@@ -214,31 +275,20 @@ impl FluxFillInpaintTool {
         });
     }
 
-    /// Kicks a one-shot background `.status` query (quant download state).
-    fn request_status(&mut self) {
-        if self.status_rx.is_some() {
-            return;
+    /// Per-frame status and job upkeep: the selected bundle gets the full probe (adoption of
+    /// files found on disk included), the other quants a status for their dropdown mark.
+    fn poll_downloads(&mut self, ctx: &egui::Context) {
+        if let Some(specs) = selected_specs(&self.settings.quant) {
+            self.downloads.probe_unknown(&specs);
         }
-        let (tx, rx) = mpsc::channel();
-        self.status_rx = Some(rx);
-        thread::spawn(move || {
-            let _ = tx.send(fetch_flux_status());
-        });
-    }
-
-    fn poll_status(&mut self) {
-        let Some(rx) = self.status_rx.as_ref() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(status)) => {
-                self.status = Some(status);
-                self.status_rx = None;
+        for &quant in Flux1FillQuant::all() {
+            let spec = flux1_fill_gguf_spec(quant);
+            if self.downloads.state_for(spec.id) == OcrModelDownloadState::Unknown {
+                self.downloads.request_status(spec);
             }
-            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                self.status_rx = None;
-            }
-            Err(TryRecvError::Empty) => {}
+        }
+        if self.downloads.poll() || self.downloads.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -263,42 +313,22 @@ impl FluxFillInpaintTool {
             return Err(t!("cleaning.tools.flux.prompt_required_error").to_string());
         }
 
+        // Before any encoding: a run without its files stops here, naming the button to press.
+        let paths = resolve_flux_paths(&config::side_models_dir(), &cfg.settings.quant)?;
         let image_png = encode_color_image_png_rgba(image)?;
         let mask_png = encode_mask_png_luma(mask)?;
-        let params = json!({
-            "mode": mode.wire(),
-            "quant": cfg.settings.quant,
-            "prompt": cfg.settings.prompt,
-            "steps": cfg.settings.steps,
-            "guidance": cfg.settings.guidance,
-            "seed": cfg.settings.seed,
-            "max_seq": cfg.settings.max_seq,
-            "max_side": cfg.settings.max_side,
-            "dilate": cfg.settings.dilate,
-            "feather": cfg.settings.feather,
-            "seamless": cfg.settings.seamless,
-            "vae_tiling": cfg.settings.vae_tiling,
-            "cpu_offload": cfg.settings.cpu_offload,
-            "miopen_fast": cfg.settings.miopen_fast,
-        });
-        let header = json!({
-            "image_len": image_png.len(),
-            "mask_len": mask_png.len(),
-            "params": params,
-        });
+        let header = flux_run_header(&cfg.settings, mode, &paths, image_png.len(), mask_png.len());
         let blob = concat_image_mask(&image_png, &mask_png);
 
         {
             let mut guard = lock_progress(progress);
             guard.active = true;
-            guard.phase = "generate".to_string();
             guard.step = 0;
             guard.total = u64::from(cfg.settings.steps);
             guard.label = t!("cleaning.tools.flux.preparing_status").to_string();
         }
-        let stream_result = flux_stream_call(header, &blob, |phase, step, total, label| {
+        let stream_result = flux_stream_call(header, &blob, |step, total, label| {
             let mut guard = lock_progress(progress);
-            guard.phase = phase;
             guard.step = step;
             guard.total = total;
             guard.label = label;
@@ -341,7 +371,7 @@ impl CleaningTool for FluxFillInpaintTool {
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
         self.inpaint_base.draw_ui_hint(ui);
         ui.small(t!("cleaning.tools.flux.description_hint"));
-        ui.small(t!("cleaning.tools.flux.autodownload_hint"));
+        ui.small(t!("cleaning.tools.flux.explicit_download_hint"));
     }
 
 
@@ -390,7 +420,7 @@ impl CleaningTool for FluxFillInpaintTool {
         input: &InputFrame,
     ) {
         self.poll_settings_load();
-        self.poll_status();
+        self.poll_downloads(ctx);
 
         let run_config = FluxRunConfig {
             settings: self.settings.clone(),
@@ -402,26 +432,23 @@ impl CleaningTool for FluxFillInpaintTool {
             inpaint_base,
             settings,
             unload_status,
-            status,
+            downloads,
             ..
         } = self;
-        let status_snapshot = status.clone();
         let mut changed = false;
-        let mut want_status = false;
 
         inpaint_base.draw_overlay_ui_custom(
             RegionOverlayFrame { ctx, canvas, project, input, window_title: t!("cleaning.tools.flux.title") },
             move |image, mask| Self::run_flux(image, mask, &run_config, &run_progress),
             |ui| {
                 draw_flux_progress_ui(ui, &ui_progress);
+                // Over the collapsed parameters: a run without its files names this button.
+                changed |= draw_flux_model_ui(ui, settings, downloads);
                 egui::CollapsingHeader::new(t!("cleaning.tools.flux.params_heading")).id_salt("cleaning.tools.flux.params_heading")
                     .id_salt("cleaning_flux_params_collapse")
                     .default_open(false)
                     .show(ui, |ui| {
-                        changed |= draw_flux_params_ui(ui, settings, status_snapshot.as_ref());
-                        if ui.small_button(t!("cleaning.tools.flux.refresh_download_button")).clicked() {
-                            want_status = true;
-                        }
+                        changed |= draw_flux_params_ui(ui, settings);
                         if ui.small_button(t!("cleaning.tools.flux.unload_button")).clicked() {
                             *unload_status = match unload_flux() {
                                 Ok(()) => Some(t!("cleaning.tools.flux.unload_requested_status").to_string()),
@@ -438,10 +465,6 @@ impl CleaningTool for FluxFillInpaintTool {
         if changed {
             self.dirty = true;
         }
-        // Lazily fetch download state the first time the editor is shown, or on demand.
-        if want_status || (self.status.is_none() && self.status_rx.is_none()) {
-            self.request_status();
-        }
         self.poll_and_maybe_save();
     }
 
@@ -455,12 +478,38 @@ impl CleaningTool for FluxFillInpaintTool {
     }
 }
 
+/// The quant picker with each quant's state, and the download block of the selected bundle.
+/// Returns `true` if the selection changed.
+fn draw_flux_model_ui(ui: &mut egui::Ui, settings: &mut FluxSettings, downloads: &mut OcrModelDownloadController) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(t!("cleaning.tools.flux.quant_label"));
+        let label = Flux1FillQuant::from_key(&settings.quant).map_or_else(|| settings.quant.clone(), |quant| quant_label(quant, downloads));
+        WheelComboBox::from_id_salt("cleaning_flux_quant_picker")
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                for &quant in Flux1FillQuant::all() {
+                    let item = quant_label(quant, downloads);
+                    changed |= ui.selectable_value(&mut settings.quant, quant.wire().to_string(), item).changed();
+                }
+            });
+    });
+    match selected_specs(&settings.quant) {
+        Some(specs) => match draw_ocr_model_download(ui, &downloads.panel_snapshot(&specs)) {
+            ModelDownloadAction::Download => downloads.start_download(&specs),
+            ModelDownloadAction::Verify => downloads.start_verify(&specs),
+            ModelDownloadAction::Cancel => downloads.cancel(),
+            ModelDownloadAction::None => {}
+        },
+        None => {
+            ui.colored_label(ms_theme::status::ERROR, tf!("cleaning.tools.flux.unknown_quant_error", quant = settings.quant));
+        }
+    }
+    changed
+}
+
 /// Draws the Flux parameter editor. Returns `true` if any value changed.
-fn draw_flux_params_ui(
-    ui: &mut egui::Ui,
-    settings: &mut FluxSettings,
-    status: Option<&FluxStatus>,
-) -> bool {
+fn draw_flux_params_ui(ui: &mut egui::Ui, settings: &mut FluxSettings) -> bool {
     let mut changed = false;
     let mut mode = FluxMode::from_wire(&settings.mode);
 
@@ -484,29 +533,6 @@ fn draw_flux_params_ui(
     if mode.wire() != settings.mode {
         settings.mode = mode.wire().to_string();
         changed = true;
-    }
-
-    ui.horizontal(|ui| {
-        ui.label(t!("cleaning.tools.flux.quant_label"));
-        let label = quant_label(&settings.quant, status);
-        WheelComboBox::from_id_salt("cleaning_flux_quant_picker")
-            .selected_text(label)
-            .show_ui(ui, |ui| {
-                for quant in FLUX_QUANTS {
-                    let item = quant_label(quant, status);
-                    changed |= ui
-                        .selectable_value(&mut settings.quant, quant.to_string(), item)
-                        .changed();
-                }
-            });
-    });
-    if let Some(s) = status {
-        let comp = if s.components_ready {
-            t!("cleaning.tools.flux.components_downloaded_status")
-        } else {
-            t!("cleaning.tools.flux.components_pending_status")
-        };
-        ui.small(comp);
     }
 
     let prompt_hint = match mode {
@@ -568,12 +594,22 @@ fn draw_flux_params_ui(
     changed
 }
 
-/// Builds a quant dropdown label with a "✓"/"скачать" hint from the status snapshot.
-fn quant_label(quant: &str, status: Option<&FluxStatus>) -> String {
-    match status {
-        Some(s) if s.downloaded.iter().any(|q| q == quant) => format!("{quant} ✓"),
-        Some(_) => tf!("cleaning.tools.flux.quant_download_label", quant = quant),
-        None => quant.to_string(),
+/// A quant dropdown label: "✓" for a quant whose bundle is complete, a download hint while it is
+/// known not to be, the plain token until the probes answer.
+fn quant_label(quant: Flux1FillQuant, downloads: &OcrModelDownloadController) -> String {
+    quant_label_for(quant.wire(), &downloads.panel_snapshot(&flux1_fill_package_specs(quant)).state)
+}
+
+/// [`quant_label`] over the bundle's aggregated state.
+fn quant_label_for(quant: &str, state: &OcrModelDownloadState) -> String {
+    match state {
+        OcrModelDownloadState::Installed => format!("{quant} ✓"),
+        OcrModelDownloadState::Missing | OcrModelDownloadState::Partial { .. } => tf!("cleaning.tools.flux.quant_download_label", quant = quant),
+        OcrModelDownloadState::Unknown
+        | OcrModelDownloadState::Checking
+        | OcrModelDownloadState::Downloading(_)
+        | OcrModelDownloadState::Verifying(_)
+        | OcrModelDownloadState::Unavailable(_) => quant.to_string(),
     }
 }
 
@@ -584,11 +620,11 @@ fn lock_progress(progress: &Mutex<FluxSharedProgress>) -> MutexGuard<'_, FluxSha
     }
 }
 
-/// Draws the unified progress bar: download phase shows bytes %, generate shows steps.
+/// Draws the generation progress bar: steps, or the backend's label before they are known.
 fn draw_flux_progress_ui(ui: &mut egui::Ui, progress: &Mutex<FluxSharedProgress>) {
-    let (active, phase, step, total, label) = {
+    let (active, step, total, label) = {
         let g = lock_progress(progress);
-        (g.active, g.phase.clone(), g.step, g.total, g.label.clone())
+        (g.active, g.step, g.total, g.label.clone())
     };
     if !active {
         return;
@@ -598,25 +634,12 @@ fn draw_flux_progress_ui(ui: &mut egui::Ui, progress: &Mutex<FluxSharedProgress>
     } else {
         0.0
     };
-    let text = if phase == "download" {
-        let done_gb = step as f64 / 1e9;
-        let total_gb = total as f64 / 1e9;
-        tf!(
-            "cleaning.tools.flux.download_progress_status",
-            label = label,
-            done = format!("{done_gb:.2}"),
-            total = format!("{total_gb:.2}")
-        )
-    } else if total > 0 {
+    let text = if total > 0 {
         tf!("cleaning.common.step_progress_status", step = step, total = total)
     } else {
-        label.clone()
+        label
     };
-    if total > 0 {
-        ui.add(egui::ProgressBar::new(fraction).text(text));
-    } else {
-        ui.add(egui::ProgressBar::new(0.0).text(text));
-    }
+    ui.add(egui::ProgressBar::new(fraction).text(text));
     ui.ctx().request_repaint();
 }
 
@@ -628,14 +651,14 @@ fn concat_image_mask(image_png: &[u8], mask_png: &[u8]) -> Vec<u8> {
 }
 
 /// Streaming `inpaint.flux_fill` call. Each `progress` frame carries
-/// `phase`/`step`/`total`/`label` in the header (no preview blob).
+/// `step`/`total`/`label` in the header (no preview blob).
 fn flux_stream_call<F>(
     header: Value,
     blob: &[u8],
     mut on_progress: F,
 ) -> Result<(Value, Vec<u8>), String>
 where
-    F: FnMut(String, u64, u64, String),
+    F: FnMut(u64, u64, String),
 {
     let client = backend_ipc::shared_client().map_err(|_| ai_backend_offline_error().to_string())?;
     client
@@ -644,11 +667,6 @@ where
             header,
             blob,
             |progress_header, _preview_blob| {
-                let phase = progress_header
-                    .get("phase")
-                    .and_then(Value::as_str)
-                    .unwrap_or("generate")
-                    .to_string();
                 let step = progress_header
                     .get("step")
                     .and_then(Value::as_u64)
@@ -662,7 +680,7 @@ where
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                on_progress(phase, step, total, label);
+                on_progress(step, total, label);
             },
             FLUX_BACKEND_CALL_TIMEOUT,
         )
@@ -676,40 +694,10 @@ fn unload_flux() -> Result<(), String> {
             backend_ipc::protocol::METHOD_INPAINT_FLUX_FILL_UNLOAD,
             json!({}),
             &[],
-            FLUX_STATUS_CALL_TIMEOUT,
+            FLUX_UNLOAD_CALL_TIMEOUT,
         )
         .map_err(map_flux_call_error)?;
     Ok(())
-}
-
-/// Queries the backend `.status` for the quant catalog + which are downloaded.
-fn fetch_flux_status() -> Result<FluxStatus, String> {
-    let client = backend_ipc::shared_client().map_err(|_| ai_backend_offline_error().to_string())?;
-    let (header, _blob) = client
-        .call(
-            backend_ipc::protocol::METHOD_INPAINT_FLUX_FILL_STATUS,
-            json!({}),
-            &[],
-            FLUX_STATUS_CALL_TIMEOUT,
-        )
-        .map_err(map_flux_call_error)?;
-    let downloaded = header
-        .get("downloaded_quants")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let components_ready = header
-        .get("components_ready")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Ok(FluxStatus {
-        downloaded,
-        components_ready,
-    })
 }
 
 fn map_flux_call_error(err: CallError) -> String {
@@ -744,6 +732,15 @@ fn save_flux_settings(settings: &FluxSettings) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Serialized on the process-global locale lock, like every other locale-sensitive test
+    /// in this crate.
+    fn locale_guard() -> std::sync::MutexGuard<'static, ()> {
+        let guard = config::locale_store::GLOBAL_LOCALE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tag = ms_i18n::LocaleTag::parse("en").expect("the `en` tag parses");
+        ms_i18n::set_locale(&tag).expect("the embedded English catalog installs");
+        guard
+    }
+
     #[test]
     fn mode_wire_roundtrip() {
         assert_eq!(FluxMode::from_wire("inpaint"), FluxMode::Inpaint);
@@ -758,7 +755,7 @@ mod tests {
         assert_eq!(s.mode, "object_removal");
         assert_eq!(s.quant, "Q8_0");
         assert!(s.seamless);
-        assert!(FLUX_QUANTS.contains(&s.quant.as_str()));
+        assert_eq!(Flux1FillQuant::from_key(&s.quant), Some(Flux1FillQuant::default()));
     }
 
     #[test]
@@ -780,15 +777,63 @@ mod tests {
 
     #[test]
     fn quant_label_marks_downloaded() {
-        let status = FluxStatus {
-            downloaded: vec!["Q8_0".to_string()],
-            components_ready: true,
-        };
-        assert_eq!(quant_label("Q8_0", Some(&status)), "Q8_0 ✓");
-        assert_eq!(
-            quant_label("Q4_0", Some(&status)),
-            tf!("cleaning.tools.flux.quant_download_label", quant = "Q4_0")
-        );
-        assert_eq!(quant_label("Q8_0", None), "Q8_0");
+        assert_eq!(quant_label_for("Q8_0", &OcrModelDownloadState::Installed), "Q8_0 ✓");
+        assert_eq!(quant_label_for("Q4_0", &OcrModelDownloadState::Missing), tf!("cleaning.tools.flux.quant_download_label", quant = "Q4_0"));
+        assert_eq!(quant_label_for("Q8_0", &OcrModelDownloadState::Unknown), "Q8_0");
+    }
+
+    /// The persisted token and the wire agree for every quant the picker offers.
+    #[test]
+    fn every_quant_token_round_trips_through_the_settings_file() {
+        for &quant in Flux1FillQuant::all() {
+            let settings = FluxSettings { quant: quant.wire().to_string(), ..FluxSettings::default() };
+            let raw = serde_json::to_string(&settings).expect("serialize");
+            let back: FluxSettings = serde_json::from_str(&raw).expect("deserialize");
+            assert_eq!(Flux1FillQuant::from_key(&back.quant), Some(quant));
+            let specs = selected_specs(&back.quant).expect("a known token");
+            assert_eq!(specs[1].id, flux1_fill_gguf_spec(quant).id);
+        }
+    }
+
+    /// The refusal names the exact caption the download block shows for the same answers.
+    #[test]
+    fn a_run_without_its_files_is_refused_with_the_buttons_label() {
+        let _locale = locale_guard();
+        let root = Path::new("/models/side_models");
+        let quant = Flux1FillQuant::default();
+        let specs = flux1_fill_package_specs(quant);
+        let missing = flux_paths_with(root, quant.wire(), &|_spec| ExternalModelStatus::Missing).expect_err("nothing is installed");
+        let statuses: Vec<(&ExternalModelSpec, ExternalModelStatus)> = specs.iter().map(|spec| (*spec, ExternalModelStatus::Missing)).collect();
+        let button = download_label_for_statuses(&statuses);
+        assert_eq!(missing, tf!("cleaning.tools.flux.model_not_downloaded_error", button = button));
+
+        // Half a bundle offers Resume, and the refusal follows it.
+        let partial = |spec: &ExternalModelSpec| if spec.id == FLUX1_FILL_COMPONENTS.id { ExternalModelStatus::Installed } else { ExternalModelStatus::Partial { bytes_present: 1 } };
+        let refused = flux_paths_with(root, quant.wire(), &partial).expect_err("the GGUF is unfinished");
+        let statuses: Vec<(&ExternalModelSpec, ExternalModelStatus)> = specs.iter().map(|spec| (*spec, partial(spec))).collect();
+        assert_eq!(refused, tf!("cleaning.tools.flux.model_not_downloaded_error", button = download_label_for_statuses(&statuses)));
+    }
+
+    #[test]
+    fn an_unknown_persisted_quant_is_refused_never_replaced() {
+        let refused = flux_paths_with(Path::new("/m"), "Q7_0", &|_spec| ExternalModelStatus::Installed).expect_err("unknown");
+        assert_eq!(refused, tf!("cleaning.tools.flux.unknown_quant_error", quant = "Q7_0"));
+        assert!(selected_specs("Q7_0").is_none());
+    }
+
+    /// Protocol v26: the request names the files, and no quant.
+    #[test]
+    fn the_request_carries_the_absolute_paths() {
+        let root = Path::new("/models/side_models");
+        let quant = Flux1FillQuant::Q4KS;
+        let paths = flux_paths_with(root, quant.wire(), &|_spec| ExternalModelStatus::Installed).expect("installed");
+        assert_eq!(paths.gguf_path, "/models/side_models/FLUX.1-Fill-dev-GGUF/flux1-fill-dev-Q4_K_S.gguf");
+        assert_eq!(paths.components_dir, "/models/side_models/FLUX.1-Fill-dev-GGUF/components");
+        let settings = FluxSettings::default();
+        let header = flux_run_header(&settings, FluxMode::ObjectRemoval, &paths, 3, 4);
+        assert_eq!(header[backend_ipc::protocol::HEADER_FLUX_GGUF_PATH], json!(paths.gguf_path));
+        assert_eq!(header[backend_ipc::protocol::HEADER_FLUX_COMPONENTS_DIR], json!(paths.components_dir));
+        assert_eq!((header["image_len"].as_u64(), header["mask_len"].as_u64()), (Some(3), Some(4)));
+        assert!(header["params"].get("quant").is_none() && header.get("quant").is_none(), "{header}");
     }
 }

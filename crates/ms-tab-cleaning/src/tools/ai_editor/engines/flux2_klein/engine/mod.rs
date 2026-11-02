@@ -234,9 +234,8 @@ pub struct Flux2KleinEngine {
     /// Arms exactly ONE installed-formats probe: on construction, after a catalog job ends, on
     /// a change of the weight selection and on the refresh button.
     pub(super) installed_formats_wanted: bool,
-    /// Whether a catalog job (download, verify or adoption, of any bundle) was running at the
-    /// last poll; its falling edge is when files on disk may have changed.
-    pub(super) catalog_job_running: bool,
+    /// Says when files on disk may have changed: a catalog job's end, or a store revision move.
+    pub(super) catalog_watch: CatalogDiskWatch,
     /// The Stable-Diffusion.cpp state: resolved files, saved device, the run in flight.
     pub(super) sdcpp: Flux2SdcppState,
     /// Whether the PyTorch runtime is present, as the host pushes it every frame. Read by the
@@ -330,7 +329,7 @@ impl Flux2KleinEngine {
             downloads: None,
             installed_formats_rx: None,
             installed_formats_wanted: false,
-            catalog_job_running: false,
+            catalog_watch: CatalogDiskWatch::default(),
             sdcpp: Flux2SdcppState::default(),
             torch_available: false,
         }
@@ -661,7 +660,8 @@ impl Flux2KleinEngine {
     /// applies the controller's worker events, notices the end of a catalog job and runs the
     /// installed-formats probe. Returns `true` while the GUI must keep repainting.
     ///
-    /// A job's end (download, verify or adoption of ANY bundle) means files on disk may have
+    /// A job's end (download, verify or adoption of ANY bundle) or a moved store revision (a
+    /// delete, a job seen elsewhere) means files on disk may have
     /// changed: the installed formats, the `.status` catalog, the forecast and the prompt-cache
     /// listing (the encoder family follows the encoder files) are all asked again.
     pub(super) fn poll_catalog_bundle(&mut self) -> bool {
@@ -674,14 +674,13 @@ impl Flux2KleinEngine {
         // An empty bundle (manual mode) still sees another bundle's job as `other_download`,
         // so a download left running across a mode switch is not missed.
         let running = catalog_job_running(&downloads.panel_snapshot(&bundle));
-        if self.catalog_job_running && !running {
+        if self.catalog_watch.disk_may_have_changed(running) {
             self.installed_formats_wanted = true;
             self.sdcpp.want_resolve();
             self.status_wanted = true;
             self.prompt_cache.arm_list();
             self.invalidate_forecast();
         }
-        self.catalog_job_running = running;
         repaint |= self.poll_installed_formats();
         repaint
     }
@@ -867,11 +866,18 @@ impl Flux2KleinEngine {
         Ok(())
     }
 
-    /// Why the PyTorch / Stable-Diffusion.cpp switch is closed: a catalog job, or any operation
-    /// of either runtime in flight ([`flux2_runtime_switch_block_reason`]).
+    /// The kind of the model job running on the current selection's bundle; another model's job
+    /// (a process-wide slot, a Settings download say) answers `None`.
+    fn own_catalog_job(&self) -> Option<JobKind> {
+        self.downloads.as_ref()?.running_job_on(&flux2_catalog_bundle(&self.settings))
+    }
+
+    /// Why the PyTorch / Stable-Diffusion.cpp switch is closed: a catalog job on this engine's
+    /// bundle, or any operation of either runtime in flight
+    /// ([`flux2_runtime_switch_block_reason`]).
     pub(super) fn runtime_switch_block_reason(&self) -> Option<String> {
         flux2_runtime_switch_block_reason(
-            catalog_switch_block_reason(self.downloads.as_ref().and_then(OcrModelDownloadController::running_job)),
+            catalog_switch_block_reason(self.own_catalog_job()),
             self.pipeline_busy(),
             self.sdcpp.busy(),
         )
@@ -1407,12 +1413,10 @@ impl AiEngine for Flux2KleinEngine {
         )
     }
 
-    /// Refuses the switch while a job of THIS engine's catalog controller runs (download,
-    /// verify or automatic adoption, [`catalog_switch_block_reason`]).
-    ///
-    /// The download is the reason the hook exists: it is a multi-gigabyte transfer with its
-    /// own free-space budget and no frame state at all, and the host polls only the selected
-    /// engine, so a job left behind by a switch would run unseen.
+    /// Refuses the switch while a model job runs on THIS engine's bundle (download, verify or
+    /// automatic adoption, [`catalog_switch_block_reason`]): no frame state describes it, and
+    /// this panel is where it shows its progress and its cancel. Another model's job does not
+    /// close it: the job service runs one at a time and outlives this engine.
     ///
     /// A generation, a `.prompt_cache.build` and a `.component_action` are NOT here: the
     /// first locks the frame, which is the picker's other gate, and the other two are the
@@ -1423,7 +1427,7 @@ impl AiEngine for Flux2KleinEngine {
     /// service runs one generation at a time, so the other engine's run would be refused as
     /// busy while this one finishes unseen.
     fn switch_block_reason(&self) -> Option<String> {
-        catalog_switch_block_reason(self.downloads.as_ref().and_then(OcrModelDownloadController::running_job))
+        catalog_switch_block_reason(self.own_catalog_job())
             .or_else(|| self.sdcpp.busy().then(|| t!("cleaning.tools.flux2_klein.sdcpp_busy_error").to_string()))
     }
 

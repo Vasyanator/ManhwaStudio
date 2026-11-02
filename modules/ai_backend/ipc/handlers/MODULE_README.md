@@ -42,8 +42,9 @@ It reaches services only through `ctx.state.<AppState field>`, streams intermedi
 - `sdxl.py`: `inpaint.sdxl` (+ `.unload`) — streaming, with a latent-preview PNG blob per `progress`.
   Requires `sdxl_config_dir` and forwards the optional `sdxl_model_dir` (type checks only; the
   service resolves the model source, `PROTOCOL.md §5.4`).
-- `flux_fill.py`: `inpaint.flux_fill` (+ `.unload`, `.status`) — streaming `download` and `generate`
-  phases, no preview blob.
+- `flux_fill.py`: `inpaint.flux_fill` (+ `.unload`) — requires `gguf_path` and `components_dir`
+  (type checks only; the service proves the files are there), streams `generate` frames, no preview
+  blob.
 - `flux2_klein.py`: `inpaint.flux2_klein` (+ `.status`, `.unload`,
   `.component_action` and the four `.prompt_cache.*` methods) — FLUX.2
   klein region editing. Generation streams `load`/`generate` phases (never `download`: by then the
@@ -101,8 +102,8 @@ It reaches services only through `ctx.state.<AppState field>`, streams intermedi
   names and passes its service (duck-typed `prompt_cache_build(params, *, name, progress_callback)`,
   `prompt_cache_list` / `_export` / `_import`) and its method name (the cancel texts and the progress
   frames name it). Used by `flux2_klein.py` and `flux3_klein.py`. Not imported by `__init__.py` (it is not a group).
-- `watermark.py`: `watermark.detect` / `.remove` / `.status` / `.unload` — visible-watermark removal
-  (`ctx.state.watermark`). Same two-phase streaming contract as `flux_fill.py`; `.remove` is the only
+- `watermark.py`: `watermark.detect` / `.remove` / `.unload` — visible-watermark removal
+  (`ctx.state.watermark`). The long methods require `model_dir` and stream `generate` frames; `.remove` is the only
   method whose RESPONSE blob concatenates two PNGs (`clean ++ mask`, split by `image_len`/`mask_len`).
 - `large_models.py`: `large_models.profiles` / `.limits.set` / `.status` / `.unload` /
   `.learned.reset` over `ctx.state.large_models` (`LargeModelManager`). Validates field types and
@@ -119,7 +120,8 @@ It reaches services only through `ctx.state.<AppState field>`, streams intermedi
   claimed_device_bytes=, claimed_host_bytes=)`); when present it is preferred. `limits.set`: an absent
   field keeps its value, `null` clears it, merged atomically by `LargeModelManager.set_limits`. Imports only the stdlib-only `runtime/large_models/spec`
   and `tiers` modules (torch-free). See `../PROTOCOL.md §5.10`.
-- `reline.py`: `reline.models` / `reline.process` (on-disk paths only, no image bytes).
+- `reline.py`: `reline.process` (on-disk paths only, no image bytes; the service requires
+  `params.upscale.model_path` when upscaling).
 - `device.py`: `device.get` / `.set` / `.cuda_diagnostics`.
 - `translate.py`: `translate.deep`.
 - `browser.py`: `browser.command` — the whole advanced-download surface behind one method.

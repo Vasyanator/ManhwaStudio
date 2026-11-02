@@ -4,12 +4,16 @@ File: modules/ai_backend/ipc/handlers/watermark.py
 Methods hosted here:
     watermark.detect  — predict the visible-watermark mask of one image (streaming).
     watermark.remove  — experimental direct network pass: cleaned image + mask (streaming).
-    watermark.status  — model catalog + on-disk weights/code state.
     watermark.unload  — drop the resident network.
 
 Service: ``ctx.state.watermark`` (``watermark/service.py``,
 ``WatermarkRemovalService``). The handler layer only reshapes frames; every
-decision about models, tiling, downscaling and downloads belongs to the service.
+decision about models, tiling and downscaling belongs to the service.
+
+Model files are Rust's: the REQUIRED ``model_dir`` (absolute directory holding the
+checkpoint and the ``src/`` code checkout) names them on both long methods, and
+this backend never downloads. A missing field is a ``ValueError`` naming it; a
+missing file is the service's ``FileNotFoundError``.
 
 Blob convention:
     request blob = image_png (single image, raw bytes, never base64)
@@ -20,16 +24,12 @@ Blob convention:
                       (``ipc/PROTOCOL.md`` §5.4), applied to a response here.
 
 Streaming: both long methods push ``progress{id}`` frames through the
-dispatcher's ``ProgressEmitter`` (``HandlerContext.progress_emitter``) using the
-FLUX two-phase contract — ``phase:"download"`` (``step``/``total`` in BYTES,
-``label`` naming the file) and ``phase:"generate"`` (tiles/steps done / total).
-No preview blob. The emitter is read defensively: when the dispatcher attached
+dispatcher's ``ProgressEmitter`` (``HandlerContext.progress_emitter``) with
+``phase:"generate"`` (tiles/steps done / total). No preview blob. The emitter is read defensively: when the dispatcher attached
 none (non-streaming call path, tests), progress emission is a no-op.
 
-Cancel: both long methods hand ``cancel_event.is_set`` to the service as
-``should_cancel``, so a first-use download (and its retry waits) stops
-mid-flight; any service error raised while the event is set becomes
-``Interrupted``.
+Cancel: observed before the service call and once it returns; any service error
+raised while the event is set becomes ``Interrupted``.
 """
 
 from __future__ import annotations
@@ -41,7 +41,6 @@ from typing import Any, Callable
 from ..protocol import (
     METHOD_WATERMARK_DETECT,
     METHOD_WATERMARK_REMOVE,
-    METHOD_WATERMARK_STATUS,
     METHOD_WATERMARK_UNLOAD,
 )
 from ..registry import HandlerContext, Interrupted, register
@@ -61,6 +60,14 @@ def _read_params(header: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(params_raw, dict):
         raise ValueError("Field 'params' must be an object.")
     return params_raw
+
+
+def _read_model_dir(header: dict[str, Any]) -> str:
+    """Read the REQUIRED ``model_dir`` field; ``ValueError`` naming it otherwise."""
+    raw = header.get("model_dir")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Field 'model_dir' is required and must be a non-empty string.")
+    return raw
 
 
 def _read_image_blob(blob: bytes, method: str) -> bytes:
@@ -118,28 +125,27 @@ def _handle_watermark_detect(
 ) -> tuple[dict[str, Any], bytes]:
     """`watermark.detect`: predict the watermark mask of the request-blob image.
 
-    Request: blob = image PNG, header ``params`` (model, downscale_to, threshold,
-    dilate_px) inline. Response: blob = L8 mask PNG at the input resolution,
+    Request: blob = image PNG, header ``model_dir`` and ``params`` (model,
+    downscale_to, threshold, dilate_px) inline. Response: blob = L8 mask PNG at the input resolution,
     header = ``model`` / ``device`` / ``source_size`` / ``mask_coverage``.
 
-    Raises Interrupted when ``cancel_event`` is set before the service call, while
-    it runs (the service's downloads poll it), or once it returns; ValueError for a malformed request.
+    Raises Interrupted when ``cancel_event`` is set before the service call or once
+    it returns; ValueError for a malformed request.
     """
     if cancel_event.is_set():
         raise Interrupted("watermark.detect canceled before start.")
 
     image_png = _read_image_blob(blob, "watermark.detect")
+    model_dir = _read_model_dir(header)
     params = _read_params(header)
     on_progress = _progress_callback(ctx)
 
     try:
         result = ctx.state.watermark.detect_mask_bytes(
             image_png,
+            model_dir=model_dir,
             params=params,
             progress_callback=on_progress,
-            # Stops a first-use download (and its retry waits) mid-flight; the
-            # `except` below turns the resulting error into `Interrupted`.
-            should_cancel=cancel_event.is_set,
         )
     except (ValueError, FileNotFoundError):
         raise
@@ -169,29 +175,28 @@ def _handle_watermark_remove(
 ) -> tuple[dict[str, Any], bytes]:
     """`watermark.remove`: experimental direct network pass over the blob image.
 
-    Request: blob = image PNG, header ``params`` (model, tile, overlap, …)
-    inline. Response: blob = ``clean_png ++ mask_png`` with ``image_len`` and
+    Request: blob = image PNG, header ``model_dir`` and ``params`` (model, tile,
+    overlap, …) inline. Response: blob = ``clean_png ++ mask_png`` with ``image_len`` and
     ``mask_len`` header ints naming the two segment lengths (their sum is always
     the blob length), plus ``model`` / ``device`` / ``source_size``.
 
-    Raises Interrupted when ``cancel_event`` is set before the service call, while
-    it runs (the service's downloads poll it), or once it returns; ValueError for a malformed request.
+    Raises Interrupted when ``cancel_event`` is set before the service call or once
+    it returns; ValueError for a malformed request.
     """
     if cancel_event.is_set():
         raise Interrupted("watermark.remove canceled before start.")
 
     image_png = _read_image_blob(blob, "watermark.remove")
+    model_dir = _read_model_dir(header)
     params = _read_params(header)
     on_progress = _progress_callback(ctx)
 
     try:
         result = ctx.state.watermark.remove_watermark_bytes(
             image_png,
+            model_dir=model_dir,
             params=params,
             progress_callback=on_progress,
-            # Stops a first-use download (and its retry waits) mid-flight; the
-            # `except` below turns the resulting error into `Interrupted`.
-            should_cancel=cancel_event.is_set,
         )
     except (ValueError, FileNotFoundError):
         raise
@@ -216,20 +221,6 @@ def _handle_watermark_remove(
     return fields, clean_png + mask_png
 
 
-def _handle_watermark_status(
-    ctx: HandlerContext,
-    header: dict[str, Any],
-    blob: bytes,
-    cancel_event: threading.Event,
-) -> tuple[dict[str, Any], bytes]:
-    """`watermark.status`: the model catalog and its on-disk state, verbatim.
-
-    Response header = the service's ``status()`` dict (``models``,
-    ``default_model``, ``downloaded_models``, ``code_ready_models``); no blob.
-    """
-    return dict(ctx.state.watermark.status()), b""
-
-
 def _handle_watermark_unload(
     ctx: HandlerContext,
     header: dict[str, Any],
@@ -243,5 +234,4 @@ def _handle_watermark_unload(
 
 register(METHOD_WATERMARK_DETECT, _handle_watermark_detect)
 register(METHOD_WATERMARK_REMOVE, _handle_watermark_remove)
-register(METHOD_WATERMARK_STATUS, _handle_watermark_status)
 register(METHOD_WATERMARK_UNLOAD, _handle_watermark_unload)

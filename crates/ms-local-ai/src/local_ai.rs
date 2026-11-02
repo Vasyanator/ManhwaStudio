@@ -24,6 +24,9 @@ Key items:
 - `AiRouteKind`: what an AI route runs on (cloud, native ONNX, backend, sd.cpp);
   `AiRouteKind::availability` is the ONE availability rule. OCR (`ms_tab_translation`'s `ocr::ocr_route_availability`)
   and text detection (`TextDetectorAlgorithm::availability`) map their routes onto it.
+- `model_runtime_platform_feature` / `model_runtime_availability`: the same two answers for the
+  model registry's `ModelRuntime` (`ms-sysprobe` sits below this crate, so the registry cannot
+  name `LocalRuntime`).
 - `effective_ai_runtime`: the runtime the routers use — `AiRuntime::from_user_settings`, except
   that a stored `Backend` choice reads as `Native` where the platform has no Python backend.
 */
@@ -33,6 +36,7 @@ use std::sync::OnceLock;
 use ms_config::AiRuntime;
 use ms_log::runtime_log;
 use ms_platform::{PlatformFeature, Unavailable, UnavailableReason};
+use ms_sysprobe::ai_models::registry::ModelRuntime;
 use serde_json::Value;
 
 /// A local AI runtime that can be switched off for the process.
@@ -44,6 +48,10 @@ pub enum LocalRuntime {
     NativeOnnx,
     /// The Stable-Diffusion.cpp runtime (a separate worker process of this program).
     SdCpp,
+    /// The waifu2x-ncnn library. Only the platform can have it off: it is an image upscaler of the
+    /// launcher, not an AI route, so `--no-ai` leaves it alone and [`LocalAiAvailability`] does not
+    /// carry it.
+    Waifu2xNcnn,
 }
 
 impl LocalRuntime {
@@ -54,6 +62,7 @@ impl LocalRuntime {
             LocalRuntime::PythonBackend => PlatformFeature::PythonBackend,
             LocalRuntime::NativeOnnx => PlatformFeature::NativeOnnxRuntime,
             LocalRuntime::SdCpp => PlatformFeature::SdCppRuntime,
+            LocalRuntime::Waifu2xNcnn => PlatformFeature::Waifu2xUpscaler,
         }
     }
 }
@@ -89,6 +98,9 @@ impl LocalAiOff {
                 LocalRuntime::PythonBackend => t!("translation.local_ai.backend_disabled_by_flag_error").to_string(),
                 LocalRuntime::NativeOnnx => t!("translation.local_ai.native_disabled_by_flag_error").to_string(),
                 LocalRuntime::SdCpp => t!("translation.local_ai.sdcpp_disabled_by_flag_error").to_string(),
+                // Never built: no path applies the flag to this runtime. The sentence stays true
+                // even so, and an exhaustive match keeps a new runtime from slipping through.
+                LocalRuntime::Waifu2xNcnn => Unavailable::new(self.runtime.platform_feature(), UnavailableReason::NotOnThisPlatform).user_message(),
             },
         }
     }
@@ -212,6 +224,41 @@ impl AiRouteKind {
     }
 }
 
+/// The [`LocalRuntime`] behind a model registry runtime.
+const fn local_runtime_of(runtime: ModelRuntime) -> LocalRuntime {
+    match runtime {
+        ModelRuntime::NativeOnnx => LocalRuntime::NativeOnnx,
+        ModelRuntime::PythonBackend => LocalRuntime::PythonBackend,
+        ModelRuntime::SdCpp => LocalRuntime::SdCpp,
+        ModelRuntime::Waifu2xNcnn => LocalRuntime::Waifu2xNcnn,
+    }
+}
+
+/// The platform capability a registry runtime needs: decides whether a model that only this
+/// runtime reads is listed on this platform at all.
+#[must_use]
+pub const fn model_runtime_platform_feature(runtime: ModelRuntime) -> PlatformFeature {
+    local_runtime_of(runtime).platform_feature()
+}
+
+/// May this process run `runtime`: the same answer [`AiRouteKind::availability`] gives for the
+/// route on that runtime. `Waifu2xNcnn` has no route: the platform alone decides, whatever
+/// `--no-ai` says.
+///
+/// # Errors
+/// The [`LocalAiOff`] of the runtime (`--no-ai` or the platform).
+pub fn model_runtime_availability(runtime: ModelRuntime, local_ai: &LocalAiAvailability) -> Result<(), LocalAiOff> {
+    let route = match local_runtime_of(runtime) {
+        LocalRuntime::NativeOnnx => AiRouteKind::Native,
+        LocalRuntime::PythonBackend => AiRouteKind::Backend,
+        LocalRuntime::SdCpp => AiRouteKind::SdCpp,
+        local @ LocalRuntime::Waifu2xNcnn => {
+            return local.platform_feature().require().map_err(|unavailable| LocalAiOff { runtime: local, reason: LocalAiOffReason::UnavailableOnPlatform(unavailable.reason) });
+        }
+    };
+    route.availability(local_ai)
+}
+
 /// The EFFECTIVE AI runtime the routers use: [`AiRuntime::from_user_settings`], except that a
 /// stored `Backend` choice reads as `Native` where the platform has no Python backend (a
 /// config carried over from desktop must not route everything to a backend that cannot
@@ -333,9 +380,42 @@ mod tests {
         assert_eq!(effective_runtime_for(AiRuntime::Native, true), AiRuntime::Native);
     }
 
+    /// Every registry runtime paired with its local runtime; the exhaustive matches make a new
+    /// variant on either side fail to compile here.
+    #[test]
+    fn registry_runtimes_and_local_runtimes_are_a_bijection() {
+        const PAIRS: [(ModelRuntime, LocalRuntime); 4] = [
+            (ModelRuntime::NativeOnnx, LocalRuntime::NativeOnnx),
+            (ModelRuntime::PythonBackend, LocalRuntime::PythonBackend),
+            (ModelRuntime::SdCpp, LocalRuntime::SdCpp),
+            (ModelRuntime::Waifu2xNcnn, LocalRuntime::Waifu2xNcnn),
+        ];
+        for (model, local) in PAIRS {
+            match model {
+                ModelRuntime::NativeOnnx | ModelRuntime::PythonBackend | ModelRuntime::SdCpp | ModelRuntime::Waifu2xNcnn => {}
+            }
+            match local {
+                LocalRuntime::NativeOnnx | LocalRuntime::PythonBackend | LocalRuntime::SdCpp | LocalRuntime::Waifu2xNcnn => {}
+            }
+            assert_eq!(local_runtime_of(model), local);
+            assert_eq!(model_runtime_platform_feature(model), local.platform_feature());
+        }
+    }
+
+    #[test]
+    fn model_runtime_availability_follows_the_route_rule() {
+        for (no_ai, backend_platform, native_platform, sdcpp_platform) in all_cases() {
+            let local = resolve_case(no_ai, backend_platform, native_platform, sdcpp_platform);
+            assert_eq!(model_runtime_availability(ModelRuntime::NativeOnnx, &local), local.native_onnx);
+            assert_eq!(model_runtime_availability(ModelRuntime::PythonBackend, &local), local.backend);
+            assert_eq!(model_runtime_availability(ModelRuntime::SdCpp, &local), local.sdcpp);
+            assert_eq!(model_runtime_availability(ModelRuntime::Waifu2xNcnn, &local).is_ok(), PlatformFeature::Waifu2xUpscaler.is_available(), "--no-ai never reaches it");
+        }
+    }
+
     #[test]
     fn every_off_reason_has_a_message() {
-        for runtime in [LocalRuntime::PythonBackend, LocalRuntime::NativeOnnx, LocalRuntime::SdCpp] {
+        for runtime in [LocalRuntime::PythonBackend, LocalRuntime::NativeOnnx, LocalRuntime::SdCpp, LocalRuntime::Waifu2xNcnn] {
             for reason in [LocalAiOffReason::DisabledByFlag, PLATFORM_OFF] {
                 assert!(!LocalAiOff { runtime, reason }.user_message().trim().is_empty(), "{runtime:?} {reason:?}");
             }

@@ -310,33 +310,33 @@ const fn spec(id: &'static str, files: &'static [ExternalFile]) -> ExternalModel
 /// The shared CRAFT text detector (`craft_mlt_25k.pth`), stored once in [`EASYOCR_DIR`].
 const CRAFT: ExternalFile = zip_member("craft_mlt_25k.pth", 83_152_330, "4a5efbfb48b4081100544e75e1e2b57f8de3d84f213004b14b85fd4b3748db17", "pre-v1.1.6/craft_mlt_25k.zip", 77_251_756, "8dc6a1c703a89ed56308ef742d26ebd45c656248cbbbda6e7fe60e569f873e65");
 static ENGLISH_FILES: [ExternalFile; 2] = [CRAFT, zip_member("english_g2.pth", 15_143_997, "e2272681d9d67a04e2dff396b6e95077bc19001f8f6d3593c307b9852e1c29e8", "v1.3/english_g2.zip", 14_040_947, "1b5eaebf1c062de6205560c97ffcfa8dc0e6f413c340e8adc5cfc57e159f61ff")];
-static ENGLISH: ExternalModelSpec = spec("easyocr_english", &ENGLISH_FILES);
+pub(super) static ENGLISH: ExternalModelSpec = spec("easyocr_english", &ENGLISH_FILES);
 static THAI_FILES: [ExternalFile; 2] = [CRAFT, zip_member("thai.pth", 215_384_298, "3ebbb9321b9c7c694e169cd23cc37f3c0bd2a160f5b539602bbef80e663e0a17", "pre-v1.1.6/thai.zip", 199_881_630, "4f26ffd98dd28cca89ff6fe0bc761ab865c2b38fabd76a3ce2143d1d88c0d7f1")];
-static THAI: ExternalModelSpec = spec("easyocr_thai", &THAI_FILES);
+pub(super) static THAI: ExternalModelSpec = spec("easyocr_thai", &THAI_FILES);
 static CHINESE_TRA_FILES: [ExternalFile; 2] = [CRAFT, zip_member("chinese.pth", 226_062_909, "19ecc60f4e079eb2cd7f25f3513fc996cf80819fc1f1d0aee24c58402cc4776d", "pre-v1.1.6/chinese.zip", 209_821_039, "71cb95f601ce0c062860224ff3e1d2e807d784f2be92bf53ba500bb1736dabd5")];
-static CHINESE_TRA: ExternalModelSpec = spec("easyocr_chinese_tra", &CHINESE_TRA_FILES);
+pub(super) static CHINESE_TRA: ExternalModelSpec = spec("easyocr_chinese_tra", &CHINESE_TRA_FILES);
 static CHINESE_SIM_FILES: [ExternalFile; 2] = [CRAFT, zip_member("zh_sim_g2.pth", 21_951_421, "cb678fdef09d651e7763ca551ad790dc89f0b2e3d2a640484330e338fb574c7a", "v1.3/zh_sim_g2.zip", 20_288_076, "eed38bdd9e612bd150f13d2f70fd8e5b24c79c2e2fe621a02603b38d385503e9")];
-static CHINESE_SIM: ExternalModelSpec = spec("easyocr_chinese_sim", &CHINESE_SIM_FILES);
+pub(super) static CHINESE_SIM: ExternalModelSpec = spec("easyocr_chinese_sim", &CHINESE_SIM_FILES);
 static JAPANESE_FILES: [ExternalFile; 2] = [CRAFT, zip_member("japanese_g2.pth", 17_321_277, "afbb32b0485297de5a7c1f59aeecac12c69f32b15cedd3c3d8c2e8529de85af3", "v1.3/japanese_g2.zip", 16_065_475, "7b45d23da9b001e296590ed202a45bc1fcaf06ab661f457c463ed502de766fb5")];
-static JAPANESE: ExternalModelSpec = spec("easyocr_japanese", &JAPANESE_FILES);
+pub(super) static JAPANESE: ExternalModelSpec = spec("easyocr_japanese", &JAPANESE_FILES);
 static KOREAN_FILES: [ExternalFile; 2] = [CRAFT, zip_member("korean_g2.pth", 16_081_533, "ecdead53c909748aad74bc2f2beeab3e3ad751134db6335e97ea19f879ca407e", "v1.3/korean_g2.zip", 14_910_151, "3cdaad22676723040ceb5c6fe72089d656b3bc1f630889c373ade86f3ab38c2e")];
-static KOREAN: ExternalModelSpec = spec("easyocr_korean", &KOREAN_FILES);
+pub(super) static KOREAN: ExternalModelSpec = spec("easyocr_korean", &KOREAN_FILES);
 static TAMIL_FILES: [ExternalFile; 2] = [CRAFT, zip_member("tamil.pth", 215_314_530, "1e5e3336a4d4923da6246a76338c02cf9b366cfb3d1a84182bfc3d11df7d5a4d", "v1.1.7/tamil.zip", 199_783_937, "a6f372175127ab106c620b1d6af184e7075bd629d1e2aa22a88ac05bae68050d")];
-static TAMIL: ExternalModelSpec = spec("easyocr_tamil", &TAMIL_FILES);
+pub(super) static TAMIL: ExternalModelSpec = spec("easyocr_tamil", &TAMIL_FILES);
 static TELUGU_FILES: [ExternalFile; 2] = [CRAFT, zip_member("telugu.pth", 15_209_558, "a73ba1c65f8b3e7b18df3104c1f137970510ce51e3e1d9341506292730fa3c43", "v1.2/telugu.zip", 14_108_882, "cbcb5f570dc3cc36e9187f6d407610dadbc0dc88e214757b9182d45043a11d1f")];
-static TELUGU: ExternalModelSpec = spec("easyocr_telugu", &TELUGU_FILES);
+pub(super) static TELUGU: ExternalModelSpec = spec("easyocr_telugu", &TELUGU_FILES);
 static KANNADA_FILES: [ExternalFile; 2] = [CRAFT, zip_member("kannada.pth", 15_211_614, "3cc308972bccb2c483741e90e87f2941c1b40d84cf548115f48372d288deb0f0", "v1.2/kannada.zip", 14_105_056, "408ef9d7b68b99366d1dafc9b1275db80ed529252c2e1fa1038d4114cb9ef1d2")];
-static KANNADA: ExternalModelSpec = spec("easyocr_kannada", &KANNADA_FILES);
+pub(super) static KANNADA: ExternalModelSpec = spec("easyocr_kannada", &KANNADA_FILES);
 static BENGALI_FILES: [ExternalFile; 2] = [CRAFT, zip_member("bengali.pth", 215_369_934, "28d10d7dab96bf38c1d190d09a65a732130f5f34b28dcbd7e51aba3366146896", "v1.1.8/bengali.zip", 199_852_959, "b9f88f7beef9aa5480c62e9f84c50be82214e5b209d0115465c30175eca4f944")];
-static BENGALI_SPEC: ExternalModelSpec = spec("easyocr_bengali", &BENGALI_FILES);
+pub(super) static BENGALI_SPEC: ExternalModelSpec = spec("easyocr_bengali", &BENGALI_FILES);
 static ARABIC_FILES: [ExternalFile; 2] = [CRAFT, zip_member("arabic.pth", 215_400_714, "2a9afd42c374deb98aed0b53c9b77d75e1d00d4e0501f3b0276c54190c89b1a8", "pre-v1.1.6/arabic.zip", 199_916_962, "90b08b8e456d435bcdd96141221db5f116ef03ab3efc2d3239cfb24520ad7756")];
-static ARABIC_SPEC: ExternalModelSpec = spec("easyocr_arabic", &ARABIC_FILES);
+pub(super) static ARABIC_SPEC: ExternalModelSpec = spec("easyocr_arabic", &ARABIC_FILES);
 static DEVANAGARI_FILES: [ExternalFile; 2] = [CRAFT, zip_member("devanagari.pth", 215_406_870, "1a8d0abb2032c0ec9d06639bc078b7686c10cf3b8193fe42a6382bc6846ae4a3", "pre-v1.1.6/devanagari.zip", 199_886_824, "462a75e10de1ed1f34fbdc4761ccee341d59664fc46ecb3463f60be4862e01f9")];
-static DEVANAGARI_SPEC: ExternalModelSpec = spec("easyocr_devanagari", &DEVANAGARI_FILES);
+pub(super) static DEVANAGARI_SPEC: ExternalModelSpec = spec("easyocr_devanagari", &DEVANAGARI_FILES);
 static CYRILLIC_FILES: [ExternalFile; 2] = [CRAFT, zip_member("cyrillic_g2.pth", 15_256_523, "48d0f3b58f28aa64651ab1032cc2d498c4de25135829668e87c14e7a07529f29", "v1.6.1/cyrillic_g2.zip", 14_140_353, "34060353accfadd4e429f28d392f88cf70c2fc9d2633710a3b00c21412dc627b")];
-static CYRILLIC_SPEC: ExternalModelSpec = spec("easyocr_cyrillic", &CYRILLIC_FILES);
+pub(super) static CYRILLIC_SPEC: ExternalModelSpec = spec("easyocr_cyrillic", &CYRILLIC_FILES);
 static LATIN_FILES: [ExternalFile; 2] = [CRAFT, zip_member("latin_g2.pth", 15_406_141, "aaa95be1c4a9cb3496879bed7c520886ce1164f89e026f0c54488394e74e8c55", "v1.3/latin_g2.zip", 14_284_936, "29f1920c493378da65a59793fb70e7e190504662b6bed57ab26f4067eb5f3769")];
-static LATIN_SPEC: ExternalModelSpec = spec("easyocr_latin", &LATIN_FILES);
+pub(super) static LATIN_SPEC: ExternalModelSpec = spec("easyocr_latin", &LATIN_FILES);
 
 
 #[cfg(test)]

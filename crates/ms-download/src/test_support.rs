@@ -10,7 +10,8 @@ dependents' tests (enabled only from `[dev-dependencies]`).
 Key items:
 - `Step`: one scripted answer.
 - `ScriptedFetcher`: the server; `offsets()` / `urls()` list every requested offset / URL,
-  `with_identity()` makes it announce a `RemoteIdentity`.
+  `with_identity()` makes it announce a `RemoteIdentity`, `with_content_type()` a
+  `Content-Type`.
 
 Notes:
 - No network, no files: everything is in memory.
@@ -45,19 +46,28 @@ pub struct ScriptedFetcher {
     urls: Mutex<Vec<String>>,
     /// Identity every successful response carries (`None`: the server sends no entity tag).
     identity: Option<RemoteIdentity>,
+    /// `Content-Type` every successful response carries (`None`: the header is absent).
+    content_type: Option<String>,
 }
 
 impl ScriptedFetcher {
     /// A server for `body` that first replays `script`, one step per request.
     #[must_use]
     pub fn new(body: &[u8], script: &[Step]) -> Self {
-        Self { body: body.to_vec(), script: Mutex::new(script.iter().copied().collect()), offsets: Mutex::new(Vec::new()), urls: Mutex::new(Vec::new()), identity: None }
+        Self { body: body.to_vec(), script: Mutex::new(script.iter().copied().collect()), offsets: Mutex::new(Vec::new()), urls: Mutex::new(Vec::new()), identity: None, content_type: None }
     }
 
     /// The same server, announcing `identity` on every successful response.
     #[must_use]
     pub fn with_identity(mut self, identity: Option<RemoteIdentity>) -> Self {
         self.identity = identity;
+        self
+    }
+
+    /// The same server, announcing `content_type` on every successful response.
+    #[must_use]
+    pub fn with_content_type(mut self, content_type: &str) -> Self {
+        self.content_type = Some(content_type.to_owned());
         self
     }
 
@@ -107,6 +117,6 @@ impl RangeFetcher for ScriptedFetcher {
             Some(Step::Status(code, retry_after)) => return Err(classify_status(code, retry_after)),
             Some(Step::Announce(announced)) => (announced, Box::new(Cursor::new(rest.to_vec()))),
         };
-        Ok(FetchResponse { status, total_len, identity: self.identity.clone(), body })
+        Ok(FetchResponse { status, total_len, identity: self.identity.clone(), content_type: self.content_type.clone(), body })
     }
 }

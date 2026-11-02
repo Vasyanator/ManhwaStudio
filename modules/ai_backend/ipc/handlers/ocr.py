@@ -78,8 +78,10 @@ def _handle_ocr_manga(
     """`ocr.manga`: recognize the request-blob image via Manga-OCR.
 
     The input image PNG bytes arrive in the request ``blob`` (no base64).
-    Request fields (``join_newlines``, ``reflect_strings``, ``manga_model``)
-    are inline in the header.  Honors ``cancel_event`` before starting the
+    Request fields (``join_newlines``, ``reflect_strings``, ``manga_model``, and
+    ``manga_torch_dir``, the absolute model directory ``base_torch`` requires) are
+    inline in the header; the service owns the variant names, so it is the one
+    that requires the directory.  Honors ``cancel_event`` before starting the
     (synchronous) recognition.  Returns ``engine``/``lines``/``text`` inline;
     no response blob.
     """
@@ -87,12 +89,16 @@ def _handle_ocr_manga(
         raise ValueError("ocr.manga requires the input image in the frame blob.")
     if cancel_event.is_set():
         raise Interrupted("ocr.manga canceled before start.")
+    manga_torch_dir = header.get("manga_torch_dir")
+    if manga_torch_dir is not None and not isinstance(manga_torch_dir, str):
+        raise ValueError("Field 'manga_torch_dir' must be a string.")
 
     result = ctx.state.manga_ocr.recognize_image_bytes(
         blob,
         join_newlines=bool(header.get("join_newlines", True)),
         reflect_strings=bool(header.get("reflect_strings", False)),
         manga_model=header.get("manga_model"),
+        manga_torch_dir=manga_torch_dir,
     )
 
     if cancel_event.is_set():

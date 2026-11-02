@@ -307,7 +307,7 @@ pub(super) fn flux2_sdcpp_run_block_reason(busy: bool, readiness: &SdCppReadines
     None
 }
 
-/// Why the PyTorch / Stable-Diffusion.cpp switch is closed: a catalog job in flight
+/// Why the PyTorch / Stable-Diffusion.cpp switch is closed: a catalog job on this engine's bundle
 /// (`catalog`, the shared `catalog_switch_block_reason`: the bundle follows the runtime, and the
 /// other runtime's block would only show the running job as "another download" with no cancel),
 /// or any operation of either runtime (a run, a prompt-cache build, a component action, a

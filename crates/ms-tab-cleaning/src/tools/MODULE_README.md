@@ -139,8 +139,10 @@ so the id is what buys a real cancel rather than a detached answer (`flux2_klein
   (`MaskSource::is_available` / `requires_torch`), the per-host parameters and progress
   (`MaskGenerationParams`, `MaskGenerationState`), the worker lifecycle
   (`spawn_mask_generation` / `poll_mask_generation`, answering with a validated 0/255
-  `GeneratedMask` in REGION pixels), the streaming `watermark.detect` call with its model catalog
-  and `watermark.status` query, and the two reusable controls (`draw_source_picker`,
+  `GeneratedMask` in REGION pixels), the streaming `watermark.detect` call with its model catalog,
+  `WatermarkDownloads` (the models' state and explicit block over one model controller) and
+  `resolve_watermark_dir` (the run gate naming the block's button, and the `model_dir` of every
+  watermark request, on the worker), and the two reusable controls (`draw_source_picker`,
   `draw_source_params`). GUI-free apart from the `draw_*`, `poll_*` and `spawn_*` helpers —
   everything else does a blocking IPC round trip and may only run on the worker.
 - `zamazka.rs`: primary paint/erase/eyedropper/rectangle tool for direct clean-overlay edits.
@@ -167,12 +169,13 @@ so the id is what buys a real cancel rather than a detached answer (`flux2_klein
   quantization back to 8 bits is local.
 - `texture_synthesis.rs`: local inpaint through the `texture-synthesis` crate, with optional
   sample mask limiting the texture source area.
-- `flux_fill.rs`: FLUX.1-Fill-dev tool (IPC methods `inpaint.flux_fill` streaming, `.unload`,
-  `.status`) with two modes — `object_removal` (default) and `inpaint`. The GGUF quant (catalog from
-  `.status`, with a ✓/«скачать» hint) and diffusers components are downloaded on demand by the
-  backend into `side_models/`; the streamed `progress` frames carry a `phase` (`download` bytes /
-  `generate` steps) + `label`, rendered as a single progress bar over a collapsible "Параметры
-  (FLUX.1 Fill)" section (collapsed by default; default mode = object removal). Poisson seam
+- `flux_fill.rs`: FLUX.1-Fill-dev tool (IPC methods `inpaint.flux_fill` streaming, `.unload`)
+  with two modes — `object_removal` (default) and `inpaint`. The quant picker
+  (`ms_config::Flux1FillQuant`, with a ✓/«скачать» hint) and the explicit download block of the
+  bundle [components, quant] stay above a collapsible "Параметры (FLUX.1 Fill)" section (collapsed
+  by default; default mode = object removal). A run with missing files is refused on its worker
+  with the block's button caption (`resolve_flux_paths`), and the request carries the absolute
+  `gguf_path` + `components_dir`; the backend downloads nothing. Poisson seam
   matching is a toggle. Settings persist to `flux_fill_inpaint_settings.json` (see
   `config::flux_fill_inpaint_settings_path`) on background threads.
 - `watermark_removal/`: the standalone «Удаление водяных знаков» tool (its own
@@ -239,8 +242,8 @@ so the id is what buys a real cancel rather than a detached answer (`flux2_klein
   kind for one physical mark) nor removable (the scan paid for its measurements).
   `WatermarkMode` is the three-way user selection; `WatermarkNetworkMode` is the two-way one that
   reaches the backend, so "which IPC method does the chapter mode call" cannot be asked. The model
-  catalog, the ✓/«скачать» hint, the status query, the progress bar and the `CallError` mapping are
-  REUSED from `base.rs` (`pub(super)` items), never duplicated. Settings persist to
+  catalog, the ✓/«скачать» hint, the download block, the run gate, the progress bar and the
+  `CallError` mapping are REUSED from `mask_generation.rs` (`pub(super)` items), never duplicated. Settings persist to
   `watermark_removal_settings.json` (see `config::watermark_removal_settings_path`) on background
   threads; the chapter parameters in that file are normalized by the ENGINE's own
   `DetectionParams`/`SampleParams`, so the file and the values used cannot disagree.

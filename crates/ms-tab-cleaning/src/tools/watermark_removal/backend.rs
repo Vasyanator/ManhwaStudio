@@ -17,6 +17,7 @@ use crate::tools::mask_generation::{
     WATERMARK_DETECT_DOWNSCALE_TO, WatermarkProgress, lock_watermark_progress,
     map_watermark_call_error,
 };
+use crate::tools::mask_generation::{resolve_watermark_dir, watermark_model_spec};
 use ms_backend_ipc as backend_ipc;
 use ms_config as config;
 use ms_local_ai::backend_health::ai_backend_offline_error;
@@ -41,8 +42,8 @@ use super::{
 /// including on failure, so the editor never keeps a stuck progress bar.
 ///
 /// # Errors
-/// Returns a user-facing message when the region is empty, when the backend
-/// fails or is unreachable, when the response blob does not match its declared
+/// Returns a user-facing message when the region is empty, when the model is not
+/// downloaded (naming the download button), when the backend fails or is unreachable, when the response blob does not match its declared
 /// lengths, or when a returned PNG has the wrong size.
 pub(super) fn run_watermark(
     image: &egui::ColorImage,
@@ -53,13 +54,14 @@ pub(super) fn run_watermark(
     if image.size[0] == 0 || image.size[1] == 0 {
         return Err(t!("cleaning.region.invalid_selection_size_error").to_string());
     }
+    // Before any encoding: a run without its files stops here, naming the button to press.
+    let model_dir = resolve_watermark_dir(&config::side_models_dir(), watermark_model_spec(&settings.model))?;
     let image_png = encode_color_image_png_rgba(image)?;
-    let header = watermark_request_header(mode, settings);
+    let header = watermark_request_header(mode, settings, &model_dir);
 
     {
         let mut guard = lock_watermark_progress(progress);
         guard.active = true;
-        guard.phase = "generate".to_string();
         guard.step = 0;
         guard.total = 0;
         guard.label = t!("cleaning.tools.watermark.preparing_status").to_string();
@@ -68,9 +70,8 @@ pub(super) fn run_watermark(
         mode.ipc_method(),
         header,
         &image_png,
-        |phase, step, total, label| {
+        |step, total, label| {
             let mut guard = lock_watermark_progress(progress);
-            guard.phase = phase;
             guard.step = step;
             guard.total = total;
             guard.label = label;
@@ -98,14 +99,16 @@ pub(super) fn run_watermark(
 }
 
 /// Builds the request header of a run. `model` is the wire id of the catalog
-/// entry; the detect pass is not tiled (plan §3.3) and takes the shared downscale
-/// target instead of the tile geometry.
+/// entry, `model_dir` where its files are; the detect pass is not tiled (plan §3.3)
+/// and takes the shared downscale target instead of the tile geometry.
 pub(super) fn watermark_request_header(
     mode: WatermarkNetworkMode,
     settings: &WatermarkRemovalSettings,
+    model_dir: &str,
 ) -> Value {
     match mode {
         WatermarkNetworkMode::MaskOnly => json!({
+            backend_ipc::protocol::HEADER_WATERMARK_MODEL_DIR: model_dir,
             "params": {
                 "model": settings.model,
                 "downscale_to": WATERMARK_DETECT_DOWNSCALE_TO,
@@ -114,6 +117,7 @@ pub(super) fn watermark_request_header(
             }
         }),
         WatermarkNetworkMode::Clean => json!({
+            backend_ipc::protocol::HEADER_WATERMARK_MODEL_DIR: model_dir,
             "params": {
                 "model": settings.model,
                 "tile": settings.tile,
@@ -126,7 +130,7 @@ pub(super) fn watermark_request_header(
 }
 
 /// Issues a streaming `watermark.*` request. Each `progress` frame carries
-/// `phase`/`step`/`total`/`label` in its header and no blob.
+/// `step`/`total`/`label` in its header and no blob.
 ///
 /// # Errors
 /// Returns the backend error message, the abort notice for an interrupted call,
@@ -138,7 +142,7 @@ fn watermark_stream_call<F>(
     mut on_progress: F,
 ) -> Result<(Value, Vec<u8>), String>
 where
-    F: FnMut(String, u64, u64, String),
+    F: FnMut(u64, u64, String),
 {
     let client = backend_ipc::shared_client().map_err(|_| ai_backend_offline_error().to_string())?;
     client
@@ -147,11 +151,6 @@ where
             header,
             blob,
             |progress_header, _preview_blob| {
-                let phase = progress_header
-                    .get("phase")
-                    .and_then(Value::as_str)
-                    .unwrap_or("generate")
-                    .to_string();
                 let step = progress_header
                     .get("step")
                     .and_then(Value::as_u64)
@@ -165,7 +164,7 @@ where
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                on_progress(phase, step, total, label);
+                on_progress(step, total, label);
             },
             WATERMARK_RUN_CALL_TIMEOUT,
         )

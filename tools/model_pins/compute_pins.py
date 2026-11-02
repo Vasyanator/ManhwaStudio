@@ -13,7 +13,7 @@ Usage::
 
     python3 -I tools/model_pins/compute_pins.py --sources tools/model_pins/sources.json \
         --scratch <dir outside the repo> --out pins.json [--snippets snippets.txt] \
-        [--only <source id> ...] [-v]
+        [--sizes-out sizes.json] [--only <source id> ...] [-v]
 
 Source kinds (``sources.json``, see ``MODULE_README.md`` for the schema):
     ``url``        one file; optional ``expected_sha256`` and ``zip_members`` (sha256, size and
@@ -23,6 +23,12 @@ Source kinds (``sources.json``, see ``MODULE_README.md`` for the schema):
                    recursive tree filtered by ``allow_patterns`` (fnmatch, ``*`` crosses ``/``,
                    as ``huggingface_hub`` matches) or exact ``paths``; every file is
                    cross-checked against the tree (LFS sha256, or git blob sha1 for small files).
+                   With ``"sha_from_tree": true`` an LFS file is pinned from the listing alone
+                   (never downloaded; its check reads ``"listing"``) and only small non-LFS files
+                   are fetched and hashed.
+    ``hf_tree_sizes`` the ``{path: size}`` listing of a Hugging Face repo at a resolved commit, for
+                   the main-repository size manifest; downloads nothing. Optional ``paths`` /
+                   ``allow_patterns`` select as for ``hf_repo``.
     ``url_manifest`` a Surya-style directory: ``<base>/manifest.json`` plus its ``files`` list.
     GitHub release URLs are additionally cross-checked against the release API's asset
     ``size`` / ``digest`` (``digest`` is null for older assets; that is recorded, not an error).
@@ -587,14 +593,22 @@ def _get_with_link(net: Net, url: str) -> tuple[bytes, str | None]:
     return body, holder["next"]
 
 
-def _hf_source(ctx: Context, source: dict[str, Any]) -> dict[str, Any]:
-    repo = source["repo"]
-    revision = source.get("revision", "main")
+def _hf_commit(ctx: Context, repo: str, revision: str) -> str:
+    """The 40-hex commit ``revision`` of ``repo`` names; ``PinError`` if the API gives none."""
     info = get_json(ctx.net, f"{HF_ENDPOINT}/api/models/{repo}/revision/{urllib.parse.quote(revision, safe='')}")
     commit = info.get("sha") if isinstance(info, dict) else None
     if not isinstance(commit, str) or not HEX40.match(commit):
         raise PinError(f"{repo}@{revision}: revision API returned no 40-hex sha")
-    tree = _hf_tree(ctx, repo, commit)
+    return commit
+
+
+def _select_entries(source: dict[str, Any], commit: str, tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The tree entries a source names by ``paths`` or ``allow_patterns``, sorted by path.
+
+    Raises ``PinError`` for a listed path the tree lacks, an empty selection or a source naming
+    neither key.
+    """
+    repo = source["repo"]
     patterns = source.get("allow_patterns")
     paths = source.get("paths")
     if paths is not None:
@@ -605,19 +619,47 @@ def _hf_source(ctx: Context, source: dict[str, Any]) -> dict[str, Any]:
     elif patterns is not None:
         selected = [e for e in tree if any(fnmatch.fnmatchcase(str(e.get("path")), p) for p in patterns)]
     else:
-        raise PinError(f"{source['id']}: hf_repo needs 'paths' or 'allow_patterns'")
+        raise PinError(f"{source['id']}: {source['kind']} needs 'paths' or 'allow_patterns'")
     if not selected:
         raise PinError(f"{repo}@{commit}: no file matched")
+    return sorted(selected, key=lambda e: str(e["path"]))
+
+
+def _listing_row(url: str, entry: dict[str, Any], lfs: dict[str, Any]) -> dict[str, Any]:
+    """The row of an LFS file pinned from the tree alone: its bytes are never fetched.
+
+    The LFS oid IS the sha256 of the content. Raises ``PinError`` for a malformed entry, so a
+    bad listing cannot become a pin.
+    """
+    size = entry.get("size")
+    sha256 = lfs.get("oid")
+    if not isinstance(size, int) or size != lfs.get("size") or not isinstance(sha256, str) or not HEX64.match(sha256):
+        raise PinError(f"malformed LFS tree entry for {entry.get('path')!r}: {entry}")
+    return {"path": entry["path"], "url": url, "size": size, "sha256": sha256, "checks": {"tree_lfs_sha256_match": "listing"}}
+
+
+def _hf_source(ctx: Context, source: dict[str, Any]) -> dict[str, Any]:
+    repo = source["repo"]
+    revision = source.get("revision", "main")
+    commit = _hf_commit(ctx, repo, revision)
+    selected = _select_entries(source, commit, _hf_tree(ctx, repo, commit))
+    from_tree = source.get("sha_from_tree") is True
     rows = []
     root = _source_dir(ctx, f"hf/{repo}/{commit}")
-    for entry in sorted(selected, key=lambda e: str(e["path"])):
+    for entry in selected:
         rel = safe_relpath(entry["path"])
         url = f"{HF_ENDPOINT}/{repo}/resolve/{commit}/{urllib.parse.quote(entry['path'])}"
+        lfs = entry.get("lfs")
+        if from_tree and isinstance(lfs, dict):
+            rows.append(_listing_row(url, entry, lfs))
+            continue
+        if from_tree and entry.get("size", 0) > SMALL_BODY_LIMIT:
+            # A listing-only run promises to fetch configs and tokenizers, never a weight file.
+            raise PinError(f"{repo}@{commit}: {entry['path']} is a large non-LFS file; refusing to download it")
         digest = hash_file(_download(ctx, url, root / rel))
         row = _file_row(ctx, url, entry["path"], digest)
         row["checks"]["tree_size"] = entry.get("size")
         row["checks"]["tree_size_match"] = entry.get("size") == digest.size
-        lfs = entry.get("lfs")
         if isinstance(lfs, dict) and isinstance(lfs.get("oid"), str):
             row["checks"]["tree_lfs_sha256_match"] = lfs["oid"] == digest.sha256
         else:
@@ -629,6 +671,22 @@ def _hf_source(ctx: Context, source: dict[str, Any]) -> dict[str, Any]:
             row["checks"]["expected_sha256"] = expected
             row["checks"]["expected_sha256_match"] = expected == row["sha256"]
     return {"repo": repo, "revision": revision, "commit": commit, "rows": rows}
+
+
+def _hf_tree_sizes_source(ctx: Context, source: dict[str, Any]) -> dict[str, Any]:
+    """``{path: size}`` of a repository at a resolved commit, from the listing alone."""
+    repo = source["repo"]
+    revision = source.get("revision", "main")
+    commit = _hf_commit(ctx, repo, revision)
+    tree = _hf_tree(ctx, repo, commit)
+    selected = tree if "paths" not in source and "allow_patterns" not in source else _select_entries(source, commit, tree)
+    sizes: dict[str, int] = {}
+    for entry in selected:
+        size = entry.get("size")
+        if not isinstance(size, int):
+            raise PinError(f"{repo}@{commit}: tree entry without a size: {entry}")
+        sizes[str(safe_relpath(entry["path"]).as_posix())] = size
+    return {"repo": repo, "revision": revision, "commit": commit, "sizes": dict(sorted(sizes.items())), "rows": []}
 
 
 def _manifest_source(ctx: Context, source: dict[str, Any]) -> dict[str, Any]:
@@ -655,6 +713,7 @@ HANDLERS: dict[str, Callable[[Context, dict[str, Any]], dict[str, Any]]] = {
     "url": _url_source,
     "gdrive": _gdrive_source,
     "hf_repo": _hf_source,
+    "hf_tree_sizes": _hf_tree_sizes_source,
     "url_manifest": _manifest_source,
 }
 
@@ -701,6 +760,11 @@ def render_snippets(results: list[dict[str, Any]]) -> str:
             continue
         origin = f"{res['repo']} @ {res['commit']}" if "commit" in res else res.get("base_url", res["rows"][0]["url"])
         out.append(f"# ===== {res['id']} [{res['status']}] {origin}")
+        if "sizes" in res:
+            out.append("## JSON sizes")
+            out.append(json.dumps(res["sizes"], indent=2))
+            out.append("")
+            continue
         out.append("## Rust")
         for row in res["rows"]:
             out.append(f'ExternalFile {{ path: "{row["path"]}", size: {_rust_int(row["size"])}, sha256: "{row["sha256"]}" }},')
@@ -739,6 +803,18 @@ def run(sources: list[dict[str, Any]], ctx: Context, out: Path, snippets: Path |
     return results
 
 
+def write_sizes(results: list[dict[str, Any]], path: Path) -> None:
+    """Write the ``sizes`` of the one ``hf_tree_sizes`` result as the manifest file.
+
+    ``PinError`` unless exactly one result carries sizes: two listings cannot share one file,
+    and a failed listing must not truncate a good manifest.
+    """
+    listed = [r["sizes"] for r in results if "sizes" in r]
+    if len(listed) != 1:
+        raise PinError(f"--sizes-out needs exactly one successful hf_tree_sizes source, got {len(listed)}")
+    _write_atomic(path, json.dumps(listed[0], indent=2) + "\n")
+
+
 def load_sources(path: Path) -> list[dict[str, Any]]:
     """Read ``sources.json`` (``{"sources": [...]}``); ``PinError`` on a malformed file or duplicate id."""
     try:
@@ -762,6 +838,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scratch", type=Path, required=True, help="download directory OUTSIDE the repository")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--snippets", type=Path, default=None)
+    parser.add_argument("--sizes-out", type=Path, default=None, help="write the hf_tree_sizes {path: size} JSON here")
     parser.add_argument("--only", action="append", default=None, help="process only this source id (repeatable)")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -784,6 +861,12 @@ def main(argv: list[str] | None = None) -> int:
     results = run(sources, ctx, args.out, args.snippets)
     if args.snippets is None:
         sys.stdout.write(render_snippets(results))
+    if args.sizes_out is not None:
+        try:
+            write_sizes(results, args.sizes_out)
+        except PinError as exc:
+            log.error("%s", exc)
+            return 1
     bad = [r["id"] for r in results if r["status"] != "ok"]
     total = sum(p.stat().st_size for p in set(ctx.fetched.values()) if p.is_file())
     log.info("done: %d sources, %d not ok %s, %.2f GiB staged", len(results), len(bad), bad, total / (1 << 30))

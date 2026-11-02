@@ -17,7 +17,7 @@ Two hosts consume it and neither may fork it:
 Main responsibilities:
 - name the four sources and say what each of them needs (Torch, a running backend)
 - hold the parameters a host persists nowhere and re-reads every frame (`MaskGenerationState`)
-- keep the watermark catalog's ✓/«скачать» marks fresh with at most one query in flight
+- show the watermark models' state (`WatermarkDownloads`) with an explicit download block
 - run the detection on a worker thread and hand back a 0/255 alpha buffer
 - draw the two reusable controls: the source picker and the source's own parameters
 
@@ -33,7 +33,7 @@ Key structures:
 - `MaskGenerationPoll`: what a host learns from one poll of a running job
 - `MaskGenerationSpawner`: the type of `spawn_mask_generation`, so a host can hold the spawner
   in a field and its unit tests can install a stub instead of starting the real detector
-- `WatermarkProgress`, `WatermarkModelSpec`, `WatermarkStatus`: the watermark source's extras,
+- `WatermarkProgress`, `WatermarkModelSpec`, `WatermarkDownloads`: the watermark source's extras,
   shared with the standalone `watermark_removal/` tool
 
 Key functions:
@@ -42,14 +42,20 @@ Key functions:
 - `draw_source_picker` / `draw_source_params` / `draw_progress` / `generate_button_hover_text`:
   the shared UI (`draw_progress` also shows a running job's model download through
   `ms_tab_translation::model_download_status`)
-- `detect_watermark_mask`, `spawn_watermark_status_query`: the streaming watermark calls
+- `detect_watermark_mask`: the streaming watermark call; `resolve_watermark_dir`: the run gate
+  and the `model_dir` of every watermark request, on the worker
 
 Notes:
 NOTHING here may be called on the GUI thread except the `draw_*` helpers, `poll_*` and
 `spawn_*`: every other function performs a blocking IPC round trip.
 */
 use ms_backend_ipc::{self as backend_ipc, CallError};
+use ms_config as config;
 use ms_local_ai::backend_health::ai_backend_offline_error;
+use ms_model_store::controller::{OcrModelDownloadController, OcrModelDownloadState, download_label_for_statuses};
+use ms_model_store::download_block::{ModelDownloadAction, draw_ocr_model_download};
+use ms_sysprobe::ai_models::external::{ExternalModelSpec, ExternalModelStatus, external_model_status};
+use ms_sysprobe::ai_models::external_catalog::{WatermarkModel, watermark_package_specs, watermark_weights_spec};
 use ms_sysprobe::ai_models::{EnsureCtx, ModelDownloadEvent};
 use ms_tab_translation::model_download_status::{ModelDownloadStatus, draw_model_download_status};
 use ms_tab_translation::text_detector::{
@@ -62,17 +68,15 @@ use eframe::egui;
 use egui::Color32;
 use ms_thread as thread;
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use web_time::Duration;
 
 /// Per-message timeout of the streaming `watermark.detect` call. `wait_streaming`
-/// restarts it on every frame received, so this bounds the gap BETWEEN frames,
-/// not the total duration of a first run that downloads code and weights.
+/// restarts it on every frame received, so this bounds the gap BETWEEN frames.
 const WATERMARK_DETECT_CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// Timeout of the one-shot `watermark.status` catalog query.
-const WATERMARK_STATUS_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Long side the backend downscales the region to before running the detector.
 /// The mask branch has to see the whole watermark at once, so the pass is not
 /// tiled (`dev-docs/watermark_removal_plan.md` §3.3).
@@ -96,6 +100,8 @@ const MASK_DILATE_RANGE: std::ops::RangeInclusive<i32> = 0..=30;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WatermarkModelSpec {
     pub(super) id: &'static str,
+    /// The catalog's model: its pinned files and display facts (a test checks the `id`).
+    pub(super) model: WatermarkModel,
     display_key: &'static str,
 }
 
@@ -111,33 +117,87 @@ impl WatermarkModelSpec {
 pub(super) const WATERMARK_MODEL_SPECS: [WatermarkModelSpec; 3] = [
     WatermarkModelSpec {
         id: "slbr",
+        model: WatermarkModel::Slbr,
         display_key: "cleaning.tools.watermark.model_slbr",
     },
     WatermarkModelSpec {
         id: "wdnet",
+        model: WatermarkModel::Wdnet,
         display_key: "cleaning.tools.watermark.model_wdnet",
     },
     WatermarkModelSpec {
         id: "splitnet",
+        model: WatermarkModel::SplitNet,
         display_key: "cleaning.tools.watermark.model_splitnet",
     },
 ];
 
-/// Snapshot of the backend `watermark.status` response: which catalog models
-/// already have their weights and their network code on disk.
-#[derive(Debug, Default, Clone)]
-pub(super) struct WatermarkStatus {
-    downloaded_models: Vec<String>,
-    code_ready_models: Vec<String>,
+/// The watermark models' download state, shared by the mask source and the standalone tool: one
+/// controller over the pinned bundles (weights + network code). The job belongs to the job
+/// service; a dropped view leaves it running.
+#[derive(Debug, Default)]
+pub(super) struct WatermarkDownloads {
+    controller: OcrModelDownloadController,
 }
 
-impl WatermarkStatus {
-    /// True when running `model_id` needs no download: both the weights and the
-    /// (runtime-fetched) network code are present on the backend side.
-    pub(super) fn is_ready(&self, model_id: &str) -> bool {
-        self.downloaded_models.iter().any(|id| id == model_id)
-            && self.code_ready_models.iter().any(|id| id == model_id)
+impl WatermarkDownloads {
+    /// Per-frame status and job upkeep: the selected model gets the full probe (adoption of files
+    /// found on disk included), the others a status for their dropdown mark. Never touches the
+    /// disk here.
+    pub(super) fn poll(&mut self, ctx: &egui::Context, selected: WatermarkModelSpec) {
+        self.controller.probe_unknown(&watermark_package_specs(selected.model));
+        for spec in WATERMARK_MODEL_SPECS {
+            for model_spec in watermark_package_specs(spec.model) {
+                if self.controller.state_for(model_spec.id) == OcrModelDownloadState::Unknown {
+                    self.controller.request_status(model_spec);
+                }
+            }
+        }
+        if self.controller.poll() || self.controller.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
+
+    /// The bundle's aggregated state.
+    fn state(&self, spec: WatermarkModelSpec) -> OcrModelDownloadState {
+        self.controller.panel_snapshot(&watermark_package_specs(spec.model)).state
+    }
+
+    /// Draws the download block of the selected model and carries out its click.
+    pub(super) fn draw_block(&mut self, ui: &mut egui::Ui, selected: WatermarkModelSpec) {
+        let specs = watermark_package_specs(selected.model);
+        match draw_ocr_model_download(ui, &self.controller.panel_snapshot(&specs)) {
+            ModelDownloadAction::Download => self.controller.start_download(&specs),
+            ModelDownloadAction::Verify => self.controller.start_verify(&specs),
+            ModelDownloadAction::Cancel => self.controller.cancel(),
+            ModelDownloadAction::None => {}
+        }
+    }
+}
+
+/// The directory a run of `spec` sends under `side_models_root` (it holds the checkpoint and the
+/// network code). Stat-only, worker threads only.
+///
+/// # Errors
+/// See [`watermark_dir_with`].
+pub(super) fn resolve_watermark_dir(side_models_root: &Path, spec: WatermarkModelSpec) -> Result<String, String> {
+    watermark_dir_with(side_models_root, spec, &|model_spec| external_model_status(side_models_root, model_spec))
+}
+
+/// [`resolve_watermark_dir`] over injected probe answers.
+///
+/// # Errors
+/// The localized refusal naming the exact caption the download block shows for these answers, or
+/// a path that is not UTF-8.
+fn watermark_dir_with(side_models_root: &Path, spec: WatermarkModelSpec, status: &dyn Fn(&ExternalModelSpec) -> ExternalModelStatus) -> Result<String, String> {
+    let specs = watermark_package_specs(spec.model);
+    let statuses: Vec<(&ExternalModelSpec, ExternalModelStatus)> = specs.iter().map(|model_spec| (*model_spec, status(model_spec))).collect();
+    if let Some((model_spec, answer)) = statuses.iter().find(|(_, answer)| *answer != ExternalModelStatus::Installed) {
+        ms_log::runtime_log::log_info(format!("[cleaning] watermark run refused, '{}' is not installed ({answer:?})", model_spec.id));
+        return Err(tf!("cleaning.tools.watermark.model_not_downloaded_error", button = download_label_for_statuses(&statuses)));
+    }
+    let dir = watermark_weights_spec(spec.model).local_dir(side_models_root);
+    dir.to_str().map(str::to_owned).ok_or_else(|| tf!("translation.ocr.model_path_not_utf8_error", path = dir.display()))
 }
 
 /// Live progress of a streaming `watermark.*` call, shared between the worker
@@ -145,12 +205,10 @@ impl WatermarkStatus {
 ///
 /// Written by the mask-generation worker of this module and by the standalone
 /// `watermark_removal/` tool, which streams `watermark.remove` with the same
-/// two-phase (`download` bytes / `generate` steps) contract.
+/// step contract.
 #[derive(Debug, Default)]
 pub(super) struct WatermarkProgress {
     pub(super) active: bool,
-    /// `"download"` (bytes) or `"generate"` (steps), from the `progress` frame.
-    pub(super) phase: String,
     pub(super) step: u64,
     pub(super) total: u64,
     pub(super) label: String,
@@ -170,7 +228,7 @@ pub(super) enum MaskSource {
 }
 
 /// Every source, in the order the picker offers them: the cheapest first, the watermark
-/// detector — which may download weights on its first run — last.
+/// detector — whose model is downloaded with its own block — last.
 pub(super) const MASK_SOURCES: [MaskSource; 4] = [
     MaskSource::PaddleOcr,
     MaskSource::Surya,
@@ -233,7 +291,7 @@ impl Default for MaskGenerationParams {
 }
 
 /// Mask-generation state of one host: the shared parameters plus the watermark-source extras
-/// (catalog download state and streaming progress).
+/// (model state and streaming progress).
 ///
 /// The running job is deliberately NOT part of it: a host owns the receiver, because what a
 /// finished job may still be written into is the host's own state and its lifetime is the
@@ -241,13 +299,7 @@ impl Default for MaskGenerationParams {
 #[derive(Debug)]
 pub(super) struct MaskGenerationState {
     pub(super) params: MaskGenerationParams,
-    watermark_status: Option<WatermarkStatus>,
-    watermark_status_rx: Option<Receiver<Result<WatermarkStatus, String>>>,
-    /// Arms exactly ONE `watermark.status` query: set initially and re-armed
-    /// after a run that may have downloaded code or weights, cleared when the
-    /// query is spawned. Without it a failing query would be retried on every
-    /// frame, spawning a thread per frame.
-    watermark_status_wanted: bool,
+    watermark_downloads: WatermarkDownloads,
     pub(super) watermark_progress: Arc<Mutex<WatermarkProgress>>,
 }
 
@@ -255,37 +307,18 @@ impl Default for MaskGenerationState {
     fn default() -> Self {
         Self {
             params: MaskGenerationParams::default(),
-            watermark_status: None,
-            watermark_status_rx: None,
-            watermark_status_wanted: true,
+            watermark_downloads: WatermarkDownloads::default(),
             watermark_progress: Arc::new(Mutex::new(WatermarkProgress::default())),
         }
     }
 }
 
 impl MaskGenerationState {
-    /// Re-arms the catalog query. Call it when starting a run that may download code or
-    /// weights, so the ✓/«скачать» marks are refreshed once the run ends.
-    pub(super) fn rearm_watermark_catalog(&mut self) {
-        self.watermark_status_wanted = true;
-    }
-
-    /// Drains a finished catalog query and issues a new one when exactly one is due.
-    ///
-    /// Call once per frame from the host's UI pass. `busy` is the host's own "a generation is
-    /// running" answer: the backend is never asked mid-download. At most one query is ever in
-    /// flight, and a failed one is not retried until something re-arms it — otherwise a
-    /// backend that refuses the method would cost one worker thread per rendered frame.
-    pub(super) fn refresh_watermark_catalog(&mut self, backend_available: bool, busy: bool) {
-        poll_watermark_status(&mut self.watermark_status, &mut self.watermark_status_rx);
-        if self.watermark_status_wanted
-            && self.params.source == MaskSource::Watermark
-            && backend_available
-            && !busy
-            && self.watermark_status_rx.is_none()
-        {
-            self.watermark_status_wanted = false;
-            self.watermark_status_rx = Some(spawn_watermark_status_query());
+    /// Keeps the watermark models' state current while that source is selected. Call once per
+    /// frame from the host's UI pass.
+    pub(super) fn refresh_watermark_catalog(&mut self, ctx: &egui::Context) {
+        if self.params.source == MaskSource::Watermark {
+            self.watermark_downloads.poll(ctx, watermark_model_spec(self.params.watermark_model));
         }
     }
 }
@@ -488,9 +521,8 @@ pub(super) fn poll_mask_generation(job: &mut Option<MaskGenerationJob>) -> MaskG
 /// Runs the selected mask source on `image` and returns a binary mask in REGION coordinates.
 ///
 /// Blocking: it performs a backend round trip and must only ever be called from a worker
-/// thread. `watermark_progress` is written only by the watermark source, whose first call
-/// downloads network code and weights on the backend side. `ctx` carries the job's cancel
-/// flag and download sink into the detector sources (their app-managed models).
+/// thread. `watermark_progress` is written only by the watermark source. `ctx` carries the
+/// job's cancel flag and download sink into the detector sources (their app-managed models).
 ///
 /// # Errors
 /// Returns a user-facing message when the backend fails, when the returned mask does not match
@@ -582,7 +614,7 @@ impl MaskGenerationState {
         // snapshot beside it, and both live in this struct.
         let Self {
             params,
-            watermark_status,
+            watermark_downloads,
             ..
         } = self;
         ui.add(
@@ -590,14 +622,18 @@ impl MaskGenerationState {
                 .text(t!("cleaning.common.mask_expand_label")),
         );
         if params.source == MaskSource::Watermark {
-            draw_watermark_model_picker_ui(ui, &mut params.watermark_model, watermark_status.as_ref());
+            draw_watermark_model_picker_ui(ui, &mut params.watermark_model, watermark_downloads);
         }
     }
 
-    /// Draws the model download of the running `job` (if it performs one), then the progress
-    /// bar of a running watermark detection; nothing while idle. The host's «cancel
-    /// generation» drops the job, which stops the download.
-    pub(super) fn draw_progress(&self, ui: &mut egui::Ui, job: Option<&MaskGenerationJob>) {
+    /// Draws the download block of the watermark source (outside the host's foldable
+    /// parameters: a refused run names its button), the model download of the running `job`
+    /// (if it performs one), then the progress bar of a running watermark detection. The host's
+    /// «cancel generation» drops the job, which stops that download.
+    pub(super) fn draw_progress(&mut self, ui: &mut egui::Ui, job: Option<&MaskGenerationJob>) {
+        if self.params.source == MaskSource::Watermark {
+            self.watermark_downloads.draw_block(ui, watermark_model_spec(self.params.watermark_model));
+        }
         if let Some(event) = job.and_then(MaskGenerationJob::download) {
             draw_model_download_status(ui, event);
         }
@@ -654,37 +690,41 @@ pub(super) fn generate_button_hover_text(
     }
 }
 
-/// Model row of the watermark source: a `WheelComboBox` over the fixed catalog
-/// with the ✓/«скачать» hint from `status`, plus the first-run download notice.
+/// Model row of the watermark source: a `WheelComboBox` over the fixed catalog with each
+/// model's ✓/«скачать» mark, plus the note that a run needs the explicit download.
 pub(super) fn draw_watermark_model_picker_ui(
     ui: &mut egui::Ui,
     selected_model: &mut &'static str,
-    status: Option<&WatermarkStatus>,
+    downloads: &WatermarkDownloads,
 ) {
     ui.horizontal(|ui| {
         ui.label(t!("cleaning.tools.watermark.model_label"));
-        let selected_text = watermark_model_label(watermark_model_spec(selected_model), status);
+        let selected = watermark_model_spec(selected_model);
+        let selected_text = watermark_model_label(selected, &downloads.state(selected));
         WheelComboBox::from_id_salt("cleaning_watermark_model_picker")
             .selected_text(selected_text)
             .show_ui(ui, |ui| {
                 for spec in WATERMARK_MODEL_SPECS {
-                    let label = watermark_model_label(spec, status);
+                    let label = watermark_model_label(spec, &downloads.state(spec));
                     let _changed = ui.selectable_value(selected_model, spec.id, label).changed();
                 }
             });
     });
-    ui.small(t!("cleaning.tools.watermark.download_hint"));
+    ui.small(t!("cleaning.tools.watermark.explicit_download_hint"));
 }
 
-/// Dropdown label of a watermark model: `✓` when the backend already has its code
-/// and weights, a «скачать» hint when it does not, and the plain (localized) name
-/// while no status snapshot has arrived yet.
-fn watermark_model_label(spec: WatermarkModelSpec, status: Option<&WatermarkStatus>) -> String {
+/// Dropdown label of a watermark model: `✓` when its code and weights are installed, a
+/// «скачать» hint while they are known not to be, and the plain (localized) name otherwise.
+fn watermark_model_label(spec: WatermarkModelSpec, state: &OcrModelDownloadState) -> String {
     let name = spec.display_name();
-    match status {
-        Some(status) if status.is_ready(spec.id) => format!("{name} ✓"),
-        Some(_) => tf!("cleaning.tools.watermark.model_download_label", model = name),
-        None => name.to_string(),
+    match state {
+        OcrModelDownloadState::Installed => format!("{name} ✓"),
+        OcrModelDownloadState::Missing | OcrModelDownloadState::Partial { .. } => tf!("cleaning.tools.watermark.model_download_label", model = name),
+        OcrModelDownloadState::Unknown
+        | OcrModelDownloadState::Checking
+        | OcrModelDownloadState::Downloading(_)
+        | OcrModelDownloadState::Verifying(_)
+        | OcrModelDownloadState::Unavailable(_) => name.to_string(),
     }
 }
 
@@ -699,13 +739,11 @@ pub(super) fn watermark_model_spec(model_id: &str) -> WatermarkModelSpec {
 }
 
 /// Draws the progress bar of a running watermark detection; a no-op while idle.
-/// The download phase counts bytes, the generate phase counts steps.
 pub(super) fn draw_watermark_progress_ui(ui: &mut egui::Ui, progress: &Mutex<WatermarkProgress>) {
-    let (active, phase, step, total, label) = {
+    let (active, step, total, label) = {
         let guard = lock_watermark_progress(progress);
         (
             guard.active,
-            guard.phase.clone(),
             guard.step,
             guard.total,
             guard.label.clone(),
@@ -714,23 +752,13 @@ pub(super) fn draw_watermark_progress_ui(ui: &mut egui::Ui, progress: &Mutex<Wat
     if !active {
         return;
     }
-    // Byte and step counters are far below 2^53, so the f64 conversion used for
-    // the fraction and the MiB readout is exact.
+    // Step counters are far below 2^53, so the f64 conversion used for the fraction is exact.
     let fraction = if total > 0 {
         (step as f64 / total as f64).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
-    let text = if phase == "download" {
-        let done_mib = step as f64 / (1024.0 * 1024.0);
-        let total_mib = total as f64 / (1024.0 * 1024.0);
-        tf!(
-            "cleaning.tools.watermark.download_progress_status",
-            label = label,
-            done = format!("{done_mib:.1}"),
-            total = format!("{total_mib:.1}")
-        )
-    } else if total > 0 {
+    let text = if total > 0 {
         tf!("cleaning.common.step_progress_status", step = step, total = total)
     } else {
         label
@@ -750,79 +778,13 @@ pub(super) fn lock_watermark_progress(
     }
 }
 
-/// Polls the background `watermark.status` query. A failed query only clears the
-/// receiver: the catalog then shows plain model names instead of ✓/«скачать».
-pub(super) fn poll_watermark_status(
-    status: &mut Option<WatermarkStatus>,
-    status_rx: &mut Option<Receiver<Result<WatermarkStatus, String>>>,
-) {
-    let Some(rx) = status_rx.as_ref() else {
-        return;
-    };
-    match rx.try_recv() {
-        Ok(Ok(value)) => {
-            *status = Some(value);
-            *status_rx = None;
-        }
-        Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-            *status_rx = None;
-        }
-        Err(TryRecvError::Empty) => {}
-    }
-}
-
-/// Spawns the `watermark.status` query on a worker thread (it is a blocking IPC
-/// call and must never run on the GUI thread) and returns its result channel.
-pub(super) fn spawn_watermark_status_query() -> Receiver<Result<WatermarkStatus, String>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(fetch_watermark_status());
-    });
-    rx
-}
-
-/// Queries `watermark.status` for the catalog download state.
-///
-/// # Errors
-/// Returns the backend error message, or the unified offline message when the
-/// backend cannot be reached.
-fn fetch_watermark_status() -> Result<WatermarkStatus, String> {
-    let client = backend_ipc::shared_client().map_err(|_| ai_backend_offline_error().to_string())?;
-    let (header, _blob) = client
-        .call(
-            backend_ipc::protocol::METHOD_WATERMARK_STATUS,
-            json!({}),
-            &[],
-            WATERMARK_STATUS_CALL_TIMEOUT,
-        )
-        .map_err(map_watermark_call_error)?;
-    Ok(WatermarkStatus {
-        downloaded_models: watermark_status_string_list(&header, "downloaded_models"),
-        code_ready_models: watermark_status_string_list(&header, "code_ready_models"),
-    })
-}
-
-/// Reads a string array field of a response header, tolerating a missing field
-/// (older backend) and skipping non-string entries.
-fn watermark_status_string_list(header: &Value, field: &str) -> Vec<String> {
-    header
-        .get(field)
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-}
-
 /// Request header of a `watermark.detect` call. `model` is the wire id of the
 /// catalog entry; `dilate_px` reuses the editor's shared mask-expansion control,
 /// while the detection scale and threshold stay at the backend defaults (their
 /// controls belong to the dedicated watermark tool).
-fn watermark_detect_header(params: MaskGenerationParams) -> Value {
+fn watermark_detect_header(params: MaskGenerationParams, model_dir: &str) -> Value {
     json!({
+        backend_ipc::protocol::HEADER_WATERMARK_MODEL_DIR: model_dir,
         "params": {
             "model": params.watermark_model,
             "downscale_to": WATERMARK_DETECT_DOWNSCALE_TO,
@@ -850,21 +812,21 @@ fn detect_watermark_mask(
     if image.size[0] == 0 || image.size[1] == 0 {
         return Ok(([0, 0], Vec::new()));
     }
+    // Before any encoding: a run without its files stops here, naming the button to press.
+    let model_dir = resolve_watermark_dir(&config::side_models_dir(), watermark_model_spec(params.watermark_model))?;
     let image_png = encode_color_image_png_rgba(image)?;
-    let header = watermark_detect_header(params);
+    let header = watermark_detect_header(params, &model_dir);
 
     {
         let mut guard = lock_watermark_progress(progress);
         guard.active = true;
-        guard.phase = "generate".to_string();
         guard.step = 0;
         guard.total = 0;
         guard.label = t!("cleaning.tools.watermark.preparing_status").to_string();
     }
     let stream_result =
-        watermark_detect_stream_call(header, &image_png, |phase, step, total, label| {
+        watermark_detect_stream_call(header, &image_png, |step, total, label| {
             let mut guard = lock_watermark_progress(progress);
-            guard.phase = phase;
             guard.step = step;
             guard.total = total;
             guard.label = label;
@@ -882,14 +844,14 @@ fn detect_watermark_mask(
 }
 
 /// Issues the streaming `watermark.detect` request. Each `progress` frame carries
-/// `phase`/`step`/`total`/`label` in its header and no blob.
+/// `step`/`total`/`label` in its header and no blob.
 fn watermark_detect_stream_call<F>(
     header: Value,
     blob: &[u8],
     mut on_progress: F,
 ) -> Result<(Value, Vec<u8>), String>
 where
-    F: FnMut(String, u64, u64, String),
+    F: FnMut(u64, u64, String),
 {
     let client = backend_ipc::shared_client().map_err(|_| ai_backend_offline_error().to_string())?;
     client
@@ -898,11 +860,6 @@ where
             header,
             blob,
             |progress_header, _preview_blob| {
-                let phase = progress_header
-                    .get("phase")
-                    .and_then(Value::as_str)
-                    .unwrap_or("generate")
-                    .to_string();
                 let step = progress_header
                     .get("step")
                     .and_then(Value::as_u64)
@@ -916,7 +873,7 @@ where
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                on_progress(phase, step, total, label);
+                on_progress(step, total, label);
             },
             WATERMARK_DETECT_CALL_TIMEOUT,
         )
@@ -1091,16 +1048,27 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed), "dropping the job must cancel its download");
     }
 
-    /// `watermark.status` fields are optional and may hold non-string entries;
-    /// neither may break the catalog labels.
+    /// The refusal names the exact caption the download block shows for the same answers.
     #[test]
-    fn watermark_status_list_tolerates_missing_and_garbage() {
-        let header = json!({ "downloaded_models": ["slbr", 7, null, "wdnet"] });
-        assert_eq!(
-            watermark_status_string_list(&header, "downloaded_models"),
-            vec!["slbr".to_string(), "wdnet".to_string()]
-        );
-        assert!(watermark_status_string_list(&header, "code_ready_models").is_empty());
+    fn a_run_without_its_model_is_refused_with_the_buttons_label() {
+        let root = Path::new("/models/side_models");
+        let spec = watermark_model_spec("slbr");
+        let refused = watermark_dir_with(root, spec, &|_model_spec| ExternalModelStatus::Missing).expect_err("nothing is installed");
+        let specs = watermark_package_specs(spec.model);
+        let statuses: Vec<(&ExternalModelSpec, ExternalModelStatus)> = specs.iter().map(|model_spec| (*model_spec, ExternalModelStatus::Missing)).collect();
+        assert_eq!(refused, tf!("cleaning.tools.watermark.model_not_downloaded_error", button = download_label_for_statuses(&statuses)));
+    }
+
+    /// Weights without the network code are no model: the run needs both.
+    #[test]
+    fn the_run_gate_covers_the_whole_bundle() {
+        let root = Path::new("/models/side_models");
+        let spec = watermark_model_spec("wdnet");
+        let weights = watermark_weights_spec(spec.model).id;
+        let answer = watermark_dir_with(root, spec, &|model_spec| if model_spec.id == weights { ExternalModelStatus::Installed } else { ExternalModelStatus::Missing });
+        assert!(answer.is_err());
+        let dir = watermark_dir_with(root, spec, &|_model_spec| ExternalModelStatus::Installed).expect("installed");
+        assert_eq!(dir, "/models/side_models/WatermarkRemoval/wdnet");
     }
 
     /// Watermark call errors keep the backend message verbatim, label an
@@ -1132,33 +1100,23 @@ mod tests {
         assert_eq!(DEFAULT_WATERMARK_MODEL, "slbr");
         assert_eq!(watermark_model_spec("wdnet").id, "wdnet");
         assert_eq!(watermark_model_spec("nope").id, DEFAULT_WATERMARK_MODEL);
+        for spec in WATERMARK_MODEL_SPECS {
+            assert_eq!(spec.model.key(), spec.id);
+        }
     }
 
     /// The dropdown label marks a ready model with ✓, offers the download hint
-    /// when either the weights or the network code are still missing, and stays
-    /// plain while no status snapshot has arrived.
+    /// while the bundle is missing, and stays plain before the probe answers.
     #[test]
     fn watermark_model_label_marks_downloaded() {
         let spec = watermark_model_spec("slbr");
         let name = spec.display_name();
-        let ready = WatermarkStatus {
-            downloaded_models: vec!["slbr".to_string()],
-            code_ready_models: vec!["slbr".to_string()],
-        };
+        assert_eq!(watermark_model_label(spec, &OcrModelDownloadState::Installed), format!("{name} ✓"));
         assert_eq!(
-            watermark_model_label(spec, Some(&ready)),
-            format!("{name} ✓")
-        );
-        // Weights present but code missing still means a download on the next run.
-        let code_missing = WatermarkStatus {
-            downloaded_models: vec!["slbr".to_string()],
-            code_ready_models: Vec::new(),
-        };
-        assert_eq!(
-            watermark_model_label(spec, Some(&code_missing)),
+            watermark_model_label(spec, &OcrModelDownloadState::Missing),
             tf!("cleaning.tools.watermark.model_download_label", model = name)
         );
-        assert_eq!(watermark_model_label(spec, None), name.to_string());
+        assert_eq!(watermark_model_label(spec, &OcrModelDownloadState::Unknown), name.to_string());
     }
 
     /// The detect header carries the wire model id plus the fixed detection
@@ -1171,7 +1129,8 @@ mod tests {
             dilate_size: 99,
             watermark_model: "splitnet",
         };
-        let header = watermark_detect_header(params);
+        let header = watermark_detect_header(params, "/models/side_models/WatermarkRemoval/splitnet");
+        assert_eq!(header[backend_ipc::protocol::HEADER_WATERMARK_MODEL_DIR].as_str(), Some("/models/side_models/WatermarkRemoval/splitnet"));
         assert!(header["params"].is_object(), "params must be an object");
         assert_eq!(header["params"]["model"].as_str(), Some("splitnet"));
         assert_eq!(header["params"]["downscale_to"].as_u64(), Some(512));

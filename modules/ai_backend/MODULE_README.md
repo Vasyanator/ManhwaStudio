@@ -14,7 +14,7 @@ This file is the **map and boundary document** for the package. Per-domain detai
 The package is layered. Every arrow points downwards; there are no cycles.
 
 ```
-ai_backend.py (repo root)          — process entrypoint, puts <repo>/modules on sys.path
+ai_backend.py (repo root)          — process entrypoint: offline fence, puts <repo>/modules on sys.path
         │
         ▼
    server.py                       — COMPOSITION ROOT: constructs services, fills AppState,
@@ -42,7 +42,7 @@ ai_backend.py (repo root)          — process entrypoint, puts <repo>/modules o
   onnxruntime just to tune MIOpen.
 - **A module belongs in `engines/` only if two or more domains use it** (`paddle_onnx` serves
   `ocr/paddle.py` and `detection/paddle.py`; `surya_checkpoints` serves `ocr/surya.py` and
-  `detection/surya.py`; `model_download` serves `inpaint/flux_fill.py` and `watermark/service.py`).
+  `detection/surya.py`).
   A runtime used by exactly one domain belongs inside that domain.
 
 ## Files and submodules
@@ -54,14 +54,16 @@ ai_backend.py (repo root)          — process entrypoint, puts <repo>/modules o
   user's documents.
 - `__init__.py`: PEP 562 lazy re-export of `run_server`, so importing a light submodule (e.g.
   `ipc.framing`) never drags in the AI stack.
+- `test_no_model_downloads.py`: the one guard of "the backend downloads nothing": AST scan of the
+  model domains (allowlist with reasons) and of the offline fence in `ai_backend.py`.
 - `test_health_snapshot.py`: covers `server._build_health_snapshot` (a raising service, a build
   while every real service's instance lock is held, the additive `model_manager` payload) and
   `build_app_state` wiring; lives here because `server.py` does.
 - `runtime/`: program root (`paths.program_root()`), Torch availability, device/provider selection,
   the memory budget (`memory_budget.py`), the residency arbiter (`residency/`), the two model pools
   (`SmallModelManager`, `large_models/` `LargeModelManager`), and the two ROCm workarounds. See `runtime/MODULE_README.md`.
-- `engines/`: cross-domain model-family runtime and model acquisition (`paddle_onnx`,
-  `surya_checkpoints`, `model_download`). See `engines/MODULE_README.md`.
+- `engines/`: cross-domain model-family runtime (`paddle_onnx`, `surya_checkpoints`). See
+  `engines/MODULE_README.md`.
 - `ocr/`: OCR services (`ocr.manga` / `.easy` / `.paddle` / `.paddle_vl` / `.surya` / `.baberu`),
   the PaddleOCR-VL script constraint and the vendored PaddleOCR-VL model code
   (`ocr/paddle_vl_vendor/`). See `ocr/MODULE_README.md`.
@@ -72,12 +74,11 @@ ai_backend.py (repo root)          — process entrypoint, puts <repo>/modules o
   `.flux_fill` / `.flux2_klein` / `.flux3_klein`), the standalone LaMa V2 runtime module, the
   vendored `lama_runtime_bundle/` and the shared region-editor helpers (`region_imaging.py`).
   See `inpaint/MODULE_README.md`.
-- `watermark/`: visible-watermark removal (`watermark.detect` / `.remove` / `.status` / `.unload`).
-  A domain of its own, not an inpainter: it PREDICTS a mask instead of consuming one, and its
-  weights plus the network code are fetched on demand into `side_models/WatermarkRemoval/`
-  (`runtime.paths.side_models_root()`). See `watermark/MODULE_README.md`.
-- `reline/`: Reline pipeline adapter and catalog-backed downloader (`reline.models`,
-  `reline.process`). See `reline/MODULE_README.md`.
+- `watermark/`: visible-watermark removal (`watermark.detect` / `.remove` / `.unload`). A domain of
+  its own, not an inpainter: it PREDICTS a mask instead of consuming one, and it executes the
+  hash-pinned network code the application downloaded (`code_manifest.json`, the one pin table,
+  read by Rust too). See `watermark/MODULE_README.md`.
+- `reline/`: Reline pipeline adapter (`reline.process`). See `reline/MODULE_README.md`.
 - `translate/`: machine translation (`translate.deep`). See `translate/MODULE_README.md`.
 - `ipc/`: framed transport, dispatcher, event bus, handlers. See `ipc/MODULE_README.md`, the method
   surface in `ipc/handlers/MODULE_README.md`, and the authoritative wire spec `ipc/PROTOCOL.md`.
@@ -113,11 +114,23 @@ the convention `browser/` already used.
   never a silent fallback to a different model, device, or channel mode.
 - Torch and ONNX model roots are separate: `ManhwaStudio_AI_Models/Torch` vs `.../ONNX`. Do not write
   ONNX weights under `Torch/` or Torch checkpoints under `ONNX/`. PaddleOCR-VL, Baberu OCR,
-  EasyOCR, Surya, the SDXL config / curated inpaint repos and the FLUX.2 / FLUX.3 klein packages
-  are downloaded by RUST (pinned external catalog, sha256 per file; locations are the catalog's,
-  or a root the user picked for the klein models); the backend receives their
-  absolute paths per request, loads them offline, never downloads them, never reads a library or
-  Hugging Face cache for them, and never runs `trust_remote_code`.
+  EasyOCR, Surya, the SDXL config / curated inpaint repos, the FLUX.1 Fill, FLUX.2 and FLUX.3 klein
+  packages, the watermark checkpoints and network code and the MangaOCR PyTorch model are downloaded
+  by RUST (pinned external catalog, sha256 per file; locations are the catalog's, or a root the user
+  picked for the klein models), and so are Reline's live-catalog models (Rust reads the catalog);
+  the backend receives their absolute paths per request, loads them offline, never downloads them,
+  never reads a library or Hugging Face cache for them, and never runs `trust_remote_code`. **The
+  backend downloads no model, code or catalog**: a missing file is an explicit error naming it, and
+  the user-facing "download it" text is Rust's, which refuses such a run before sending it.
+- **Offline fence.** `ai_backend.py` assigns `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1` and
+  `HF_HUB_DISABLE_TELEMETRY=1` right after its standard-library imports, above every third-party
+  import, because `huggingface_hub` reads them once when first imported. They are assigned, not
+  defaulted: a shell value must not re-open the network. Under the fence an absolute local path loads
+  normally, with or without `local_files_only`; a repo id fails with `OSError` /
+  `LocalEntryNotFoundError` before any socket opens. It binds the Hugging Face stack only, so
+  `ocr/ detection/ inpaint/ watermark/ reline/ engines/ runtime/` also stay free of network clients
+  (`test_no_model_downloads.py`). Code that imports this package outside the entrypoint (tests,
+  `tools/large_model_calibration`) runs unfenced.
 - `General.ai_device`, `General.ai_onnx_provider` and `General.ai_onnx_device_id` use `not-selected`
   as the config sentinel; a service must resolve it to a real runtime default before constructing a
   Torch device or ONNX provider settings, and must never persist that automatic resolution as an
@@ -146,4 +159,6 @@ the convention `browser/` already used.
 - To add a runtime shared by two domains: put it in `engines/`, not in one of the domains.
 - To change device/provider selection, resident-model limits or the ROCm workarounds: `runtime/`.
 - To change where the program root or model roots resolve: `runtime/paths.py` and root `config.py`.
+- To add a legitimate network reference to a scanned directory (rare; a model download belongs in
+  Rust): `_ALLOWED` in `test_no_model_downloads.py`, with the reason.
 - To change the wire protocol or a handler: `ipc/` (`PROTOCOL.md` first).

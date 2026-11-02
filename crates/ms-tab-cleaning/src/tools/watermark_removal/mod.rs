@@ -111,7 +111,7 @@ Contracts:
   gain and t-statistic instead.
 */
 use super::base::RegionEditToolBase;
-use super::mask_generation::{WatermarkProgress, WatermarkStatus};
+use super::mask_generation::{WatermarkDownloads, WatermarkProgress};
 use super::watermark_entry::{CropMargins, LibraryCandidate};
 use super::watermark_library::{EntrySummary, LibrarySample, StoredAlphaAssumption};
 use super::watermark_library_window::{
@@ -621,13 +621,8 @@ pub struct WatermarkRemovalTool {
     settings_loaded: bool,
     dirty: bool,
     save_rx: Option<Receiver<()>>,
-    /// Catalog download state; `None` until the first `watermark.status` answer.
-    status: Option<WatermarkStatus>,
-    status_rx: Option<Receiver<Result<WatermarkStatus, String>>>,
-    /// Arms exactly ONE `watermark.status` query: set initially and re-armed after
-    /// a run that may have downloaded code or weights, cleared when the query is
-    /// spawned. Without it a failing query would spawn a thread per frame.
-    status_wanted: bool,
+    /// The models' state and download.
+    downloads: WatermarkDownloads,
     unload_rx: Option<Receiver<Result<(), String>>>,
     unload_status: Option<String>,
     progress: Arc<Mutex<WatermarkProgress>>,
@@ -678,9 +673,7 @@ impl Default for WatermarkRemovalTool {
             settings_loaded: false,
             dirty: false,
             save_rx: None,
-            status: None,
-            status_rx: None,
-            status_wanted: true,
+            downloads: WatermarkDownloads::default(),
             unload_rx: None,
             unload_status: None,
             progress: Arc::new(Mutex::new(WatermarkProgress::default())),
@@ -713,7 +706,7 @@ impl Default for WatermarkRemovalTool {
 struct WatermarkEditorCtx<'a> {
     session: &'a mut WatermarkSessionState,
     settings: &'a mut WatermarkRemovalSettings,
-    status: Option<&'a WatermarkStatus>,
+    downloads: &'a mut WatermarkDownloads,
     unload_status: &'a mut Option<String>,
     progress: &'a Arc<Mutex<WatermarkProgress>>,
     ai_backend_available: bool,
@@ -729,8 +722,6 @@ struct WatermarkEditorCtx<'a> {
     chapter: &'a mut ChapterState,
     /// Set when a control changed a persisted value.
     settings_changed: &'a mut bool,
-    /// Set when the catalog download state should be re-queried.
-    want_status: &'a mut bool,
     /// Set when the user asked to unload the backend model.
     unload_requested: &'a mut bool,
     /// At most one chapter job request per frame.

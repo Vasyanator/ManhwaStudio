@@ -581,6 +581,22 @@ impl SettingsTabState {
                         );
                     });
             }
+            SettingsSectionId::Models => {
+                // Wrapped like the AI backend pane: the model tree is taller than the viewport.
+                // Shared, and it produces no studio runtime outcome.
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_models_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let _ = self.shared.draw(
+                            SettingsSectionId::Models,
+                            ui,
+                            SettingsSurface::Studio,
+                            &self.ai_backend_handle,
+                            None,
+                        );
+                    });
+            }
             SettingsSectionId::Hotkeys => self.draw_hotkeys(ui, input),
             #[cfg(feature = "tutorial")]
             SettingsSectionId::Tutorials => {

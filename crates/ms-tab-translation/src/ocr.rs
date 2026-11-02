@@ -44,7 +44,8 @@
 // - Вспомогательные функции: crop по UV, PNG-кодирование, сборка/разбор
 //   framed-заголовков `BackendClient`/`CallHandle` и JSON.
 // - External models (Baberu OCR, PaddleOCR-VL variants, the EasyOCR model of the selected
-//   languages' script, the two Surya checkpoints): `external_model_specs` names the pinned
+//   languages' script, the two Surya checkpoints, the MangaOCR PyTorch model of the `base_torch`
+//   choice): `external_model_specs` names the pinned
 //   spec bundle an engine needs; `gate_external_models` is the ONE pre-dispatch gate
 //   (load warmup and every non-AI-API recognize) that turns "not downloaded" into a
 //   localized error naming the panel's download button (an EasyOCR language list easyocr
@@ -76,7 +77,7 @@ use ms_sysprobe::ai_models::{EnsureCtx, ModelDownloadEvent, ModelEnsureError};
 use ms_sysprobe::ai_models::easyocr::{EasyOcrLangError, EasyOcrScript, easyocr_script_for, easyocr_spec, normalize_easyocr_langs};
 use ms_sysprobe::ai_models::external::{ExternalModelSpec, ExternalModelStatus, external_model_status};
 use ms_sysprobe::ai_models::external_catalog::{
-    BABERU_OCR, BaberuFiles, PaddleVlVariant, SURYA_DETECTION_2025_05_07, SURYA_RECOGNITION_2025_09_23, baberu_files,
+    BABERU_OCR, BaberuFiles, MANGA_OCR_BASE_TORCH, PaddleVlVariant, SURYA_DETECTION_2025_05_07, SURYA_RECOGNITION_2025_09_23, baberu_files,
 };
 // Native ONNX Runtime OCR path (Phase 1: MangaOCR only). Desktop-only: the native
 // runtime + ORT loader depend on `ms-onnx`/`ort`, which are not part of the web build.
@@ -908,6 +909,7 @@ fn ocr_header_fields(
     let easyocr_model_dir = model_dirs.easyocr.as_deref().map(wire_path).transpose()?;
     let surya_recognition_dir = model_dirs.surya_recognition.as_deref().map(wire_path).transpose()?;
     let surya_detection_dir = model_dirs.surya_detection.as_deref().map(wire_path).transpose()?;
+    let manga_torch_dir = model_dirs.manga_torch.as_deref().map(wire_path).transpose()?;
     let baberu_model_files = model_dirs
         .baberu
         .as_ref()
@@ -942,6 +944,7 @@ fn ocr_header_fields(
         map.insert(backend_ipc::protocol::HEADER_EASYOCR_MODEL_DIR.to_owned(), json!(easyocr_model_dir));
         map.insert(backend_ipc::protocol::HEADER_SURYA_RECOGNITION_DIR.to_owned(), json!(surya_recognition_dir));
         map.insert(backend_ipc::protocol::HEADER_SURYA_DETECTION_DIR.to_owned(), json!(surya_detection_dir));
+        map.insert(backend_ipc::protocol::HEADER_MANGA_TORCH_DIR.to_owned(), json!(manga_torch_dir));
     }
     Ok(fields)
 }
@@ -965,19 +968,29 @@ pub(crate) struct ExternalModelDirs {
     pub surya_recognition: Option<PathBuf>,
     /// Installed Surya `text_detection` checkpoint.
     pub surya_detection: Option<PathBuf>,
+    /// Installed MangaOCR PyTorch model of the `base_torch` choice.
+    pub manga_torch: Option<PathBuf>,
 }
 
 /// The Surya OCR bundle: the detection checkpoint first (shared with the Surya text
 /// detector), then recognition. `ocr.surya` requires both directories.
 pub(crate) const SURYA_OCR_SPECS: [&ExternalModelSpec; 2] = [&SURYA_DETECTION_2025_05_07, &SURYA_RECOGNITION_2025_09_23];
 
-/// The pinned external model bundle `engine` needs: `paddle_vl` picks the PaddleOCR-VL
+/// Whether `manga_model` is the PyTorch choice, the one MangaOCR model that runs on the backend
+/// alone and that the pinned catalog holds. Single owner of that question.
+pub(crate) fn manga_model_is_torch(manga_model: &str) -> bool {
+    manga_model.trim().eq_ignore_ascii_case("base_torch")
+}
+
+/// The pinned external model bundle `engine` needs: `manga_model` decides for MangaOCR (the ONNX
+/// exports are main-repository models, ensured on the worker), `paddle_vl` picks the PaddleOCR-VL
 /// variant, `easy_langs` (the raw setting) the EasyOCR script. Empty for engines whose models
 /// are app-managed elsewhere, and for an EasyOCR language list easyocr cannot read
 /// ([`easyocr_selection`] explains why). Single owner of the engine -> external spec mapping
 /// (gate, panel download block, tab status probes).
-pub(crate) fn external_model_specs(engine: OcrEngine, paddle_vl: PaddleVlVariant, easy_langs: &str) -> Vec<&'static ExternalModelSpec> {
+pub(crate) fn external_model_specs(engine: OcrEngine, manga_model: &str, paddle_vl: PaddleVlVariant, easy_langs: &str) -> Vec<&'static ExternalModelSpec> {
     match engine {
+        OcrEngine::MangaOcr if manga_model_is_torch(manga_model) => vec![&MANGA_OCR_BASE_TORCH],
         OcrEngine::Baberu => vec![&BABERU_OCR],
         OcrEngine::PaddleVl => vec![paddle_vl.spec()],
         OcrEngine::EasyOcr => easyocr_selection(easy_langs).map(|(_, script)| vec![easyocr_spec(script)]).unwrap_or_default(),
@@ -1074,7 +1087,7 @@ fn resolve_external_model_dirs_in(
         ms_log::runtime_log::log_info(format!("[ocr] EasyOCR language list '{}' refused: {err}", options.easy_langs));
         return Err(GateRefusal { message: easyocr_lang_error_message(&err), missing: Vec::new() });
     }
-    let specs = external_model_specs(engine, options.paddle_vl_model, &options.easy_langs);
+    let specs = external_model_specs(engine, &options.manga_model, options.paddle_vl_model, &options.easy_langs);
     let statuses: Vec<(&'static ExternalModelSpec, ExternalModelStatus)> =
         specs.iter().map(|spec| (*spec, external_model_status(side_models_root, spec))).collect();
     if let Some((spec, status)) = statuses.iter().find(|(_, status)| *status != ExternalModelStatus::Installed) {
@@ -1092,8 +1105,10 @@ fn resolve_external_model_dirs_in(
         OcrEngine::EasyOcr => ExternalModelDirs { easyocr: dir_of(0), ..ExternalModelDirs::default() },
         // `SURYA_OCR_SPECS` order: detection, recognition.
         OcrEngine::Surya => ExternalModelDirs { surya_detection: dir_of(0), surya_recognition: dir_of(1), ..ExternalModelDirs::default() },
+        // Empty for an ONNX export, which leaves the field `None`.
+        OcrEngine::MangaOcr => ExternalModelDirs { manga_torch: dir_of(0), ..ExternalModelDirs::default() },
         // `external_model_specs` is empty for these: nothing to resolve.
-        OcrEngine::MangaOcr | OcrEngine::PaddleOcr | OcrEngine::AiApi | OcrEngine::NeuroLate => ExternalModelDirs::default(),
+        OcrEngine::PaddleOcr | OcrEngine::AiApi | OcrEngine::NeuroLate => ExternalModelDirs::default(),
     })
 }
 
@@ -3151,11 +3166,11 @@ mod tests {
     #[test]
     fn external_model_specs_map_each_engine_to_its_bundle() {
         use ms_sysprobe::ai_models::easyocr::{EasyOcrScript, easyocr_spec};
-        use ms_sysprobe::ai_models::external_catalog::{BABERU_OCR, PaddleVlVariant, SURYA_DETECTION_2025_05_07, SURYA_RECOGNITION_2025_09_23};
+        use ms_sysprobe::ai_models::external_catalog::{BABERU_OCR, MANGA_OCR_BASE_TORCH, PaddleVlVariant, SURYA_DETECTION_2025_05_07, SURYA_RECOGNITION_2025_09_23};
         let ids = |specs: Vec<&'static ExternalModelSpec>| specs.iter().map(|spec| spec.id).collect::<Vec<_>>();
         for engine in all_engines() {
             for variant in PaddleVlVariant::ALL {
-                let specs = ids(super::external_model_specs(engine, variant, "ko"));
+                let specs = ids(super::external_model_specs(engine, "base_onnx", variant, "ko"));
                 match engine {
                     OcrEngine::Baberu => assert_eq!(specs, [BABERU_OCR.id]),
                     OcrEngine::PaddleVl => assert_eq!(specs, [variant.spec().id]),
@@ -3166,7 +3181,12 @@ mod tests {
             }
         }
         // The EasyOCR spec follows the script of the (normalized) language list.
-        let easy = |langs: &str| ids(super::external_model_specs(OcrEngine::EasyOcr, PaddleVlVariant::MangaJa, langs));
+        // MangaOCR has a bundle only for the PyTorch choice, however the setting is spelled.
+        let manga = |model: &str| ids(super::external_model_specs(OcrEngine::MangaOcr, model, PaddleVlVariant::MangaJa, "ko"));
+        assert_eq!(manga("base_torch"), [MANGA_OCR_BASE_TORCH.id]);
+        assert_eq!(manga(" BASE_TORCH "), [MANGA_OCR_BASE_TORCH.id]);
+        assert!(manga("base_onnx").is_empty() && manga("2025_onnx").is_empty());
+        let easy = |langs: &str| ids(super::external_model_specs(OcrEngine::EasyOcr, "", PaddleVlVariant::MangaJa, langs));
         assert_eq!(easy("en"), [easyocr_spec(EasyOcrScript::English).id]);
         assert_eq!(easy("ja, en"), [easyocr_spec(EasyOcrScript::Japanese).id]);
         assert_eq!(easy("zh"), [easyocr_spec(EasyOcrScript::ChineseSim).id]);
@@ -3174,6 +3194,28 @@ mod tests {
         // A list easyocr refuses has no spec (the gate reports the language error instead).
         assert!(easy("ko, ja").is_empty());
         assert!(easy("xx").is_empty());
+    }
+
+    /// The PyTorch MangaOCR choice goes through the one gate: refused with the button's caption
+    /// while it is missing, with its directory in the request once installed.
+    #[test]
+    fn the_manga_torch_choice_is_gated_and_named_in_the_header() {
+        let _locale = crate::hold_locale_for_test();
+        let root = tempfile::Builder::new().prefix("ms-tab-translation-manga-").tempdir_in(std::env::temp_dir()).expect("a temp dir");
+        use super::MANGA_OCR_BASE_TORCH;
+        let mut options = OcrRuntimeOptions { manga_model: "base_torch".to_string(), ..sample_options() };
+        let refusal = super::resolve_external_model_dirs_in(root.path(), OcrEngine::MangaOcr, &options).expect_err("nothing is installed");
+        assert_eq!(refusal.missing.iter().map(|spec| spec.id).collect::<Vec<_>>(), [MANGA_OCR_BASE_TORCH.id]);
+        assert_eq!(refusal.message, super::model_not_downloaded_error(&[(&MANGA_OCR_BASE_TORCH, super::ExternalModelStatus::Missing)]));
+
+        options.manga_model = "base_onnx".to_string();
+        assert_eq!(super::resolve_external_model_dirs_in(root.path(), OcrEngine::MangaOcr, &options), Ok(super::ExternalModelDirs::default()));
+
+        let dirs = super::ExternalModelDirs { manga_torch: Some(root.path().join("base")), ..super::ExternalModelDirs::default() };
+        let header = super::ocr_header_fields(&options, &dirs, false, false).expect("a UTF-8 path");
+        assert_eq!(header[protocol::HEADER_MANGA_TORCH_DIR], json!(root.path().join("base").to_str()));
+        let none = super::ocr_header_fields(&options, &super::ExternalModelDirs::default(), false, false).expect("no path");
+        assert!(none[protocol::HEADER_MANGA_TORCH_DIR].is_null());
     }
 
     /// Every EasyOCR language-list error maps to its own localized message, carrying only
@@ -3206,6 +3248,7 @@ mod tests {
             easyocr: Some(std::path::PathBuf::from("/models/side_models/EasyOCR")),
             surya_recognition: Some(std::path::PathBuf::from("/models/side_models/Surya/text_recognition/2025_09_23")),
             surya_detection: Some(std::path::PathBuf::from("/models/side_models/Surya/text_detection/2025_05_07")),
+            manga_torch: Some(std::path::PathBuf::from("/models/side_models/MangaOCR-torch/base")),
         };
         let header = ocr_header_fields(&sample_options(), &dirs, true, false).expect("utf-8 paths");
         assert_eq!(header["paddle_vl_model"], json!("manga_ja"));

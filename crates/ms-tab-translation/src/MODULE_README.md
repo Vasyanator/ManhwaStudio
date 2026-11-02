@@ -40,12 +40,14 @@ Long work is delegated to focused controllers:
   (backend IPC methods `ocr.*`; MangaOCR/PaddleOCR/Baberu also native ONNX), AI API (`genai`,
   no backend) and NeuroLate (cloud HTTP, paid per block; worker step in `ocr/neurolate.rs`, see
   `ocr/MODULE_README.md`).
-- `ocr_model_download.rs` owns the install status and the explicit, user-started downloads of the
+- `ms_model_store::controller` (compatibility path `ocr_model_download.rs`, the shim this crate and
+  `ms-tab-cleaning` import) owns the install status and the explicit, user-started downloads of the
   EXTERNAL model bundles (Baberu OCR, the three PaddleOCR-VL variants, the EasyOCR model of each
   script, the Surya detection + recognition checkpoints; pinned specs in
   `ms_sysprobe::ai_models::{external_catalog, easyocr}`). The tab polls it per frame; the OCR and
-  text-detector panels draw its state through `panels/ocr_model_download.rs`. It is `pub`: the
-  Cleaning tab reuses controller and block for its SDXL configs.
+  text-detector panels draw its state through `ms_model_store::download_block` (compatibility
+  path `panels/ocr_model_download.rs`). The Cleaning tab uses controller and block for its SDXL
+  configs and FLUX klein packages.
   It also ADOPTS, automatically and once per process per spec, a spec whose files are already on
   disk with no marker at all (hash + marker, no network, nothing deleted); a marker of another
   identity is an older install and goes through the regular download. For a gated Hugging Face
@@ -315,10 +317,12 @@ job (`model_download_status::ModelDownloadStatus`) and the OCR / detector panels
 Cancel (`TranslationOcrController::cancel_model_download`, active only in `DownloadingModel`;
 `TranslationTextDetectorController::cancel_detection`). How a download reads — file, `a / b`, the
 filled bar when the size is known, the retry wait as progress — has ONE owner,
-`model_download_status.rs`, which the Cleaning tools draw too. PaddleOCR-VL (IPC method `ocr.paddle_vl`) is a PyTorch/Transformers OCR
+`ms_model_store::status_view` (compatibility path `model_download_status.rs`), which the Cleaning tools draw too. PaddleOCR-VL (IPC method `ocr.paddle_vl`) is a PyTorch/Transformers OCR
 engine that needs no text detection and no language selection; it is shown on a second engine row in
 the OCR panel so the tool panel stays narrow, next to Baberu OCR (`ocr.baberu` / native).
-EXTERNAL models are downloaded as BUNDLES (`ocr::external_model_specs`): Baberu OCR, the selected
+EXTERNAL models are downloaded as BUNDLES (`ocr::external_model_specs`): the MangaOCR PyTorch model
+of the `base_torch` choice (`ocr::manga_model_is_torch`; its directory goes out as
+`manga_torch_dir`), Baberu OCR, the selected
 PaddleOCR-VL variant (`OcrRuntimeOptions::paddle_vl_model`, persisted per title as
 `OCR.params.paddle_vl.model`, missing/unknown -> `official_1_6`), the EasyOCR model of the script
 the selected languages pick (`ms_sysprobe::ai_models::easyocr`, the one owner of the code table
@@ -343,9 +347,10 @@ across both panels, worker threads, one byte progress over the bundle, Cancel;
 network failures itself and reports the wait as the `Retrying` phase). A download that ends
 without installing (cancel, failure) leaves a `DownloadNotice` and re-probes the bundle's specs; a
 second bundle's Download is disabled while one runs (busy line names the running one).
-A download interrupted by a tab rebuild (controller drop) or a crash is recognized by its staged
+A download belongs to `ms_model_store::jobs`: a tab rebuild does not touch it, and the next
+controller finds it there. One interrupted by a crash is recognized by its staged
 bytes: the next probe reports `Partial`, shown as "part of the model is on disk" + a button
-priced at the bytes still missing; no process-global state keeps it. Files found without any
+priced at the bytes still missing. Files found without any
 completion marker (some, not all) read `Partial` the same way, so the button never prices files
 already on disk (the download hashes them and fetches only the rest).
 `ocr::external_model_specs` is the single owner of the engine -> external bundle mapping.
@@ -484,9 +489,10 @@ is an author note addressed to the translator, not a replica.
   model-download/load-state events (per-command cancel tokens for the app-managed model
   downloads). `ocr/` holds its child modules (`ocr/MODULE_README.md`): `ocr/neurolate.rs`, the
   NeuroLate worker step (one paid request, text + optional region).
-- `model_download_status.rs` (`pub`): `ModelDownloadStatus` (latest event of a job, empty once
-  its last file is in) and `draw_model_download_status` (localized line / per-file bar); used by
-  the OCR and detector panels and by `ms-tab-cleaning`.
+- `model_download_status.rs` (`pub`): compatibility path of `ms_model_store::status_view` (nothing
+  lives here): `ModelDownloadStatus` (latest event of a job, empty once its last file is in) and
+  `draw_model_download_status` (localized line / per-file bar); used by the OCR and detector
+  panels and by `ms-tab-cleaning`.
 - `page_crop.rs`: the one uv selection -> page pixel rect rule (`uv_rect_to_pixel_rect`), used by
   the OCR crop and the detector's region detection of the same selection.
 - `neurolate.rs` + `neurolate/view.rs` (map: `neurolate/MODULE_README.md`): the tab's NeuroLate settings (`NeurolateSettings`:
@@ -497,8 +503,10 @@ is an author note addressed to the translator, not a replica.
   settings block `draw_neurolate_settings` (drawn by the detector panel; the OCR panel reuses it).
 - `ocr_case_fix.rs`: pure, GUI-free post-OCR ALL-CAPS normalization (detector +
   character state machine) used by `ocr.rs`'s post-processing helper.
-- `ocr_model_download.rs` (`pub`, reused by `ms-tab-cleaning`): `OcrModelDownloadController`
-  (stat-only per-spec status worker + at most one job thread — a download of a bundle's
+- `ocr_model_download.rs` (`pub`): compatibility path of `ms_model_store::controller` (nothing lives
+  here; also the path `ms-tab-cleaning` imports): `OcrModelDownloadController`
+  (stat-only per-spec status worker + a view of the process-global job service, one job at a
+  time — a download of a bundle's
   not-installed specs in order, or a verify (`start_verify`, `ms_sysprobe` `verify_external_model`
   per spec: damaged files and the markers sharing them are deleted, then the bundle and every
   invalidated spec are re-probed and an intact / N-removed notice is left), or an automatic
@@ -519,8 +527,8 @@ is an author note addressed to the translator, not a replica.
   (`HfAccess::refuses_download`) ends it with `DownloadNotice::Access` — `Unreachable` does not;
   the snapshot's `RepoAccessLine`s carry the answers)
   — with progress over the whole bundle coalesced in a mutex snapshot,
-  injected worker bodies for tests; a running download is cancelled and DETACHED on drop, never
-  joined on the GUI thread), `bundle_key`, `OcrModelDownloadState` + `DownloadNotice` +
+  injected worker bodies for tests; dropping it leaves a running job alone),
+  `bundle_key`, `OcrModelDownloadState` + `DownloadNotice` +
   `OcrModelPanelSnapshot` (what the panel block draws: aggregated state, missing bytes),
   `offered_download_label` / `download_label_for_statuses` (the one owner of the visible download
   caption, also named by the gate errors), the `ExternalModelError` -> localized message mapping
@@ -809,8 +817,8 @@ is an author note addressed to the translator, not a replica.
 - To change which external models an OCR engine needs or how a missing one is reported, edit
   `external_model_specs` / `resolve_external_model_dirs_in` / `gate_external_models_in` in `ocr.rs`
   (the Surya detector's: `text_detector/backend.rs`); to change how such a model
-  is probed or downloaded, `ocr_model_download.rs` (pins and files live in `ms-sysprobe`); to change
-  the download block's look, `panels/ocr_model_download.rs`.
+  is probed or downloaded, `crates/ms-model-store/src/controller.rs` (pins and files live in
+  `ms-sysprobe`); to change the download block's look, `crates/ms-model-store/src/download_block.rs`.
 - To change text detector algorithms, masks, backend IPC methods, or cleaning-tool detector
   helpers, edit `text_detector/` (map in its `MODULE_README.md`) and `panels/text_detector.rs`.
   Block order/cap and mask normalization rules live in `ms-text-detect`, not here.

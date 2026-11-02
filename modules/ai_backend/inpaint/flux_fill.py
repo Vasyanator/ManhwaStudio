@@ -6,33 +6,26 @@ FLUX.1-Fill-dev inpainting service for the Python AI backend (method
 `inpaint.flux_fill`, streaming). Powers the "AI редактирование области" cleaning
 tool: regenerates / removes content under a painted mask.
 
-Model layout (everything under `ManhwaStudio_AI_Models/side_models/`, NOT the HF
-cache):
-- transformer: a GGUF quant chosen by the user, downloaded on demand from
-  `YarvixPA/FLUX.1-Fill-dev-GGUF` into `side_models/FLUX.1-Fill-dev-GGUF`;
-- VAE / CLIP-L / T5-XXL / scheduler / tokenizers: diffusers components downloaded
-  from the open (non-gated) `ostris/Flex.1-alpha` repo (architecturally identical
-  to FLUX.1) into its `components/` subdirectory. Both directories derive from
-  `runtime.paths.side_models_root()`, the backend's single owner of that root.
+Model files: this backend never downloads them. The Rust model catalog owns the
+quant list, the pins and the transfers; every request names the absolute files:
+- `gguf_path`: the GGUF transformer quant the user picked;
+- `components_dir`: the diffusers VAE / CLIP-L / T5-XXL / scheduler / tokenizers;
+- the transformer `config.json` alone stays with this module, vendored in
+  `flux_fill_transformer/` (see `_transformer_config_dir`).
 
 Main responsibilities:
-- list/quant management + on-demand download with byte-level progress, sized
-  from the hub listing and retried / resumed / cancelled through
-  `engines/model_download.download_bearer_to_path`; the resolved listing is
-  cached per quant (`flux1-fill-dev-<quant>.listing.json`), so a complete model
-  needs no network;
+- refuse a request whose files are missing, naming them (`require_paths`);
 - lazy pipeline build (GGUF transformer + local components), pinned to the
   DISCRETE GPU (the integrated Ryzen iGPU is explicitly excluded);
 - MIOpen immediate mode on ROCm (set before torch import);
 - generation with mask dilation, seamless (Poisson) tone matching, and compositing
   back over the original outside the mask;
-- progress streamed as `progress_callback(phase, step, total, label)` where phase
-  is "download" or "generate";
+- progress streamed as `progress_callback("generate", step, total, label)`;
 - health / unload hooks; reuse of the shared resident-model manager.
 
 Notes:
 The heavy packages (torch/diffusers/transformers) are imported lazily. Missing
-packages, weights, or download failures surface as explicit errors.
+packages or weights surface as explicit errors.
 At the default `dtype: "bf16"` the safetensors components (VAE / CLIP / T5) are
 requested at the dtype they are already stored in, so no host-side cast
 materializes them in anonymous memory and every host->device copy of theirs hits
@@ -49,22 +42,16 @@ from __future__ import annotations
 
 import functools
 import io
-import json
 import logging
 import os
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     import numpy as np
 
-from ..engines.model_download import (
-    RetryEvent,
-    download_bearer_to_path,
-    hub_lfs_sha256,
-    retry_progress_label,
-)
 from ..runtime.health_snapshot import HealthSnapshot
 from ..runtime.model_manager import SmallModelManager
 from ..runtime.paths import side_models_root
@@ -78,37 +65,11 @@ from ..runtime.torch_device import clear_torch_cache, resolve_discrete_backend_d
 
 log = logging.getLogger(__name__)
 
-# --- Repos / quants -------------------------------------------------------
-GGUF_REPO = "YarvixPA/FLUX.1-Fill-dev-GGUF"
-COMPONENTS_REPO = "ostris/Flex.1-alpha"
-# Component subfolders to pull (the transformer folder is intentionally skipped —
-# we use the local GGUF transformer instead).
-COMPONENT_PREFIXES = (
-    "model_index.json",
-    "scheduler/",
-    "vae/",
-    "text_encoder/",
-    "text_encoder_2/",
-    "tokenizer/",
-    "tokenizer_2/",
-)
-
-# Available GGUF quants in GGUF_REPO (filename = flux1-fill-dev-{QUANT}.gguf),
-# ordered small -> large. Q8_0 is the default (best quality, ~12.6 GB).
-AVAILABLE_QUANTS = (
-    "Q3_K_S",
-    "Q4_0",
-    "Q4_1",
-    "Q4_K_S",
-    "Q5_0",
-    "Q5_1",
-    "Q5_K_S",
-    "Q6_K",
-    "Q8_0",
-)
-DEFAULT_QUANT = "Q8_0"
 #: Owner name of this service's leases in the residency arbiter (owner rule).
 _LEASE_OWNER = "inpaint.flux_fill"
+#: Vendored `transformer/config.json` of FLUX.1-Fill-dev, located from this
+#: module's own path so it moves with the package (`_transformer_config_dir`).
+_TRANSFORMER_CONFIG_DIR = Path(__file__).resolve().parent / "flux_fill_transformer"
 
 OBJECT_REMOVAL_PROMPT = (
     "clean background, seamless continuation of the surrounding texture, "
@@ -116,35 +77,62 @@ OBJECT_REMOVAL_PROMPT = (
 )
 VALID_MODES = ("inpaint", "object_removal")
 
-# Progress callback: (phase, step, total, label). phase in {"download","generate"}.
+# Progress callback: (phase, step, total, label). The only phase is "generate".
 ProgressCb = Callable[[str, int, int, str], None]
 
 
-def gguf_filename(quant: str) -> str:
-    return f"flux1-fill-dev-{quant}.gguf"
+def _transformer_config_dir() -> str:
+    """Directory of the vendored transformer `config.json`, as a checked `str`.
 
+    A GGUF file carries no diffusers config. Given no `config=`, `from_single_file`
+    recognizes the checkpoint as `flux-fill` and resolves the config from the GATED
+    `black-forest-labs/FLUX.1-Fill-dev` repo: a Hub request on every load, which
+    needs a token and a network the open GGUF and component repos do not. Vendoring
+    the file keeps that repo, and its token, out of this model entirely.
 
-def gguf_path(quant: str) -> str:
-    return os.path.join(_flux_dir(), gguf_filename(quant))
+    It is a `str` because diffusers refuses any other `config` type, and it is
+    checked here because a `config` that is not an existing directory is treated as
+    a Hub repo id.
 
-
-def _flux_dir() -> str:
-    """`<side_models>/FLUX.1-Fill-dev-GGUF`: the GGUF transformer quants.
-
-    Returned as `str` because callers do string path arithmetic on it
-    (`os.path.join`, `os.path.dirname`).
+    # Raises
+    `FileNotFoundError` if the vendored `config.json` is missing (a damaged install).
     """
-    return os.fspath(side_models_root() / "FLUX.1-Fill-dev-GGUF")
+    config_file = _TRANSFORMER_CONFIG_DIR / "config.json"
+    if not config_file.is_file():
+        raise FileNotFoundError(
+            f"Конфигурация трансформера Flux Fill не найдена: {config_file}"
+        )
+    return os.fspath(_TRANSFORMER_CONFIG_DIR)
 
 
-def _components_dir() -> str:
-    """`<flux dir>/components`: the diffusers VAE / CLIP / T5 / scheduler components."""
-    return os.path.join(_flux_dir(), "components")
+def require_paths(gguf_path: str, components_dir: str) -> tuple[str, str]:
+    """Return the request's two model locations once both are proven usable.
 
+    Rust owns the model files and sends their absolute locations; this backend
+    never fetches a missing one, so a location that does not hold the files is a
+    refused run. The check is on the disk, not on a list of known quants: which
+    quants exist is the Rust catalog's fact, and a file nobody expected simply
+    runs if it is a GGUF.
 
-def normalize_quant(value: Any) -> str:
-    q = str(value or "").strip()
-    return q if q in AVAILABLE_QUANTS else DEFAULT_QUANT
+    # Raises
+    `ValueError` for an empty or relative path, or a `gguf_path` that is not a
+    `.gguf` file; `FileNotFoundError` naming what is missing when the quant or
+    the components are not on disk. The user-facing "download it" text and its
+    button are Rust's: it refuses the run before sending the request.
+    """
+    gguf = str(gguf_path or "").strip()
+    components = str(components_dir or "").strip()
+    if not os.path.isabs(gguf):
+        raise ValueError(f"Flux Fill gguf_path must be an absolute path: {gguf!r}")
+    if not os.path.isabs(components):
+        raise ValueError(f"Flux Fill components_dir must be an absolute path: {components!r}")
+    if not gguf.lower().endswith(".gguf"):
+        raise ValueError(f"Flux Fill gguf_path is not a GGUF file: {gguf}")
+    if not _is_nonempty_file(gguf):
+        raise FileNotFoundError(f"Flux Fill GGUF is not downloaded: {gguf}")
+    if not _components_present(components):
+        raise FileNotFoundError(f"Flux Fill components are not downloaded: {components}")
+    return gguf, components
 
 
 # =====================================================================
@@ -159,15 +147,12 @@ def normalize_flux_fill_params(params: dict[str, Any] | None) -> dict[str, Any]:
     if mode not in VALID_MODES:
         raise ValueError(f"Неизвестный режим Flux Fill: {mode!r}")
 
-    quant = normalize_quant(merged.get("quant"))
-
     prompt = str(merged.get("prompt", "") or "").strip()
     if mode == "object_removal" and not prompt:
         prompt = OBJECT_REMOVAL_PROMPT
 
     return {
         "mode": mode,
-        "quant": quant,
         "prompt": prompt,
         "steps": _clamp_int(merged.get("steps"), default=28, low=1, high=100),
         "guidance": _clamp_float(merged.get("guidance"), default=30.0, low=0.0, high=100.0),
@@ -202,25 +187,12 @@ class FluxFillInpaintService:
         self._health = HealthSnapshot()
         self._publish_health_locked()
 
-    # ---- status / health ----
-    def status(self) -> dict[str, Any]:
-        """Quant catalog + which quants and components are already on disk."""
-        downloaded = [q for q in AVAILABLE_QUANTS if _is_nonempty_file(gguf_path(q))]
-        return {
-            "quants": list(AVAILABLE_QUANTS),
-            "default_quant": DEFAULT_QUANT,
-            "downloaded_quants": downloaded,
-            "components_ready": _components_present(),
-            "gguf_repo": GGUF_REPO,
-            "components_repo": COMPONENTS_REPO,
-        }
-
+    # ---- health ----
     def health(self) -> dict[str, Any]:
         """Return the FLUX.1-Fill health entry for the backend snapshot.
 
-        State fields come from the published snapshot; the on-disk quant and
-        component probes run here, outside any service lock, so this answers
-        while a pipeline load or a generation holds the instance lock.
+        Reads only the published snapshot, so this answers while a pipeline load
+        or a generation holds the instance lock.
         """
         fields = self._health.read()
         return {
@@ -228,8 +200,6 @@ class FluxFillInpaintService:
             "model": "flux_fill",
             "device": fields["device"],
             "active_key": fields["active_key"],
-            "downloaded_quants": [q for q in AVAILABLE_QUANTS if _is_nonempty_file(gguf_path(q))],
-            "components_ready": _components_present(),
             "last_error": fields["last_error"],
         }
 
@@ -262,32 +232,33 @@ class FluxFillInpaintService:
         image_bytes: bytes,
         mask_bytes: bytes,
         *,
+        gguf_path: str,
+        components_dir: str,
         params: dict[str, Any] | None = None,
         progress_callback: ProgressCb | None = None,
-        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        """Inpaint `image_bytes` under `mask_bytes`, downloading the weights first if needed.
+        """Inpaint `image_bytes` under `mask_bytes` with the model at the given locations.
 
-        `should_cancel` is polled during the weight download (every chunk and
-        every backoff slice); a cancel there raises
-        `engines.model_download.DownloadCancelled`. Generation itself is not
+        `gguf_path` and `components_dir` are the absolute locations Rust resolved;
+        one pipeline is resident at a time, keyed by both. Generation is not
         interruptible here.
+
+        # Raises
+        What `require_paths` raises, before any image is decoded or any memory is
+        leased; `ValueError` for bad parameters or a mismatched mask.
         """
         normalized = normalize_flux_fill_params(params)
+        gguf, components = require_paths(gguf_path, components_dir)
         image_rgb = _decode_image_rgb(image_bytes)
         mask_u8 = _decode_mask(mask_bytes, expected_hw=image_rgb.shape[:2])
 
-        # 1) Make sure the weights are on disk (streams download progress).
-        self.ensure_model(normalized["quant"], progress_callback, should_cancel)
-
-        quant = normalized["quant"]
-        model_key = f"flux_fill:{quant}"
+        model_key = f"flux_fill:{gguf}:{components}"
         # Pre-load size: the GGUF transformer plus every diffusers component
         # `_ensure_pipeline_locked` loads. The device is the one that load
         # will pick (a read-only probe, made current only by the load); with
         # CPU offload the weights stay in RAM, so they are host-accounted.
         hint_device = "cpu" if normalized["cpu_offload"] else resolve_discrete_backend_device("cuda", honour_configured=False)
-        hint = hint_from_files([gguf_path(quant), _components_dir()], hint_device)
+        hint = hint_from_files([gguf, components], hint_device)
         lease = self._model_manager.begin_model_use(
             model_key,
             unload_callback=lambda: self._unload_key(model_key),
@@ -299,7 +270,7 @@ class FluxFillInpaintService:
                 # Load scope: only a failure in here is a failed LOAD, and only
                 # then may the manager drop its entry for `model_key`.
                 try:
-                    pipe = self._ensure_pipeline_locked(normalized, model_key)
+                    pipe = self._ensure_pipeline_locked(normalized, gguf, components, model_key)
                 except Exception:
                     if lease.needs_load:
                         lease.mark_load_failed()
@@ -325,106 +296,12 @@ class FluxFillInpaintService:
             "source_size": [int(image_rgb.shape[1]), int(image_rgb.shape[0])],
             "device": str(self._device) if self._device is not None else "cpu",
             "mode": normalized["mode"],
-            "quant": quant,
         }
 
-    # ---- model download ----
-    def ensure_model(
-        self,
-        quant: str,
-        progress_callback: ProgressCb | None,
-        should_cancel: Callable[[], bool] | None = None,
-    ) -> None:
-        """Download the selected GGUF quant + diffusers components into side_models.
-
-        Files already present at the size the hub listing announced are skipped.
-        The listing is fetched only when a file is missing: the last resolved
-        plan is cached next to the model (`_load_cached_plan`), so a complete
-        model runs offline. Without a cache (a model downloaded by an older
-        build) a failed listing is tolerated when the quant and the components
-        are already on disk — every published file passed its size / sha256
-        gate — and logged; otherwise it raises. Progress is reported in bytes via `progress_callback("download", done,
-        total, label)`; a transient network failure is retried by the shared
-        helper and shown as a retry `label` on the same frame shape, not as an
-        error. `should_cancel` is polled per chunk and during every backoff wait.
-
-        Runs OUTSIDE `self._lock` on purpose — a multi-GB download must never
-        block `health()`, `unload()` or an eviction callback — so two concurrent
-        first uses reach this method at once. Each individual file is serialized
-        and staged privately by `_download_file_streaming`; a file the other
-        thread already finished is skipped here rather than fetched twice.
-        """
-        quant = normalize_quant(quant)
-        os.makedirs(_flux_dir(), exist_ok=True)
-        os.makedirs(_components_dir(), exist_ok=True)
-
-        cached = _load_cached_plan(quant)
-        if cached is not None and all(_is_complete_file(item["dest"], int(item["size"])) for item in cached):
-            return
-        try:
-            plan = _build_download_plan(quant)
-        except RuntimeError:
-            if cached is None and _is_nonempty_file(gguf_path(quant)) and _components_present():
-                log.warning(
-                    "FLUX Fill: listing failed and no cached plan exists for %s; running the "
-                    "model already on disk without re-checking it against the hub",
-                    quant,
-                    exc_info=True,
-                )
-                return
-            raise
-        _save_cached_plan(quant, plan)
-        # Filter to missing files only.
-        missing = [item for item in plan if not _is_complete_file(item["dest"], int(item["size"]))]
-        if not missing:
-            return
-
-        total_bytes = sum(int(item["size"]) for item in missing)
-        done_bytes = 0
-        cb = progress_callback
-        callback_failed = False
-
-        def report(label: str) -> None:
-            nonlocal callback_failed
-            if cb is None:
-                return
-            try:
-                cb("download", int(done_bytes), int(max(total_bytes, 1)), label)
-            except Exception as exc:  # noqa: BLE001 - progress is best-effort, the download is not
-                # A broken progress sink must not abort a multi-GB transfer, but
-                # it must not vanish either. Logged once per call: it fires per
-                # chunk, and thousands of identical lines bury the log.
-                if not callback_failed:
-                    callback_failed = True
-                    log.warning(
-                        "FLUX Fill: progress callback failed during the weight download "
-                        "(label=%r); further progress errors of this download are not logged",
-                        label,
-                        exc_info=exc,
-                    )
-
-        report("Подготовка загрузки модели…")
-        for item in missing:
-            name = os.path.basename(item["dest"])
-            base = done_bytes
-
-            def on_chunk(n: int) -> None:
-                nonlocal done_bytes
-                done_bytes = base + n
-                report(f"Скачивание {name}")
-
-            def on_retry(event: RetryEvent) -> None:
-                report(retry_progress_label(name, event))
-
-            _download_file_streaming(
-                item["url"], item["dest"], int(item["size"]), on_chunk,
-                expected_sha256=item["sha256"], on_retry=on_retry, should_cancel=should_cancel,
-            )
-            done_bytes = base + int(item["size"])
-            report(f"Скачано {name}")
-
     # ---- pipeline ----
-    def _ensure_pipeline_locked(self, normalized: dict[str, Any], model_key: str) -> Any:
+    def _ensure_pipeline_locked(
+        self, normalized: dict[str, Any], gguf: str, components: str, model_key: str
+    ) -> Any:
         """Return the cached pipeline for `model_key`, building it if needed.
 
         Caller must hold `self._lock`. A pipeline built for another key is
@@ -432,11 +309,11 @@ class FluxFillInpaintService:
         `normalized["cpu_offload"]`: either accelerate model CPU offload (weights
         stay in RAM, one component on the GPU at a time) or a full move onto the
         selected discrete GPU. Both placements route through `rocm_mmap_transfer`
-        and are unchanged off ROCm.
+        and are unchanged off ROCm. `gguf` and `components` passed `require_paths`.
 
         # Raises
-        `FileNotFoundError` if the selected GGUF quant or the diffusers
-        components are missing from `side_models`.
+        `FileNotFoundError` if the vendored transformer config is missing from
+        the install.
         """
         if self._pipe is not None and self._active_key == model_key:
             return self._pipe
@@ -465,25 +342,22 @@ class FluxFillInpaintService:
             GGUFQuantizationConfig,
         )
 
-        quant = normalized["quant"]
-        gguf = gguf_path(quant)
-        if not _is_nonempty_file(gguf):
-            raise FileNotFoundError(f"GGUF не найден: {gguf}")
-        if not _components_present():
-            raise FileNotFoundError(
-                f"Компоненты Flux Fill не загружены: {_components_dir()}"
-            )
+        config_dir = _transformer_config_dir()
 
         dtype = torch.bfloat16 if normalized["dtype"] == "bf16" else torch.float16
         device = _select_discrete_device()
 
+        # `config=` plus `local_files_only=True` is what keeps diffusers off the
+        # gated Hub repo; see `_transformer_config_dir`.
         transformer = FluxTransformer2DModel.from_single_file(
             gguf,
+            config=config_dir,
+            local_files_only=True,
             quantization_config=GGUFQuantizationConfig(compute_dtype=dtype),
             torch_dtype=dtype,
         )
         pipe = FluxFillPipeline.from_pretrained(
-            _components_dir(),
+            components,
             transformer=transformer,
             torch_dtype=dtype,
         )
@@ -625,218 +499,16 @@ class FluxFillInpaintService:
 
 
 # =====================================================================
-#  Download plumbing
+#  Model files
 # =====================================================================
-def _build_download_plan(quant: str) -> list[dict[str, Any]]:
-    """Returns [{url, dest, size, sha256}] for the GGUF quant + all component files.
-
-    `sha256` is the listing's LFS digest (`None` for a non-LFS file) and is
-    checked on the complete file before it is published. `size` is the length
-    the hub listing announced, in bytes; it is the download's size gate (`0` only when the listing named the file without
-    a size, which is logged). The listing is mandatory: without it there is no
-    size to check a ~12 GB file against.
-
-    # Errors
-    `RuntimeError` when a repository listing cannot be fetched or the selected
-    GGUF quant is not in its repository.
-    """
-    from huggingface_hub import HfApi, hf_hub_url
-
-    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-    api = HfApi(token=token)
-    plan: list[dict[str, Any]] = []
-
-    # GGUF transformer (single file).
-    gname = gguf_filename(quant)
-    try:
-        info = api.model_info(GGUF_REPO, files_metadata=True)
-    except Exception as exc:  # noqa: BLE001 - every hub failure is the same refusal here
-        log.error("FLUX Fill: listing of %s failed: %s", GGUF_REPO, exc)
-        raise RuntimeError(f"Не удалось получить список файлов {GGUF_REPO}: {exc}") from exc
-    gsib = next((sib for sib in info.siblings or [] if sib.rfilename == gname), None)
-    if gsib is None:
-        raise RuntimeError(f"Файл {gname} не найден в репозитории {GGUF_REPO}.")
-    plan.append({
-        "url": hf_hub_url(GGUF_REPO, gname),
-        "dest": gguf_path(quant),
-        "size": _listed_size(GGUF_REPO, gsib),
-        "sha256": hub_lfs_sha256(gsib),
-    })
-
-    # diffusers components from the open Flex.1-alpha repo.
-    try:
-        comp_info = api.model_info(COMPONENTS_REPO, files_metadata=True)
-        siblings = comp_info.siblings or []
-    except Exception as exc:
-        raise RuntimeError(f"Не удалось получить список файлов {COMPONENTS_REPO}: {exc}") from exc
-    for sib in siblings:
-        path = sib.rfilename
-        if not any(path == p or path.startswith(p) for p in COMPONENT_PREFIXES):
-            continue
-        plan.append({
-            "url": hf_hub_url(COMPONENTS_REPO, path),
-            "dest": os.path.join(_components_dir(), *path.split("/")),
-            "size": _listed_size(COMPONENTS_REPO, sib),
-            "sha256": hub_lfs_sha256(sib),
-        })
-    return plan
-
-
-#: Format version of the cached plan file; another version is ignored and refetched.
-_PLAN_CACHE_VERSION = 1
-
-
-def _plan_cache_path(quant: str) -> str:
-    """`<flux dir>/flux1-fill-dev-<quant>.listing.json`: the last resolved plan of `quant`."""
-    return os.path.join(_flux_dir(), f"flux1-fill-dev-{quant}.listing.json")
-
-
-def _save_cached_plan(quant: str, plan: list[dict[str, Any]]) -> None:
-    """Persist `plan` (as `_build_download_plan` returned it) for offline runs; atomic.
-
-    Destinations are stored relative to `_flux_dir()`, so a moved installation
-    still finds its files. A write failure only costs the offline shortcut, so
-    it is logged and not raised.
-    """
-    root = _flux_dir()
-    payload = {
-        "version": _PLAN_CACHE_VERSION,
-        "quant": quant,
-        "files": [
-            {
-                "url": item["url"],
-                "rel": os.path.relpath(item["dest"], root),
-                "size": int(item["size"]),
-                "sha256": item["sha256"],
-            }
-            for item in plan
-        ],
-    }
-    path = _plan_cache_path(quant)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-        os.replace(tmp, path)
-    except OSError as exc:
-        log.warning("FLUX Fill: could not cache the download plan at %s: %s", path, exc)
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        except OSError as cleanup_exc:
-            log.warning("FLUX Fill: could not remove %s: %s", tmp, cleanup_exc)
-
-
-def _load_cached_plan(quant: str) -> list[dict[str, Any]] | None:
-    """The plan `_save_cached_plan` stored for `quant`, or `None` (absent, unreadable, foreign).
-
-    An unreadable or malformed cache is logged and ignored: the caller then
-    fetches the listing as if there were none. A destination that would leave
-    `_flux_dir()` (absolute, or with `..`) invalidates the whole cache.
-    """
-    path = _plan_cache_path(quant)
-    try:
-        with open(path, encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        log.warning("FLUX Fill: ignoring the unreadable cached plan %s: %s", path, exc)
-        return None
-    root = _flux_dir()
-    try:
-        if payload["version"] != _PLAN_CACHE_VERSION or payload["quant"] != quant:
-            log.info("FLUX Fill: ignoring the cached plan %s of another version or quant", path)
-            return None
-        plan = []
-        for entry in payload["files"]:
-            rel = str(entry["rel"])
-            parts = rel.replace("\\", "/").split("/")
-            if os.path.isabs(rel) or ".." in parts:
-                raise ValueError(f"destination {rel!r} leaves the model directory")
-            sha256 = entry["sha256"]
-            plan.append({
-                "url": str(entry["url"]),
-                "dest": os.path.join(root, *parts),
-                "size": int(entry["size"]),
-                "sha256": None if sha256 is None else str(sha256),
-            })
-        if not plan:
-            raise ValueError("the plan lists no file")
-    except (KeyError, TypeError, ValueError) as exc:
-        log.warning("FLUX Fill: ignoring the malformed cached plan %s: %s", path, exc)
-        return None
-    return plan
-
-
-def _listed_size(repo: str, sib: Any) -> int:
-    """The announced size of listing entry `sib`, `0` (logged) when the hub gave none."""
-    size = int(getattr(sib, "size", 0) or 0)
-    if size <= 0:
-        log.warning(
-            "FLUX Fill: %s announced no size for %s; only a body shorter than its own "
-            "Content-Length can be detected for this file",
-            repo,
-            getattr(sib, "rfilename", "?"),
-        )
-    return size
-
-
-def _download_file_streaming(
-    url: str,
-    dest: str,
-    expected_size: int,
-    on_chunk: Callable[[int], None],
-    *,
-    expected_sha256: str | None = None,
-    on_retry: Callable[[RetryEvent], None] | None = None,
-    should_cancel: Callable[[], bool] | None = None,
-) -> bool:
-    """Download `url` to `dest`, reporting cumulative bytes. Returns whether it ran.
-
-    The bearer header, the serialization, the process-private `.part` staging
-    file, the retry/resume loop, the size gate and the atomic publish all belong
-    to `engines.model_download.download_bearer_to_path`: IPC dispatches onto a
-    thread pool, so two first uses of the same quant can otherwise write into one
-    staging file at the same time — a ~22 GB corruption window here. A file
-    another thread already finished is skipped, not refetched; a failed transfer
-    keeps its bytes so the next attempt resumes them.
-
-    `expected_size` is the listing's size (`0` = unknown) and `expected_sha256`
-    the listing's LFS digest (`None` for a non-LFS file): together they are the
-    gate a staged file passes before it is published. The token stays THIS
-    module's business: FLUX.1-Fill reads it from the process environment
-    (`HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`), while the FLUX.2 klein downloader
-    receives it as a request field, so the shared helper takes it as an argument
-    and never looks the environment up itself.
-
-    # Errors
-    Propagates the helper's errors (`DownloadCancelled`, `DownloadError`
-    subclasses, `requests.HTTPError`, `RuntimeError` for disk failures).
-    """
-    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-    return download_bearer_to_path(
-        url,
-        dest,
-        token=token,
-        expected_size=expected_size,
-        expected_sha256=expected_sha256,
-        should_cancel=should_cancel,
-        on_progress=lambda done, _expected: on_chunk(done),
-        on_retry=on_retry,
-    )
-
-
-def _components_present() -> bool:
+def _components_present(components_dir: str) -> bool:
     """Heuristic: model_index.json + the four big weight files exist non-empty."""
-    cd = _components_dir()
     required = (
-        os.path.join(cd, "model_index.json"),
-        os.path.join(cd, "vae", "diffusion_pytorch_model.safetensors"),
-        os.path.join(cd, "text_encoder", "model.safetensors"),
-        os.path.join(cd, "text_encoder_2", "model-00001-of-00002.safetensors"),
-        os.path.join(cd, "tokenizer_2", "spiece.model"),
+        os.path.join(components_dir, "model_index.json"),
+        os.path.join(components_dir, "vae", "diffusion_pytorch_model.safetensors"),
+        os.path.join(components_dir, "text_encoder", "model.safetensors"),
+        os.path.join(components_dir, "text_encoder_2", "model-00001-of-00002.safetensors"),
+        os.path.join(components_dir, "tokenizer_2", "spiece.model"),
     )
     return all(_is_nonempty_file(p) for p in required)
 
@@ -844,16 +516,6 @@ def _components_present() -> bool:
 def _is_nonempty_file(path: str) -> bool:
     try:
         return os.path.isfile(path) and os.path.getsize(path) > 0
-    except OSError:
-        return False
-
-
-def _is_complete_file(path: str, expected_size: int) -> bool:
-    """Whether `path` is on disk at `expected_size` bytes (non-empty when the size is unknown)."""
-    if expected_size <= 0:
-        return _is_nonempty_file(path)
-    try:
-        return os.path.isfile(path) and os.path.getsize(path) == expected_size
     except OSError:
         return False
 
@@ -1010,7 +672,7 @@ def _materialize_components_for_offload(pipe: Any, device: Any) -> None:
 def _apply_miopen_fast() -> None:
     """MIOpen immediate mode — set before torch import (mirrors rocm_runtime.py)."""
     os.environ.setdefault("MIOPEN_FIND_MODE", "2")
-    cache_root = os.path.join(os.path.dirname(os.path.dirname(_flux_dir())), ".cache", "miopen")
+    cache_root = os.fspath(side_models_root().parent / ".cache" / "miopen")
     try:
         user_db = os.path.join(cache_root, "user_db")
         kernels = os.path.join(cache_root, "kernels")

@@ -5,11 +5,12 @@ Purpose:
 The pinned catalog of EXTERNAL (third-party) models the application downloads itself:
 Baberu OCR, the three PaddleOCR-VL variants, the Surya detection and recognition
 checkpoints, the SDXL diffusers configs, the curated SDXL inpainting model, the FLUX.2
-klein 4B and 9B packages (in the submodule `flux2_klein`, re-exported here) and the FLUX.3
-klein package (in the submodule `flux3_klein`, re-exported here) (the EasyOCR
+klein 4B and 9B packages (in the submodule `flux2_klein`, re-exported here), the FLUX.3
+klein package (in the submodule `flux3_klein`, re-exported here), FLUX.1 Fill (`flux1_fill`),
+the watermark-removal networks (`watermark`) and MangaOCR PyTorch (`manga_ocr`) (the EasyOCR
 specs live with their language rule in `easyocr.rs`). This file is the single owner of each
-model's source (Hugging Face repository + pinned commit + gated flag, or HTTPS base URL), file
-allowlist (exact size + sha256) and target directory under the caller's `side_models` root.
+model's source (Hugging Face repository + pinned commit + gated flag, HTTPS base URL or Google
+Drive file id), file allowlist (exact size + sha256) and target directory under the caller's `side_models` root.
 Nothing else in the workspace may spell these values; the Python backend receives resolved
 paths and never downloads these models.
 
@@ -30,6 +31,13 @@ Key items:
   `flux3_klein_dit_reads_root_config`, `flux3_klein_dit_relative_path`, `flux3_klein_encoder_relative_path`,
   `flux3_klein_spec_role` + `Flux3SpecRole`, `flux3_klein_package_specs_for`,
   `flux3_klein_sdcpp_paths`).
+- Re-exported from `flux1_fill`: the `FLUX1_FILL_*` statics, `flux1_fill_gguf_spec`,
+  `flux1_fill_package_specs`, `flux1_fill_spec_role` + `Flux1FillSpecRole`.
+- Re-exported from `watermark`: `WatermarkModel`, the `WATERMARK_*_WEIGHTS` statics,
+  `watermark_weights_spec`, `watermark_code_spec`, `watermark_package_specs`,
+  `watermark_spec_role` + `WatermarkSpecRole`. The code specs are built from
+  `modules/ai_backend/watermark/code_manifest.json`.
+- Re-exported from `manga_ocr`: `MANGA_OCR_BASE_TORCH`.
 - `SdCppComponentPaths`: the three files Stable-Diffusion.cpp loads for one image-edit model
   (diffusion, VAE, LLM text encoder), as both FLUX submodules resolve them.
 - `all_specs()`: every spec of the application (catalog + EasyOCR), for whole-catalog
@@ -50,9 +58,16 @@ use std::path::{Path, PathBuf};
 
 use super::external::{DirLayout, ExternalFile, ExternalModelSpec, ExternalSource};
 
+mod flux1_fill;
 mod flux2_klein;
 mod flux3_klein;
+mod manga_ocr;
+mod watermark;
 
+pub use flux1_fill::{
+    FLUX1_FILL_COMPONENTS, FLUX1_FILL_GGUF_Q3_K_S, FLUX1_FILL_GGUF_Q4_0, FLUX1_FILL_GGUF_Q4_1, FLUX1_FILL_GGUF_Q4_K_S, FLUX1_FILL_GGUF_Q5_0, FLUX1_FILL_GGUF_Q5_1, FLUX1_FILL_GGUF_Q5_K_S,
+    FLUX1_FILL_GGUF_Q6_K, FLUX1_FILL_GGUF_Q8_0, Flux1FillSpecRole, flux1_fill_gguf_spec, flux1_fill_package_specs, flux1_fill_spec_role,
+};
 pub use flux2_klein::{
     FLUX2_KLEIN_4B_BASE, FLUX2_KLEIN_4B_TEXT_ENCODER_BF16, FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE, FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q4_K_M, FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q5_K_M,
     FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q6_K, FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q8_0, FLUX2_KLEIN_4B_TRANSFORMER_BF16, FLUX2_KLEIN_4B_TRANSFORMER_GGUF_Q4_K_M,
@@ -69,6 +84,12 @@ pub use flux3_klein::{
     FLUX3_KLEIN_DIT_GGUF_Q8_0, FLUX3_KLEIN_DIT_NVFP4, FLUX3_KLEIN_TEXT_ENCODER_BF16, FLUX3_KLEIN_TEXT_ENCODER_GGUF_Q4_K_M, FLUX3_KLEIN_TEXT_ENCODER_GGUF_Q8_0,
     Flux3SpecRole, flux3_klein_dit_reads_root_config, flux3_klein_dit_relative_path, flux3_klein_dit_spec, flux3_klein_encoder_relative_path, flux3_klein_encoder_spec, flux3_klein_package_specs,
     flux3_klein_package_specs_for, flux3_klein_sdcpp_paths, flux3_klein_spec_role,
+};
+
+pub use manga_ocr::MANGA_OCR_BASE_TORCH;
+pub use watermark::{
+    WATERMARK_SLBR_WEIGHTS, WATERMARK_SPLITNET_WEIGHTS, WATERMARK_WDNET_WEIGHTS, WatermarkModel, WatermarkSpecRole, watermark_code_spec, watermark_package_specs, watermark_spec_role,
+    watermark_weights_spec,
 };
 
 /// The three model files Stable-Diffusion.cpp is given for one image-edit selection (its
@@ -413,7 +434,8 @@ impl PaddleVlVariant {
     }
 }
 
-/// Every external spec the application downloads: this catalog plus the EasyOCR scripts.
+/// Every external spec the application downloads: this catalog plus the EasyOCR scripts. Cheap,
+/// but not free: it builds a `Vec`, and the first call parses the watermark code manifest.
 #[must_use]
 pub fn all_specs() -> Vec<&'static ExternalModelSpec> {
     let mut specs: Vec<&'static ExternalModelSpec> = vec![
@@ -429,6 +451,9 @@ pub fn all_specs() -> Vec<&'static ExternalModelSpec> {
     ];
     specs.extend(flux2_klein::FLUX2_KLEIN_SPECS);
     specs.extend(flux3_klein::FLUX3_KLEIN_SPECS);
+    specs.extend(flux1_fill::FLUX1_FILL_SPECS);
+    specs.extend(watermark::watermark_specs());
+    specs.push(&MANGA_OCR_BASE_TORCH);
     specs.extend(super::easyocr::EasyOcrScript::ALL.into_iter().map(super::easyocr::easyocr_spec));
     specs
 }

@@ -65,7 +65,7 @@ impl RegionEditHost {
     /// - the frame is locked (D15): engines declare different mask layers, so a switch would
     ///   have to discard painted work;
     /// - the selected engine says a switch is unsafe right now
-    ///   ([`AiEngine::switch_block_reason`]) — a model download in flight, which no frame
+    ///   ([`AiEngine::switch_block_reason`]) — a model job on its own bundle, which no frame
     ///   state describes.
     ///
     /// The frame lock is tested FIRST and keeps its own wording: it is the older and more
@@ -305,10 +305,7 @@ impl RegionEditHost {
     /// «Заполнить обведённое» needs neither, so it fills the selected layer at once
     /// ([`Self::fill_enclosed_in_frame`]), like the undo and erase buttons of the mask actions.
     pub(super) fn draw_mask_generation(&mut self, ui: &mut egui::Ui) {
-        let busy = self.mask_generation_rx.is_some() || self.pending_load.is_some();
-        // The ✓/«скачать» marks of the watermark catalog come from the backend and are fetched
-        // lazily: at most one query in flight, and never while a detection is running.
-        self.mask_generation.refresh_watermark_catalog(self.backend_available, busy);
+        self.mask_generation.refresh_watermark_catalog(ui.ctx());
 
         let torch_available = self.torch_available;
         let section_id = ui.make_persistent_id(self.spec.mask_generation_section_salt);

@@ -6,7 +6,10 @@ Unit tests for the Flux Fill parameter normalization and for the ROCm mmap->GPU
 staging seam of the pipeline placement.
 
 Main responsibilities:
-- verify mode/quant validation and numeric clamping of the generation params;
+- verify mode validation and numeric clamping of the generation params;
+- verify `require_paths` refuses a relative path, a non-GGUF file and missing
+  files, and that a run refuses them before any lease, never reaching a download
+  (this backend has no download path left);
 - verify the plain placement path moves the pipeline inside the staging patch;
 - verify the CPU-offload path re-homes the safetensors components in anonymous
   host memory (staged move to the GPU, then back) before accelerate installs its
@@ -15,27 +18,14 @@ Main responsibilities:
   or no longer file-backed (an fp16 run casts them into anonymous memory), and
   that it frees the allocator cache between components;
 - verify a failed move degrades to a warning instead of a failed load;
+- verify the GGUF transformer loads from the vendored config directory with
+  `local_files_only=True`, so diffusers never contacts the gated Hub repo, and that
+  a missing vendored config is an explicit error before any load;
 - verify unloading and swapping quants drop the pipeline and report it;
-- verify two concurrent first uses of the same quant stage the download once,
-  into a process-private file, instead of writing over each other;
-- verify the download rides the shared retrying primitive: a dropped connection
-  is retried and resumed with `Range`, a failure that ends the call parks the
-  bytes for the next attempt, and the listing size is the integrity gate;
-- verify the download plan refuses instead of guessing: a failed GGUF listing or
-  a quant missing from it raises, and every planned size comes from the listing;
-- verify `ensure_model` reports a retry as an ordinary `download` frame with a
-  retry label, threads `should_cancel` into the transfer, and logs (once) rather
-  than swallows a failing progress callback;
-- verify the resolved plan is cached next to the model: a complete model runs
-  with no listing at all, a missing file refetches the listing, a malformed or
-  escaping cache is ignored, and without a cache a failed listing is tolerated
-  only when the model is already on disk.
 
 Notes:
 - Fake `torch` and `diffusers` modules are injected into `sys.modules`, so the
-  tests need neither package, nor the FLUX weights, nor a GPU. The weight
-  transfer runs for real against a fake transport installed in the shared
-  primitive's `_default_get` / `_default_sleep` seams; no network, no waiting.
+  tests need neither package, nor the FLUX weights, nor a GPU.
 - Whether the staging patch does anything on the current host is
   `rocm_mmap_transfer`'s own contract (covered by `test_rocm_mmap_transfer.py`).
   What is pinned here is only how the service drives it.
@@ -43,19 +33,30 @@ Notes:
 
 from __future__ import annotations
 
-import hashlib
+import json
+import os
 import sys
 import tempfile
-import threading
-import time
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from modules.ai_backend.engines import model_download as md
 from modules.ai_backend.inpaint import flux_fill as svc
 from modules.ai_backend.runtime.model_manager import SmallModelManager
+
+
+#: Fictional model locations, for the tests that never open them.
+GGUF = "/m/flux/flux1-fill-dev-Q8_0.gguf"
+COMPONENTS = "/m/flux/components"
+#: What `_components_present` requires under `components_dir`.
+COMPONENT_FILES = (
+    "model_index.json",
+    "vae/diffusion_pytorch_model.safetensors",
+    "text_encoder/model.safetensors",
+    "text_encoder_2/model-00001-of-00002.safetensors",
+    "tokenizer_2/spiece.model",
+)
 
 
 class NormalizeFluxFillParamsTests(unittest.TestCase):
@@ -67,9 +68,11 @@ class NormalizeFluxFillParamsTests(unittest.TestCase):
         out = svc.normalize_flux_fill_params({"mode": "object_removal"})
         self.assertEqual(out["prompt"], svc.OBJECT_REMOVAL_PROMPT)
 
-    def test_unknown_quant_falls_back_to_default(self) -> None:
+    def test_quant_is_not_a_parameter(self) -> None:
+        # The silent Q8_0 fallback lived here; the model file is now the request's
+        # `gguf_path`, so a stale `quant` selects nothing.
         out = svc.normalize_flux_fill_params({"mode": "inpaint", "quant": "Q9_K_XXL"})
-        self.assertEqual(out["quant"], svc.DEFAULT_QUANT)
+        self.assertNotIn("quant", out)
 
     def test_numeric_clamping(self) -> None:
         out = svc.normalize_flux_fill_params(
@@ -395,6 +398,8 @@ class PipelinePlacementTests(unittest.TestCase):
 
         self.pipes: list[FakePipe] = []
         pipes = self.pipes
+        self.single_file_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        single_file_calls = self.single_file_calls
 
         class FluxFillPipeline:
             @staticmethod
@@ -405,7 +410,8 @@ class PipelinePlacementTests(unittest.TestCase):
 
         class FluxTransformer2DModel:
             @staticmethod
-            def from_single_file(*_args: object, **_kwargs: object) -> object:
+            def from_single_file(*args: object, **kwargs: object) -> object:
+                single_file_calls.append((args, kwargs))
                 return object()
 
         diffusers = types.ModuleType("diffusers")
@@ -423,7 +429,7 @@ class PipelinePlacementTests(unittest.TestCase):
         for name, replacement in (
             ("patched_module_to", self.recorder),
             ("_is_nonempty_file", lambda _path: True),
-            ("_components_present", lambda: True),
+            ("_components_present", lambda _components_dir: True),
             ("_select_discrete_device", _FakeDevice),
             ("_apply_miopen_fast", lambda: None),
             (
@@ -437,11 +443,11 @@ class PipelinePlacementTests(unittest.TestCase):
 
         self.service = svc.FluxFillInpaintService(SmallModelManager())
 
-    def _build(self, model_key: str = "flux_fill:test", **overrides: object):
+    def _build(self, model_key: str = "flux_fill:test", *, gguf: str = GGUF, **overrides: object):
         params: dict[str, object] = {"mode": "inpaint"}
         params.update(overrides)
         normalized = svc.normalize_flux_fill_params(params)
-        return self.service._ensure_pipeline_locked(normalized, model_key)
+        return self.service._ensure_pipeline_locked(normalized, gguf, COMPONENTS, model_key)
 
     def test_plain_placement_moves_pipeline_inside_staging_patch(self) -> None:
         pipe = self._build(cpu_offload=False)
@@ -468,428 +474,136 @@ class PipelinePlacementTests(unittest.TestCase):
         self.assertEqual(len(self.pipes), 1)
 
     def test_quant_swap_rebuilds_and_reports_the_previous_key(self) -> None:
-        self._build("flux_fill:Q8_0", quant="Q8_0")
+        self._build("flux_fill:Q8_0")
         with patch.object(self.service._model_manager, "mark_unloaded") as unloaded:
-            second = self._build("flux_fill:Q4_0", quant="Q4_0")
+            second = self._build("flux_fill:Q4_0")
 
         unloaded.assert_called_once_with("flux_fill:Q8_0")
         self.assertEqual(len(self.pipes), 2)
         self.assertIs(second, self.pipes[1])
         self.assertEqual(self.service._active_key, "flux_fill:Q4_0")
 
+    def test_transformer_loads_from_the_vendored_config_without_the_hub(self) -> None:
+        self._build()
 
-class _SlowFluxResponse:
-    """Streaming stand-in whose body arrives slowly, one distinct payload per GET.
+        self.assertEqual(len(self.single_file_calls), 1)
+        args, kwargs = self.single_file_calls[0]
+        self.assertEqual(args, (GGUF,))
+        self.assertIs(kwargs["local_files_only"], True)
+        config = kwargs["config"]
+        # diffusers takes only a `str`, and any other type or a directory that does
+        # not exist would not be the local-config path of `from_single_file`.
+        self.assertIsInstance(config, str)
+        self.assertTrue((Path(config) / "config.json").is_file())
+        self.assertEqual(Path(config).parent, Path(svc.__file__).resolve().parent)
 
-    Distinct payloads are the point: if two callers stage into the same file
-    their bytes interleave, and the published result matches neither request.
-    """
+    def test_a_missing_vendored_config_refuses_the_load(self) -> None:
+        with tempfile.TemporaryDirectory() as empty:
+            with patch.object(svc, "_TRANSFORMER_CONFIG_DIR", Path(empty)):
+                with self.assertRaisesRegex(FileNotFoundError, "config.json"):
+                    self._build()
 
-    def __init__(self, payload: bytes) -> None:
-        self._payload = payload
-        self.headers = {"Content-Length": str(len(payload))}
-
-    def __enter__(self) -> "_SlowFluxResponse":
-        return self
-
-    def __exit__(self, *_exc_info: object) -> bool:
-        return False
-
-    def raise_for_status(self) -> None:
-        return None
-
-    def iter_content(self, chunk_size: int = 1 << 20):
-        for start in range(0, len(self._payload), 4096):
-            yield self._payload[start : start + 4096]
-            time.sleep(0.01)
+        self.assertEqual(self.single_file_calls, [])
+        self.assertEqual(self.pipes, [])
 
 
-class WeightDownloadConcurrencyTests(unittest.TestCase):
-    """IPC dispatches onto a thread pool, so two first uses of a quant can race.
+class VendoredTransformerConfigTests(unittest.TestCase):
+    """The vendored file must describe the Fill model, not plain FLUX.1."""
 
-    FLUX stages ~22 GB per quant, so a staging file shared between requests is a
-    very wide corruption window: both writers truncate and rewrite the same path,
-    one can hand a half-rewritten file to the reader, and the loser's
-    `os.replace` fails outright because the winner already moved it away.
-    """
+    def test_config_is_the_fill_transformer(self) -> None:
+        path = svc._TRANSFORMER_CONFIG_DIR / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(config["_class_name"], "FluxTransformer2DModel")
+        # 64 latent + 256 mask + 64 masked-image channels; the plain model has 64.
+        self.assertEqual(config["in_channels"], 384)
+        self.assertEqual(config["out_channels"], 64)
+
+
+class RequirePathsTests(unittest.TestCase):
+    """A location that does not hold the model is refused; nothing can fetch it."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.dest = self.root / "flux1-fill-dev-Q8_0.gguf"
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.gguf = self.root / "flux1-fill-dev-Q8_0.gguf"
+        self.gguf.write_bytes(b"GGUF")
+        self.components = self.root / "components"
+        for relative in COMPONENT_FILES:
+            path = self.components / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x")
 
-        self.payloads: list[bytes] = []
-        self.requests_seen: list[dict[str, str]] = []
-        self.lock = threading.Lock()
-
-        def get(url: str, **kwargs: object) -> _SlowFluxResponse:
-            with self.lock:
-                index = len(self.requests_seen)
-                headers = kwargs.get("headers")
-                self.requests_seen.append(dict(headers) if isinstance(headers, dict) else {})
-                payload = bytes([65 + index]) * 40960
-                self.payloads.append(payload)
-            return _SlowFluxResponse(payload)
-
-        self.sleeps: list[float] = []
-        self._install(get)
-
-    def _install(self, get: object) -> None:
-        """Route the shared primitive's transport and clock seams to fakes."""
-        for name, value in (("_default_get", get), ("_default_sleep", self.sleeps.append)):
-            seam = patch.object(md, name, value)
-            seam.start()
-            self.addCleanup(seam.stop)
-
-    def _fetch(self, expected_size: int = 40960) -> bool:
-        return svc._download_file_streaming(
-            "https://hf/flux.gguf", str(self.dest), expected_size, lambda _n: None
+    def _call(self, gguf: object = None, components: object = None) -> tuple[str, str]:
+        return svc.require_paths(
+            os.fspath(self.gguf) if gguf is None else gguf,
+            os.fspath(self.components) if components is None else components,
         )
 
-    def _download(self, errors: list[BaseException]) -> None:
-        try:
-            self._fetch()
-        except BaseException as exc:  # noqa: BLE001 - re-raised by the assertion below
-            errors.append(exc)
+    def test_a_complete_model_passes_unchanged(self) -> None:
+        self.assertEqual(self._call(), (os.fspath(self.gguf), os.fspath(self.components)))
 
-    def test_two_concurrent_downloads_fetch_once_and_do_not_corrupt(self) -> None:
-        errors: list[BaseException] = []
-        threads = [threading.Thread(target=self._download, args=(errors,)) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=60)
+    def test_any_quant_on_disk_is_accepted(self) -> None:
+        # The quant list is the Rust catalog's: the backend judges the file, not its name.
+        other = self.root / "flux1-fill-dev-Q9_K_XXL.gguf"
+        other.write_bytes(b"GGUF")
+        self.assertEqual(self._call(os.fspath(other))[0], os.fspath(other))
 
-        self.assertEqual(errors, [])
-        # The loser re-checks under the lock: a ~22 GB refetch is not free.
-        self.assertEqual(len(self.requests_seen), 1)
-        self.assertEqual(self.dest.read_bytes(), self.payloads[0])
-        self.assertEqual(list(self.root.glob("*.part")), [])
+    def test_a_relative_path_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "gguf_path"):
+            self._call("flux1-fill-dev-Q8_0.gguf")
+        with self.assertRaisesRegex(ValueError, "components_dir"):
+            self._call(components="components")
 
-    def test_a_present_file_is_not_downloaded_again(self) -> None:
-        self.dest.write_bytes(b"A" * 40960)
+    def test_an_empty_path_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "gguf_path"):
+            self._call("  ")
 
-        self.assertFalse(self._fetch())
-        self.assertEqual(self.requests_seen, [])
+    def test_a_file_that_is_no_gguf_is_refused(self) -> None:
+        other = self.root / "model.safetensors"
+        other.write_bytes(b"x")
+        with self.assertRaisesRegex(ValueError, "GGUF"):
+            self._call(os.fspath(other))
 
-    def test_a_present_file_at_the_wrong_size_is_replaced(self) -> None:
-        self.dest.write_bytes(b"truncated")
+    def test_an_unknown_path_is_refused_naming_it(self) -> None:
+        missing = os.fspath(self.root / "flux1-fill-dev-Q4_0.gguf")
+        with self.assertRaisesRegex(FileNotFoundError, "Q4_0"):
+            self._call(missing)
 
-        self.assertTrue(self._fetch())
-        self.assertEqual(self.dest.read_bytes(), self.payloads[0])
+    def test_an_empty_gguf_is_not_downloaded(self) -> None:
+        self.gguf.write_bytes(b"")
+        with self.assertRaises(FileNotFoundError):
+            self._call()
 
-    def test_a_dropped_connection_is_retried_and_resumed(self) -> None:
-        import requests
+    def test_an_incomplete_components_dir_is_refused_naming_it(self) -> None:
+        for relative in COMPONENT_FILES:
+            with self.subTest(relative=relative):
+                path = self.components / relative
+                path.unlink()
+                with self.assertRaisesRegex(FileNotFoundError, "components"):
+                    self._call()
+                path.write_bytes(b"x")
 
-        full = bytes(range(256)) * 160
-        calls: list[dict[str, str]] = []
-
-        def get(url: str, **kwargs: object) -> _ScriptedFluxResponse:
-            headers = dict(kwargs.get("headers") or {})  # type: ignore[arg-type]
-            calls.append(headers)
-            if "Range" not in headers:
-                return _ScriptedFluxResponse(
-                    full[:4096], status=200, announce=len(full),
-                    raise_after=requests.exceptions.ChunkedEncodingError("reset"),
+    def test_a_run_refuses_a_missing_model_before_any_lease(self) -> None:
+        service = svc.FluxFillInpaintService(SmallModelManager())
+        with patch.object(service._model_manager, "begin_model_use") as begin:
+            with self.assertRaises(FileNotFoundError):
+                service.inpaint_image_bytes(
+                    b"not decoded",
+                    b"not decoded",
+                    gguf_path=os.fspath(self.root / "missing.gguf"),
+                    components_dir=os.fspath(self.components),
+                    params={"mode": "inpaint"},
                 )
-            start = int(headers["Range"].split("=", 1)[1].rstrip("-"))
-            return _ScriptedFluxResponse(full[start:], status=206, start=start, total=len(full))
+        begin.assert_not_called()
 
-        self._install(get)
 
-        self.assertTrue(self._fetch(len(full)))
-        self.assertEqual(self.dest.read_bytes(), full)
-        self.assertEqual([headers.get("Range") for headers in calls], [None, "bytes=4096-"])
-        self.assertTrue(self.sleeps)
-        self.assertEqual(list(self.root.glob("*.part")), [])
-
-    def test_a_failure_that_ends_the_call_parks_the_bytes(self) -> None:
-        """FLUX.1-Fill resumes: a ~12 GB quant must not restart from zero."""
-
-        def get(url: str, **kwargs: object) -> _ScriptedFluxResponse:
-            return _ScriptedFluxResponse(b"A" * 4096, status=200, announce=40960, raise_after=OSError("disk gone"))
-
-        self._install(get)
-
-        # `OSError` is not a transport error, so it is permanent: no retry.
-        with self.assertRaises(OSError):
-            self._fetch()
-
-        self.assertFalse(self.dest.exists())
-        self.assertEqual(md.staged_bytes(self.dest), 4096)
-        self.assertEqual(self.sleeps, [])
-
-    def test_the_hf_token_is_still_sent_as_a_bearer_header(self) -> None:
-        with patch.dict("os.environ", {"HF_TOKEN": "hf_secret"}):
-            self.assertTrue(self._fetch())
-
-        self.assertEqual(self.requests_seen[0].get("Authorization"), "Bearer hf_secret")
-
-
-class _ScriptedFluxResponse:
-    """Streaming stand-in with a status, an optional `Content-Range` and a scripted end."""
-
-    def __init__(
-        self,
-        body: bytes,
-        *,
-        status: int,
-        announce: int | None = None,
-        start: int = 0,
-        total: int | None = None,
-        raise_after: BaseException | None = None,
-    ) -> None:
-        self._body = body
-        self._raise_after = raise_after
-        self.status_code = status
-        self.headers = {"Content-Length": str(len(body) if announce is None else announce)}
-        if status == 206:
-            self.headers["Content-Range"] = f"bytes {start}-{start + len(body) - 1}/{total}"
-
-    def __enter__(self) -> "_ScriptedFluxResponse":
-        return self
-
-    def __exit__(self, *_exc_info: object) -> bool:
-        return False
-
-    def raise_for_status(self) -> None:
-        if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
-
-    def iter_content(self, chunk_size: int = 1 << 20):
-        for start in range(0, len(self._body), 1024):
-            yield self._body[start : start + 1024]
-        if self._raise_after is not None:
-            raise self._raise_after
-
-
-class _Sibling:
-    def __init__(self, rfilename: str, size: int | None, sha256: str | None = None) -> None:
-        self.rfilename = rfilename
-        self.size = size
-        # `BlobLfsInfo` surface: LFS files carry their digest, small configs none.
-        self.lfs = types.SimpleNamespace(size=size, sha256=sha256, pointer_size=134) if sha256 else None
-
-
-class _HubInfo:
-    def __init__(self, siblings: list[_Sibling]) -> None:
-        self.siblings = siblings
-
-
-class DownloadPlanTests(unittest.TestCase):
-    """The plan's sizes are the integrity gate, so the listing is mandatory."""
-
-    VAE_SHA = "ab" * 32
-    COMPONENTS = [
-        _Sibling("model_index.json", 500),
-        _Sibling("vae/diffusion_pytorch_model.safetensors", 9000, VAE_SHA),
-    ]
-
-    def _plan(self, gguf_listing: object) -> list[dict[str, object]]:
-        components = self.COMPONENTS
-
-        class _Api:
-            def __init__(self, token: object = None) -> None:
-                del token
-
-            def model_info(self, repo: str, files_metadata: bool = False) -> _HubInfo:
-                if repo == svc.GGUF_REPO:
-                    if isinstance(gguf_listing, BaseException):
-                        raise gguf_listing
-                    return gguf_listing  # type: ignore[return-value]
-                return _HubInfo(components)
-
-        hub = types.ModuleType("huggingface_hub")
-        hub.HfApi = _Api  # type: ignore[attr-defined]
-        hub.hf_hub_url = lambda repo, path: f"https://hf/{repo}/{path}"  # type: ignore[attr-defined]
-        with patch.dict(sys.modules, {"huggingface_hub": hub}):
-            return svc._build_download_plan("Q8_0")
-
-    def test_sizes_come_from_the_listing(self) -> None:
-        plan = self._plan(_HubInfo([_Sibling(svc.gguf_filename("Q8_0"), 12_000)]))
-
-        self.assertEqual([item["size"] for item in plan], [12_000, 500, 9000])
-
-    def test_lfs_digests_come_from_the_listing(self) -> None:
-        gguf_sha = "CD" * 32
-        plan = self._plan(_HubInfo([_Sibling(svc.gguf_filename("Q8_0"), 12_000, gguf_sha)]))
-
-        # Lowercased; a non-LFS config has none and is checked by size alone.
-        self.assertEqual([item["sha256"] for item in plan], [gguf_sha.lower(), None, self.VAE_SHA])
-
-    def test_a_failed_gguf_listing_raises_instead_of_planning_size_zero(self) -> None:
-        with self.assertRaises(RuntimeError) as caught:
-            self._plan(ConnectionError("hub down"))
-
-        self.assertIn(svc.GGUF_REPO, str(caught.exception))
-
-    def test_a_quant_missing_from_the_listing_raises(self) -> None:
-        with self.assertRaises(RuntimeError) as caught:
-            self._plan(_HubInfo([_Sibling("other.gguf", 1)]))
-
-        self.assertIn(svc.gguf_filename("Q8_0"), str(caught.exception))
-
-
-class EnsureModelTests(unittest.TestCase):
-    """`ensure_model` drives the transfer: retry frames, cancel, callback failures."""
-
-    def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        self.dest = root / "flux1-fill-dev-Q8_0.gguf"
-        self.plan = [
-            {
-                "url": "https://hf/flux.gguf",
-                "dest": str(self.dest),
-                "size": 2048,
-                "sha256": hashlib.sha256(b"A" * 2048).hexdigest(),
-            }
-        ]
-        for target, value in (
-            ("_flux_dir", lambda: str(root)),
-            ("_components_dir", lambda: str(root / "components")),
-            ("_build_download_plan", lambda quant: self.plan),
-        ):
-            seam = patch.object(svc, target, value)
-            seam.start()
-            self.addCleanup(seam.stop)
-        self.service = svc.FluxFillInpaintService(SmallModelManager())
-        self.calls: list[dict[str, str]] = []
-        self.sleeps: list[float] = []
-
-        def get(url: str, **kwargs: object) -> _ScriptedFluxResponse:
-            headers = dict(kwargs.get("headers") or {})  # type: ignore[arg-type]
-            self.calls.append(headers)
-            if len(self.calls) == 1:
-                return _ScriptedFluxResponse(b"A" * 1024, status=200, announce=2048)
-            return _ScriptedFluxResponse(b"A" * 1024, status=206, start=1024, total=2048)
-
-        for name, value in (("_default_get", get), ("_default_sleep", self.sleeps.append)):
-            seam = patch.object(md, name, value)
-            seam.start()
-            self.addCleanup(seam.stop)
-
-    def test_a_retry_is_a_download_frame_with_a_retry_label(self) -> None:
-        frames: list[tuple[str, int, int, str]] = []
-
-        self.service.ensure_model("Q8_0", lambda *frame: frames.append(frame))
-
-        self.assertEqual(self.dest.read_bytes(), b"A" * 2048)
-        retry = [frame for frame in frames if frame[3].startswith("Сеть недоступна")]
-        self.assertEqual(len(retry), 1)
-        self.assertEqual(retry[0][0], "download")
-        self.assertIn("1/5", retry[0][3])
-        self.assertTrue(retry[0][3].endswith(self.dest.name))
-        self.assertEqual(frames[-1][1], 2048)
-
-    def test_a_digest_mismatch_deletes_the_file_and_fails(self) -> None:
-        self.plan[0]["sha256"] = "0" * 64
-
-        with self.assertRaises(md.HashMismatchError):
-            self.service.ensure_model("Q8_0", None)
-
-        self.assertFalse(self.dest.exists())
-        self.assertEqual(md.staged_bytes(self.dest), 0)
-
-    def test_should_cancel_reaches_the_backoff_wait(self) -> None:
-        with self.assertRaises(md.DownloadCancelled):
-            self.service.ensure_model("Q8_0", None, lambda: bool(self.sleeps))
-
-        self.assertEqual(len(self.calls), 1)
-        self.assertFalse(self.dest.exists())
-        self.assertEqual(md.staged_bytes(self.dest), 1024)
-
-    def test_a_failing_progress_callback_is_logged_once_and_does_not_abort(self) -> None:
-        def broken(*_frame: object) -> None:
-            raise ValueError("peer gone")
-
-        with self.assertLogs(svc.log, level="WARNING") as logs:
-            self.service.ensure_model("Q8_0", broken)
-
-        self.assertEqual(self.dest.read_bytes(), b"A" * 2048)
-        callback_lines = [line for line in logs.output if "progress callback failed" in line]
-        self.assertEqual(len(callback_lines), 1)
-
-
-class CachedPlanTests(unittest.TestCase):
-    """The listing is fetched once; a complete model never needs the network again."""
-
-    PAYLOAD = b"A" * 2048
-
-    def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.dest = self.root / svc.gguf_filename("Q8_0")
-        self.listings = 0
-        self.listing_error: BaseException | None = None
-
-        def build_plan(quant: str) -> list[dict[str, object]]:
-            self.listings += 1
-            if self.listing_error is not None:
-                raise self.listing_error
-            return [{"url": "https://hf/flux.gguf", "dest": str(self.dest), "size": 2048, "sha256": None}]
-
-        for target, value in (
-            ("_flux_dir", lambda: str(self.root)),
-            ("_components_dir", lambda: str(self.root / "components")),
-            ("_build_download_plan", build_plan),
-        ):
-            seam = patch.object(svc, target, value)
-            seam.start()
-            self.addCleanup(seam.stop)
-        self.gets = 0
-
-        def get(url: str, **kwargs: object) -> _ScriptedFluxResponse:
-            self.gets += 1
-            return _ScriptedFluxResponse(self.PAYLOAD, status=200, announce=2048)
-
-        for name, value in (("_default_get", get), ("_default_sleep", lambda _s: None)):
-            seam = patch.object(md, name, value)
-            seam.start()
-            self.addCleanup(seam.stop)
-        self.service = svc.FluxFillInpaintService(SmallModelManager())
-
-    def test_a_complete_model_runs_without_a_listing(self) -> None:
-        self.service.ensure_model("Q8_0", None)
-        self.assertEqual((self.listings, self.gets), (1, 1))
-
-        self.listing_error = RuntimeError("offline")
-        self.service.ensure_model("Q8_0", None)
-
-        self.assertEqual((self.listings, self.gets), (1, 1))
-        self.assertEqual(svc._load_cached_plan("Q8_0"), [{"url": "https://hf/flux.gguf", "dest": str(self.dest), "size": 2048, "sha256": None}])
-
-    def test_a_missing_file_refetches_the_listing(self) -> None:
-        self.service.ensure_model("Q8_0", None)
-        self.dest.unlink()
-
-        self.service.ensure_model("Q8_0", None)
-
-        self.assertEqual((self.listings, self.gets), (2, 2))
-        self.assertEqual(self.dest.read_bytes(), self.PAYLOAD)
-
-    def test_a_malformed_or_escaping_cache_is_ignored(self) -> None:
-        cache = Path(svc._plan_cache_path("Q8_0"))
-        for content in ("{not json", '{"version": 1, "quant": "Q8_0", "files": [{"url": "u", "rel": "../x", "size": 1, "sha256": null}]}', '{"version": 1, "quant": "Q8_0", "files": []}'):
-            with self.subTest(content=content):
-                cache.write_text(content, encoding="utf-8")
-                self.assertIsNone(svc._load_cached_plan("Q8_0"))
-
-    def test_without_a_cache_a_failed_listing_is_tolerated_only_for_a_present_model(self) -> None:
-        self.listing_error = RuntimeError("offline")
-        with self.assertRaisesRegex(RuntimeError, "offline"):
-            self.service.ensure_model("Q8_0", None)
-
-        self.dest.write_bytes(self.PAYLOAD)
-        with patch.object(svc, "_components_present", lambda: True), \
-                self.assertLogs(svc.log, level="WARNING") as logs:
-            self.service.ensure_model("Q8_0", None)
-
-        self.assertEqual(self.gets, 0)
-        self.assertTrue(any("no cached plan" in line for line in logs.output))
+class HealthTests(unittest.TestCase):
+    def test_health_reports_no_disk_state(self) -> None:
+        # Whether a model is on disk is the Rust catalog's question.
+        health = svc.FluxFillInpaintService(SmallModelManager()).health()
+        self.assertEqual(set(health), {"ready", "model", "device", "active_key", "last_error"})
 
 
 class UnloadTests(unittest.TestCase):

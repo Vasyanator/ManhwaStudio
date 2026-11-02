@@ -5,7 +5,7 @@ The native-only HTTP download engine of the application: one file streamed into 
 staging file with `Range` resume, automatic retry of transient failures with capped
 exponential backoff, connect/read timeouts and cancel; verified publishing of that file;
 small in-memory bodies; atomic extraction of one zip member; all-or-nothing staging of several
-zip / tar.gz / tar.zst members; plus a process-wide "one download per id" busy guard. It is the mechanism the project's network-download rule (`PROJECT_RULES.md`,
+zip / tar.gz / tar.zst / tar.xz members; plus a process-wide "one download per id" busy guard. It is the mechanism the project's network-download rule (`PROJECT_RULES.md`,
 "Network downloads") is implemented with. Foundation layer: GUI-free, no i18n, no config.
 
 ## Architecture
@@ -19,6 +19,10 @@ zip / tar.gz / tar.zst members; plus a process-wide "one download per id" busy g
   streams the rest of a file into its `.part`, feeds an optional caller `sha2::Sha256`, emits
   `StreamEvent::{Downloading { staged, total }, Retrying}` (`total` = pinned or announced
   size, `None` until known) and fsyncs the completed `.part`.
+- `reject_html.rs`: `RejectHtml(&dyn RangeFetcher)`, an adapter that turns a `text/html`
+  answer (`FetchResponse::content_type`, filled by `UreqFetcher`) into a permanent
+  `FetchError`, for sources that answer a binary request with an HTML page and HTTP 200. The
+  consumer wraps its fetcher and passes the adapter as `ResumableFetch::fetcher`.
 - `file.rs`: `fetch_verified(engine, FileRequest { url, part, dest, expected }, progress)`
   — waits for the busy id `dest_key(dest)`, keeps a `dest` that already matches the pin,
   resumes the `.part` (rehashing its prefix when a sha256 is pinned) only while the server
@@ -32,10 +36,12 @@ zip / tar.gz / tar.zst members; plus a process-wide "one download per id" busy g
 - `unpack.rs`: `zip_member_atomic(archive, member, dest, expected)` — one member into
   `<dest>.unpack`, size-capped, hashed, fsynced, replace-renamed; a matching `dest` is a
   no-op, a concurrent extraction of the same `dest` is `Busy`. `stage_members(archive,
-  ArchiveKind, &[WantedMember])` — every wanted member of a zip / tar.gz / tar.zst written,
+  ArchiveKind, &[WantedMember])` — every wanted member of a zip / tar.gz / tar.zst / tar.xz written,
   hashed and fsynced to `staging_path(dest)` (`<dest>.tmp`), returned as `StagedMember`s in
   wanted order; all or nothing (any failure removes every temporary), publishes nothing;
   typed `UnpackError` per operation. Its one consumer is `ms-native-package`.
+  `list_members(archive, ArchiveKind)` — the regular files as `(path, size)`, tar keys
+  normalized like `stage_members` matches them.
 - `error.rs`: `DownloadError` (thiserror, English `Display`) for `file`, `small`,
   `zip_member_atomic` and the busy wait; `From<StreamError>`. (`stage_members` has its own
   `unpack::UnpackError`.)
@@ -56,13 +62,15 @@ zip / tar.gz / tar.zst members; plus a process-wide "one download per id" busy g
 - `lib.rs`: crate root; `#![cfg(not(target_arch = "wasm32"))]` — the crate is empty on wasm.
 - `resumable.rs`: HTTP seam, ureq fetcher, retry schedule, per-file stream. Edit for HTTP
   handling, retry / resume rules or timeouts.
+- `reject_html.rs` + `reject_html/tests.rs`: the HTML-answer adapter. Edit for what counts
+  as an interstitial.
 - `resumable/tests.rs`: the unpinned (server-announced size) stream over `ScriptedFetcher`
   with a recording sleep.
 - `file.rs` + `file/tests.rs`: verified single-file download and the shared publish /
   hash helpers.
 - `small.rs` + `small/tests.rs`: capped in-memory fetch.
-- `unpack.rs` + `unpack/tests.rs`: atomic zip-member extraction and multi-member staging
-  (zip / tar.gz / tar.zst; tar keys normalized: `\` -> `/`, a leading `./` stripped;
+- `unpack.rs` + `unpack/tests.rs`: atomic zip-member extraction, member listing and
+  multi-member staging (zip / tar.gz / tar.zst / tar.xz; tar keys normalized: `\` -> `/`, a leading `./` stripped;
   directory and symlink entries skipped).
 - `error.rs`: `DownloadError`.
 - `busy.rs`: the process-wide busy guard, its cancellable wait and `dest_key`.
@@ -94,6 +102,20 @@ zip / tar.gz / tar.zst members; plus a process-wide "one download per id" busy g
   without binding (as before); a `.part` without a recorded identity restarts once the
   server names one. A complete `.part` answered by 416 is published without a new identity
   check (it is a whole older version, never a splice).
+- An HTML answer is permanent and is refused before the `.part` is opened: nothing of it is
+  staged, an existing prefix stays, nothing is retried. `content_type` decides nothing
+  anywhere else; a fetcher without the notion answers `None`, which passes.
+- tar.xz is a stream: `lzma_rust2::XzReader` feeds `tar` directly, so no archive is buffered
+  whole in memory or on disk; decoder memory is capped (`XZ_MEMORY_LIMIT_KB`, 256 MiB, the
+  dictionary being chosen by the archive header). The xz integrity data follows the tar end
+  marker, so the stream is read to its end after the last entry (`finish_xz`). Known gap of
+  every tar kind: the `tar` crate reads a GNU long-name or PAX extension entry into memory
+  without a cap, so a hostile tar can still spend RAM there; a fix needs a raw pre-scan of the
+  entries (`Entries::raw`) that refuses oversized extension entries.
+- Member paths: `stage_members` writes only caller-chosen destinations, so an archive's names
+  cannot steer it. `list_members` hands names to consumers that may derive a path from them,
+  so one absolute or `..`-escaping regular-file name refuses the whole listing
+  (`ListError::UnsafeMemberPath`).
 - Busy ids share ONE process-wide namespace across consumers; `dest:`-prefixed ids
   (`dest_key`) belong to `fetch_verified` / `zip_member_atomic`, which take them
   themselves, so a caller must never hold a `dest:` id around those calls (the guard is not
@@ -125,7 +147,8 @@ zip / tar.gz / tar.zst members; plus a process-wide "one download per id" busy g
 - Retry schedule, classification of statuses / transport errors, timeouts: `resumable.rs`
   (`RetryPolicy`, `classify_status`, `transport_is_transient`, `UreqFetcher::new`) + tests.
 - Resume / size / deletion rules: `ResumableFetch::{attempt, range_not_satisfiable}`.
-- New scripted server behaviour for tests: `test_support.rs` (`Step`).
+- New scripted server behaviour for tests: `test_support.rs` (`Step`, `with_identity`,
+  `with_content_type`).
 - A new downloader of one file: `fetch_verified` (plus `zip_member_atomic` for an archive
   member); of a small body: `fetch_small`; of a pinned archive package (several members,
   completion marker): `ms-native-package`; only a multi-file transaction with its own

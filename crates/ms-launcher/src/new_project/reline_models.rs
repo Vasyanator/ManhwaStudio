@@ -1,5 +1,5 @@
 /*
-File: src/launcher/new_project/reline_models.rs
+File: crates/ms-launcher/src/new_project/reline_models.rs
 
 Purpose:
 Curated, offline classification of Reline super-resolution / restoration models for the

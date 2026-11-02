@@ -1,0 +1,63 @@
+[package]
+name = "ms-model-store"
+version = "0.1.0"
+edition = "2024"
+
+# The app-managed model download stack, shared by every surface that shows or downloads a model:
+# the status / download / verify / adoption controller, the view of a running model download, the
+# download block, the model display names and the Hugging Face token row.
+#
+# Layer: the `ms-studio-tab` line. Every dependency sits below it (`ms-sysprobe`, `ms-widgets`,
+# `ms-local-ai`, `ms-native-runtime`, `ms-sdcpp`, `ms-backend-ipc` and the leaves); it is used by `ms-tab-translation`, `ms-tab-cleaning` and, without any tab
+# edge, by `ms-settings-ui`. It must never depend on a tab crate.
+
+[features]
+# Exposes `controller::fakes` and `OcrModelDownloadController::with_jobs` to OTHER crates' tests
+# (`#[cfg(test)]` items are invisible to dependents). Enable it only from a `[dev-dependencies]`
+# entry.
+test-support = []
+
+[dependencies]
+# `side_models_dir` under the status and download jobs, the FLUX.2 weight enums of the names.
+ms-config = { path = "../ms-config" }
+# The catalog, the blocking downloader, status probes, access checks and the token store.
+ms-sysprobe = { path = "../ms-sysprobe" }
+# The controller's status worker and job threads; the token row's secret-store worker.
+ms-thread = { path = "../ms-thread" }
+# Localized labels (`t!` / `tf!`), mounted crate-wide in `lib.rs`.
+ms-i18n = { path = "../ms-i18n" }
+# `runtime_log` for job and token failures.
+ms-log = { path = "../ms-log" }
+# `HfAccessHint` and the Hugging Face URLs of the access lines and the token row.
+ms-widgets = { path = "../ms-widgets" }
+# `shell_open::open_url`, the one owner of opening the repository page.
+ms-platform = { path = "../ms-platform" }
+# Semantic status colours of the download block.
+ms-theme = { path = "../ms-theme" }
+# The block, the status view and the token row draw into a caller's `egui::Ui`.
+egui.workspace = true
+# Monotonic time that also works in a web build (the access re-check timer).
+web-time.workspace = true
+
+# The owners `unload` asks to release a model before its files go. Native-only like the delete
+# itself (`ms-native-runtime` pulls `ort`, which stays out of the wasm graph).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ms-download = { path = "../ms-download" }
+# The unload method names and the one shared IPC client.
+ms-backend-ipc = { path = "../ms-backend-ipc" }
+# The strict parser of the large-model pool's status.
+ms-local-ai = { path = "../ms-local-ai" }
+# `reset_load_latch`, the only way to drop a native ONNX engine.
+ms-native-runtime = { path = "../ms-native-runtime" }
+# The Stable-Diffusion.cpp worker: `is_generating`, `is_worker_running`, `unload`.
+ms-sdcpp = { path = "../ms-sdcpp" }
+# Empty headers of the unload calls.
+serde_json.workspace = true
+
+[dev-dependencies]
+# Same crate as in `[dependencies]`, re-declared only to switch on `test-support` for test
+# builds: it exposes `locale_store::GLOBAL_LOCALE_LOCK`, the process-wide lock every test that
+# installs a UI locale must hold.
+ms-config = { path = "../ms-config", features = ["test-support"] }
+# Reads the embedded locale catalogs in the token row's catalog test.
+serde_json.workspace = true

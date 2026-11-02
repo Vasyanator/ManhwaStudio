@@ -2,8 +2,8 @@
 File: modules/ai_backend/watermark/test_service.py
 
 Purpose:
-Unit tests for `WatermarkRemovalService`: parameter contracts, model residency,
-the checkpoint integrity gate, the tiling geometry and the detect-pass mask
+Unit tests for `WatermarkRemovalService`: parameter contracts, the refusal of a
+model that is not on disk, model residency, the checkpoint integrity gate, the tiling geometry and the detect-pass mask
 round trip.
 
 Main responsibilities:
@@ -17,13 +17,8 @@ Main responsibilities:
 - verify `_load_state_dict` requests `weights_only=True` explicitly, unwraps
   `state_dict`, strips a `module.` prefix and turns torch's restricted-unpickler
   refusal into an explicit message rather than a blanket `weights_only=False`;
-- verify every checkpoint is pinned by size and SHA-256; the Drive confirm form
-  is followed, a dropped transfer repeats the confirm step and resumes with
-  `Range` (with a retry progress label), a digest mismatch / second HTML page /
-  HTML payload / permanent status is fatal and publishes nothing, and a file at
-  the wrong size is refetched;
-- verify two concurrent first-use requests download the checkpoint exactly once,
-  and that an exhausted retry budget parks only the pid-free `.part` for a resume;
+- verify a run refuses a relative `model_dir`, a missing directory, missing code
+  and a checkpoint that is not at its exact size, before any lease;
 - verify a failed forward is reported as a failed INFERENCE, not a failed load:
   the network stays resident, counted and evictable;
 - verify the lease carries the service owner and the checkpoint's file size as
@@ -34,8 +29,6 @@ Main responsibilities:
   source resolution and the location of the marked region.
 
 Notes:
-- The weight download gets an injected `get` / `sleep` and a small synthetic
-  pin, so the real transfer code runs without the network or a real wait.
 - A fake `torch` module is injected into `sys.modules` with `patch.dict` +
   `addCleanup` where torch is needed at all, so the tests need neither torch,
   nor weights, nor a GPU, nor the network. `numpy` and `Pillow` are real (they
@@ -46,12 +39,8 @@ Notes:
 
 from __future__ import annotations
 
-import hashlib
-import os
 import sys
 import tempfile
-import threading
-import time
 import types
 import unittest
 from pathlib import Path
@@ -186,376 +175,86 @@ class CheckpointMagicTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             svc._validate_checkpoint_magic(self.dir / "absent.pth.tar", "slbr")
 
-    def test_every_checkpoint_is_pinned_by_size_and_sha256(self) -> None:
+    def test_every_checkpoint_is_pinned_by_size(self) -> None:
         self.assertEqual(set(svc.WEIGHTS), set(svc.MODEL_IDS))
-        for model_id, spec in svc.WEIGHTS.items():
+        for model_id in svc.WEIGHTS:
             with self.subTest(model=model_id):
-                self.assertGreater(spec.size, 0)
-                self.assertRegex(spec.sha256, r"^[0-9a-f]{64}$")
+                self.assertGreater(svc.checkpoint_size(model_id), 0)
         # The value captured from a real download; the old estimate was 80.4 MB.
-        self.assertEqual(svc.WEIGHTS["wdnet"].size, 84_295_087)
+        self.assertEqual(svc.checkpoint_size("wdnet"), 84_295_087)
+
+    def test_a_damaged_size_table_refuses_the_run_not_the_import(self) -> None:
+        for text in ("{not json", "[1, 2]", "[1, 2, true]", "[1, 2, 0]", '{"slbr": 1}'):
+            with self.subTest(text=text):
+                table = self.dir / "checkpoint_sizes.json"
+                table.write_text(text, encoding="utf-8")
+                svc._checkpoint_sizes.cache_clear()
+                self.addCleanup(svc._checkpoint_sizes.cache_clear)
+                with patch.object(svc, "_SIZES_PATH", table):
+                    with self.assertRaisesRegex(RuntimeError, "sizes"):
+                        svc.require_weights("slbr", self.dir)
 
 
-class ConfirmUrlTests(unittest.TestCase):
-    """Drive's >100 MB interstitial carries the token and a per-session uuid."""
-
-    HTML = (
-        '<form action="https://drive.usercontent.google.com/download">'
-        '<input type="hidden" name="id" value="X">'
-        '<input type="hidden" name="confirm" value="t">'
-        '<input type="hidden" name="uuid" value="abc-123">'
-        "</form>"
-    )
-
-    def test_confirm_and_uuid_are_appended(self) -> None:
-        url = svc._build_confirm_url("https://example/download?id=X", self.HTML)
-        self.assertEqual(url, "https://example/download?id=X&confirm=t&uuid=abc-123")
-
-    def test_unparsable_form_still_sends_confirm_t(self) -> None:
-        url = svc._build_confirm_url("https://example/download?id=X", "<html>nope</html>")
-        self.assertEqual(url, "https://example/download?id=X&confirm=t")
-
-
-class _DriveAnswer:
-    """One scripted Drive answer: body, content type, status, and how it ends."""
-
-    def __init__(
-        self,
-        payload: bytes,
-        content_type: str = "application/octet-stream",
-        *,
-        status: int = 200,
-        headers: dict[str, str] | None = None,
-        raise_after: BaseException | None = None,
-        delay_s: float = 0.0,
-    ) -> None:
-        self.payload = payload
-        self.status = status
-        self.headers = {"Content-Type": content_type, "Content-Length": str(len(payload))}
-        self.headers.update(headers or {})
-        self.raise_after = raise_after
-        self.delay_s = delay_s
-
-
-class _FakeDriveResponse:
-    """Stand-in for `requests.Response` from Google Drive, driven by a `_DriveAnswer`."""
-
-    def __init__(self, answer: _DriveAnswer) -> None:
-        self._answer = answer
-        self.status_code = answer.status
-        self.headers = answer.headers
-
-    def __enter__(self) -> "_FakeDriveResponse":
-        return self
-
-    def __exit__(self, *_exc_info: object) -> bool:
-        return False
-
-    def raise_for_status(self) -> None:
-        import requests
-
-        if self.status_code >= 400:
-            raise requests.HTTPError(f"HTTP {self.status_code}")
-
-    @property
-    def text(self) -> str:
-        return self._answer.payload.decode("utf-8", "replace")
-
-    def iter_content(self, chunk_size: int = 1 << 20):
-        payload = self._answer.payload
-        step = 4096
-        for start in range(0, len(payload), step):
-            if self._answer.delay_s:
-                time.sleep(self._answer.delay_s)
-            yield payload[start : start + step]
-        if self._answer.raise_after is not None:
-            raise self._answer.raise_after
-
-
-class _FakeDriveGet:
-    """Injected `get`: serves scripted answers per URL, in order, and records calls."""
-
-    def __init__(self, script: dict[str, list[_DriveAnswer]]) -> None:
-        self._script = {url: list(answers) for url, answers in script.items()}
-        self.calls: list[tuple[str, dict[str, str]]] = []
-        self._lock = threading.Lock()
-
-    def __call__(self, url: str, **kwargs: object) -> _FakeDriveResponse:
-        with self._lock:
-            self.calls.append((url, dict(kwargs.get("headers") or {})))
-            answers = self._script.get(url)
-            if not answers:
-                raise AssertionError(f"unexpected request: {url}")
-            return _FakeDriveResponse(answers.pop(0))
-
-    @property
-    def urls(self) -> list[str]:
-        return [url for url, _headers in self.calls]
-
-
-class _SmallPinnedWeightTestCase(unittest.TestCase):
-    """Redirects the model root and pins `slbr` to a small synthetic checkpoint.
-
-    The real pins describe 80-130 MB files; the transfer under test runs
-    unmodified against a payload whose size and digest are pinned the same way.
-    """
-
-    MODEL = "slbr"
-    FILE_ID = "TESTID"
-    PAYLOAD = b"\x80\x02" + b"weights" * 4096
+class RequireModelAssetsTests(unittest.TestCase):
+    """A model that is not on disk is refused; the backend has no way to fetch it."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        root_patch = patch.object(cf, "_watermark_dir", lambda: self.root)
-        root_patch.start()
-        self.addCleanup(root_patch.stop)
-        self._pin(self.PAYLOAD)
-        self.base = svc._DRIVE_URL.format(file_id=self.FILE_ID)
-        self.sleeps: list[float] = []
-        self.frames: list[tuple[str, int, int, str]] = []
-        self.service = svc.WatermarkRemovalService(SmallModelManager(max_loaded_models=1))
+        size_patch = patch.object(svc, "checkpoint_size", return_value=4)
+        size_patch.start()
+        self.addCleanup(size_patch.stop)
+        self.weights = self.root / svc.WEIGHTS["slbr"].file_name
 
-    def _pin(self, payload: bytes) -> None:
-        spec = svc._WeightSpec(
-            svc.WEIGHTS[self.MODEL].file_name,
-            self.FILE_ID,
-            len(payload),
-            hashlib.sha256(payload).hexdigest(),
-        )
-        weights_patch = patch.dict(svc.WEIGHTS, {self.MODEL: spec})
-        weights_patch.start()
-        self.addCleanup(weights_patch.stop)
+    def test_a_relative_or_empty_directory_is_a_value_error(self) -> None:
+        for value in ("", "   ", "WatermarkRemoval/slbr"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    svc.require_model_dir(value)
 
-    def _ensure(self, get: _FakeDriveGet) -> None:
-        self.service._ensure_weights(
-            self.MODEL, lambda *frame: self.frames.append(frame), get=get, sleep=self.sleeps.append
-        )
+    def test_a_missing_directory_is_not_downloaded(self) -> None:
+        with self.assertRaisesRegex(FileNotFoundError, "not downloaded"):
+            svc.require_model_dir(str(self.root / "absent"))
 
-    def _parts(self) -> list[Path]:
-        return list((self.root / self.MODEL).glob("*.part"))
+    def test_an_existing_directory_comes_back_as_a_path(self) -> None:
+        self.assertEqual(svc.require_model_dir(str(self.root)), self.root)
 
+    def test_a_checkpoint_at_its_exact_size_passes(self) -> None:
+        self.weights.write_bytes(b"\x80\x02}.")
+        svc.require_weights("slbr", self.root)
 
-class DriveDownloadTests(_SmallPinnedWeightTestCase):
-    """The confirm flow, retry/resume, the pins and the HTML backstop, without the network."""
+    def test_an_absent_checkpoint_is_refused_naming_the_file(self) -> None:
+        with self.assertRaisesRegex(FileNotFoundError, svc.WEIGHTS["slbr"].file_name):
+            svc.require_weights("slbr", self.root)
 
-    CONFIRM_HTML = b'<form><input name="confirm" value="t"><input name="uuid" value="u-1"></form>'
+    def test_a_checkpoint_at_another_size_is_refused(self) -> None:
+        for payload in (b"\x80", b"\x80\x02}.\x00"):
+            with self.subTest(size=len(payload)):
+                self.weights.write_bytes(payload)
+                with self.assertRaisesRegex(FileNotFoundError, "expected 4 bytes"):
+                    svc.require_weights("slbr", self.root)
 
-    def test_plain_get_is_used_when_drive_serves_the_payload(self) -> None:
-        get = _FakeDriveGet({self.base: [_DriveAnswer(self.PAYLOAD)]})
+    def test_an_unknown_model_is_a_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            svc.require_weights("no-such-model", self.root)
 
-        self._ensure(get)
+    def test_missing_code_refuses_both_runs_before_any_lease(self) -> None:
+        self.weights.write_bytes(b"\x80\x02}.")
+        service = svc.WatermarkRemovalService(SmallModelManager(max_loaded_models=1))
+        with patch.object(service._model_manager, "begin_model_use") as begin:
+            with self.assertRaisesRegex(FileNotFoundError, "not downloaded"):
+                service.detect_mask_bytes(b"not decoded", str(self.root))
+            with self.assertRaisesRegex(FileNotFoundError, "not downloaded"):
+                service.remove_watermark_bytes(b"not decoded", str(self.root))
+        begin.assert_not_called()
 
-        self.assertEqual(get.urls, [self.base])
-        self.assertEqual(svc.weights_path(self.MODEL).read_bytes(), self.PAYLOAD)
-        self.assertTrue(svc.are_weights_ready(self.MODEL))
-        self.assertEqual(self.frames[-1][1:3], (len(self.PAYLOAD), len(self.PAYLOAD)))
-
-    def test_confirm_flow_is_followed_for_the_large_file(self) -> None:
-        confirm_url = f"{self.base}&confirm=t&uuid=u-1"
-        get = _FakeDriveGet(
-            {
-                self.base: [_DriveAnswer(self.CONFIRM_HTML, "text/html; charset=utf-8")],
-                confirm_url: [_DriveAnswer(self.PAYLOAD)],
-            }
-        )
-
-        self._ensure(get)
-
-        self.assertEqual(get.urls, [self.base, confirm_url])
-        self.assertEqual(svc.weights_path(self.MODEL).read_bytes(), self.PAYLOAD)
-
-    def test_a_drop_after_the_confirm_step_repeats_it_and_resumes_with_range(self) -> None:
-        import requests
-
-        half = len(self.PAYLOAD) // 2
-        confirm_url = f"{self.base}&confirm=t&uuid=u-1"
-        total = len(self.PAYLOAD)
-        get = _FakeDriveGet(
-            {
-                self.base: [
-                    _DriveAnswer(self.CONFIRM_HTML, "text/html"),
-                    _DriveAnswer(self.CONFIRM_HTML, "text/html"),
-                ],
-                confirm_url: [
-                    _DriveAnswer(
-                        self.PAYLOAD[:half],
-                        headers={"Content-Length": str(total)},
-                        raise_after=requests.ConnectionError("connection reset"),
-                    ),
-                    _DriveAnswer(
-                        self.PAYLOAD[half:],
-                        status=206,
-                        headers={"Content-Range": f"bytes {half}-{total - 1}/{total}"},
-                    ),
-                ],
-            }
-        )
-
-        self._ensure(get)
-
-        self.assertEqual(get.urls, [self.base, confirm_url, self.base, confirm_url])
-        self.assertEqual(get.calls[3][1].get("Range"), f"bytes={half}-")
-        self.assertEqual(svc.weights_path(self.MODEL).read_bytes(), self.PAYLOAD)
-        self.assertEqual(self._parts(), [])
-        retry_labels = [frame[3] for frame in self.frames if "1/5" in frame[3]]
-        self.assertEqual(len(retry_labels), 1)
-        self.assertTrue(retry_labels[0].endswith(svc.WEIGHTS[self.MODEL].file_name))
-        self.assertGreater(sum(self.sleeps), 0)
-
-    def test_a_sha256_mismatch_is_fatal_and_deletes_the_bytes(self) -> None:
-        # Same length, different bytes: only the digest can catch this.
-        wrong = b"\x80\x02" + b"x" * (len(self.PAYLOAD) - 2)
-        get = _FakeDriveGet({self.base: [_DriveAnswer(wrong)]})
-
-        with self.assertRaises(RuntimeError) as caught:
-            self._ensure(get)
-
-        self.assertIn("SHA-256", str(caught.exception))
-        self.assertFalse(svc.weights_path(self.MODEL).exists())
-        self.assertEqual(self._parts(), [])
-
-    def test_a_second_html_answer_is_a_loud_failure(self) -> None:
-        html = b"<html>Quota exceeded</html>"
-        get = _FakeDriveGet(
-            {
-                self.base: [_DriveAnswer(html, "text/html")],
-                f"{self.base}&confirm=t": [_DriveAnswer(html, "text/html")],
-            }
-        )
-
-        with self.assertRaises(RuntimeError) as caught:
-            self._ensure(get)
-
-        self.assertIn("HTML", str(caught.exception))
-        # An interstitial must never reach the disk as a checkpoint.
-        self.assertFalse(svc.weights_path(self.MODEL).exists())
-        self.assertEqual(self.sleeps, [])
-
-    def test_a_permanent_status_is_wrapped_with_context_and_not_retried(self) -> None:
-        get = _FakeDriveGet({self.base: [_DriveAnswer(b"denied", "text/plain", status=403)]})
-
-        with self.assertRaises(RuntimeError) as caught:
-            self._ensure(get)
-
-        self.assertIn(self.FILE_ID, str(caught.exception))
-        self.assertEqual(self.sleeps, [])
-
-    def test_an_html_payload_never_becomes_the_checkpoint(self) -> None:
-        # A page served as octet-stream at the pinned size and digest still
-        # fails the magic-byte gate.
-        page = b"<!DOCTYPE html><html>Google Drive</html>"
-        self._pin(page)
-        get = _FakeDriveGet({self.base: [_DriveAnswer(page)]})
-
-        with self.assertRaises(RuntimeError):
-            self._ensure(get)
-
-        self.assertFalse(svc.weights_path(self.MODEL).exists())
-        self.assertEqual(self._parts(), [])
-
-    def test_a_checkpoint_at_the_wrong_size_is_refetched(self) -> None:
-        path = svc.weights_path(self.MODEL)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"\x80\x02short")
-        self.assertFalse(svc.are_weights_ready(self.MODEL))
-        get = _FakeDriveGet({self.base: [_DriveAnswer(self.PAYLOAD)]})
-
-        self._ensure(get)
-
-        self.assertEqual(path.read_bytes(), self.PAYLOAD)
-
-    def test_a_cancel_during_the_retry_wait_stops_and_parks_the_bytes(self) -> None:
-        import requests
-
-        from modules.ai_backend.engines.model_download import DownloadCancelled
-
-        get = _FakeDriveGet(
-            {
-                self.base: [
-                    _DriveAnswer(
-                        self.PAYLOAD[:4096],
-                        headers={"Content-Length": str(len(self.PAYLOAD))},
-                        raise_after=requests.ConnectionError("down"),
-                    )
-                ]
-            }
-        )
-        cancelled = {"now": False}
-
-        def sleep(seconds: float) -> None:
-            self.sleeps.append(seconds)
-            cancelled["now"] = True
-
-        with self.assertRaises(DownloadCancelled):
-            self.service._ensure_weights(
-                self.MODEL, None, should_cancel=lambda: cancelled["now"], get=get, sleep=sleep
-            )
-
-        self.assertEqual(len(self.sleeps), 1)
-        self.assertFalse(svc.weights_path(self.MODEL).exists())
-        self.assertEqual([p.name for p in self._parts()], [f"{svc.WEIGHTS[self.MODEL].file_name}.part"])
-
-    def test_a_present_checkpoint_is_not_re_downloaded(self) -> None:
-        path = svc.weights_path(self.MODEL)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(self.PAYLOAD)
-
-        self._ensure(_FakeDriveGet({}))
-
-
-class WeightDownloadConcurrencyTests(_SmallPinnedWeightTestCase):
-    """The IPC layer dispatches onto a thread pool, so two first uses can race."""
-
-    def test_two_concurrent_first_uses_download_once_and_do_not_corrupt(self) -> None:
-        # Slow chunks, so an unserialized second writer would interleave.
-        get = _FakeDriveGet({self.base: [_DriveAnswer(self.PAYLOAD, delay_s=0.002)]})
-        errors: list[BaseException] = []
-
-        def worker() -> None:
-            try:
-                self.service._ensure_weights(self.MODEL, None, get=get, sleep=self.sleeps.append)
-            except BaseException as exc:  # noqa: BLE001 - re-raised by the assertion below
-                errors.append(exc)
-
-        threads = [threading.Thread(target=worker) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=30)
-
-        self.assertEqual(errors, [])
-        # The loser of the lock re-checks and skips the 80-130 MiB refetch.
-        self.assertEqual(len(get.calls), 1)
-        self.assertEqual(svc.weights_path(self.MODEL).read_bytes(), self.PAYLOAD)
-        self.assertEqual(self._parts(), [])
-
-    def test_a_failed_download_parks_only_the_pid_free_file_for_a_resume(self) -> None:
-        # Six transient failures in a row exhaust the budget of five retries.
-        import requests
-
-        get = _FakeDriveGet(
-            {
-                self.base: [
-                    _DriveAnswer(
-                        self.PAYLOAD[:4096],
-                        headers={"Content-Length": str(len(self.PAYLOAD))},
-                        raise_after=requests.ConnectionError("down"),
-                    ),
-                    *[_DriveAnswer(b"", status=503) for _ in range(5)],
-                ]
-            }
-        )
-
-        with self.assertRaises(RuntimeError):
-            self.service._ensure_weights(self.MODEL, None, get=get, sleep=self.sleeps.append)
-
-        names = [p.name for p in self._parts()]
-        # Only the stable, pid-free parked file survives, for the next run to resume.
-        self.assertEqual(names, [f"{svc.WEIGHTS[self.MODEL].file_name}.part"])
-        self.assertNotIn(str(os.getpid()), names[0])
-        self.assertFalse(svc.are_weights_ready(self.MODEL))
+    def test_both_checks_run_and_the_directory_comes_back(self) -> None:
+        with patch.object(cf, "require_model_code") as code, patch.object(svc, "require_weights") as weights:
+            result = svc.WatermarkRemovalService.require_model_assets("slbr", str(self.root))
+        self.assertEqual(result, self.root)
+        code.assert_called_once_with("slbr", self.root)
+        weights.assert_called_once_with("slbr", self.root)
 
 
 # =====================================================================
@@ -662,16 +361,10 @@ class ResidencyTests(unittest.TestCase):
         self.root = Path(tmp.name)
 
         checkpoint = b"\x80\x02}q\x00."
-        # "Ready" means "at the pinned size", so each pin is shrunk to the stub.
-        pins = {
-            model_id: svc._WeightSpec(
-                spec.file_name, spec.drive_id, len(checkpoint), hashlib.sha256(checkpoint).hexdigest()
-            )
-            for model_id, spec in svc.WEIGHTS.items()
-        }
-        weights_patch = patch.dict(svc.WEIGHTS, pins)
-        weights_patch.start()
-        self.addCleanup(weights_patch.stop)
+        # A present checkpoint is one at the pinned size, so each pin is shrunk to the stub.
+        size_patch = patch.object(svc, "checkpoint_size", return_value=len(checkpoint))
+        size_patch.start()
+        self.addCleanup(size_patch.stop)
         for model_id in svc.MODEL_IDS:
             path = self.root / model_id / svc.WEIGHTS[model_id].file_name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -680,7 +373,7 @@ class ResidencyTests(unittest.TestCase):
         self.built: list[_FakeNet] = []
         self.moves: list[tuple[object, object]] = []
 
-        def build_network(model_id: str) -> _FakeNet:
+        def build_network(model_id: str, _model_dir: Path) -> _FakeNet:
             net = _FakeNet(model_id)
             self.built.append(net)
             return net
@@ -690,7 +383,6 @@ class ResidencyTests(unittest.TestCase):
             return module
 
         for target, name, replacement in (
-            (cf, "_watermark_dir", lambda: self.root),
             (cf, "build_network", build_network),
             (svc, "move_module_to", move_module_to),
             (svc, "_load_state_dict", lambda _path, _model: {"w": 1}),
@@ -704,7 +396,7 @@ class ResidencyTests(unittest.TestCase):
         self.service = svc.WatermarkRemovalService(SmallModelManager(max_loaded_models=4))
 
     def test_first_use_loads_evaluates_and_stages_the_weights(self) -> None:
-        result = self.service._lease_and_run("slbr", lambda net: net.model_id)
+        result = self.service._lease_and_run("slbr", self.root / "slbr", lambda net: net.model_id)
 
         self.assertEqual(result, "slbr")
         self.assertEqual(len(self.built), 1)
@@ -714,15 +406,15 @@ class ResidencyTests(unittest.TestCase):
         self.assertEqual(self.service._active_key, "watermark:slbr:cpu")
 
     def test_repeated_use_reuses_the_resident_network(self) -> None:
-        self.service._lease_and_run("slbr", lambda net: net)
-        self.service._lease_and_run("slbr", lambda net: net)
+        self.service._lease_and_run("slbr", self.root / "slbr", lambda net: net)
+        self.service._lease_and_run("slbr", self.root / "slbr", lambda net: net)
         self.assertEqual(len(self.built), 1)
 
     def test_model_swap_reports_the_previous_key_as_unloaded(self) -> None:
-        self.service._lease_and_run("slbr", lambda net: net)
+        self.service._lease_and_run("slbr", self.root / "slbr", lambda net: net)
 
         with patch.object(self.service._model_manager, "mark_unloaded") as unloaded:
-            self.service._lease_and_run("wdnet", lambda net: net)
+            self.service._lease_and_run("wdnet", self.root / "wdnet", lambda net: net)
 
         unloaded.assert_called_once_with("watermark:slbr:cpu")
         self.assertEqual(self.service._active_key, "watermark:wdnet:cpu")
@@ -730,7 +422,7 @@ class ResidencyTests(unittest.TestCase):
 
     def test_health_reflects_the_resident_model(self) -> None:
         self.assertFalse(self.service.health()["ready"])
-        self.service._lease_and_run("splitnet", lambda net: net)
+        self.service._lease_and_run("splitnet", self.root / "splitnet", lambda net: net)
 
         health = self.service.health()
         self.assertTrue(health["ready"])
@@ -745,7 +437,7 @@ class ResidencyTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             with self.assertLogs(svc.log, level="ERROR"):
-                self.service._lease_and_run("slbr", boom)
+                self.service._lease_and_run("slbr", self.root / "slbr", boom)
 
         self.assertEqual(self.service.health()["last_error"], "forward exploded")
         # `release()` ran in the `finally` branch, so nothing stays leased.
@@ -765,7 +457,7 @@ class ResidencyTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             with self.assertLogs(svc.log, level="ERROR"):
-                self.service._lease_and_run("slbr", boom)
+                self.service._lease_and_run("slbr", self.root / "slbr", boom)
 
         self.assertIsNotNone(self.service._net)
         health = self.service._model_manager.health()
@@ -781,7 +473,7 @@ class ResidencyTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             with self.assertLogs(svc.log, level="ERROR"):
-                service._lease_and_run("slbr", boom)
+                service._lease_and_run("slbr", self.root / "slbr", boom)
 
         # Another domain now needs the single resident slot, so the entry must
         # still carry this service's unload callback.
@@ -792,7 +484,7 @@ class ResidencyTests(unittest.TestCase):
         self.assertIsNone(service._net, "the eviction callback should have dropped the network")
 
     def test_unload_drops_the_network_and_reports_it(self) -> None:
-        self.service._lease_and_run("slbr", lambda net: net)
+        self.service._lease_and_run("slbr", self.root / "slbr", lambda net: net)
 
         with patch.object(self.service._model_manager, "mark_unloaded") as unloaded:
             self.assertTrue(self.service.unload())
@@ -805,7 +497,7 @@ class ResidencyTests(unittest.TestCase):
         self.assertFalse(self.service.unload())
 
     def test_unload_key_refuses_a_foreign_key(self) -> None:
-        self.service._lease_and_run("slbr", lambda net: net)
+        self.service._lease_and_run("slbr", self.root / "slbr", lambda net: net)
 
         self.assertFalse(self.service._unload_key("watermark:wdnet:cpu"))
         self.assertIsNotNone(self.service._net)
@@ -817,23 +509,14 @@ class ResidencyTests(unittest.TestCase):
 
         with self.assertRaises(FileNotFoundError):
             with self.assertLogs(svc.log, level="ERROR"):
-                self.service._lease_and_run("slbr", lambda net: net)
+                self.service._lease_and_run("slbr", self.root / "slbr", lambda net: net)
 
     def test_html_interstitial_on_disk_blocks_the_load(self) -> None:
         (self.root / "slbr" / svc.WEIGHTS["slbr"].file_name).write_bytes(b"<!DOCTYPE html>")
 
         with self.assertRaises(RuntimeError):
             with self.assertLogs(svc.log, level="ERROR"):
-                self.service._lease_and_run("slbr", lambda net: net)
-
-    def test_status_lists_the_catalog_and_what_is_on_disk(self) -> None:
-        status = self.service.status()
-        self.assertEqual([m["id"] for m in status["models"]], list(svc.MODEL_IDS))
-        self.assertEqual(status["default_model"], svc.DEFAULT_MODEL)
-        self.assertEqual(sorted(status["downloaded_models"]), sorted(svc.MODEL_IDS))
-        # The network code has not been fetched into the temp root.
-        self.assertEqual(status["code_ready_models"], [])
-
+                self.service._lease_and_run("slbr", self.root / "slbr", lambda net: net)
 
 # =====================================================================
 #  Geometry
@@ -1031,10 +714,10 @@ class LeaseHintTests(unittest.TestCase):
             return real(key, unload_callback, owner=owner, hint=hint)
 
         with patch.object(manager, "begin_model_use", spy), \
-                patch.object(svc, "weights_path", lambda _model_id: weights), \
+                patch.object(svc, "weights_path", lambda _model_id, _model_dir: weights), \
                 patch.object(svc, "_resolve_selected_backend_device", lambda _fallback: "cpu"), \
                 patch.object(service, "_ensure_model_locked", lambda *_args: object()):
-            self.assertEqual(service._lease_and_run(svc.DEFAULT_MODEL, lambda _net: "ran"), "ran")
+            self.assertEqual(service._lease_and_run(svc.DEFAULT_MODEL, Path(tmp.name), lambda _net: "ran"), "ran")
         self.assertEqual(seen, [(svc._LEASE_OWNER, svc.FootprintHint(device="cpu", device_bytes=0, host_bytes=1234))])
 
     def test_an_unknown_model_still_fails_in_the_load_scope(self) -> None:
@@ -1042,7 +725,7 @@ class LeaseHintTests(unittest.TestCase):
         service = svc.WatermarkRemovalService(manager)
         with patch.object(svc, "_resolve_selected_backend_device", lambda _fallback: "cpu"):
             with self.assertRaisesRegex(ValueError, "Неизвестная модель"):
-                service._lease_and_run("no-such-model", lambda _net: None)
+                service._lease_and_run("no-such-model", Path("/m/wm/none"), lambda _net: None)
         self.assertEqual(manager.health()["resident_model_count"], 0)
 
 

@@ -6,15 +6,17 @@ Extraction of members of a downloaded archive:
 - atomic extraction of ONE member of a zip archive (e.g. a model weight shipped as a GitHub
   release zip): stream it into a temporary sibling of the destination while hashing, verify
   size and sha256, fsync, then replace-rename it into place;
-- all-or-nothing STAGING of several members of a zip / tar.gz / tar.zst archive (a native
-  library package): every wanted member is written, hashed and fsynced to `<dest>.tmp`; the
+- all-or-nothing STAGING of several members of a zip / tar.gz / tar.zst / tar.xz archive (a
+  native library package, a model package): every wanted member is written, hashed and fsynced to `<dest>.tmp`; the
   caller renames the temporaries once the whole set was found.
 
 Key items:
 - `zip_member_atomic()`: the single-member operation.
 - `ArchiveKind`, `WantedMember`, `StagedMember`, `stage_members()`, `staging_path()`: the
   multi-member staging step.
-- `UnpackError`: the typed failure of `stage_members` (each variant names its operation so a
+- `list_members()`: the regular files of an archive with their sizes, for a consumer that
+  learns the member names from the archive itself.
+- `UnpackError`, `ListError`: the typed failures of `stage_members` / `list_members` (each variant names its operation so a
   consumer can map it onto its own localized text).
 
 Notes:
@@ -32,14 +34,25 @@ Notes:
   directory and symlink entries that carry a wanted path (only the real regular file is
   extracted) and normalizes tar keys (`\` -> `/`, a leading `./` stripped), so one clean
   member path matches GNU-tar-packed archives too.
+- tar.xz decodes through `lzma_rust2::XzReader`, a plain `Read`: the data streams to disk and
+  memory stays at the decoder's dictionary, itself capped by `XZ_MEMORY_LIMIT_KB` because the
+  archive header chooses it. Tar reading stops at the end-of-archive marker, before xz's
+  integrity data, so the rest of the stream is read afterwards (`finish_xz`): for an unpinned
+  archive that check is the only proof that the members are intact. `lzma-rs` is not used: it
+  holds a whole xz block (usually the whole tar) in memory, without a limit.
+- Member paths never become output paths here: `stage_members` writes only the destinations
+  its caller chose. A consumer that DERIVES a destination from a listed name is the one place
+  where a hostile name could escape, so `list_members` refuses an archive holding an unsafe
+  regular-file name (`is_safe_member_path`) as a whole.
 */
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
+use lzma_rust2::XzReader;
 use sha2::Digest;
 use tar::Archive as TarArchive;
 use zip::ZipArchive;
@@ -177,6 +190,25 @@ pub enum ArchiveKind {
     TarGz,
     /// zstd-compressed tar.
     TarZst,
+    /// xz-compressed tar (one or several concatenated xz streams).
+    TarXz,
+}
+
+/// Upper bound of the xz decoder's memory, in KiB: 256 MiB. The largest `xz` preset (`-9`) uses
+/// a 64 MiB dictionary, so only a hand-tuned or hostile archive exceeds it, and the format would
+/// otherwise let a header ask for a 4 GiB allocation.
+const XZ_MEMORY_LIMIT_KB: u32 = 256 * 1024;
+
+/// An xz decoder over `file` that refuses a stream needing more than `memory_limit_kb` KiB
+/// (an I/O error on the first read of that block).
+fn xz_decoder(file: File, memory_limit_kb: u32) -> XzReader<BufReader<File>> {
+    XzReader::new_mem_limit(BufReader::new(file), true, memory_limit_kb)
+}
+
+/// Reads an xz decoder to its end, discarding the bytes after the tar end-of-archive marker, so
+/// that the block checks, index and footer are verified and a truncated file is noticed.
+fn finish_xz(decoder: &mut XzReader<BufReader<File>>) -> Result<(), UnpackError> {
+    std::io::copy(decoder, &mut std::io::sink()).map(|_| ()).map_err(|source| UnpackError::TarRead { source })
 }
 
 /// One member [`stage_members`] must extract: its exact path inside the archive (tar keys are
@@ -246,6 +278,18 @@ pub enum UnpackError {
     MemberMissing { member: String },
 }
 
+/// Failure of [`list_members`]: everything [`stage_members`] can meet while reading an archive,
+/// plus the one refusal only a listing makes.
+#[derive(Debug, thiserror::Error)]
+pub enum ListError {
+    /// The archive could not be opened or read.
+    #[error(transparent)]
+    Read(#[from] UnpackError),
+    /// A regular file of the archive has an absolute or parent-escaping path.
+    #[error("archive member '{member}' has an unsafe path")]
+    UnsafeMemberPath { member: String },
+}
+
 /// The temporary sibling `<dest file name>.tmp` that [`stage_members`] writes `dest` to.
 #[must_use]
 pub fn staging_path(dest: &Path) -> PathBuf {
@@ -306,6 +350,11 @@ fn stage_all(archive: &Path, kind: ArchiveKind, wanted: &[WantedMember<'_>]) -> 
             let decoder = zstd::stream::read::Decoder::new(open()?).map_err(|source| UnpackError::ZstdOpen { source })?;
             stage_tar_members(decoder, &lookup, &mut found)?;
         }
+        ArchiveKind::TarXz => {
+            let mut decoder = xz_decoder(open()?, XZ_MEMORY_LIMIT_KB);
+            stage_tar_members(&mut decoder, &lookup, &mut found)?;
+            finish_xz(&mut decoder)?;
+        }
     }
 
     // Every requested member must have been extracted; report the first miss in order.
@@ -316,6 +365,85 @@ fn stage_all(archive: &Path, kind: ArchiveKind, wanted: &[WantedMember<'_>]) -> 
             None => Err(UnpackError::MemberMissing { member: member.archive_path.to_owned() }),
         })
         .collect()
+}
+
+/// Lists the regular files of the `kind` archive at `archive` as `(member path, size)` in
+/// archive order; directories, symlinks and other special entries are left out. Tar keys are
+/// normalized like [`stage_members`] matches them, so a listed path can be passed to it as is.
+/// A tar archive is decompressed as a stream (nothing is written or kept in memory); a zip is
+/// read from its central directory.
+///
+/// # Errors
+/// [`ListError::Read`] for open / read failures of the archive,
+/// [`ListError::UnsafeMemberPath`] for the first regular file whose path is absolute or leaves the archive root (the listing is refused as
+/// a whole: such an archive is not a package this application asked for).
+pub fn list_members(archive: &Path, kind: ArchiveKind) -> Result<Vec<(String, u64)>, ListError> {
+    let open = || File::open(archive).map_err(|source| UnpackError::OpenArchive { path: archive.to_path_buf(), source });
+    match kind {
+        ArchiveKind::Zip => {
+            let mut zip = ZipArchive::new(open()?).map_err(|source| UnpackError::ZipRead { source })?;
+            let mut members = Vec::with_capacity(zip.len());
+            for index in 0..zip.len() {
+                let entry = zip.by_index_raw(index).map_err(|source| UnpackError::ZipEntry { index, source })?;
+                // `is_file` is false for directories and for symlinks stored with unix modes.
+                if entry.is_file() {
+                    members.push(checked_member(entry.name(), entry.size())?);
+                }
+            }
+            Ok(members)
+        }
+        ArchiveKind::TarGz => list_tar_members(GzDecoder::new(open()?)),
+        ArchiveKind::TarZst => {
+            let decoder = zstd::stream::read::Decoder::new(open()?).map_err(|source| UnpackError::ZstdOpen { source })?;
+            list_tar_members(decoder)
+        }
+        ArchiveKind::TarXz => list_tar_xz(open()?, XZ_MEMORY_LIMIT_KB),
+    }
+}
+
+/// [`list_tar_members`] over a tar.xz `file`, with its integrity data verified.
+fn list_tar_xz(file: File, memory_limit_kb: u32) -> Result<Vec<(String, u64)>, ListError> {
+    let mut decoder = xz_decoder(file, memory_limit_kb);
+    let members = list_tar_members(&mut decoder)?;
+    finish_xz(&mut decoder)?;
+    Ok(members)
+}
+
+/// The regular files of a tar stream `reader`; see [`list_members`].
+fn list_tar_members<R: Read>(reader: R) -> Result<Vec<(String, u64)>, ListError> {
+    let mut archive = TarArchive::new(reader);
+    let entries = archive.entries().map_err(|source| UnpackError::TarRead { source })?;
+    let mut members = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| UnpackError::TarEntry { source })?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path().map_err(|source| UnpackError::TarInvalidPath { source })?;
+        let size = entry.size();
+        members.push(checked_member(&normalized_tar_key(&path), size)?);
+    }
+    Ok(members)
+}
+
+/// One listed member, or [`ListError::UnsafeMemberPath`] when `name` fails [`is_safe_member_path`].
+fn checked_member(name: &str, size: u64) -> Result<(String, u64), ListError> {
+    if is_safe_member_path(name) { Ok((name.to_owned(), size)) } else { Err(ListError::UnsafeMemberPath { member: name.to_owned() }) }
+}
+
+/// Whether `name` stays under the archive root on every supported OS: not empty, relative (no
+/// leading `/` or `\`, no drive prefix) and without a `..` component. Both separators count,
+/// because Windows treats `\` as one whatever the archive's origin.
+fn is_safe_member_path(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with(['/', '\\']) && !name.contains(':') && !name.split(['/', '\\']).any(|component| component == "..")
+}
+
+/// The tar key of `path`: `\` -> `/`, a leading `./` stripped. GNU-tar-packed archives store
+/// members as `./name/lib/...` (e.g. the onnxruntime 1.27.0 macOS archives), while consumers
+/// write member paths without the prefix, so one clean path matches both archive styles.
+fn normalized_tar_key(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    normalized.strip_prefix("./").map_or_else(|| normalized.clone(), str::to_owned)
 }
 
 /// Stages the wanted members of a tar stream `reader` (see [`stage_members`]), recording the
@@ -329,20 +457,15 @@ fn stage_tar_members<R: Read>(reader: R, wanted: &HashMap<&str, &Path>, found: &
     for entry in entries {
         let mut entry = entry.map_err(|source| UnpackError::TarEntry { source })?;
         let path = entry.path().map_err(|source| UnpackError::TarInvalidPath { source })?;
-        // Normalize separators and strip a leading `./`: GNU-tar-packed archives store
-        // members as `./name/lib/...` (e.g. the onnxruntime 1.27.0 macOS archives), while
-        // consumers write member paths without the prefix, so one clean path matches both
-        // archive styles.
-        let normalized = path.to_string_lossy().replace('\\', "/");
-        let key = normalized.strip_prefix("./").unwrap_or(&normalized);
-        if let Some(dest) = wanted.get(key) {
+        let key = normalized_tar_key(&path);
+        if let Some(dest) = wanted.get(key.as_str()) {
             // Only the real regular file is wanted; the archive's symlinks point at it and
             // are intentionally ignored.
             if !entry.header().entry_type().is_file() {
                 continue;
             }
             let digest = write_stream(&mut entry, &staging_path(dest))?;
-            found.insert(key.to_string(), digest);
+            found.insert(key, digest);
         }
     }
     Ok(())

@@ -65,7 +65,7 @@ never work started from inside a widget closure.
   draws the per-repository access lines with their repository links, so this file draws no
   second list — drawn only while its snapshot matches the current bundle. `gated_button`, the
   gated-action button with its mandatory disabled tooltip that the component list and the
-  prompt-cache controls use, is the shared `../../shared/hf_download_ui.rs`.
+  prompt-cache controls use, is the shared `ms_model_store::hf_token_row`.
 - `components.rs`: the merged
   component list — one row per component carrying presence, size, residency and the
   backend's own action buttons.

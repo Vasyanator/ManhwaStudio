@@ -32,15 +32,15 @@ frame_ws_server.py       — WebSocket (TCP) listener; token-authed handshake, s
                 ├── textdetector.py— textdetector.{ctd,paddle,surya}.forward
                 ├── inpaint.py     — inpaint.lama_v2 / .lama_mpe / .aot (+ unloads)
                 ├── sdxl.py        — inpaint.sdxl (+ unload); streaming via ProgressEmitter
-                ├── flux_fill.py   — inpaint.flux_fill (+ unload, + status); streaming
+                ├── flux_fill.py   — inpaint.flux_fill (+ unload); streaming
                 ├── flux2_klein.py — inpaint.flux2_klein (+ status, unload,
                 │                    component_action,
                 │                    prompt_cache.build/list/export/import); streaming
                 ├── flux3_klein.py — inpaint.flux3_klein (+ status, unload);
                 │                    streaming, mid-run cancel
                 ├── streaming.py   — shared request / progress helpers (no methods)
-                ├── watermark.py   — watermark.detect / .remove / .status / .unload; streaming
-                ├── reline.py      — reline.models / reline.process
+                ├── watermark.py   — watermark.detect / .remove / .unload; streaming
+                ├── reline.py      — reline.process
                 ├── device.py      — device.get / .set / .cuda_diagnostics
                 ├── translate.py   — translate.deep
                 └── browser.py     — browser.command

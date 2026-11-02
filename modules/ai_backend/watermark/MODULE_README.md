@@ -13,19 +13,21 @@ watermark adequately but reconstruct comic line art badly, so the intended flow 
 
 ## Architecture
 ```
-service.py  WatermarkRemovalService  — params, weight pins + Drive confirm, residency,
-     │                                 detect/remove
+service.py  WatermarkRemovalService  — params, checkpoint precondition, residency, detect/remove
+     │
      ▼
-code_fetch.py                        — pinned manifest, verified download, sandboxed import,
+code_fetch.py                        — validated manifest, code precondition, sandboxed import,
      │                                 network construction (no weights)
      ▼
-../engines/model_download.py         — the retrying transfer both files download through
-../runtime/                          — paths, SmallModelManager, rocm_mmap_transfer
+../runtime/                          — SmallModelManager, rocm_mmap_transfer
 ```
 `code_fetch.py` never touches weights and never imports `service.py`. `service.py` is the only
 module that imports torch (lazily, inside the methods that need it).
 
-On-disk layout, under `ManhwaStudio_AI_Models/side_models/WatermarkRemoval/`:
+Nothing here touches the network. The application downloads the checkpoints and the code (Rust:
+`ms_sysprobe::ai_models`) and every request names the model's absolute directory, `model_dir`;
+Rust owns where that is. The layout below it, under `ManhwaStudio_AI_Models/side_models/WatermarkRemoval/`
+as Rust lays it out:
 ```
 slbr/     model_best.pth.tar          src/src/networks/{resunet,blocks}.py, src/src/utils/model_init.py
 wdnet/    WDNet_G.pkl                 src/{WDNet,unet_parts}.py
@@ -38,14 +40,22 @@ package-absolute imports and do not import from a flat dump.
 
 ## Files and submodules
 - `__init__.py`: docstring only, re-exports nothing (domain contract).
-- `code_fetch.py`: the pinned manifest (commit SHA + per-file size and SHA-256), the verified
-  download, the import machinery, and `build_network()`. Edit this to add a model, change a pin,
-  or change how the closures are imported.
-- `service.py`: `WatermarkRemovalService`, `normalize_detect_params`, `normalize_remove_params`,
-  the weight pins (`WEIGHTS`), the Google Drive confirm hook, and the detect/remove algorithms. Edit this for parameters,
-  tiling, device handling or residency.
+- `code_manifest.json`: the one pin table of the network code (repository, commit, per-file size,
+  SHA-256 and import name, in dependency order). Rust embeds the same file for its download, so the
+  pin the app fetches and the pin the loader verifies cannot differ. Data, tracked through a
+  `.gitignore` exception.
+- `code_fetch.py`: the manifest loader and its validation (`parse_manifest`), the checkout
+  precondition (`require_model_code`), the import machinery, and `build_network()`. Edit this to
+  add a model or change how the closures are imported.
+- `checkpoint_sizes.json`: the exact checkpoint sizes in `MODEL_IDS` order, the ONE owner of them.
+  A plain array because that is both JSON (`service.py` reads it) and a Rust expression (the
+  catalog `include!`s it into its const statics). Tracked through a `.gitignore` exception.
+- `service.py`: `WatermarkRemovalService`, `normalize_detect_params`, `normalize_remove_params`, the
+  checkpoint names (`WEIGHTS`), the size lookup (`checkpoint_size`), the directory and checkpoint preconditions
+  (`require_model_dir`, `require_weights`), and the detect/remove algorithms. Edit this for
+  parameters, tiling, device handling or residency.
 - `test_code_fetch.py`, `test_service.py`: unit tests. Neither needs torch, weights, a GPU, or
-  the network: the transport and the clock are injected (`get=`, `sleep=`).
+  the network.
 
 ## Contracts and invariants
 
@@ -55,22 +65,26 @@ reported-state change (`runtime/MODULE_README.md`).
 
 ### The network code is downloaded, never vendored
 None of the three upstream repositories has a LICENSE file, so their source must not enter this
-repository or the distribution. It is fetched onto the user's machine on first use. The rules
-this imposes are not negotiable:
+repository or the distribution. The application fetches it onto the user's machine, as data, into
+`<model_dir>/src`. The rules this imposes are not negotiable:
 
 - **Commit SHAs are pinned**, never branch names — a moved branch silently changes what the user
   executes.
-- **Every downloaded file is SHA-256 verified and a mismatch is fatal.** This is executable code
-  arriving over the network; the check is not a warning and has no override. The transfer itself
-  (`../engines/model_download.download_http_to_path`: retry, `Range` resume, staged publish) checks
-  the pinned size and digest before publishing; a file present with the wrong bytes is deleted
-  and fetched again. That download-time check only decides what is published — the guarantee the
-  loader relies on is the next rule.
+- **`code_manifest.json` is validated as a whole.** The manifest decides what gets executed, so
+  `parse_manifest` refuses all of it over any entry that could not be a pin: a commit that is not 40
+  lowercase hex characters, a digest that is not 64, a non-positive size, a path that could leave the
+  checkout, a module outside `_OWNED_NAMESPACES`, an unknown key, a model set other than `MODEL_IDS`.
+  It is read on first use and cached only once valid: a damaged file refuses the watermark runs
+  (`RuntimeError`), not the backend's start.
+- **Every file is SHA-256 verified and a mismatch is fatal.** This is executable code that arrived
+  over the network; the check is not a warning and has no override. `require_model_code` refuses a
+  run whose checkout is missing or mismatching, naming the files, but the guarantee the loader
+  relies on is the next rule.
 - **The bytes that are hashed are the bytes that run.** `_load_module` reads each manifest file
   ONCE into memory, hashes that buffer, and `compile()`s + `exec()`s that same buffer. The import
   system is never handed a path, so there is no window in which a file could be swapped between
-  verification and execution. `is_code_ready()` exists for `watermark.status` and for deciding
-  whether to offer a download; it is explicitly **not** the gate the loader trusts.
+  verification and execution. `require_model_code` is the run's precondition; it is explicitly
+  **not** the gate the loader trusts.
 - **A downloaded file is never modified.** Adaptation happens around it: pinned-`__path__` package
   stubs, `types.ModuleType` stubs for training-only imports, and a fixed execution order. An
   in-place patch of someone else's file is fragile and is a derivative work.
@@ -104,15 +118,15 @@ SplitNet 32 606 396.
 
 ### Weight integrity
 The three checkpoints come from their authors' original Google Drive locations (they are not
-re-hosted — that would be republication of unlicensed weights). Each is pinned in `WEIGHTS` by its
-exact size and SHA-256, hashed from a real download: a file at another size is not "present" (and
-`are_weights_ready` / `watermark.status` say so) and is refetched; a completed download whose
-digest differs is deleted, never published. Change a pin only from a real download's hash; never
-invent a value.
+re-hosted — that would be republication of unlicensed weights). The Rust catalog pins and verifies
+them. Here `WEIGHTS` holds each file's name, and `checkpoint_sizes.json`, which the catalog embeds,
+its exact size: `require_weights` refuses a run unless the file is on disk at exactly that size,
+naming it (`FileNotFoundError`), on every request; it does not hash. Change a size only together
+with the catalog's sha256, from a real download.
 
-Independently of that, `_validate_checkpoint_magic` runs on **every** download and **every** load
-and rejects anything whose first bytes are neither a zip container nor a protocol≥2 pickle stream,
-so an HTML page never reaches torch.
+Independently of that, `_validate_checkpoint_magic` runs on **every** load and rejects anything
+whose first bytes are neither a zip container nor a protocol≥2 pickle stream, so an HTML page never
+reaches torch.
 
 Checkpoints load with `map_location="cpu"` (their tensors are tagged `cuda:0`) and an **explicit**
 `weights_only=True` — not inherited from the installed torch's default, which only flipped in
@@ -120,24 +134,6 @@ torch 2.6 — read `checkpoint["state_dict"]` when present, and strip a `module.
 defensively. `load_state_dict` is strict: a partially loaded network produces garbage, not a
 degraded result. Torch's restricted unpickler is **never** bypassed — its refusal is turned into
 an explicit error instead.
-
-Checkpoint downloads go through `../engines/model_download.download_http_to_path`: serialized per
-destination path, staged into a **process-private** `<name>.<pid>.part`, retried with backoff and
-resumed with `Range` on a transient failure (a failed run parks its bytes under `<name>.part` for
-the next one), gated by the pinned size + SHA-256 and the magic-byte `verify`, and only then
-published with `os.replace`. Drive's virus-scan confirm form is the transfer's `follow` hook
-(`_drive_confirm_follow`): files over ~100 MB answer the first GET with an HTML form, the hook
-parses `confirm` / `uuid` and the transfer requests the confirm URL over the same
-`requests.Session` (the cookie); because the hook runs INSIDE each attempt, a retry repeats the
-confirm step against a fresh form. A second HTML page is a permanent refusal, never streamed.
-`ensure_model_assets` deliberately runs outside the service lock (a download must never block
-`health()`, `unload()` or an eviction) and the IPC layer dispatches onto a thread pool; the
-per-destination serialization makes the waiter of two concurrent first uses re-check and skip the
-80–130 MiB refetch. Retry waits reach the UI as `download` progress frames whose label is
-`retry_progress_label` (no protocol field). The `watermark.detect` / `.remove` handlers pass
-their cancel event as `should_cancel`, which both downloads (code and weights) poll per chunk and
-during retry waits; a cancel raises `DownloadCancelled`, parks the bytes for a resume, and the
-handler reports `Interrupted`.
 
 ### Resolution strategy
 - **`detect` never tiles.** The image is downscaled so its long side is `downscale_to`
@@ -183,28 +179,27 @@ handler reports `Interrupted`.
   (`mps_last_resort=True`; `not-selected` resolves to a runtime default). Unlike
   `flux_fill.py` this domain does **not** pin itself to a discrete GPU: the networks are small and
   must stay usable on CPU.
-- Weight moves use `runtime.rocm_mmap_transfer.move_module_to` (Form 1). The download always
-  completes first — the staging context must never wrap a download.
+- Weight moves use `runtime.rocm_mmap_transfer.move_module_to` (Form 1).
 - An unknown model id raises; it is never silently replaced by the default. An absent or empty
   `model` parameter means `DEFAULT_MODEL`.
-- Progress is `progress_callback(phase, step, total, label)` with `phase` in
-  `{"download", "generate"}`, matching the FLUX contract. A raising callback is logged at debug
-  level and never aborts the job.
-- User-facing message strings are Russian; code, comments and this document are English.
+- Progress is `progress_callback("generate", step, total, label)`. A raising callback is logged
+  at debug level and never aborts the job.
+- A relative `model_dir` is a `ValueError`; a missing directory, code or checkpoint a
+  `FileNotFoundError` naming it, before any image is decoded or memory leased. Those diagnostics
+  are English: the user-facing "download it" text and its button are Rust's, which refuses such a
+  run before sending it. The remaining load-time message strings are Russian.
 
 ## Editing map
-- To change the pinned upstream commits, the file manifest or the import/stub machinery, see
-  `code_fetch.py` (`_REPOS`, `_NETWORK_MODULE`, `_PACKAGE_STUBS`, `_MODULE_STUBS`,
-  `_OWNED_NAMESPACES`) — and `_download_verified` for how a manifest file is fetched.
-- To add a fourth model: add a `_RepoSpec` **in dependency order** with a `module` name per file,
-  plus `_NETWORK_MODULE`, `_OWNED_NAMESPACES`, `_PACKAGE_STUBS`, `_MODULE_STUBS` entries and a
-  `build_network` branch in `code_fetch.py`; a `_WeightSpec` (Drive id, file name, exact size,
-  SHA-256 from a real download) in `service.py`; and an output case in `_select_outputs`.
-- To change a checkpoint pin: `WEIGHTS` in `service.py`.
+- To change the pinned upstream commits or the file list: `code_manifest.json` (Rust picks it up
+  through `include_str!`). The import/stub machinery: `code_fetch.py` (`_NETWORK_MODULE`,
+  `_PACKAGE_STUBS`, `_MODULE_STUBS`, `_OWNED_NAMESPACES`). What counts as a valid pin:
+  `parse_manifest`, mirrored by `parse_code_manifest` in
+  `crates/ms-sysprobe/src/ai_models/external_catalog/watermark.rs`.
+- To add a fourth model: add a repository to `code_manifest.json` **in dependency order** with a
+  `module` name per file, plus `MODEL_IDS`, `_NETWORK_MODULE`, `_OWNED_NAMESPACES`, `_PACKAGE_STUBS`,
+  `_MODULE_STUBS` entries and a `build_network` branch in `code_fetch.py`; a `_WeightSpec` in
+  `service.py`; a size in `checkpoint_sizes.json`; an output case in `_select_outputs`; and the Rust catalog rows.
+- To change a checkpoint: its size in `checkpoint_sizes.json` and its sha256 in the Rust catalog.
 - To change parameters, clamping, tiling geometry or the feather: `normalize_*_params`,
   `_plan_tiles`, `_axis_offsets`, `_feather_window` in `service.py`.
-- To change the Drive confirm flow: `_drive_confirm_follow` / `_build_confirm_url` in
-  `service.py`; the weight transfer call: `_ensure_weights` / `_download_weights`. To change retry,
-  resume, staging, serialization or the atomic publish, edit `../engines/model_download.py` —
-  FLUX and Reline share it.
 - The IPC surface (`watermark.*` handlers, method constants) lives in `../ipc/`, not here.

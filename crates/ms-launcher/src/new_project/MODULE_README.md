@@ -57,14 +57,16 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
 - `stitching.rs`: vertical stitch/split heuristics, heterogeneous-bottom adjacent-page merge,
   cut-like-reference, manual cut apply, progress events, and synchronous helpers reused by batch
   execution.
-- `waifu2x.rs`: platform runtime discovery/download/extraction (pinned package per OS,
-  `ms_download::fetch_verified`, unpack via `.staging/` into a per-pin generation folder
-  `gen-<sha>/` switched by an atomic `active` marker), dynamic shared-library loading,
-  cached model/context lifetime, cancellation, worker processing, and synchronous helpers reused by
-  batch execution.
-- `reline.rs`: worker bridge to the already running Python AI backend `/reline/process` and
-  `/reline/models` endpoints; it writes temporary PNG inputs/outputs, converts processed images
-  back into ribbon pages, and loads the available Reline model catalog for UI selection.
+- `waifu2x.rs`: the runtime over `ms_sysprobe::ai_models::waifu2x` (which owns the pinned package,
+  probe, install and delete): the launcher's texts for those answers, dynamic shared-library
+  loading, cached model/context lifetime, cancellation, worker processing, and synchronous helpers
+  reused by batch execution.
+- `reline.rs`: worker bridge to the already running Python AI backend's `reline.process`; it
+  writes temporary PNG inputs/outputs, converts processed images back into ribbon pages, lists the
+  models on a worker (`ai_models::reline`: the installed files, plus the live catalog when it can
+  be read), and turns the chosen model into the absolute `params.upscale.model_path`: a model that
+  is not on disk is downloaded first through `ms_model_store::jobs` (`resolve_upscale_model`,
+  `download_model_job`), shown as the `download_reline_model` stage.
 - `reline_models.rs`: pure, offline classification of catalog model names into gallery categories
   with friendly titles, capability descriptions, and recommendations (curated table plus a
   name-derived heuristic fallback). No UI, no network; consumed by the simplified Reline gallery in
@@ -114,20 +116,23 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
   download state (`advanced_page_url`, `advanced_intercept_*`) and reuses the advanced wrappers, but
   first calls `prepare_simple_deep_capture` to force Cloak + `DeepCapture` since it has no
   backend/mode selectors.
+- Every waifu2x runtime is made through `Waifu2xSharedRuntime::registered`, so the model manager's
+  delete reaches it: `release_for_delete` refuses while a run holds `state` and otherwise drops the
+  context and the `Library`.
 - Waifu2x must keep the application usable when the shared library is absent; the worker either
   downloads/extracts the real runtime or returns a clear error. Whether a platform has waifu2x at all
   is `ms_platform::PlatformFeature::Waifu2xUpscaler` (Linux and Windows; macOS has no release
   package): elsewhere the probe reports the localized "not on this platform" text, the run button is
-  disabled and nothing is downloaded. The package download follows the network rule through
-  `fetch_verified` (size + sha256 pins, retry shown as the `download_waifu2x_retry` progress stage,
-  `.part` resumed across runs, cancelled by the window close via `shutdown`). Install never touches
-  the active generation: the new tree is renamed into its own `gen-<sha>/` folder, the `active`
-  marker is replaced atomically (`ms_atomic_file`), and only then old generations / legacy `Lin`/`Win` folders are
-  removed; the probe reports available only for the generation the marker names (a legacy
-  unmarked install is reinstalled once).
-- Reline processing depends on an externally running AI backend reached through `crate::backend_ipc`
-  (HTTP/1.1 over the AF_UNIX socket); `reline.rs` uses `get_request`/`post_json` and no longer uses
-  `ureq`. The launcher must not start that backend from `new_project`; it should report connectivity
+  disabled and nothing is downloaded. A run installs a missing package implicitly, by the same
+  `ms_sysprobe::ai_models::waifu2x::install` the model manager calls (a retry shows as the
+  `download_waifu2x_retry` progress stage, the window close cancels it via `shutdown`), and reads
+  the disk first, because the manager can install or delete the package while this window is open.
+  A delete cannot reach a library this window holds loaded: on Windows it answers `InUse`.
+- The backend downloads no Reline model and lists none: `RelineModelChoice` (name, URL) never
+  reaches the wire, and `params.upscale.model_path` is absolute whenever upscaling is on (a typed
+  relative or `~` path is refused before the request).
+- Reline processing depends on an externally running AI backend reached through
+  `ms_backend_ipc::shared_client()` (framed IPC). The launcher must not start that backend from `new_project`; it should report connectivity
   or backend errors clearly.
 
 ## Editing map
@@ -141,8 +146,9 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
 - To change ribbon page state, tiling, adjacent page merge, crop metadata, or original-page restoration, edit
   `ribbon.rs`.
 - To change stitch/split, heterogeneous-bottom merge, or cut behavior, edit `stitching.rs`.
-- To change waifu2x runtime discovery, package download, cancellation, or processing, edit
-  `waifu2x.rs`.
+- To change waifu2x library loading, cancellation, processing or how a delete releases the library
+  (`LIVE_RUNTIMES`, `release_for_delete`), edit `waifu2x.rs`; the pin, probe,
+  install and delete are `ms-sysprobe`'s `ai_models/waifu2x.rs`.
 - To change Reline backend request shape, temporary file handoff, model-catalog loading, or
   response parsing, edit `reline.rs`.
 - The Reline section in `window/processing_ui.rs` has two modes behind a persisted toggle (simplified by

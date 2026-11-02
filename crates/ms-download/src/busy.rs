@@ -15,7 +15,8 @@ Key items:
 Notes:
 - Ids share ONE process-wide namespace across every consumer; a consumer whose ids could
   collide with another's must prefix them.
-- Separate from any per-consumer download lock (e.g. `ms_sysprobe::ai_models::DOWNLOAD_LOCK`).
+- Separate from any per-consumer lock (e.g. the main-repository transaction lock of
+  `ms_sysprobe::ai_models`).
 */
 
 use std::collections::BTreeSet;

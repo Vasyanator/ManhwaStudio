@@ -101,6 +101,8 @@ impl WatermarkEditorCtx<'_> {
                 match mode {
                     WatermarkMode::MaskOnly | WatermarkMode::Clean => {
                         draw_watermark_progress_ui(ui, self.progress);
+                        // Over the collapsed parameters: a refused run names this button.
+                        self.downloads.draw_block(ui, watermark_model_spec(&self.settings.model));
                         self.draw_params(ui, scroll_id);
                     }
                     WatermarkMode::Chapter => {
@@ -170,14 +172,13 @@ impl WatermarkEditorCtx<'_> {
 
     /// Draws the collapsed-by-default «Параметры (удаление водяных знаков)»
     /// section: model, mode, tiling, mask parameters, preview toggle and the
-    /// backend catalog/unload controls.
+    /// unload control.
     fn draw_params(&mut self, ui: &mut egui::Ui, scroll_id: u64) {
         let settings = &mut *self.settings;
         let unload_status = &mut *self.unload_status;
         let changed = &mut *self.settings_changed;
-        let want_status = &mut *self.want_status;
         let unload_requested = &mut *self.unload_requested;
-        let status = self.status;
+        let downloads = &*self.downloads;
         RegionEditToolBase::draw_region_editor_collapsible_section(
             ui,
             ("cleaning_watermark_params", scroll_id),
@@ -187,7 +188,7 @@ impl WatermarkEditorCtx<'_> {
                 // The model id is the persisted identity, so the picker works on
                 // the catalog's `&'static str` and the settings string follows it.
                 let mut selected_model = watermark_model_spec(&settings.model).id;
-                draw_watermark_model_picker_ui(ui, &mut selected_model, status);
+                draw_watermark_model_picker_ui(ui, &mut selected_model, downloads);
                 if selected_model != settings.model {
                     settings.model = selected_model.to_string();
                     *changed = true;
@@ -229,12 +230,6 @@ impl WatermarkEditorCtx<'_> {
                     )
                     .changed();
 
-                if ui
-                    .small_button(t!("cleaning.tools.watermark.refresh_status_button"))
-                    .clicked()
-                {
-                    *want_status = true;
-                }
                 if ui
                     .small_button(t!("cleaning.tools.watermark.unload_button"))
                     .clicked()
@@ -850,8 +845,6 @@ impl WatermarkEditorCtx<'_> {
                 .on_disabled_hover_text(run_hint)
                 .clicked()
             {
-                // A run may download code or weights; re-check the catalog after it.
-                *self.want_status = true;
                 self.session
                     .start_run(editor, self.settings, self.progress, mode);
             }

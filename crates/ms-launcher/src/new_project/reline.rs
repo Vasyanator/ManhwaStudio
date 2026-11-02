@@ -1,13 +1,16 @@
 /*
-File: src/launcher/new_project/reline.rs
+File: crates/ms-launcher/src/new_project/reline.rs
 
 Purpose:
 Background Reline pipeline bridge for the New Project launcher window.
 
 Main responsibilities:
 - save in-memory ribbon pages to temporary PNG files;
-- call the already running Python AI backend `/reline/process` endpoint;
-- fetch the Reline model catalog from `/reline/models`;
+- list the Reline models: the installed files plus the live catalog (`ai_models::reline`), read
+  on a worker; offline the list still holds what is installed;
+- make the chosen model present (a missing one goes through the model job service with visible
+  progress) and send its absolute path as `params.upscale.model_path`;
+- call the already running Python AI backend `reline.process` method;
 - load processed PNG output back into ribbon pages;
 - keep Reline inference and model downloads away from the egui thread.
 
@@ -20,10 +23,16 @@ Key structures:
 
 Notes:
 This module does not start the Python AI backend. The user or settings runtime must run it
-separately; failures are surfaced as backend connectivity errors.
+separately; failures are surfaced as backend connectivity errors. The backend downloads nothing.
+The download is a job of `ms_model_store::jobs`: it outlives this window and shows in Settings.
 */
 
 use ms_backend_ipc::{self as backend_ipc, CallError};
+use ms_config as config;
+use ms_model_store::controller::DownloadNotice;
+use ms_model_store::display::reline_error_message;
+use ms_model_store::jobs::{JobKind, JobPhase, JobProgress, JobService, JobTarget};
+use ms_sysprobe::ai_models::reline::{self as model_store, RelineCatalogEntry, RelineInstalled};
 use crate::new_project::ribbon::{ImportedImage, RibbonPage, build_ribbon_pages};
 use ms_local_ai::backend_health::{ai_backend_offline_error, check_ai_backend_health};
 use image::{ImageFormat, RgbaImage};
@@ -33,16 +42,14 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use web_time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Reline runs over the v2 framed transport. Endpoint labels are kept only for
 // human-readable log/error messages and the display-only `backend_endpoint`.
 const RELINE_ENDPOINT: &str = "/reline/process";
-const RELINE_MODELS_ENDPOINT: &str = "/reline/models";
-// Per-call timeouts for the v2 framed `call`. Listing models is cheap; one Reline
-// pass can run for up to an hour on CPU.
-const RELINE_MODELS_CALL_TIMEOUT: Duration = Duration::from_secs(45);
+// Per-call timeout for the v2 framed `call`: one Reline pass can run for up to an hour on CPU.
 const RELINE_PROCESS_CALL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone)]
@@ -60,14 +67,27 @@ pub struct RelineOptions {
     pub resize: RelineResizeOptions,
     pub level: RelineLevelOptions,
     pub cvt_color: RelineCvtColorOptions,
+    /// What `upscale.model_path` is resolved from; never on the wire.
+    #[serde(skip)]
+    pub model_choice: RelineModelChoice,
+}
+
+/// The window's model choice when no path was typed. The worker turns it into
+/// `RelineUpscaleOptions::model_path` first, because the backend takes an absolute path only.
+#[derive(Clone, Default)]
+pub struct RelineModelChoice {
+    /// Catalog model.
+    pub name: String,
+    /// Direct URL the user typed.
+    pub url: String,
 }
 
 #[derive(Clone, Serialize)]
 pub struct RelineUpscaleOptions {
     pub enabled: bool,
-    pub model_name: String,
+    /// The checkpoint the backend loads: required and absolute in a request with `enabled`. Empty
+    /// in the window's options unless the user typed a path.
     pub model_path: String,
-    pub model_url: String,
     pub tiler: String,
     pub target_scale: Option<u32>,
     pub dtype: String,
@@ -188,7 +208,12 @@ pub struct RelineModelCatalogController {
 }
 
 pub enum RelineModelCatalogEvent {
-    Loaded(Vec<RelineModelCatalogEntry>),
+    /// The list, and the text saying the catalog could not be read when only the installed
+    /// models are in it.
+    Loaded {
+        models: Vec<RelineModelCatalogEntry>,
+        catalog_unavailable: Option<String>,
+    },
     Failed {
         user_message: String,
         log_message: String,
@@ -196,8 +221,15 @@ pub enum RelineModelCatalogEvent {
     WorkerDisconnected,
 }
 
+/// What the catalog worker found.
+struct RelineModelList {
+    models: Vec<RelineModelCatalogEntry>,
+    /// User text and log detail of a catalog that could not be read.
+    catalog_error: Option<(String, String)>,
+}
+
 enum RelineModelCatalogWorkerEvent {
-    Finished(Result<Vec<RelineModelCatalogEntry>, RelineError>),
+    Finished(Result<RelineModelList, RelineError>),
 }
 
 impl RelineController {
@@ -280,7 +312,13 @@ impl RelineModelCatalogController {
             Ok(RelineModelCatalogWorkerEvent::Finished(result)) => {
                 ctx.request_repaint();
                 match result {
-                    Ok(models) => Some(RelineModelCatalogEvent::Loaded(models)),
+                    Ok(list) => {
+                        let catalog_unavailable = list.catalog_error.map(|(user_message, log_message)| {
+                            ms_log::runtime_log::log_warn(format!("[new-project] the Reline catalog was not read: {log_message}"));
+                            user_message
+                        });
+                        Some(RelineModelCatalogEvent::Loaded { models: list.models, catalog_unavailable })
+                    }
                     Err(err) => Some(RelineModelCatalogEvent::Failed {
                         user_message: err.user_message,
                         log_message: err.log_message,
@@ -304,9 +342,9 @@ fn spawn_reline_model_catalog_worker() -> Receiver<RelineModelCatalogWorkerEvent
     match thread::Builder::new()
         .name("new-project-reline-models".to_string())
         .spawn(move || {
-            let result = fetch_reline_model_catalog();
+            let list = fetch_reline_model_catalog();
             if tx_worker
-                .send(RelineModelCatalogWorkerEvent::Finished(result))
+                .send(RelineModelCatalogWorkerEvent::Finished(Ok(list)))
                 .is_err()
             {
                 ms_log::runtime_log::log_warn(
@@ -335,64 +373,25 @@ fn spawn_reline_model_catalog_worker() -> Receiver<RelineModelCatalogWorkerEvent
     rx
 }
 
-fn fetch_reline_model_catalog() -> Result<Vec<RelineModelCatalogEntry>, RelineError> {
-    let client = backend_ipc::shared_client().map_err(|err| RelineError {
-        user_message: ai_backend_offline_error().to_string(),
-        log_message: format!("Reline model catalog backend offline: {err}"),
-    })?;
-    let (header, _blob) = client
-        .call(
-            backend_ipc::protocol::METHOD_RELINE_MODELS,
-            json!({}),
-            &[],
-            RELINE_MODELS_CALL_TIMEOUT,
-        )
-        .map_err(|err| {
-            map_reline_call_error(err, RELINE_MODELS_ENDPOINT, t!("launcher.new_project.reline.models_list_label"))
-        })?;
-
-    let models = parse_reline_models(&header);
-    Ok(models)
+/// The installed models, then the live catalog: a failed catalog read costs the list its
+/// undownloaded models, never the ones on disk, and says so through `catalog_error`.
+fn fetch_reline_model_catalog() -> RelineModelList {
+    let root = config::reline_models_dir();
+    let installed = model_store::installed_models(&root);
+    // Nothing can stop this read but the fetcher's own timeouts: the list is small and capped.
+    let cancel = AtomicBool::new(false);
+    match model_store::fetch_catalog(&cancel) {
+        Ok(catalog) => RelineModelList { models: model_list_rows(&catalog, installed), catalog_error: None },
+        Err(err) => RelineModelList { models: model_list_rows(&[], installed), catalog_error: Some((reline_error_message(&err), err.to_string())) },
+    }
 }
 
-/// Parses the `models` array from a `reline.models` response header into the UI
-/// catalog entries, dropping unnamed entries and sorting case-insensitively by
-/// name (identical to the previous HTTP-path behavior).
-fn parse_reline_models(header: &Value) -> Vec<RelineModelCatalogEntry> {
-    let mut models: Vec<RelineModelCatalogEntry> = header
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|entry| {
-                    let name = entry
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    if name.is_empty() {
-                        return None;
-                    }
-                    Some(RelineModelCatalogEntry {
-                        name,
-                        filename: entry
-                            .get("filename")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                        downloaded: entry
-                            .get("downloaded")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    models.sort_by_key(|left| left.name.to_lowercase());
-    models
+/// The rows the window lists: one per model, the same join the Settings pane reads.
+fn model_list_rows(catalog: &[RelineCatalogEntry], installed: Vec<RelineInstalled>) -> Vec<RelineModelCatalogEntry> {
+    model_store::merge_rows(catalog, installed)
+        .into_iter()
+        .map(|row| RelineModelCatalogEntry { downloaded: row.installed.is_some(), name: row.entry.name, filename: row.entry.filename })
+        .collect()
 }
 
 /// Maps a v2 `CallError` from a Reline call to a `RelineError`, preserving the
@@ -448,9 +447,132 @@ fn spawn_reline_worker(
     rx
 }
 
+/// Turns the window's model choice into the checkpoint path the backend loads, and fills it into
+/// `upscale`. A path the user typed must be absolute (the backend expands no `~`); a model on disk
+/// needs nothing; anything else is looked up and handed to `download`, which returns the file.
+/// `catalog` is asked only then. Blocking, the worker's thread only.
+fn resolve_upscale_model(
+    upscale: &mut RelineUpscaleOptions,
+    choice: &RelineModelChoice,
+    root: &Path,
+    catalog: &dyn Fn() -> Result<Vec<RelineCatalogEntry>, RelineError>,
+    download: &mut dyn FnMut(RelineCatalogEntry) -> Result<PathBuf, RelineError>,
+) -> Result<(), RelineError> {
+    if !upscale.enabled {
+        return Ok(());
+    }
+    if !upscale.model_path.is_empty() {
+        return require_absolute(Path::new(&upscale.model_path));
+    }
+    let name = choice.name.trim();
+    let from_url = match choice.url.trim() {
+        "" => None,
+        url => Some(model_store::entry_from_url(url).ok_or_else(|| RelineError {
+            user_message: tf!("launcher.new_project.reline.model_url_error", url = url),
+            log_message: format!("Reline model URL has no file name: '{url}'"),
+        })?),
+    };
+    let wanted = if name.is_empty() { from_url.as_ref().map_or("", |entry| entry.filename.as_str()) } else { name };
+    if wanted.is_empty() {
+        return Err(RelineError { user_message: t!("launcher.new_project.reline.no_model_error").to_string(), log_message: "Reline upscale without a model".to_string() });
+    }
+    let path = match model_store::find_installed(root, wanted) {
+        Some(path) => path,
+        None => {
+            let entry = match from_url {
+                Some(entry) => entry,
+                None => model_store::find_catalog_entry(&catalog()?, wanted).cloned().ok_or_else(|| RelineError {
+                    user_message: tf!("launcher.new_project.reline.model_not_in_catalog_error", model = wanted),
+                    log_message: format!("Reline model '{wanted}' is neither installed nor in the catalog"),
+                })?,
+            };
+            download(entry)?
+        }
+    };
+    require_absolute(&path)?;
+    upscale.model_path = path.to_str().map(str::to_owned).ok_or_else(|| RelineError {
+        user_message: tf!("translation.ocr.model_path_not_utf8_error", path = path.display()),
+        log_message: format!("Reline model path is not UTF-8: '{}'", path.display()),
+    })?;
+    Ok(())
+}
+
+/// Refuses a model path the backend would refuse: `reline.process` takes an absolute one only.
+fn require_absolute(path: &Path) -> Result<(), RelineError> {
+    if path.is_absolute() {
+        return Ok(());
+    }
+    Err(RelineError {
+        user_message: tf!("launcher.new_project.reline.model_path_not_absolute_error", path = path.display()),
+        log_message: format!("Reline model path is not absolute: '{}'", path.display()),
+    })
+}
+
+/// The catalog as the worker needs it: a failure is an error here, the model cannot be found.
+fn read_catalog() -> Result<Vec<RelineCatalogEntry>, RelineError> {
+    // As in `fetch_reline_model_catalog`: nothing cancels this short capped read.
+    model_store::fetch_catalog(&AtomicBool::new(false)).map_err(|err| RelineError { user_message: reline_error_message(&err), log_message: err.to_string() })
+}
+
+/// One report of the model job as the window's stage and counters: bytes of the file, or the retry
+/// number while the downloader waits out a network failure.
+fn model_download_stage(progress: &JobProgress) -> (&'static str, usize, usize) {
+    match progress.phase {
+        JobPhase::Retrying { attempt, max_attempts, .. } => ("download_reline_model_retry", saturating_usize(u64::from(attempt)), saturating_usize(u64::from(max_attempts))),
+        JobPhase::Downloading | JobPhase::Verifying | JobPhase::Adopting | JobPhase::WaitingForOtherDownload => ("download_reline_model", saturating_usize(progress.file_done), saturating_usize(progress.file_total.unwrap_or(0))),
+    }
+}
+
+fn saturating_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Why a finished model job left no model, `None` when it did all it was asked.
+fn download_failure(notice: Option<&DownloadNotice>) -> Option<String> {
+    match notice? {
+        DownloadNotice::Cancelled => Some(t!("launcher.new_project.reline.model_download_cancelled_error").to_string()),
+        DownloadNotice::Failed(text) => Some(text.clone()),
+        // Only pinned targets end in these.
+        DownloadNotice::VerifyIntact
+        | DownloadNotice::VerifyRemoved { .. }
+        | DownloadNotice::VerifyCancelled
+        | DownloadNotice::AdoptMismatch { .. }
+        | DownloadNotice::AdoptFailed(_)
+        | DownloadNotice::AdoptCancelled
+        | DownloadNotice::Access { .. } => Some(t!("launcher.new_project.reline.model_download_failed_error").to_string()),
+    }
+}
+
+/// Downloads `entry` through the job service and returns the checkpoint. The same model already
+/// downloading (from Settings, or an earlier run) is waited for instead of refused. Blocks.
+fn download_model_job(entry: RelineCatalogEntry, root: &Path, progress_tx: &Sender<RelineWorkerEvent>) -> Result<PathBuf, RelineError> {
+    let service = JobService::global();
+    let target = JobTarget::Reline(entry.clone());
+    let key = target.key();
+    let seq = match service.start(JobKind::Download, target) {
+        Ok(job) => job.seq,
+        Err(err) => match service.snapshot().running.filter(|running| running.job.key == key && running.job.kind == JobKind::Download) {
+            Some(running) => running.job.seq,
+            None => return Err(RelineError { user_message: err.user_message(), log_message: format!("Reline model job refused: {err:?}") }),
+        },
+    };
+    let finished = service.wait_for(seq, &mut |progress| {
+        let (stage, current, total) = model_download_stage(progress);
+        send_progress(progress_tx, stage, current, total);
+    });
+    if let Some(text) = finished.as_ref().and_then(|job| download_failure(job.notice.as_ref())) {
+        return Err(RelineError { log_message: format!("Reline model download of '{}' failed: {text}", entry.name), user_message: text });
+    }
+    // Asked of the disk: the finish can only be missing after dozens of later jobs.
+    model_store::find_installed(root, &entry.filename).ok_or_else(|| RelineError {
+        user_message: t!("launcher.new_project.reline.model_download_failed_error").to_string(),
+        log_message: format!("Reline model '{}' is not in {} after its download", entry.filename, root.display()),
+    })
+}
+
 fn run_reline(
     images: Vec<RelineInputImage>,
-    options: RelineOptions,
+    mut options: RelineOptions,
     progress_tx: &Sender<RelineWorkerEvent>,
 ) -> Result<RelineSuccess, RelineError> {
     if images.is_empty() {
@@ -468,6 +590,9 @@ fn run_reline(
 
     let total = images.len();
     send_progress(progress_tx, "prepare", 0, total);
+    let models_root = config::reline_models_dir();
+    let model_choice = options.model_choice.clone();
+    resolve_upscale_model(&mut options.upscale, &model_choice, &models_root, &read_catalog, &mut |entry| download_model_job(entry, &models_root, progress_tx))?;
     let work_dir = create_work_dir()?;
     // Display-only label: AF_UNIX socket path plus the Reline endpoint.
     let endpoint = format!(
@@ -644,9 +769,7 @@ mod tests {
             reader_mode: "default".to_string(),
             upscale: RelineUpscaleOptions {
                 enabled: false,
-                model_name: "model".to_string(),
                 model_path: String::new(),
-                model_url: String::new(),
                 tiler: "tiler".to_string(),
                 target_scale: None,
                 dtype: "fp16".to_string(),
@@ -695,6 +818,7 @@ mod tests {
                 enabled: false,
                 cvt_type: "type".to_string(),
             },
+            model_choice: RelineModelChoice::default(),
         }
     }
 
@@ -728,29 +852,145 @@ mod tests {
         );
     }
 
+    fn upscale(path: &str) -> RelineUpscaleOptions {
+        let mut upscale = sample_options().upscale;
+        upscale.enabled = true;
+        path.clone_into(&mut upscale.model_path);
+        upscale
+    }
+
+    fn choice(name: &str, url: &str) -> RelineModelChoice {
+        RelineModelChoice { name: name.to_string(), url: url.to_string() }
+    }
+
+    fn no_catalog() -> Result<Vec<RelineCatalogEntry>, RelineError> {
+        panic!("the catalog must not be read here")
+    }
+
+    fn catalog_with_model() -> Result<Vec<RelineCatalogEntry>, RelineError> {
+        Ok(vec![RelineCatalogEntry { name: "4x_model".to_string(), filename: "4x_model.tar.xz".to_string(), url: Some("https://bucket.invalid/4x_model.tar.xz".to_string()), source_page: None, size: Some(9) }])
+    }
+
+    fn no_download(entry: RelineCatalogEntry) -> Result<PathBuf, RelineError> {
+        panic!("nothing to download, asked for {}", entry.name)
+    }
+
+    fn temp_root() -> tempfile::TempDir {
+        tempfile::Builder::new().prefix("ms-launcher-reline-").tempdir_in(std::env::temp_dir()).expect("a temp dir")
+    }
+
+    /// The contract of protocol v26: the name and the URL never reach the backend.
     #[test]
-    fn parse_reline_models_filters_sorts_and_reads_fields() {
-        let header = json!({
-            "models": [
-                { "name": "Zebra", "filename": "zebra.pth", "downloaded": true },
-                { "name": "  ", "filename": "blank.pth", "downloaded": true },
-                { "name": " Alpha ", "filename": "alpha.pth" },
-                { "filename": "noname.pth", "downloaded": true }
-            ]
-        });
-        let models = parse_reline_models(&header);
-        // Unnamed/blank entries dropped; remaining sorted case-insensitively.
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].name, "Alpha");
-        assert_eq!(models[0].filename, "alpha.pth");
-        assert!(!models[0].downloaded); // missing `downloaded` => false
-        assert_eq!(models[1].name, "Zebra");
-        assert!(models[1].downloaded);
+    fn the_wire_carries_the_model_path_only() {
+        let mut options = sample_options();
+        options.upscale = upscale("/models/model.pth");
+        options.model_choice = choice("model", "https://bucket.invalid/model.pth");
+        let header = reline_process_header(Path::new("/tmp/in.png"), Path::new("/tmp/out.png"), &options);
+        let wire = &header["params"]["upscale"];
+        assert_eq!(wire["model_path"], json!("/models/model.pth"));
+        assert!(wire.get("model_name").is_none() && wire.get("model_url").is_none(), "{wire}");
     }
 
     #[test]
-    fn parse_reline_models_handles_missing_models_key() {
-        assert!(parse_reline_models(&json!({})).is_empty());
+    fn a_typed_path_and_a_disabled_upscale_stay_as_they_are() {
+        let root = temp_root();
+        let typed_path = root.path().join("mine.pth");
+        let typed_path = typed_path.to_str().expect("a UTF-8 temp path");
+        let mut typed = upscale(typed_path);
+        resolve_upscale_model(&mut typed, &choice("ignored", ""), root.path(), &no_catalog, &mut no_download).expect("nothing to resolve");
+        assert_eq!(typed.model_path, typed_path);
+
+        let mut off = upscale("");
+        off.enabled = false;
+        resolve_upscale_model(&mut off, &choice("model", ""), root.path(), &no_catalog, &mut no_download).expect("nothing to resolve");
+        assert!(off.model_path.is_empty());
+    }
+
+    /// The backend expands no `~` and takes no relative path: refused here, with a clear text.
+    #[test]
+    fn a_typed_path_that_is_not_absolute_is_refused() {
+        let root = temp_root();
+        for path in ["~/models/mine.pth", "models/mine.pth"] {
+            let err = resolve_upscale_model(&mut upscale(path), &RelineModelChoice::default(), root.path(), &no_catalog, &mut no_download).expect_err("refused");
+            assert_eq!(err.user_message, tf!("launcher.new_project.reline.model_path_not_absolute_error", path = path));
+        }
+    }
+
+    #[test]
+    fn an_installed_model_goes_out_by_its_path_without_any_request() {
+        let root = temp_root();
+        let file = root.path().join("4x_model.pth");
+        fs::write(&file, b"weights").expect("the fixture");
+        let mut wanted = upscale("");
+        resolve_upscale_model(&mut wanted, &choice("4x_model", ""), root.path(), &no_catalog, &mut no_download).expect("installed");
+        assert_eq!(wanted.model_path, file.to_str().expect("a UTF-8 temp path"));
+    }
+
+    #[test]
+    fn a_missing_model_is_downloaded_first_and_then_named_by_its_file() {
+        let root = temp_root();
+        let mut wanted = upscale("");
+        let mut asked = Vec::new();
+        resolve_upscale_model(&mut wanted, &choice("4x_model", ""), root.path(), &catalog_with_model, &mut |entry| {
+            asked.push(entry.filename.clone());
+            Ok(root.path().join("4x_model.pth"))
+        })
+        .expect("downloaded");
+        assert_eq!(asked, ["4x_model.tar.xz"]);
+        assert!(wanted.model_path.ends_with("4x_model.pth"), "{}", wanted.model_path);
+    }
+
+    #[test]
+    fn a_typed_url_downloads_without_the_catalog() {
+        let root = temp_root();
+        let mut wanted = upscale("");
+        let mut asked = Vec::new();
+        resolve_upscale_model(&mut wanted, &choice("", "https://bucket.invalid/deep/typed.pth"), root.path(), &no_catalog, &mut |entry| {
+            asked.push(entry.url.clone());
+            Ok(root.path().join("typed.pth"))
+        })
+        .expect("downloaded");
+        assert_eq!(asked, [Some("https://bucket.invalid/deep/typed.pth".to_string())]);
+    }
+
+    #[test]
+    fn a_model_nobody_knows_is_refused_by_name() {
+        let root = temp_root();
+        let mut wanted = upscale("");
+        let err = resolve_upscale_model(&mut wanted, &choice("unknown", ""), root.path(), &catalog_with_model, &mut no_download).expect_err("refused");
+        assert_eq!(err.user_message, tf!("launcher.new_project.reline.model_not_in_catalog_error", model = "unknown"));
+
+        let mut none = upscale("");
+        let err = resolve_upscale_model(&mut none, &RelineModelChoice::default(), root.path(), &no_catalog, &mut no_download).expect_err("refused");
+        assert_eq!(err.user_message, t!("launcher.new_project.reline.no_model_error"));
+    }
+
+    #[test]
+    fn the_model_list_marks_downloaded_and_keeps_local_files_offline() {
+        let installed = |name: &str| RelineInstalled { name: name.to_string(), path: Path::new("/models").join(format!("{name}.pth")), bytes: 1 };
+        let catalog = catalog_with_model().expect("the fixture");
+        let rows = model_list_rows(&catalog, vec![installed("4x_model")]);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].downloaded);
+        assert_eq!(rows[0].filename, "4x_model.tar.xz");
+
+        let offline = model_list_rows(&[], vec![installed("mine")]);
+        assert_eq!((offline[0].name.as_str(), offline[0].filename.as_str(), offline[0].downloaded), ("mine", "mine.pth", true));
+    }
+
+    #[test]
+    fn job_progress_reads_as_a_window_stage() {
+        let progress = JobProgress { file_index: 0, file_count: 1, file_path: "m.pth".into(), phase: JobPhase::Downloading, file_done: 5, file_total: Some(9), total_done: 5, total_bytes: None };
+        assert_eq!(model_download_stage(&progress), ("download_reline_model", 5, 9));
+        let retry = JobProgress { phase: JobPhase::Retrying { attempt: 2, max_attempts: 8, delay_secs: 4 }, ..progress };
+        assert_eq!(model_download_stage(&retry), ("download_reline_model_retry", 2, 8));
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_job_is_an_error_and_a_clean_one_is_not() {
+        assert_eq!(download_failure(None), None);
+        assert_eq!(download_failure(Some(&DownloadNotice::Failed("boom".to_string()))).as_deref(), Some("boom"));
+        assert_eq!(download_failure(Some(&DownloadNotice::Cancelled)).as_deref(), Some(t!("launcher.new_project.reline.model_download_cancelled_error")));
     }
 
     #[test]

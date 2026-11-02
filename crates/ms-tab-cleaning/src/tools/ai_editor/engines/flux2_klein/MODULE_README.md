@@ -133,8 +133,8 @@ sentences.
   `flux2_encoder_caption` (the localized name of the encoder an entry was made by, which the
   shared cache line and picker show), `flux2_guidance_supported`, `flux2_run_block_reason`,
   `region_block_reason`, the catalog bundle of the selection (`flux2_catalog_bundle`; its
-  state, the gated repositories still missing and the engine-picker block of a running catalog
-  job are the shared `catalog_bundle_missing` / `catalog_job_running` /
+  state, the gated repositories still missing and the engine-picker block of a catalog job on
+  this bundle are the shared `catalog_bundle_missing` / `catalog_job_running` /
   `catalog_gated_repos_missing` / `catalog_switch_block_reason` of `../shared/catalog_download.rs`)
   and the weight-format row captions (`flux2_weight_format_label` / `_hint`, `flux2_encoder_format_token`)
   — with the line/tone types
@@ -273,8 +273,8 @@ sentences.
   `validate_flux2_run_input`) is used by the PyTorch pass AND the sd.cpp request builder, so the
   mask sd.cpp gets equals the PyTorch wire mask byte for byte (pinned by a test), and both
   answer `DoneRaw` with that mask as `sample_mask`.
-- **The runtime switch is closed while a catalog job or any operation of either runtime is in
-  flight** (`flux2_runtime_switch_block_reason`; the bundle follows the runtime, and after a
+- **The runtime switch is closed while a catalog job on this bundle or any operation of either
+  runtime is in flight** (`flux2_runtime_switch_block_reason`; the bundle follows the runtime, and after a
   switch the running job would show only as "another download" without its cancel), and an sd.cpp run (or a cancelled one still ending)
   also closes the engine picker (the sd.cpp service runs one generation at a time).
 - **`requires_torch()` is the runtime**; `ai_requirement()` is `TorchOrSdcpp` whichever runtime

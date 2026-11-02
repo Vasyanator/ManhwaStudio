@@ -6,6 +6,7 @@ Purpose:
 Entrypoint for the local Python AI backend process used by the Rust application.
 
 Main responsibilities:
+- fence the process off the Hugging Face network before any third-party import;
 - bootstrap the project-local Python modules path;
 - configure backend logging and Torch availability mode;
 - apply ROCm/MIOpen immediate-mode runtime settings before any inference;
@@ -18,6 +19,9 @@ speaks the framed, multiplexed IPC protocol (see
 `modules/ai_backend/ipc/PROTOCOL.md`). When launched manually with no arguments
 it uses the standard per-platform socket path; ManhwaStudio passes `--socket
 PATH` explicitly.
+
+The fence below is why this file imports only the standard library at module
+level: `huggingface_hub` freezes its offline flag when first imported.
 """
 
 from __future__ import annotations
@@ -28,6 +32,19 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+
+# OFFLINE FENCE. The backend never fetches a model: the application downloads
+# every file and passes absolute paths (`modules/ai_backend/MODULE_README.md`).
+# These variables make an accidental `from_pretrained("<repo id>")` fail instead
+# of downloading. They must stay above every third-party import, including the
+# ones inside `main()`: `huggingface_hub.constants` reads them once, at import,
+# and `transformers` / `diffusers` take the result from there
+# (`modules/ai_backend/test_no_model_downloads.py` pins this order). Assigned,
+# never `setdefault`: the rule is absolute, so a value left in the user's shell
+# (`HF_HUB_OFFLINE=0`) must not re-open the network.
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
 
 def _bootstrap_python_modules() -> None:

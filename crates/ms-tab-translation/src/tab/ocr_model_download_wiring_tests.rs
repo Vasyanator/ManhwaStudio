@@ -3,6 +3,7 @@
 
 use super::{OcrEngine, OcrLoadState, OcrModelDownloadController, TranslationTabState};
 use crate::panels::ocr_model_download::ModelDownloadAction;
+use ms_sysprobe::ai_models::external_catalog::MANGA_OCR_BASE_TORCH;
 use ms_sysprobe::ai_models::external_catalog::PaddleVlVariant;
 use crate::ocr_model_download::fakes::{intact_verify, missing_probe, waits_for_cancel};
 use crate::ocr_model_download::{DownloadNotice, Jobs, OcrModelDownloadState};
@@ -104,4 +105,19 @@ fn download_and_cancel_route_to_the_selected_spec() {
     tab.apply_detector_model_panel_action(ModelDownloadAction::Cancel);
     settle(&mut tab);
     assert_eq!(tab.ocr_model_downloads.panel_snapshot(&surya).notice, Some(DownloadNotice::Cancelled));
+}
+
+#[test]
+fn selecting_the_torch_manga_model_probes_its_bundle() {
+    let mut tab = tab_with_fake_downloads();
+    tab.ocr_panel_options.engine = OcrEngine::MangaOcr;
+    tab.ocr_panel_options.manga_model = "base_onnx".to_string();
+    let onnx = tab.selected_ocr_model_specs();
+    assert!(onnx.is_empty(), "an ONNX export is a main-repository model");
+
+    tab.ocr_panel_options.manga_model = "base_torch".to_string();
+    tab.apply_ocr_model_panel_changes(&onnx, tab.ocr_panel_options.paddle_vl_model, ModelDownloadAction::None);
+    assert_eq!(tab.ocr_model_downloads.state_for(MANGA_OCR_BASE_TORCH.id), OcrModelDownloadState::Checking);
+    settle(&mut tab);
+    assert_eq!(tab.ocr_model_downloads.state_for(MANGA_OCR_BASE_TORCH.id), OcrModelDownloadState::Missing);
 }

@@ -2,9 +2,8 @@
 Package: modules/ai_backend/reline
 
 Reline super-resolution / image-processing adapter for the Python AI backend.
-`service.py` owns model catalog resolution, checkpoint download/extraction under
-`ManhwaStudio_AI_Models/side_models/Reline`, and pipeline construction for the
-`reline.models` / `reline.process` IPC methods.
+`service.py` owns pipeline construction for the `reline.process` IPC method; the
+model catalog and the checkpoint downloads are the application's (Rust).
 
 Intentionally empty: no re-exports and no submodule imports, so importing this
 package never pulls in the Reline pipeline or its Torch dependency. Import

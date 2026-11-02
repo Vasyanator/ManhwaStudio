@@ -177,6 +177,11 @@ pub mod locale_store;
 // the code the build script runs is the code `cargo test` covers; keep it std-only.
 pub mod version_format;
 
+// The FLUX.1 Fill GGUF quant list. It lives here because the tool's settings (above) and the
+// pinned catalog in `ms-sysprobe` need the one list.
+pub mod flux1_fill;
+pub use flux1_fill::Flux1FillQuant;
+
 // The FLUX.2 klein weight-format list (bf16 + GGUF quants) and its per-variant offer. It lives
 // here, next to `Flux2Variant` which keys the offer, because both the engine settings (above)
 // and the pinned catalog in `ms-sysprobe` (below the UI, above this crate) need the one list.
@@ -1254,6 +1259,24 @@ pub fn flux3_klein_dir() -> PathBuf {
 /// source; mirrors `WATERMARK_DIR` in the Python backend's `config.py`.
 pub fn watermark_removal_dir() -> PathBuf {
     side_models_dir().join("WatermarkRemoval")
+}
+
+/// MangaOCR PyTorch weights and tokenizer (`kha-white/manga-ocr-base`), a plain folder the
+/// backend loads with `from_pretrained(dir, local_files_only=True)`; written by the pinned
+/// `ms_sysprobe::ai_models::external_catalog::MANGA_OCR_BASE_TORCH` (a test checks the agreement).
+pub fn manga_ocr_torch_dir() -> PathBuf {
+    side_models_dir().join("MangaOCR-torch").join("base")
+}
+
+/// `<data_dir>/waifu2x`: the waifu2x package, outside the model roots
+/// (`ms_sysprobe::ai_models::waifu2x` owns what is in it).
+pub fn waifu2x_dir() -> PathBuf {
+    data_dir().join("waifu2x")
+}
+
+/// Reline models, one checkpoint file each; `ms_sysprobe::ai_models::reline` owns what is in it.
+pub fn reline_models_dir() -> PathBuf {
+    side_models_dir().join("Reline")
 }
 
 pub fn model_folders() -> Vec<PathBuf> {

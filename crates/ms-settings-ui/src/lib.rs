@@ -9,7 +9,7 @@ module under the name its call sites already use (`crate::settings_shared`,
 Main modules:
 - `settings_shared`: the menu-level layer — the section registry
   (`SettingsSectionId` / `sections_for` / `title_key`) and `SharedSettingsPanels`, the
-  container owning the three double-interface panels below.
+  container owning the four double-interface panels below.
 - `general_settings_panel`: the "Общие" pane (projects root, storage mode, memory profile,
   UI language, UI scale, typesetting language, startup monitor) plus the process-wide
   UI-scale slot every `eframe::run_native` creator applies.
@@ -19,6 +19,8 @@ Main modules:
   (named worker running `ms_project::storage_mode::convert_globals`) and its pane row.
 - `ai_backend_panel`: the AI-backend pane (runtime selection, ONNX provider/device/build,
   model limit, health readout, ORT crash-guard reset).
+- `models_panel` (native-only): the Models pane, every app-managed model with its state, size
+  and Download / Resume / Verify / Delete, over `ms_model_store`.
 - `large_models_panel`: the pane's «Большие модели» section (pool entries from the pushed
   health, the two hard caps, unload / reset learned limits).
 - `ai_backend_supervisor`: the app-global handle both shells drive the Python AI backend
@@ -36,7 +38,7 @@ Main modules:
 - `tutorial` (feature-gated): the onboarding overlay engine, the per-surface controller,
   the persisted progress and the shared "Обучение" pane.
 
-Why a crate: these four surfaces are needed by the launcher AND by the studio settings
+Why a crate: these surfaces are needed by the launcher AND by the studio settings
 tab, so neither may own them. They sit ABOVE the primitive layers (`ms-widgets`,
 `ms-config`, `ms-sysprobe`, `ms-backend-ipc`, `ms-local-ai` for the backend-health model and
 the local-AI availability) and depend on no tab crate — the tabs never depend back.
@@ -52,6 +54,10 @@ pub mod ai_backend_panel;
 pub mod ai_backend_supervisor;
 // «Большие модели» of the AI-backend pane: the large-model pool, its caps and actions.
 pub mod large_models_panel;
+// The Models pane (download / verify / delete of every app-managed model, disk use). Native-only:
+// the model store has no files on the web.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod models_panel;
 pub mod general_settings_panel;
 // Process-wide count of background `user_config` writes, waited for at process exit.
 pub mod pending_config_writes;

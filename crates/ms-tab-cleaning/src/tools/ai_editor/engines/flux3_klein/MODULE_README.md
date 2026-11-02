@@ -177,7 +177,8 @@ encoder, and its forecast (`profiles.encoder`) leaves the encoder out unless it 
 - **The catalog download writes nothing into the settings**: the download-mode root is derived
   (`config::flux3_klein_dir`, which the catalog's `Shared` dirs mirror, pinned by a catalog
   test). It never claims the run's progress bar (it is not part of `pipeline_busy`); a running
-  catalog job closes the engine picker (`catalog_switch_block_reason`), and its end re-asks
+  catalog job on this bundle closes the engine picker (`catalog_switch_block_reason`), and any
+  job's end re-asks
   `.status`, the forecast and the library listing. A change of the selection re-probes the
   bundle and re-asks `.status` (and the listing when the encoder or the mode moved). The controller is `None` in a test build (its adoption would hash the
   developer's real files). The token is the process-wide `ms_sysprobe::hf_token`, edited by the

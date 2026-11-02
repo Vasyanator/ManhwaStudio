@@ -17,7 +17,7 @@ backend settings pane's «Большие модели» section.
 
 Dependencies: `ms-backend-ipc` (all backend calls via `shared_client()`), `ms-config`
 (`AiRuntime`), `ms-platform` (capability table), `ms-sysprobe` (`ai_backend_capabilities`
-slots), `ms-log`, `ms-thread`, `ms-i18n`. Layer: the `ms-project / ms-widgets /
+slots, the model registry's `ModelRuntime`), `ms-log`, `ms-thread`, `ms-i18n`. Layer: the `ms-project / ms-widgets /
 ms-native-runtime` line (`ARCHITECTURE.md` §2).
 
 ## Files and submodules
@@ -49,7 +49,11 @@ ms-native-runtime` line (`ARCHITECTURE.md` §2).
   and ignored; `process()` reads it, `for_process(false)` before or without an install),
   `LocalAiOff` / `LocalRuntime` / `LocalAiOffReason` (typed reason + localized `user_message`),
   `AiRouteKind` and its `availability` (the ONE route-availability rule: cloud always, native
-  needs native ONNX allowed, backend needs the backend allowed, sd.cpp needs sd.cpp allowed), and `effective_ai_runtime` (the router's runtime: a stored `Backend` reads as
+  needs native ONNX allowed, backend needs the backend allowed, sd.cpp needs sd.cpp allowed),
+  `model_runtime_platform_feature` / `model_runtime_availability` (the same answers for the
+  model registry's `ms_sysprobe::ai_models::registry::ModelRuntime`, a bijection with
+  `LocalRuntime`; `Waifu2xNcnn` has no AI route, so `--no-ai` never reaches it and only
+  `PlatformFeature::Waifu2xUpscaler` decides), and `effective_ai_runtime` (the router's runtime: a stored `Backend` reads as
   `Native` without `PlatformFeature::PythonBackend`).
 - `backend_health.rs`: push-driven backend health via `TOPIC_HEALTH` v2 events (with a one-shot
   `health` pull as the startup/liveness fallback, `check_ai_backend_health`), plus `device`

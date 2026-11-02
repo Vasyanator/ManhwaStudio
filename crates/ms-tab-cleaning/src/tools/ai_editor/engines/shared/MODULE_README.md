@@ -14,8 +14,9 @@ engine (flux2_klein/, flux3_klein/)
                          stream_call (id-exposing streaming call), spawn_backend_cancel
   -> stream_progress_ui  draw_stream_progress[_staged] (one bar, a second while a download names
                          a file; the staged variant names a frame by the engine's stage label)
-  -> hf_download         HfTokenControl + HfTokenAction (the token field's secret-store worker)
-  -> hf_download_ui      draw_hf_token_row, token_save_button_label, gated_button
+  -> (re-export)         ms_model_store::hf_token_row: HfTokenControl + HfTokenAction (the token
+                         field's secret-store worker), draw_hf_token_row, token_save_button_label,
+                         gated_button
   -> (re-export)         read_settings_file, write_settings_json, SettingsSaver — owned by
                          region_edit_v2::engine_settings_file
   -> region_mask         mask_for_run
@@ -56,12 +57,12 @@ forecast / caps / learned-floor half of «Память и скорость» is 
   fields — download, load, encode or a denoise re-read) and
   `draw_stream_progress_staged` (a load / generate frame named by the engine's localization of
   its stable `stage` id, the `label` as fallback for an unknown id).
-- `hf_download.rs`: the token field's worker (`HfTokenControl`: the entry buffer, the store /
-  delete worker, the line about the last operation) and `HfTokenAction`. Both engines download
-  through the app's model catalog, which reads the stored token itself.
-- `hf_download_ui.rs`: the token row (`HfTokenView`, caller-given field id, an optional
-  `ms_widgets::HfAccessHint` beside the badge whose last step names `token_save_button_label`)
-  and `gated_button`.
+- the token controls are re-exported by `mod.rs` from their owner `ms_model_store::hf_token_row`:
+  the token field's worker (`HfTokenControl`: the entry buffer, the store / delete worker, the
+  line about the last operation), `HfTokenAction`, the token row (`HfTokenView`, caller-given
+  field id, an optional `ms_widgets::HfAccessHint` beside the badge whose last step names
+  `token_save_button_label`) and `gated_button`. Both engines download through the app's model
+  catalog, which reads the stored token itself.
 - the settings-file rules (`read_settings_file`, `write_settings_json`, `SettingsSaver` +
   `SaveGate`) are re-exported by `mod.rs` from their owner
   `../../../region_edit_v2/engine_settings_file.rs` (shared with the engines outside
@@ -107,10 +108,14 @@ forecast / caps / learned-floor half of «Память и скорость» is 
   catalog through the shared `ms_tab_translation::ocr_model_download` controller (GUI-free): the
   gated repositories of a bundle not seen installed (`catalog_gated_repos_missing`: what draws
   the token row), whether a bundle state says files are absent (`catalog_bundle_missing`),
-  whether any controller job runs (`catalog_job_running`: its falling edge re-arms the engine's
-  probes) and why a running job closes the engine picker (`catalog_switch_block_reason`, texts
-  `cleaning.tools.catalog_download.*`). The engine keeps its own bundle (which specs a selection
-  needs).
+  whether any controller job runs (`catalog_job_running`), `CatalogDiskWatch` (a job's falling
+  edge or a moved `store_revision`, so a delete in Settings and a hidden tab's missed jobs count:
+  it re-arms the engine's
+  probes) and why a job on the engine's own bundle closes the engine picker
+  (`catalog_switch_block_reason`, fed by `OcrModelDownloadController::running_job_on`, texts
+  `cleaning.tools.catalog_download.*`): a job of another model never closes it, since the job
+  service runs one at a time and outlives the engine. The engine keeps its own bundle (which
+  specs a selection needs).
 
 - `sdcpp_options.rs`: `SdCppRunOptions` — what ONE engine persists for its Stable-Diffusion.cpp
   runs (text encoder on the CPU, default on; weights in RAM; VRAM budget `None` = «Авто», else
@@ -223,8 +228,8 @@ forecast / caps / learned-floor half of «Память и скорость» is 
 ## Editing map
 - To change how the bar looks or what its lines say: `stream_progress_ui.rs` and the
   `cleaning.tools.engine_progress.*` keys; its arithmetic: `stream_progress.rs`.
-- To change the token row for every engine: `hf_download_ui.rs`; the token field's worker:
-  `hf_download.rs`.
+- To change the token row or the token field's worker for every engine:
+  `ms_model_store::hf_token_row` (`crates/ms-model-store/src/hf_token_row.rs`).
 - To change the quarantine naming, the temp naming, the save debounce or backoff, or the
   teardown flush: `../../../region_edit_v2/engine_settings_file.rs`.
 - To change where the «Постобработка» section sits or its chrome: `postprocess_section.rs`; its
@@ -242,6 +247,6 @@ forecast / caps / learned-floor half of «Память и скорость» is 
   options: `sdcpp_options.rs`; the switch, readiness line and options widgets: `sdcpp_ui.rs` and
   the `cleaning.tools.sdcpp.*` keys (catalog test in `sdcpp_ui.rs`).
 - Tests sit at the end of each file; the catalog tests (every key in every shipped locale, with
-  its placeholders; the retired download-block keys absent) are in `hf_download_ui.rs`,
+  its placeholders; the retired download-block keys absent) are in `ms_model_store::hf_token_row`,
   `stream_progress_ui.rs`, `catalog_download.rs` and `prompt_cache.rs` (the moved prompt-library
   keys present, their former `cleaning.tools.flux2_klein.*` ids gone).

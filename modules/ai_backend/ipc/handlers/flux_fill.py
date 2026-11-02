@@ -4,23 +4,23 @@ File: modules/ai_backend/ipc/handlers/flux_fill.py
 Methods hosted here:
     inpaint.flux_fill         — FLUX.1-Fill-dev inpaint/object-removal, streaming.
     inpaint.flux_fill.unload  — drop the loaded pipeline.
-    inpaint.flux_fill.status  — quant catalog + on-disk download state.
+
+Model files are Rust's: the REQUIRED ``gguf_path`` (absolute file) and
+``components_dir`` (absolute directory) name them on every request, and this
+backend never downloads. A missing field is a ``ValueError`` naming it; a missing
+file is the service's ``FileNotFoundError``.
 
 Streaming: like ``inpaint.sdxl`` the handler pushes ``progress{id}`` frames via
-the dispatcher's ``ProgressEmitter`` (``HandlerContext.progress_emitter``). Flux
-Fill reports TWO phases, distinguished by a ``phase`` header field:
-    - ``phase:"download"`` — ``step``/``total`` are BYTES downloaded / total, with
-      a human ``label`` (which file, or the retry notice while the download waits
-      out a transient network failure — no extra field, so no protocol change).
-    - ``phase:"generate"`` — ``step``/``total`` are diffusion steps.
-No preview blob is sent (the GGUF transformer has no cheap latent preview here).
+the dispatcher's ``ProgressEmitter`` (``HandlerContext.progress_emitter``), with
+``phase:"generate"`` and ``step``/``total`` in diffusion steps. No preview blob is
+sent (the GGUF transformer has no cheap latent preview here).
 
 Blob convention (same as the other inpaint methods):
     request blob = image_png ++ mask_png   (split via image_len / mask_len)
 The result PNG goes in the response blob (raw bytes).
 
-Cancellation: ``cancel_event.is_set`` is passed to the service as
-``should_cancel`` and observed inside the weight download.
+Cancellation: observed before the run and once it returns; generation itself is
+not interruptible.
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ from typing import Any
 
 from ..protocol import (
     METHOD_INPAINT_FLUX_FILL,
-    METHOD_INPAINT_FLUX_FILL_STATUS,
     METHOD_INPAINT_FLUX_FILL_UNLOAD,
 )
 from ..registry import HandlerContext, Interrupted, register
@@ -62,6 +61,14 @@ def _split_image_mask(header: dict[str, Any], blob: bytes) -> tuple[bytes, bytes
     return image_png, mask_png
 
 
+def _require_path_field(header: dict[str, Any], field: str) -> str:
+    """Return ``header[field]`` when it is a non-empty string; ``ValueError`` naming the field otherwise."""
+    raw = header.get(field)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Field '{field}' is required and must be a non-empty string.")
+    return raw
+
+
 def _handle_inpaint_flux_fill(
     ctx: HandlerContext,
     header: dict[str, Any],
@@ -71,6 +78,8 @@ def _handle_inpaint_flux_fill(
     if cancel_event.is_set():
         raise Interrupted("inpaint.flux_fill canceled before start.")
 
+    gguf_path = _require_path_field(header, "gguf_path")
+    components_dir = _require_path_field(header, "components_dir")
     image_png, mask_png = _split_image_mask(header, blob)
     params_raw = header.get("params", {})
     if params_raw is None:
@@ -97,24 +106,20 @@ def _handle_inpaint_flux_fill(
             pass
 
     try:
-        # `cancel_event.is_set` reaches the weight download, which polls it per
-        # chunk and per backoff slice: a cancel that only stopped the frames
-        # while the socket kept pulling gigabytes would be a lie. The service
-        # then raises `DownloadCancelled`, mapped to `Interrupted` below because
-        # the event is set.
         result = ctx.state.flux_fill_inpaint.inpaint_image_bytes(
             image_png,
             mask_png,
+            gguf_path=gguf_path,
+            components_dir=components_dir,
             params=params_raw,
             progress_callback=on_progress,
-            should_cancel=cancel_event.is_set,
         )
     except (ValueError, FileNotFoundError):
         raise
     except Exception:  # noqa: BLE001
         if cancel_event.is_set():
             raise Interrupted("inpaint.flux_fill canceled.") from None
-        log.exception("inpaint.flux_fill failed (quant=%r)", params_raw.get("quant"))
+        log.exception("inpaint.flux_fill failed (gguf_path=%r)", gguf_path)
         raise
 
     if cancel_event.is_set():
@@ -125,7 +130,6 @@ def _handle_inpaint_flux_fill(
         "source_size": result.get("source_size", [0, 0]),
         "device": result.get("device", "cpu"),
         "mode": result.get("mode", "object_removal"),
-        "quant": result.get("quant", ""),
     }
     return fields, (result.get("image_png", b"") or b"")
 
@@ -144,15 +148,3 @@ def _handle_inpaint_flux_fill_unload(
 
 
 register(METHOD_INPAINT_FLUX_FILL_UNLOAD, _handle_inpaint_flux_fill_unload)
-
-
-def _handle_inpaint_flux_fill_status(
-    ctx: HandlerContext,
-    header: dict[str, Any],
-    blob: bytes,
-    cancel_event: threading.Event,
-) -> tuple[dict[str, Any], bytes]:
-    return dict(ctx.state.flux_fill_inpaint.status()), b""
-
-
-register(METHOD_INPAINT_FLUX_FILL_STATUS, _handle_inpaint_flux_fill_status)

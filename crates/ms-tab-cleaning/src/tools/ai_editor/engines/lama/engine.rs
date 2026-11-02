@@ -61,6 +61,8 @@ pub struct LamaEngine {
     saver: SettingsSaver<LamaSettings>,
     /// Lifecycle of the background presence scan of both model directories.
     model_list: LamaModelListState,
+    /// The model store's revision the scan answers: a download or delete anywhere moves it.
+    store_revision_seen: u64,
     /// The run in flight, `None` when idle. Dropping it (cancel, engine drop) stops a
     /// checkpoint download the run performs.
     run_rx: Option<EngineRunJob>,
@@ -94,6 +96,7 @@ impl LamaEngine {
             dirty: false,
             saver: SettingsSaver::new(save_lama_settings, LAMA_LOG_LABEL),
             model_list: LamaModelListState::Idle,
+            store_revision_seen: store_revision::current(),
             run_rx: None,
             run_status: None,
             unload_rx: None,
@@ -172,8 +175,18 @@ impl LamaEngine {
         });
     }
 
+    /// Drops the scan when the model store changed since it ran: a checkpoint downloaded or
+    /// deleted anywhere, Settings › Models included. Polled while the engine is selected, so a
+    /// change made elsewhere lands with the first poll after the user comes back. A scan in flight
+    /// goes too: it may have read the disk before the change.
+    fn follow_store(&mut self) {
+        if revision_moved(&mut self.store_revision_seen) {
+            self.model_list = LamaModelListState::Idle;
+        }
+    }
+
     /// Drains the presence scan, and re-arms it whenever the state is `Idle` — which is what
-    /// the refresh button sets and what the engine starts in.
+    /// the refresh button sets, what a store change sets and what the engine starts in.
     fn poll_model_scan(&mut self) {
         if matches!(self.model_list, LamaModelListState::Idle) {
             self.request_model_scan();
@@ -514,6 +527,7 @@ impl AiEngine for LamaEngine {
     fn poll(&mut self, ctx: &egui::Context) -> EnginePoll {
         let now = Instant::now();
         self.poll_settings_load();
+        self.follow_store();
         self.poll_model_scan();
         self.poll_unload();
         self.poll_and_maybe_save(now);
@@ -590,6 +604,17 @@ mod tests {
     use super::*;
     use crate::tools::region_edit_v2::engine::RunMarks;
     use crate::tools::region_edit_v2::engine_settings::settings_save_due;
+
+    /// A delete in Settings › Models re-arms the scan, a run or the refresh button not needed.
+    #[test]
+    fn a_store_change_re_arms_the_presence_scan() {
+        let mut engine = LamaEngine::new();
+        engine.model_list = LamaModelListState::Error("stale".to_owned());
+        engine.store_revision_seen = store_revision::current().wrapping_add(1);
+        engine.follow_store();
+        assert!(matches!(engine.model_list, LamaModelListState::Idle));
+        assert_eq!(engine.store_revision_seen, store_revision::current());
+    }
 
     /// A fresh engine names itself, sits in the no-prompt section, and REQUIRES a mask —
     /// the rule that makes the host disable «Обработать» on an empty one.

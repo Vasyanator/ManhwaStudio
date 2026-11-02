@@ -280,11 +280,12 @@ Shared panes today:
 |---|---|
 | General | `draw_general_settings_panel(ui, &mut GeneralSettingsPanelState, Option<&WarningSet>) -> GeneralSettingsOutcome` — `crates/ms-settings-ui/src/general_settings_panel.rs:257` |
 | AI backend | `draw_ai_backend_panel(ui, &AiBackendHandle, &mut AiBackendPanelState, Option<&WarningSet>) -> AiBackendPanelOutcome` — `crates/ms-settings-ui/src/ai_backend_panel/mod.rs:401` — its body is three sub-tabs drawn with the house strip (`ui.horizontal` + `selectable_label`, `draw_tab_strip` in the same file), each listed only where its platform feature exists |
+| Models | `draw_models_panel(ui, &mut ModelsPanelState, &AiBackendHandle)` — `crates/ms-settings-ui/src/models_panel/mod.rs` — native only; a collapsing tree (`CollapsingState`) of every registry model, no `ScrollArea` of its own |
 | Tutorials | `draw_tutorials_pane(ui, &TutorialProgressHandle)` — `crates/ms-settings-ui/src/tutorial/settings_pane.rs:31` (behind the `tutorial` feature) |
 
 Glue (`crates/ms-settings-ui/src/settings_shared.rs`): `SettingsSurface { Launcher, Studio }`,
 `SettingsSectionId` (the union of sections), the `SECTIONS` registry + `sections_for(surface)`
-+ `title_key(id, surface)`, and `SharedSettingsPanels` which **owns the three pane states** so
++ `title_key(id, surface)`, and `SharedSettingsPanels` which **owns the four pane states** so
 each surface embeds exactly one instance. Dispatch is `SharedSettingsPanels::draw(id, ui,
 surface, &AiBackendHandle, Option<&WarningSet>) -> SharedSectionOutcome`
 (`crates/ms-settings-ui/src/settings_shared.rs:355`). The `WarningSet` draws the inline

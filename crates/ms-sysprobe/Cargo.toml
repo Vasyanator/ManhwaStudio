@@ -46,9 +46,12 @@ ms-platform = { path = "../ms-platform" }
 # The resumable, retrying per-file HTTP stream and the per-spec busy guard both `ai_models`
 # downloaders use; each file goes into the app model tree (no HF cache blobs or symlinks).
 ms-download = { path = "../ms-download" }
-# The atomic file-replace recipe of the LaMa verified marker and the external-model
-# completion / staging records.
+# The atomic file-replace recipe of the LaMa verified marker, the external-model
+# completion / staging records and the waifu2x `active` marker; the rename + directory fsync
+# of a Reline checkpoint and a waifu2x generation.
 ms-atomic-file = { path = "../ms-atomic-file" }
+# The waifu2x release package is a zip (`ai_models::waifu2x`).
+zip.workspace = true
 
 # The OS secret store `hf_token` keeps the access token in. Not on wasm (no store) and not
 # on Android: keyring has no Android backend there and would silently link its in-memory
@@ -78,3 +81,5 @@ tempfile.workspace = true
 # The scripted in-memory `RangeFetcher` (`ms_download::test_support`) for the main-repository
 # downloader tests (`ai_models/main_repo_tests.rs`).
 ms-download = { path = "../ms-download", features = ["test-support"] }
+# `test-support` exposes `arm_fault`: the waifu2x publish test fails the marker switch there.
+ms-atomic-file = { path = "../ms-atomic-file", features = ["test-support"] }

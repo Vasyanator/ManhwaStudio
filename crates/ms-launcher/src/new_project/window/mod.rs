@@ -64,7 +64,7 @@ use crate::new_project::quick_download::{
 use crate::new_project::reline::{
     RelineController, RelineCvtColorOptions, RelineEvent, RelineHalftoneOptions, RelineInputImage,
     RelineLevelOptions, RelineModelCatalogController, RelineModelCatalogEntry,
-    RelineModelCatalogEvent, RelineOptions, RelineResizeOptions, RelineSharpOptions,
+    RelineModelCatalogEvent, RelineModelChoice, RelineOptions, RelineResizeOptions, RelineSharpOptions,
     RelineUpscaleOptions,
 };
 use crate::new_project::ribbon::{

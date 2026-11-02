@@ -15,8 +15,9 @@ Submodules (re-exported flat, so an engine writes `use super::shared::*;`):
 - `stream_progress`: `EngineProgress`, its generation guard, the rate window, the frame
   parser, `stream_call`, `spawn_backend_cancel`.
 - `stream_progress_ui`: `draw_stream_progress`.
-- `hf_download`: `HfTokenControl` + `HfTokenAction` (the token field's secret-store worker).
-- `hf_download_ui`: `draw_hf_token_row`, `token_save_button_label`, `gated_button`.
+- `ms_model_store::hf_token_row` (not a submodule, the crate owns it): `HfTokenControl` +
+  `HfTokenAction` (the token field's secret-store worker), `HfTokenView`, `draw_hf_token_row`,
+  `token_save_button_label`, `gated_button`.
 - the settings-file rules (`read_settings_file`, `write_settings_json`, `SettingsSaver`,
   `SettingsProblem`) are NOT a submodule here: they are re-exported from their owner
   `region_edit_v2::engine_settings_file`, which every hosted engine (also the cloud
@@ -51,8 +52,6 @@ ceiling: `pub(in crate::tools::ai_editor::engines)`.
 */
 
 mod catalog_download;
-mod hf_download;
-mod hf_download_ui;
 mod postprocess_section;
 mod prompt_cache;
 mod prompt_cache_ui;
@@ -68,8 +67,7 @@ mod stream_progress;
 mod stream_progress_ui;
 
 pub(in crate::tools::ai_editor::engines) use catalog_download::*;
-pub(in crate::tools::ai_editor::engines) use hf_download::*;
-pub(in crate::tools::ai_editor::engines) use hf_download_ui::*;
+pub(in crate::tools::ai_editor::engines) use ms_model_store::hf_token_row::*;
 pub(in crate::tools::ai_editor::engines) use postprocess_section::*;
 pub(in crate::tools::ai_editor::engines) use prompt_cache::*;
 pub(in crate::tools::ai_editor::engines) use prompt_cache_ui::*;

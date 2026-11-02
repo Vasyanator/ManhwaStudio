@@ -6,20 +6,23 @@ The model-agnostic PURE decisions of an engine whose weights come from the app's
 (`ms_sysprobe::ai_models::external_catalog`) through the shared Translation-tab download
 controller (`ms_tab_translation::ocr_model_download`): which gated repositories still need the
 Hugging Face token, whether a bundle is known to be incomplete, whether a controller job is
-running, and why such a job keeps the engine picker closed. The engine owns its bundle (which
+running, when the disk may have changed, and why a job keeps the engine picker closed. The engine owns its bundle (which
 specs a selection needs) and its drawing; it only asks these questions.
 
 Key functions:
 - `catalog_gated_repos_missing()`, `catalog_bundle_missing()`, `catalog_job_running()`,
   `catalog_switch_block_reason()`
+- `CatalogDiskWatch`: job end or store revision move -> re-ask what derives from the disk.
 
 Notes:
-None of these touches a `Ui`, a channel or the disk, so the tests at the end assert them without
+None of these touches a `Ui`, a channel or the disk (the watch reads one atomic counter), so the tests at the end assert them without
 a frame. The switch-block texts are `cleaning.tools.catalog_download.*` keys and name no model:
 the picker tooltip is shown inside the engine that blocks it.
 */
 
+use ms_model_store::jobs::revision_moved;
 use ms_sysprobe::ai_models::external::ExternalModelSpec;
+use ms_sysprobe::ai_models::store_revision;
 use ms_tab_translation::ocr_model_download::{JobKind, OcrModelDownloadState, OcrModelPanelSnapshot};
 
 /// The GATED Hugging Face repositories (`ExternalModelSpec::gated_repo`, the catalog's one
@@ -76,19 +79,49 @@ pub(in crate::tools::ai_editor::engines) fn catalog_job_running(snapshot: &OcrMo
         }
 }
 
-/// Why the engine picker must stay closed for a running catalog job of the engine's download
-/// controller (`OcrModelDownloadController::running_job`), or `None` when none runs.
+/// When an engine must re-ask whatever it derives from the files on disk (its installed-formats
+/// probe, `.status`, the forecast): a catalog job's falling edge as this engine saw it, or a
+/// moved model-store revision. The revision catches what no job edge shows: a delete in the
+/// Settings pane, or a job that came and went while this tab was hidden and not polled.
+#[derive(Debug)]
+pub(in crate::tools::ai_editor::engines) struct CatalogDiskWatch {
+    /// Whether a job ran at the last check.
+    job_running: bool,
+    /// The store revision of the last check.
+    store_revision_seen: u64,
+}
+
+impl Default for CatalogDiskWatch {
+    fn default() -> Self {
+        Self { job_running: false, store_revision_seen: store_revision::current() }
+    }
+}
+
+impl CatalogDiskWatch {
+    /// Takes this frame's `catalog_job_running` answer; `true` when the disk may have changed
+    /// since the last check.
+    pub(in crate::tools::ai_editor::engines) fn disk_may_have_changed(&mut self, job_running: bool) -> bool {
+        let job_ended = self.job_running && !job_running;
+        self.job_running = job_running;
+        revision_moved(&mut self.store_revision_seen) || job_ended
+    }
+}
+
+/// Why the engine picker must stay closed while a model job runs on the engine's OWN bundle
+/// (`OcrModelDownloadController::running_job_on`), or `None` when none does. A job of another
+/// model never comes here: the job service runs one at a time and outlives the engine, so it
+/// threatens nothing, and a long download from the Settings pane must not lock this tool.
 ///
-/// Every kind blocks: the host polls only the
-/// SELECTED engine, so a job left behind by a switch would run with no progress, no cancel
-/// and no repaint, and a download would share the disk with the other checkpoint's download.
-/// A download names itself; a verify and an automatic adoption both hash files on disk and
-/// share one message.
+/// Every kind on the own bundle blocks: the panel is where that job shows its progress and its
+/// cancel. A download names itself; a verify and an automatic adoption both hash files on disk
+/// and share one message; a delete says it is short.
 #[must_use]
 pub(in crate::tools::ai_editor::engines) fn catalog_switch_block_reason(running_job: Option<JobKind>) -> Option<String> {
     match running_job? {
         JobKind::Download => Some(t!("cleaning.tools.catalog_download.switch_blocked_download").to_string()),
         JobKind::Verify | JobKind::Adopt => Some(t!("cleaning.tools.catalog_download.switch_blocked_verify").to_string()),
+        // The Settings' model manager removing files: not cancellable and short.
+        JobKind::Delete => Some(t!("cleaning.tools.catalog_download.switch_blocked_delete").to_string()),
     }
 }
 
@@ -96,6 +129,21 @@ pub(in crate::tools::ai_editor::engines) fn catalog_switch_block_reason(running_
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    /// A job's end fires once; so does a store revision move with no job in sight, which is how
+    /// a hidden tab catches up at its next poll.
+    #[test]
+    fn the_disk_watch_fires_on_a_job_end_and_on_a_revision_move() {
+        let mut watch = CatalogDiskWatch { job_running: false, store_revision_seen: store_revision::current() };
+        assert!(!watch.disk_may_have_changed(false));
+        assert!(!watch.disk_may_have_changed(true));
+        assert!(watch.disk_may_have_changed(false), "the falling edge");
+        assert!(!watch.disk_may_have_changed(false));
+
+        watch.store_revision_seen = store_revision::current().wrapping_add(1);
+        assert!(watch.disk_may_have_changed(false), "the move, no job involved");
+        assert!(!watch.disk_may_have_changed(false));
+    }
 
     /// Gated specs not installed are named once each, in bundle order; open specs never; an
     /// installed gated spec drops its repository. Built over the real catalog so the

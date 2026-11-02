@@ -12,7 +12,7 @@ studio section list, and the tab-bar order come from the cross-surface registry
 `crate::settings_shared` (`SettingsSectionId`, `sections_for(Studio)`, `title_key(id, Studio)`),
 so the launcher and studio share one source of truth for section metadata.
 
-The three cross-surface "double-interface" sections (General / AiBackend / Tutorials) are owned by
+The four cross-surface "double-interface" sections (General / AiBackend / Models / Tutorials) are owned by
 a single `crate::settings_shared::SharedSettingsPanels` embedded on `SettingsTabState` and rendered
 via `shared.draw(id, ui, Studio, &ai_backend_handle)`; the studio-only sections
 (CanvasRibbon / Typesetting / Hotkeys) render through this module's own methods (Hotkeys through
@@ -39,9 +39,9 @@ that path to Python with `--socket`. There is no free-port reservation and no HT
   open worker; `new` reads it inline), the canvas binding's pre-read `SpellcheckWordsSeed`,
   section routing (over `settings_shared::sections_for(Studio)`),
   canvas settings binding, the shared `AiBackendHandle`, the `SharedSettingsPanels` container for
-  the General / AiBackend / Tutorials sections, the `user_config.json` section writers, and the coalesced
-  canvas settings save worker. The AiBackend and Tutorials sections are rendered inline in `draw` via
-  `shared.draw(...)` (AiBackend inside the scroll area); the General section goes through `general.rs`.
+  the General / AiBackend / Models / Tutorials sections, the `user_config.json` section writers, and the coalesced
+  canvas settings save worker. The AiBackend, Models and Tutorials sections are rendered inline in `draw` via
+  `shared.draw(...)` (AiBackend and Models inside their own scroll areas); the General section goes through `general.rs`.
   The projects-dir + memory-profile editing and persistence belong to the shared
   `crate::general_settings_panel` widget, the backend process worker + autostart persistence to
   `crate::ai_backend_supervisor`.

@@ -149,7 +149,16 @@ the file-size calibration of global §2.5 (recalibrated counts).
   reports a CUDA-like capability), the FLUX.2 weight-format list (`ms_config::Flux2WeightFormat`;
   Python lists no quants), llama.cpp <-> HF Qwen3 tensor names (the `gguf` package's own map via
   `runtime/qwen3_gguf.py`, shared by FLUX.2 and FLUX.3), adoption of present-but-unmarked catalog files
-  (`ms_sysprobe::ai_models::external::adopt_external_model`), the FLUX.2 encoder source and its
+  (`ms_sysprobe::ai_models::external::adopt_external_model`), the model tree and main-repo file lists
+  (`ai_models::registry`; every downloadable model is a leaf there), model delete, tombstone and
+  shared-file refcount (`external::delete_external_models`, `delete_main_repo_entry`), the disk walk and
+  legacy leftover patterns (`ai_models::disk_usage`), running model jobs (`ms_model_store::jobs`: no
+  second transfer thread anywhere), the store-changed signal (`ai_models::store_revision`), the
+  main-repo size manifest (`main_repo_manifest.json`, regenerated with `tools/model_pins`, kind
+  `hf_tree_sizes`, when that repository changes), the FLUX.1 Fill quant list (`ms_config::Flux1FillQuant`),
+  the watermark code pins (`modules/ai_backend/watermark/code_manifest.json`), the Google Drive URL rule
+  (`external::google_drive_url`), the Reline catalog (`ai_models::reline`), the waifu2x package
+  (`ai_models::waifu2x`), the FLUX.2 encoder source and its
   offered formats (`ms_config::Flux2EncoderSource` + `Flux2WeightFormat::offered_for`), the
   Hugging Face gated-access check (`ms_sysprobe::ai_models::hf_access`), the uncensored encoder's
   `rope_parameters` normalization (`flux2_klein/components.text_encoder_config_kwargs`),
@@ -222,6 +231,11 @@ x86_64-w64-mingw32-gcc), re-pins every package row (size, sha256 from GitHub's a
 member list) and re-reads the Windows DLLs' linker version for the VC++ runtime floor.
 
 ## Network downloads
+
+Weights are downloaded by Rust and only Rust. The Python backend never fetches a model, code or
+catalog: a new model gets a catalog row or main-repo entry plus a registry leaf (the coverage tests
+fail otherwise) and sends the backend absolute paths. A third-party library is pointed at those paths
+and kept offline; `modules/ai_backend/test_no_model_downloads.py` guards it.
 
 Any code that downloads anything (models, runtimes, code, user content; Rust or Python) must
 survive an unstable network:

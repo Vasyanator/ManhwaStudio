@@ -427,10 +427,9 @@ pub trait AiEngine: Send {
     /// disabled tooltip, so a refusal always says what it is waiting for.
     ///
     /// It exists because the frame lock — the picker's other gate — only covers a RUN. An
-    /// engine may own work that no frame state describes: FLUX.2 klein's model download is
-    /// a multi-gigabyte transfer with its own free-space budget, and nothing else would
-    /// stop a user from starting a second one from the other engine and overcommitting the
-    /// disk. An engine that owns no such work leaves the default.
+    /// engine may own work that no frame state describes: a model job on the FLUX klein bundle
+    /// shows its progress and cancel in that engine's panel. An engine that owns no such work
+    /// leaves the default.
     ///
     /// Reported, never enforced silently: this only closes a control, it does not abort
     /// anything, and it must stay cheap enough to call every frame.

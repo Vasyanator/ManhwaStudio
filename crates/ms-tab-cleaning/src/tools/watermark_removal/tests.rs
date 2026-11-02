@@ -342,7 +342,7 @@ fn request_header_carries_wire_params_per_mode() {
     }
     .normalized();
 
-    let clean = watermark_request_header(WatermarkNetworkMode::Clean, &settings);
+    let clean = watermark_request_header(WatermarkNetworkMode::Clean, &settings, "/m/slbr");
     let params = clean.get("params").expect("clean header has params");
     assert_eq!(params.get("model").and_then(Value::as_str), Some("wdnet"));
     assert_eq!(params.get("tile").and_then(Value::as_u64), Some(256));
@@ -350,7 +350,10 @@ fn request_header_carries_wire_params_per_mode() {
     assert_eq!(params.get("dilate_px").and_then(Value::as_u64), Some(6));
     assert!(params.get("downscale_to").is_none());
 
-    let detect = watermark_request_header(WatermarkNetworkMode::MaskOnly, &settings);
+    assert_eq!(clean.get(backend_ipc::protocol::HEADER_WATERMARK_MODEL_DIR).and_then(Value::as_str), Some("/m/slbr"));
+
+    let detect = watermark_request_header(WatermarkNetworkMode::MaskOnly, &settings, "/m/slbr");
+    assert_eq!(detect.get(backend_ipc::protocol::HEADER_WATERMARK_MODEL_DIR).and_then(Value::as_str), Some("/m/slbr"));
     let params = detect.get("params").expect("detect header has params");
     assert_eq!(
         params.get("downscale_to").and_then(Value::as_u64),

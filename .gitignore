@@ -340,3 +340,13 @@ last.log
 previous.log
 backend.log
 manhwastudio_rs
+
+# Model manager: generated main-repository size manifest, the vendored FLUX.1 Fill
+# transformer config, the watermark upstream-code pin manifest and checkpoint sizes.
+!crates/ms-sysprobe/src/ai_models/main_repo_manifest.json
+!modules/ai_backend/inpaint/flux_fill_transformer/
+!modules/ai_backend/inpaint/flux_fill_transformer/config.json
+!modules/ai_backend/watermark/code_manifest.json
+!modules/ai_backend/watermark/checkpoint_sizes.json
+!crates/ms-sysprobe/src/ai_models/waifu2x/
+!crates/ms-sysprobe/src/ai_models/waifu2x/*.rs

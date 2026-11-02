@@ -469,8 +469,8 @@ functions with unit tests, not conditionals inside the drawing code.
     reaches a settings JSON or the backend, and never appears in a log line.
   - **The catalog download does not claim the engine's progress bar**: it has its own
     progress in its block, and `flux2_pipeline_busy` spans the three backend operations (a
-    generation, a prompt-cache build, a component action). A running catalog job blocks the
-    engine picker (the shared `catalog_switch_block_reason`).
+    generation, a prompt-cache build, a component action). A catalog job on the engine's own
+    bundle blocks the engine picker (the shared `catalog_switch_block_reason`).
   - **Only ONE variant is resident at a time.** The backend keeps one pipeline and one text
     encoder, keyed by the component paths, so selecting the other engine unloads the previous
     model. This side orchestrates nothing and only says so, in one line at the top of

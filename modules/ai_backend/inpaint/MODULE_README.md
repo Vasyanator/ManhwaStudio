@@ -15,7 +15,7 @@ Every service follows the same shape and is safe to copy from when adding anothe
 - construction is cheap; torch / diffusers / cv2 are imported lazily inside the methods that need
   them, so importing one inpainter never pulls in another one's dependencies;
 - one resident model at a time, guarded by an `RLock`, keyed by a service-specific `model_key`
-  (`lama_v2:<device>:<ckpt>`, `aot:<device>`, `sdxl:<mode>:<device>:<source>`, `flux_fill:<quant>`,
+  (`lama_v2:<device>:<ckpt>`, `aot:<device>`, `sdxl:<mode>:<device>:<source>`, `flux_fill:<gguf>:<components>`,
   …); the large-model services (FLUX.2 klein, FLUX.3 klein) are handles of the large-model
   manager instead (`runtime.large_models`), keyed by their spec;
 - the key is leased from the shared `runtime.model_manager.SmallModelManager`
@@ -60,7 +60,9 @@ Every service follows the same shape and is safe to copy from when adding anothe
   `ManhwaStudio_AI_Models/Torch/AOT/inpainting.ckpt`.
 - `sdxl.py`: `SdxlInpaintService` — SDXL (`inpaint.sdxl`, streaming). See the SDXL section.
 - `flux_fill.py`: `FluxFillInpaintService` — FLUX.1-Fill-dev (`inpaint.flux_fill`, `.unload`,
-  `.status`, streaming). See the FLUX section.
+  streaming). See the FLUX section.
+- `flux_fill_transformer/config.json`: vendored transformer config of FLUX.1-Fill-dev, read by the
+  GGUF load in `flux_fill.py` (data, tracked through a `.gitignore` exception).
 - `flux2_klein/`: `Flux2KleinInpaintService` — FLUX.2 klein region editing
   (`inpaint.flux2_klein`, `.status`, `.unload`, `.component_action` and the
   `.prompt_cache.*` family, streaming) on the large-model manager. Serves BOTH variants (9B and
@@ -174,34 +176,28 @@ a `FileNotFoundError` the first time a user runs LaMa V2 inpainting.
   the fp16 masked-image encode.
 
 ### FLUX.1-Fill-dev
-- All weights live under `ManhwaStudio_AI_Models/side_models/FLUX.1-Fill-dev-GGUF/`, **not** the
-  Hugging Face cache: the chosen GGUF quant from `YarvixPA/FLUX.1-Fill-dev-GGUF`, plus the diffusers
-  components (VAE / CLIP-L / T5-XXL / scheduler / tokenizers) from the open `ostris/Flex.1-alpha`
-  repo under `components/`. Downloads go through `../engines/model_download.download_bearer_to_path`:
-  serialized per destination file, staged into a process-private
-  `<name>.<pid>.part`, retried with backoff and resumed with `Range` on transient failures (bytes of
-  a failed call are parked for the next one), checked against the size the hub listing announced,
-  and published with an atomic `os.replace`. The listing is mandatory: `_build_download_plan`
-  raises when a listing fails or the quant is missing from it, so no file is ever sized `0` by
-  accident; a file on disk at another size is re-downloaded. The resolved plan is cached per quant
-  (`flux1-fill-dev-<quant>.listing.json` in the GGUF directory, destinations relative to it) and the
-  listing is fetched only when the cache is absent or a planned file is missing, so a complete model
-  runs offline. Without a cache (a model from an older build) a failed listing is tolerated, with a
-  WARNING, only when the quant and `_components_present()` are on disk: every published file passed
-  its gate. A malformed cache, or one whose destination leaves the directory, is ignored. `ensure_model()` deliberately runs
-  outside `self._lock` and the IPC layer dispatches onto a thread pool, so two first uses of the
-  same quant do reach it at once; the loser of each file's lock re-checks and skips instead of
-  refetching. `_download_file_streaming` is a thin call into the shared helper, which takes the
-  token as an argument, so this module keeps only the DECISION that its token comes from
-  `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` in the process environment.
-- Cancellation: `inpaint_image_bytes` / `ensure_model` take `should_cancel` (the handler passes
-  `cancel_event.is_set`); the helper polls it per chunk and per 100 ms of a retry wait and raises
-  `DownloadCancelled`. Generation itself is not interruptible.
-- `progress_callback(phase, step, total, label)` has two phases: `download` (byte-level) and
-  `generate` (step-level). `ipc/handlers/flux_fill.py` streams both as `progress` frames with header
-  `phase`/`step`/`total`/`label` and no preview blob. A retry wait is an ordinary `download` frame
-  whose `label` is `engines.model_download.retry_progress_label` — no extra field. A failing
-  progress callback is logged once per call and never aborts the download or the generation.
+- **The service downloads nothing.** The Rust model catalog owns the quant list, the pins, the
+  transfers and the layout (`side_models/FLUX.1-Fill-dev-GGUF/`: the GGUF quants from
+  `YarvixPA/FLUX.1-Fill-dev-GGUF`, and under `components/` the diffusers VAE / CLIP-L / T5-XXL /
+  scheduler / tokenizers from the open `ostris/Flex.1-alpha`). Every request names `gguf_path` and
+  `components_dir`; `require_paths()` refuses a relative path, a non-`.gguf` file and whatever is
+  missing (`_components_present()`: `model_index.json` plus the four big files) before any image is
+  decoded or memory leased. It judges the disk, not a quant name, and there is no default quant.
+  Those diagnostics are English: the user-facing "download it" text and its button are Rust's, which
+  refuses such a run before sending it.
+- **The transformer config is vendored and the load never contacts the Hub.** A GGUF file carries no
+  diffusers config, and `from_single_file` given no `config` recognizes the checkpoint as `flux-fill`
+  and resolves the config from the GATED `black-forest-labs/FLUX.1-Fill-dev` repo, on every load.
+  That is the one thing here that would need a token and a network, so the model's
+  `transformer/config.json` lives in `flux_fill_transformer/` and the load passes that directory with
+  `local_files_only=True`. `_transformer_config_dir()` locates it from the module's own path,
+  answers a `str` (diffusers refuses any other `config` type) and raises `FileNotFoundError` when
+  the file is missing, because a `config` that is not an existing directory is taken for a repo id.
+  `in_channels` is 384: this config is the Fill model's, not plain FLUX.1's.
+- Generation is not interruptible; the handler observes a cancel before the run and once it returns.
+- `progress_callback("generate", step, total, label)` is step-level. `ipc/handlers/flux_fill.py`
+  streams it as `progress` frames with header `phase`/`step`/`total`/`label` and no preview blob. A
+  failing progress callback is logged once per call and never aborts the generation.
 - The pipeline is pinned to the DISCRETE GPU; `_select_discrete_device()` delegates to
   `runtime.torch_device.resolve_discrete_backend_device(..., honour_configured=False)` (the one owner
   of the iGPU rule: `is_integrated`, name markers, exact AMD iGPU arch set), takes the discrete
@@ -736,10 +732,10 @@ no network wait, no inference. Everything is a strict no-op off ROCm.
 - To change which SDXL model sources are accepted or how they load, see `resolve_model_source` /
   `_build_sdxl_inpaint_pipeline` in `sdxl.py`; the config and curated files themselves are the Rust
   catalog's (`crates/ms-sysprobe/src/ai_models/`), and the wire fields are `ipc/PROTOCOL.md §5.4`.
-- To change the FLUX quant catalog, download layout, or device pinning, see `flux_fill.py`
-  (`AVAILABLE_QUANTS`, `_build_download_plan`, `_select_discrete_device`); the staging /
-  serialization / atomic-publish envelope itself lives in `../engines/model_download.py` and is
-  shared with `watermark/`.
+- To change what a FLUX.1 Fill run requires on disk or its device pinning, see `flux_fill.py`
+  (`require_paths`, `_components_present`, `_select_discrete_device`); the quant list, the pins and
+  the layout are the Rust catalog's (`ms_config::Flux1FillQuant`,
+  `crates/ms-sysprobe/src/ai_models/external_catalog/flux1_fill.rs`).
 - To change how a FLUX.2 component is described to the large-model manager — its files, key
   mapping, blocks, dtype, the fp8 encoder, the phases' work, the decode fallbacks, the pre-admission
   refusals — see `flux2_klein/large_model.py` (BFL keys: `flux2_klein/conversion.py`). How a

@@ -82,6 +82,10 @@ ms-browser-ext = { path = "../ms-browser-ext" }
 # The AI API layer (`genai` re-export, service catalogue, OS credential-store API keys, client,
 # async bridge, model metadata, quota classifier) behind the AI API OCR engine and AI API MT.
 ms-ai-api = { path = "../ms-ai-api" }
+# The download stack of the app-managed models: controller, status view, download block and
+# display names, reached through the compatibility paths `ocr_model_download`,
+# `model_download_status` and `panels::ocr_model_download`.
+ms-model-store = { path = "../ms-model-store" }
 # The whole tab draws.
 egui.workspace = true
 eframe.workspace = true
@@ -125,3 +129,6 @@ ms-config = { path = "../ms-config", features = ["test-support"] }
 tempfile.workspace = true
 # `SaveTarget::for_test` for the composition export writer tests.
 ms-platform = { path = "../ms-platform", features = ["test-support"] }
+# Same crate as in `[dependencies]`: `controller::fakes` and `with_jobs` for the tab's model
+# download wiring tests.
+ms-model-store = { path = "../ms-model-store", features = ["test-support"] }

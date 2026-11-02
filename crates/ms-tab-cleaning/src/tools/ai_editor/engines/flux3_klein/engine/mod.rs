@@ -161,9 +161,8 @@ pub struct Flux3KleinEngine {
     /// `Some` for the engine the product builds ([`Self::new`]); `None` in a TEST build, where a
     /// real controller could adopt — hash and mark — the developer's real model files.
     pub(super) downloads: Option<OcrModelDownloadController>,
-    /// Whether a catalog job (download, verify or adoption, of any bundle) was running at the
-    /// last poll; its falling edge is when files on disk may have changed.
-    pub(super) catalog_job_running: bool,
+    /// Says when files on disk may have changed: a catalog job's end, or a store revision move.
+    pub(super) catalog_watch: CatalogDiskWatch,
     /// The open file dialog and what it was opened for; at most one.
     pub(super) picker: Option<(Flux3PickerPurpose, ms_platform::file_dialog::PendingDialog)>,
     pub(super) progress: Arc<Mutex<EngineProgress>>,
@@ -233,7 +232,7 @@ impl Flux3KleinEngine {
             unload_status: None,
             hf_token: HfTokenControl::default(),
             downloads: None,
-            catalog_job_running: false,
+            catalog_watch: CatalogDiskWatch::default(),
             picker: None,
             progress: Arc::new(Mutex::new(EngineProgress::default())),
             ai_backend_available: false,
@@ -492,12 +491,18 @@ impl Flux3KleinEngine {
 
     /// Why the PyTorch / Stable-Diffusion.cpp switch is closed right now: a run of either
     /// runtime (or its prep), a cancelled run still ending, a prompt-cache operation or a
-    /// `.unload` in flight — each belongs to the runtime it started on — or a catalog job (the
-    /// runtime picks the bundle, so a switch would move the bundle under the running job).
-    /// `None` = it may switch.
+    /// `.unload` in flight — each belongs to the runtime it started on — or a catalog job on this
+    /// engine's bundle (the runtime picks the bundle, so a switch would move the bundle under the
+    /// running job). `None` = it may switch.
     pub(super) fn runtime_switch_block_reason(&self) -> Option<String> {
-        catalog_switch_block_reason(self.downloads.as_ref().and_then(OcrModelDownloadController::running_job))
+        catalog_switch_block_reason(self.own_catalog_job())
             .or_else(|| (self.pipeline_busy() || self.unload_rx.is_some()).then(|| t!("cleaning.tools.flux3_klein.switch_busy_reason").to_string()))
+    }
+
+    /// The kind of the model job running on the current selection's bundle; another model's job
+    /// (a process-wide slot, a Settings download say) answers `None`.
+    fn own_catalog_job(&self) -> Option<JobKind> {
+        self.downloads.as_ref()?.running_job_on(&flux3_catalog_bundle(&self.settings))
     }
 
     /// The download block's view of the catalog bundle the current selection needs
@@ -513,7 +518,8 @@ impl Flux3KleinEngine {
     /// applies the controller's worker events and notices the end of a catalog job. Returns
     /// `true` while the GUI must keep repainting.
     ///
-    /// A job's end (download, verify or adoption of ANY bundle) means files on disk may have
+    /// A job's end (download, verify or adoption of ANY bundle) or a moved store revision (a
+    /// delete, a job seen elsewhere) means files on disk may have
     /// changed: `.status` (the presence marks and the verdict) and the forecast are asked again.
     pub(super) fn poll_catalog_bundle(&mut self) -> bool {
         let bundle = flux3_catalog_bundle(&self.settings);
@@ -525,14 +531,13 @@ impl Flux3KleinEngine {
         // An empty bundle (manual mode) still sees another bundle's job as `other_download`,
         // so a download left running across a mode switch is not missed.
         let running = catalog_job_running(&downloads.panel_snapshot(&bundle));
-        if self.catalog_job_running && !running {
+        if self.catalog_watch.disk_may_have_changed(running) {
             self.status_wanted = true;
             self.sdcpp_files_wanted = true;
             self.resources.invalidate();
             // The encoder files may have changed: the listing's `current_encoder` follows them.
             self.prompt_cache.arm_list();
         }
-        self.catalog_job_running = running;
         repaint
     }
 
@@ -948,15 +953,15 @@ impl AiEngine for Flux3KleinEngine {
         }
     }
 
-    /// Refuses the switch while a job of THIS engine's catalog controller runs (download,
-    /// verify or automatic adoption, the shared [`catalog_switch_block_reason`]): a
-    /// multi-gigabyte transfer no frame state describes, and the host polls only the selected
-    /// engine, so a job left behind by a switch would run unseen. An sd.cpp run (its prep
+    /// Refuses the switch while a model job runs on THIS engine's bundle (download, verify or
+    /// automatic adoption, the shared [`catalog_switch_block_reason`]): this panel is where that
+    /// job shows its progress and its cancel. Another model's job does not close it: the job
+    /// service runs one at a time and outlives this engine. An sd.cpp run (its prep
     /// included) refuses it too — and so does a cancelled run still ending (`abandoned`): a
     /// cancelled sd.cpp job keeps the service's generation slot until its worker answered, so
     /// the next engine's sd.cpp run would be refused with a misleading text.
     fn switch_block_reason(&self) -> Option<String> {
-        catalog_switch_block_reason(self.downloads.as_ref().and_then(OcrModelDownloadController::running_job))
+        catalog_switch_block_reason(self.own_catalog_job())
             .or_else(|| (self.sdcpp_run.is_some() || self.abandoned.busy()).then(|| t!("cleaning.tools.flux3_klein.switch_busy_reason").to_string()))
     }
 

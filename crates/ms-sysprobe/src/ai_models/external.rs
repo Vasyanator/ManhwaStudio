@@ -9,12 +9,19 @@ mechanics.
 
 Key items:
 - `ExternalModelSpec`: one pinned model — its `ExternalSource` (a Hugging Face repository
-  at a commit, or a plain HTTPS base URL), the target directory relative to `side_models`,
+  at a commit, a plain HTTPS base URL, or a Google Drive file), the target directory relative to `side_models`,
   its `DirLayout` and the file allowlist.
 - `ExternalFile` + `FileOrigin`: one pinned file (exact size + lowercase sha256), fetched
   directly or extracted from a pinned zip archive (`ZipMember`).
 - `external_model_status()` / `installed_dir()`: stat-only probes (no hashing, no network);
   an unmarked directory holding some of the files at their pinned size reads `Partial`.
+- `external_model_on_disk_bytes()`: stat-only disk use of one spec; `external_model_disk_facts()`
+  + `ExternalDiskFacts` split it by file, and `ExternalModelSpec::shares_file_with()` names what
+  a sibling of a `Shared` directory lists too.
+- `delete_external_models()` + `BundleDelete` / `DeleteReport` / `DeleteError`: removes a bundle of
+  specs, refusing the whole of it before anything changes and keeping a file a sibling spec of a
+  `Shared` directory still holds; `delete_leftovers()` lists what a failed delete left; `set_before_delete_hook()` + `DeleteTarget`: the one call that releases a loaded
+  model first. The helpers the main-repository delete shares are `pub(super)`.
 - `verify_external_model()` + `VerifyReport`: the repair path — hash every file against its
   pin, delete mismatching ones and the markers of every spec listing them.
 - `unmarked_files_present()` + `adopt_external_model()`: ADOPTION of a model whose files are
@@ -48,7 +55,12 @@ On-disk layout of one model directory (`<side_models>/<spec.dir>`):
   archives themselves until their member is extracted, `in_progress.json` (identity of the
   spec the parts belong to), `previous_marker.json` (the retired marker of an older
   install) and `abandoned_files.json` (file paths of discarded in-progress identities of
-  other pins); the last two feed the stale-file cleanup of an Exclusive directory.
+  other pins); the last two feed the stale-file cleanup of an Exclusive directory;
+- the deletion tombstone `.ms_model_deleted.json` (Exclusive) / `.ms_model_deleted.<id>.json`
+  (Shared): any identity, written before the marker is removed. While it exists the spec reads
+  `Missing` and cannot be adopted, whatever files are still there; a download removes it right
+  after recording itself as in progress. A complete Exclusive delete removes it with the
+  directory; a Shared one keeps it until the next download of that spec.
 
 Notes:
 - Nothing here runs on the GUI thread: every function touches the filesystem, the
@@ -56,7 +68,11 @@ Notes:
 - No implicit download anywhere: `installed_dir` only reports.
 - Hugging Face URLs come from `hf_url::hf_resolve_url` (`HF_ENDPOINT` honoured, no home
   directory needed); the HF token is sent as a bearer header to the first hop of a Hugging
-  Face request and to same-origin redirect hops only (`ms_download`'s rule), never logged. `Url`-source requests carry no token at all.
+  Face request and to same-origin redirect hops only (`ms_download`'s rule), never logged. `Url`- and `GoogleDrive`-source requests carry no token at all.
+- A `GoogleDrive` source answers with an HTML page and HTTP 200 when its quota is spent or the
+  file is gone; `download_with` wraps the fetcher in `ms_download::RejectHtml` for such a spec, so
+  that page is a permanent failure and is never staged. `confirm=t` in `google_drive_url` skips
+  the virus-scan interstitial of a large file, so no cookie or form step exists.
 - Gated-access preflight: only for a `gated` Hugging Face spec, only when some file is not
   already at its exact size (a complete install, adoption and re-verify stay offline), under
   the spec's busy guard and BEFORE the staging directory is touched, with the download's
@@ -85,6 +101,7 @@ use std::sync::atomic::AtomicBool;
 use serde::{Deserialize, Serialize};
 
 use super::hf_access::HfAccess;
+use super::registry::MainRepoEntry;
 #[cfg(not(target_arch = "wasm32"))]
 use super::hf_access::{access_from_status, hf_repo_access};
 #[cfg(not(target_arch = "wasm32"))]
@@ -96,7 +113,7 @@ use ms_download::resumable::{CHUNK, RangeFetcher, ResumableFetch, RetryPolicy, S
 #[cfg(not(target_arch = "wasm32"))]
 use ms_download::unpack::zip_member_atomic;
 #[cfg(not(target_arch = "wasm32"))]
-use ms_download::{DownloadError, Expected, FileEvent, FileRequest, fetch_verified};
+use ms_download::{DownloadError, Expected, FileEvent, FileRequest, RejectHtml, fetch_verified};
 // Test-only names of the shared HTTP seam, so `external/tests.rs` reaches them via `super::*`.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use ms_download::resumable::{FetchError, FetchResponse, FetchStatus, classify_status};
@@ -110,8 +127,11 @@ pub const COMPLETE_MARKER: &str = ".ms_model_complete.json";
 /// Name prefix every completion marker shares (`Shared` ones are `<prefix>.<id>.json`);
 /// reserved, never a catalog path.
 const COMPLETE_MARKER_PREFIX: &str = ".ms_model_complete";
+/// Name prefix of the deletion tombstones (`<prefix>.json` in an Exclusive directory,
+/// `<prefix>.<id>.json` in a Shared one); reserved, never a catalog path.
+const TOMBSTONE_PREFIX: &str = ".ms_model_deleted";
 /// Staging directory name inside a model directory (reserved, never a catalog path).
-const STAGING_DIR: &str = ".download";
+pub(super) const STAGING_DIR: &str = ".download";
 /// Identity of the spec the staged `.part` files belong to.
 const IN_PROGRESS_MARKER: &str = "in_progress.json";
 /// Retired completion marker of the previous install (stale-file list).
@@ -143,6 +163,19 @@ pub enum ExternalSource {
         /// `https://host[/path]`, without a trailing slash, query or fragment.
         base_url: &'static str,
     },
+    /// One file on Google Drive; such a spec lists exactly one direct file, because the id names
+    /// the file, not a folder. Fetched from [`google_drive_url`] without any token.
+    GoogleDrive {
+        /// Drive file id: letters, digits, `-`, `_`.
+        file_id: &'static str,
+    },
+}
+
+/// The download URL of a Google Drive file. `confirm=t` answers the virus-scan interstitial
+/// up front. The one spelling of the rule; a marker records this string, so changing it turns
+/// every installed Drive spec into another identity.
+pub(crate) fn google_drive_url(file_id: &str) -> String {
+    format!("https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t")
 }
 
 /// Who else may publish files into a spec's directory.
@@ -241,6 +274,14 @@ impl ExternalModelSpec {
         self.files.iter().fold(0_u64, |total, file| total.saturating_add(file.download_size()))
     }
 
+    /// Whether `other`, another spec of the same `Shared` directory, lists the file `path` too:
+    /// a present copy of such a file says nothing about which of the two was downloaded, and it
+    /// is one file on disk however many specs list it.
+    #[must_use]
+    pub fn shares_file_with(&self, other: &Self, path: &str) -> bool {
+        self.id != other.id && self.layout == DirLayout::Shared && other.layout == DirLayout::Shared && self.dir == other.dir && other.files.iter().any(|file| file.path == path)
+    }
+
     /// Absolute model directory under `side_models_root` (pass `ms_config::side_models_dir()`).
     #[must_use]
     pub fn local_dir(&self, side_models_root: &Path) -> PathBuf {
@@ -254,7 +295,7 @@ impl ExternalModelSpec {
     pub fn gated_repo(&self) -> Option<&'static str> {
         match self.source {
             ExternalSource::HuggingFace { repo_id, gated: true, .. } => Some(repo_id),
-            ExternalSource::HuggingFace { gated: false, .. } | ExternalSource::Url { .. } => None,
+            ExternalSource::HuggingFace { gated: false, .. } | ExternalSource::Url { .. } | ExternalSource::GoogleDrive { .. } => None,
         }
     }
 
@@ -265,6 +306,21 @@ impl ExternalModelSpec {
             DirLayout::Exclusive => dir.join(COMPLETE_MARKER),
             DirLayout::Shared => dir.join(format!("{COMPLETE_MARKER_PREFIX}.{}.json", self.id)),
         }
+    }
+
+    /// The deletion tombstone of this spec (see the file header).
+    fn tombstone_path(&self, side_models_root: &Path) -> PathBuf {
+        let dir = self.local_dir(side_models_root);
+        match self.layout {
+            DirLayout::Exclusive => dir.join(format!("{TOMBSTONE_PREFIX}.json")),
+            DirLayout::Shared => dir.join(format!("{TOMBSTONE_PREFIX}.{}.json", self.id)),
+        }
+    }
+
+    /// Whether this spec's tombstone exists. Unlike the markers it means "gone", so a location
+    /// that cannot be checked counts as tombstoned: nothing then reads as installed or adoptable.
+    fn is_tombstoned(&self, side_models_root: &Path) -> bool {
+        !matches!(self.tombstone_path(side_models_root).try_exists(), Ok(false))
     }
 
     /// The staging directory of this spec (see [`DirLayout`]).
@@ -289,9 +345,9 @@ pub enum ExternalModelStatus {
     /// marker at all and some, not all, of its files are at their exact pinned size —
     /// `bytes_present` counts those files (stat-only: their hashes are checked by the download).
     Partial { bytes_present: u64 },
-    /// Nothing usable for this spec (including an install of a different pin), or every file
+    /// Nothing usable for this spec (including an install of a different pin), every file
     /// present at its exact size without any marker (an adoption candidate,
-    /// [`unmarked_files_present`]).
+    /// [`unmarked_files_present`]), or a deletion tombstone, whatever is still on disk.
     Missing,
 }
 
@@ -391,6 +447,9 @@ pub enum ExternalModelError {
 /// every engine/variant change; still filesystem I/O, so never on the GUI thread.
 #[must_use]
 pub fn external_model_status(side_models_root: &Path, spec: &ExternalModelSpec) -> ExternalModelStatus {
+    if spec.is_tombstoned(side_models_root) {
+        return ExternalModelStatus::Missing;
+    }
     let dir = spec.local_dir(side_models_root);
     let identity = Marker::for_spec(spec);
     let marker_matches = read_json::<Marker>(&spec.marker_path(side_models_root)).as_ref() == Some(&identity);
@@ -440,6 +499,57 @@ pub fn external_model_status(side_models_root: &Path, spec: &ExternalModelSpec) 
     }
 }
 
+/// Bytes `spec` occupies on disk under `side_models_root`: every published file at its exact
+/// size counts [`ExternalFile::size`], plus what its staging holds (`.part` files and verified
+/// archives). NOT [`ExternalModelSpec::total_bytes`], which is network bytes: a zip member
+/// counts its archive there. A file several specs of a `Shared` directory list is counted for
+/// each of them; a caller summing specs removes the overlap.
+///
+/// Stat-only, like [`external_model_status`]; worker threads only, never the GUI thread.
+#[must_use]
+pub fn external_model_on_disk_bytes(side_models_root: &Path, spec: &ExternalModelSpec) -> u64 {
+    external_model_disk_facts(side_models_root, spec).total_bytes()
+}
+
+/// What one spec has on disk, for a caller that must tell a spec's own bytes from a sibling's in
+/// a `Shared` directory (see [`ExternalModelSpec::shares_file_with`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalDiskFacts {
+    /// Catalog path and size of every published file at its exact size.
+    pub published: Vec<(&'static str, u64)>,
+    /// Bytes in this spec's staging: `.part` files and verified archives.
+    pub staged_bytes: u64,
+    /// A download of this exact identity started and has not finished.
+    pub download_started: bool,
+}
+
+impl ExternalDiskFacts {
+    /// Bytes of the published files plus the staged ones (saturating).
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.published.iter().fold(self.staged_bytes, |total, (_path, size)| total.saturating_add(*size))
+    }
+}
+
+/// The [`ExternalDiskFacts`] of `spec` under `side_models_root`.
+///
+/// Stat-only, like [`external_model_status`]; worker threads only, never the GUI thread.
+#[must_use]
+pub fn external_model_disk_facts(side_models_root: &Path, spec: &ExternalModelSpec) -> ExternalDiskFacts {
+    let dir = spec.local_dir(side_models_root);
+    let staging = spec.staging_dir(side_models_root);
+    let published = spec.files.iter().filter(|file| file_len(&join_relative(&dir, file.path)) == Some(file.size)).map(|file| (file.path, file.size)).collect();
+    // One staged object per remote path: two members of one archive share it.
+    let remotes = spec.files.iter().map(ExternalFile::remote_path).collect::<std::collections::BTreeSet<_>>();
+    let staged_bytes = remotes.into_iter().fold(0_u64, |total, remote| {
+        let part = file_len(&join_relative(&staging, &format!("{remote}.part"))).unwrap_or(0);
+        let verified_archive = file_len(&join_relative(&staging, remote)).unwrap_or(0);
+        total.saturating_add(part).saturating_add(verified_archive)
+    });
+    let download_started = read_json::<Marker>(&staging.join(IN_PROGRESS_MARKER)).as_ref() == Some(&Marker::for_spec(spec));
+    ExternalDiskFacts { published, staged_bytes, download_started }
+}
+
 /// Returns the model directory iff `spec` is [`ExternalModelStatus::Installed`]. Never
 /// downloads.
 ///
@@ -460,14 +570,15 @@ pub fn installed_dir(side_models_root: &Path, spec: &ExternalModelSpec) -> Resul
 /// A marker of ANOTHER identity (an older pin of the same id) is never adoptable: it means an
 /// older version is installed, and the upgrade is the regular [`download_external_model`] path,
 /// which retires that marker and (Exclusive layout) removes the files only the old pin listed.
-/// An unreadable marker location (`try_exists` error) is not adoptable either.
+/// An unreadable marker location (`try_exists` error) is not adoptable either, and neither is a
+/// spec with a deletion tombstone: the user deleted it, of whatever pin.
 ///
 /// Stat-only (no hashing, no network), like [`external_model_status`]; still filesystem I/O,
 /// so never on the GUI thread. `true` says nothing about the contents: only
 /// [`adopt_external_model`] hashes them.
 #[must_use]
 pub fn unmarked_files_present(side_models_root: &Path, spec: &ExternalModelSpec) -> bool {
-    if !matches!(spec.marker_path(side_models_root).try_exists(), Ok(false)) {
+    if spec.is_tombstoned(side_models_root) || !matches!(spec.marker_path(side_models_root).try_exists(), Ok(false)) {
         return false;
     }
     let dir = spec.local_dir(side_models_root);
@@ -489,8 +600,9 @@ pub fn unmarked_files_present(side_models_root: &Path, spec: &ExternalModelSpec)
 ///
 /// # Errors
 /// `InvalidSpec`; `Busy` (a download, verify or adoption of this spec is running);
-/// `NotDownloaded` (a file is absent, or a marker of another identity exists: an older version
-/// is installed and only a download upgrades it, see [`unmarked_files_present`]);
+/// `NotDownloaded` (a file is absent, a marker of another identity exists: an older version is
+/// installed and only a download upgrades it, see [`unmarked_files_present`], or a deletion
+/// tombstone exists: only a download brings a deleted model back);
 /// `SizeMismatch` (a file has another size; `actual` is its length); `HashMismatch` (a file's
 /// sha256 differs; `actual` is the computed one); `Cancelled`; `Io` (the marker location
 /// cannot be checked, a read or the marker write failed); on wasm always `Unsupported`.
@@ -552,6 +664,9 @@ fn run_adoption(
     progress: &mut dyn FnMut(&ExternalDownloadProgress),
 ) -> Result<PathBuf, ExternalModelError> {
     let dir = spec.local_dir(side_models_root);
+    if spec.is_tombstoned(side_models_root) {
+        return Err(ExternalModelError::NotDownloaded { dir });
+    }
     if external_model_status(side_models_root, spec) == ExternalModelStatus::Installed {
         return Ok(dir);
     }
@@ -604,6 +719,7 @@ fn run_adoption(
         done_before = done_before.saturating_add(file.download_size());
     }
     write_json_atomically(&spec.marker_path(side_models_root), &Marker::for_spec(spec))?;
+    super::store_revision::bump();
     Ok(dir)
 }
 
@@ -633,10 +749,11 @@ pub fn download_external_model(
     let remote_url = |file: &ExternalFile| match spec.source {
         ExternalSource::HuggingFace { repo_id, revision, .. } => hf_resolve_url(repo_id, revision, file.remote_path()),
         ExternalSource::Url { base_url } => url_source_file_url(base_url, file.remote_path()),
+        ExternalSource::GoogleDrive { file_id } => google_drive_url(file_id),
     };
     let token = match spec.source {
         ExternalSource::HuggingFace { .. } => Some(crate::hf_token::hf_token()).filter(|token| !token.is_empty()),
-        ExternalSource::Url { .. } => None,
+        ExternalSource::Url { .. } | ExternalSource::GoogleDrive { .. } => None,
     };
     let remote = RemoteSource { url: &remote_url, token_sent: token.is_some(), probe: &hf_repo_access };
     let fetcher = UreqFetcher::new(token);
@@ -677,7 +794,7 @@ pub fn download_external_model(
 /// `https://` base URL without trailing slash, query, fragment, whitespace or `.`/`..`
 /// segments; 64-hex lowercase sha256 pins; relative `/`-separated paths without
 /// `.`/`..`/`\`/`:` components; unique file paths; no file inside the reserved staging
-/// directory or named like a marker; for a zip member a safe archive path, a non-zero archive
+/// directory or named like a marker or tombstone; for a zip member a safe archive path, a non-zero archive
 /// size, a 64-hex archive pin and a non-empty member name.
 ///
 /// # Errors
@@ -706,6 +823,14 @@ pub(crate) fn validate_spec(spec: &ExternalModelSpec) -> Result<(), ExternalMode
                 return invalid(format!("base URL '{base_url}' is not a plain https://host[/path] without trailing slash"));
             }
         }
+        ExternalSource::GoogleDrive { file_id } => {
+            if file_id.is_empty() || !file_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') {
+                return invalid(format!("Drive file id '{file_id}' is not [A-Za-z0-9_-]+"));
+            }
+            if !matches!(spec.files, [ExternalFile { origin: FileOrigin::Direct, .. }]) {
+                return invalid("a Drive id names one file: the spec must list exactly one direct file".to_owned());
+            }
+        }
     }
     if !is_safe_relative_path(spec.dir) {
         return invalid(format!("directory '{}' is not a safe relative path", spec.dir));
@@ -718,7 +843,7 @@ pub(crate) fn validate_spec(spec: &ExternalModelSpec) -> Result<(), ExternalMode
             return invalid(format!("file path '{}' is not a safe relative path", file.path));
         }
         let first = file.path.split('/').next().unwrap_or_default();
-        if first == STAGING_DIR || file.path.starts_with(COMPLETE_MARKER_PREFIX) {
+        if first == STAGING_DIR || file.path.starts_with(COMPLETE_MARKER_PREFIX) || file.path.starts_with(TOMBSTONE_PREFIX) {
             return invalid(format!("file path '{}' collides with a reserved name", file.path));
         }
         if !is_lower_hex(file.sha256, 64) {
@@ -772,9 +897,16 @@ pub(crate) fn download_with(
     progress: &mut dyn FnMut(&ExternalDownloadProgress),
 ) -> Result<PathBuf, ExternalModelError> {
     validate_spec(spec)?;
-    // Process-wide "one download per spec" guard (separate from `ai_models::DOWNLOAD_LOCK`).
+    // Process-wide "one job per spec" guard, shared with verification, adoption and delete.
     let _active = BusyGuard::try_acquire(spec.id).map_err(|_busy| ExternalModelError::Busy { id: spec.id })?; // RAII: held until return
+    let rejecting_html = RejectHtml(fetcher);
+    let fetcher: &dyn RangeFetcher = match spec.source {
+        ExternalSource::GoogleDrive { .. } => &rejecting_html,
+        ExternalSource::HuggingFace { .. } | ExternalSource::Url { .. } => fetcher,
+    };
     let result = preflight_access(side_models_root, spec, remote, cancel).and_then(|()| run_download(fetcher, remote, side_models_root, spec, cancel, retry, progress));
+    // Also after a failure: a stopped download has changed the status too (`Partial`).
+    super::store_revision::bump();
     match &result {
         Ok(dir) => ms_log::runtime_log::log_info(format!(
             "{LOG_TAG} download complete: id={} source={} bytes={} dir={}",
@@ -850,6 +982,10 @@ fn run_download(
     create_dir_all(&staging)?;
     retire_complete_marker(&marker, &staging)?;
     prepare_staging(&staging, spec)?;
+    // After the in-progress record, so a crash between the two still reads `Missing`, and
+    // before any file: a download is the one thing that ends a tombstone, and files a failed
+    // delete left are then kept by hash like any others.
+    remove_file_if_exists(&spec.tombstone_path(side_models_root))?;
 
     let mut job = FileJob { fetcher, cancel, retry, progress, spec, token_sent: remote.token_sent, dir: &dir, staging: &staging, done_before: 0 };
     for (index, file) in spec.files.iter().enumerate() {
@@ -1045,6 +1181,499 @@ fn sha256_of_file(path: &Path, cancel: &AtomicBool, on_hashed: &mut dyn FnMut(u6
     }
 }
 
+/// What a successful delete did, by catalog path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteReport {
+    /// Files that were on disk and are gone now. An already absent file is not listed, so a
+    /// second run of a finished delete reports nothing.
+    pub removed: Vec<&'static str>,
+    /// Files left on disk because something else still needs them.
+    pub kept_shared: Vec<&'static str>,
+}
+
+/// Typed failure of a delete. `Display` is English diagnostic text for logs; user-facing text is
+/// chosen by the UI layer from the variant.
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteError {
+    /// A download, verification or adoption of this id, or a job on one of its shared files, is
+    /// running in this process; nothing was touched.
+    #[error("model '{id}' is busy: another job is using it")]
+    Busy { id: &'static str },
+    /// In use or not permitted: Windows answers the same `ERROR_ACCESS_DENIED` for a mapped file
+    /// and for an ACL, so a retry may not converge and UI text must say both. Every other file was
+    /// still tried; `delete_leftovers` lists what remains.
+    #[error("file is in use or not permitted: {}: {source}", path.display())]
+    InUse { path: PathBuf, source: std::io::Error },
+    /// A filesystem operation failed on `path`. Every other file was still tried.
+    #[error("delete failed on {}: {source}", path.display())]
+    Io { path: PathBuf, source: std::io::Error },
+    /// `path`, a directory on the way to the model's files, is a symbolic link or reparse point.
+    /// The contract for a linked model folder, not an accident: its target belongs to the user and
+    /// is never modified. Nothing was touched.
+    #[error("refusing to delete through a symbolic link or reparse point: {}", path.display())]
+    Symlinked { path: PathBuf },
+    /// The before-delete hook could not release the model; nothing was touched.
+    #[error("the model could not be unloaded: {0}")]
+    Unload(String),
+    /// The spec violates the catalog rules, or the path is not a model of the store it was
+    /// handed to; nothing was touched.
+    #[error("invalid external model spec: {0}")]
+    InvalidSpec(String),
+    /// Deleting is not available on this build target (web).
+    #[error("deleting a model is not supported on this platform")]
+    Unsupported,
+}
+
+/// What a delete is about to remove, as the before-delete hook sees it.
+#[derive(Debug, Clone, Copy)]
+pub enum DeleteTarget<'a> {
+    /// The pinned specs of one delete that have something on disk, in order. One call covers them
+    /// all, so a refusal comes before the first of them changes.
+    Pinned(&'a [&'static ExternalModelSpec]),
+    /// A main-repository entry.
+    MainRepo(&'a MainRepoEntry),
+    /// One Reline checkpoint, by its path.
+    Reline(&'a Path),
+    /// The waifu2x package of this platform.
+    Waifu2x,
+}
+
+/// Releases whatever has the target's files loaded; it must return only once nothing does.
+/// `Err` is the reason it could not, for logs and the UI. Runs on the deleting worker.
+pub type BeforeDeleteHook = fn(&DeleteTarget<'_>) -> Result<(), String>;
+
+/// The hook every delete calls first (set once at startup).
+#[cfg(not(target_arch = "wasm32"))]
+static BEFORE_DELETE_HOOK: std::sync::OnceLock<BeforeDeleteHook> = std::sync::OnceLock::new();
+
+/// Registers the function every delete calls before it touches a file. Set once per process; a
+/// second call is logged and ignored.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_before_delete_hook(hook: BeforeDeleteHook) {
+    if BEFORE_DELETE_HOOK.set(hook).is_err() {
+        ms_log::runtime_log::log_warn(format!("{LOG_TAG} before-delete hook already set; the second registration is ignored"));
+    }
+}
+
+/// Web build: nothing is ever deleted, so there is nothing to call.
+#[cfg(target_arch = "wasm32")]
+pub fn set_before_delete_hook(_hook: BeforeDeleteHook) {}
+
+/// The registered hook, if any.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn before_delete_hook() -> Option<BeforeDeleteHook> {
+    BEFORE_DELETE_HOOK.get().copied()
+}
+
+/// Runs `hook` on `target`.
+///
+/// # Errors
+/// `DeleteError::Unload` with the hook's text.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn run_before_delete(hook: Option<BeforeDeleteHook>, target: &DeleteTarget<'_>) -> Result<(), DeleteError> {
+    let Some(hook) = hook else { return Ok(()) };
+    hook(target).map_err(|text| {
+        ms_log::runtime_log::log_error(format!("{LOG_TAG} delete refused, the model could not be unloaded: target={target:?} detail={text}"));
+        DeleteError::Unload(text)
+    })
+}
+
+/// What a delete of a bundle did. `report` holds everything removed, also ahead of a `failure`.
+#[derive(Debug, Default)]
+pub struct BundleDelete {
+    /// What went and what stayed for a sibling, over every spec the delete reached.
+    pub report: DeleteReport,
+    /// The failure that ended the delete; `None` when every spec is gone.
+    pub failure: Option<DeleteError>,
+}
+
+/// Deletes the bundle `specs` from disk. Idempotent: every failure leaves a state the same call
+/// finishes.
+///
+/// Everything that can refuse comes first, over the WHOLE bundle: the spec rules; the busy guard of
+/// every spec and, in a `Shared` directory, the busy key of each of its zip-member files (a sibling's
+/// download or verify of a shared file holds it); the link check (every directory between
+/// `side_models_root` and a target, the root itself being the caller's own choice; a final-file link
+/// is removed as a link); then the before-delete hook, once, for every spec with something on disk.
+/// A later spec's refusal therefore leaves the earlier ones untouched and loaded.
+///
+/// Then spec by spec, in order: the tombstone; the completion marker; the spec's staging; its files
+/// in reverse catalog order; then, with no failure, the tombstone again (Exclusive only) and the
+/// directories that became empty, by `remove_dir` only. A `Shared` tombstone stays until the next
+/// download of the spec. A directory that does not exist means nothing to delete for that spec.
+/// A failure from here on is real I/O: the delete stops at that spec, the earlier ones stay deleted
+/// (`BundleDelete::report`) and the later ones untouched, and running it again finishes the job.
+///
+/// A file of a `Shared` spec stays (`kept_shared`) while a sibling in `related` with the same
+/// directory lists the same path and HOLDS it: it reads `Installed`, or its own in-progress
+/// record of this exact identity exists, and it has no tombstone. A sibling that reads `Partial`
+/// only because no marker exists and some files are at their exact size does not hold anything:
+/// otherwise a never-installed script would keep a shared detector forever. Pass
+/// [`all_specs`](super::external_catalog::all_specs).
+///
+/// Shared `Direct` files are not guarded: only zip members are shared today (a catalog fact, not
+/// a type rule), and the race costs a sibling one re-download, never a wrong file.
+///
+/// Blocking, worker threads only; bumps `store_revision` once a tombstone is on disk, on
+/// failure too. `side_models_root` as for [`external_model_status`].
+///
+/// `BundleDelete::failure` is `InvalidSpec`, `Busy`, `Symlinked` or `Unload` with nothing touched.
+/// `InUse` / `Io`: the first failure, or the tombstone write when that is what failed (nothing of
+/// that spec touched then either); after a file failure the other files of that spec were still
+/// tried, the tombstone stays and [`delete_leftovers`] lists the rest. On wasm always `Unsupported`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn delete_external_models(side_models_root: &Path, specs: &[&'static ExternalModelSpec], related: &[&'static ExternalModelSpec]) -> BundleDelete {
+    delete_bundle_with(side_models_root, specs, related, before_delete_hook())
+}
+
+/// Web build: there is no blocking file job here, so a delete is rejected explicitly.
+#[cfg(target_arch = "wasm32")]
+pub fn delete_external_models(_side_models_root: &Path, _specs: &[&'static ExternalModelSpec], _related: &[&'static ExternalModelSpec]) -> BundleDelete {
+    BundleDelete { report: DeleteReport::default(), failure: Some(DeleteError::Unsupported) }
+}
+
+/// Core of [`delete_external_models`] with the hook injected, so parallel tests do not share the
+/// process-global one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn delete_bundle_with(side_models_root: &Path, specs: &[&'static ExternalModelSpec], related: &[&'static ExternalModelSpec], hook: Option<BeforeDeleteHook>) -> BundleDelete {
+    let refused = |failure| BundleDelete { report: DeleteReport::default(), failure: Some(failure) };
+    let claim = match claim_bundle(side_models_root, specs) {
+        Ok(claim) => claim, // RAII: its guards are held until return
+        Err(failure) => return refused(failure),
+    };
+    if claim.present.is_empty() {
+        return BundleDelete::default();
+    }
+    if let Err(failure) = run_before_delete(hook, &DeleteTarget::Pinned(&claim.present)) {
+        return refused(failure);
+    }
+    let mut outcome = BundleDelete::default();
+    for spec in claim.present.iter().copied() {
+        match delete_claimed(side_models_root, spec, related) {
+            Ok(report) => {
+                outcome.report.removed.extend(report.removed);
+                outcome.report.kept_shared.extend(report.kept_shared);
+            }
+            Err(failure) => {
+                outcome.failure = Some(failure);
+                break;
+            }
+        }
+    }
+    outcome
+}
+
+/// A bundle that passed [`claim_bundle`].
+#[cfg(not(target_arch = "wasm32"))]
+struct BundleClaim {
+    /// Held until the delete ends.
+    _guards: Vec<BusyGuard>,
+    /// The specs that have something on disk, in order.
+    present: Vec<&'static ExternalModelSpec>,
+}
+
+/// The refusals of a bundle delete, in the order of [`delete_external_models`], with nothing
+/// touched.
+///
+/// The guards are taken before anything changes and held to the end: `Busy` then always means
+/// "nothing touched", and a sibling waiting on such a key has already written its in-progress
+/// record, so the refcount sees it. `try_acquire` is the single attempt: a download keeps a key for
+/// a whole archive transfer, which no delete should wait for. The keys are a set because two specs
+/// of a bundle may share a member and a guard is not reentrant, and sorted so two deletes cannot
+/// meet in opposite order.
+///
+/// # Errors
+/// `InvalidSpec`, `Busy`, `Symlinked`, and `InUse` / `Io` of a directory that cannot be inspected.
+#[cfg(not(target_arch = "wasm32"))]
+fn claim_bundle(side_models_root: &Path, specs: &[&'static ExternalModelSpec]) -> Result<BundleClaim, DeleteError> {
+    let mut keys: std::collections::BTreeMap<String, &'static str> = std::collections::BTreeMap::new();
+    for spec in specs {
+        validate_spec(spec).map_err(|error| DeleteError::InvalidSpec(error.to_string()))?;
+        keys.entry(spec.id.to_owned()).or_insert(spec.id);
+        let dir = spec.local_dir(side_models_root);
+        let shared_members = spec.files.iter().filter(|file| spec.layout == DirLayout::Shared && matches!(file.origin, FileOrigin::ZipMember { .. }));
+        for file in shared_members {
+            keys.entry(member_key(&join_relative(&dir, file.path))).or_insert(spec.id);
+        }
+    }
+    let _guards = keys.iter().map(|(key, id)| BusyGuard::try_acquire(key).map_err(|_busy| DeleteError::Busy { id })).collect::<Result<Vec<_>, _>>()?;
+    let mut present = Vec::with_capacity(specs.len());
+    // Every spec before any of them is looked at further: one link refuses the whole bundle.
+    for spec in specs {
+        // First of all: a dangling link would read as "nothing on disk", a live one as the model.
+        let local = spec.local_dir(Path::new(""));
+        let walked = spec.files.iter().filter_map(|file| join_relative(&local, file.path).parent().map(Path::to_path_buf)).chain(std::iter::once(spec.staging_dir(Path::new(""))));
+        refuse_symlinked_dirs(side_models_root, walked)?;
+    }
+    for spec in specs {
+        let dir = spec.local_dir(side_models_root);
+        match dir.try_exists() {
+            Ok(true) => present.push(*spec),
+            Ok(false) => ms_log::runtime_log::log_info(format!("{LOG_TAG} delete: nothing on disk: id={} dir={}", spec.id, dir.display())),
+            Err(source) => return Err(delete_error(&dir, source)),
+        }
+    }
+    Ok(BundleClaim { _guards, present })
+}
+
+/// Removes `spec`, whose refusals [`claim_bundle`] and the hook passed (the second half of
+/// [`delete_external_models`]).
+///
+/// # Errors
+/// `InUse` / `Io`, see there.
+#[cfg(not(target_arch = "wasm32"))]
+fn delete_claimed(side_models_root: &Path, spec: &'static ExternalModelSpec, related: &[&'static ExternalModelSpec]) -> Result<DeleteReport, DeleteError> {
+    let dir = spec.local_dir(side_models_root);
+    ms_log::runtime_log::log_info(format!("{LOG_TAG} delete start: id={} files={} dir={}", spec.id, spec.files.len(), dir.display()));
+    write_tombstone(side_models_root, spec)?;
+    let mut report = DeleteReport::default();
+    let mut failed = Vec::new();
+    remove_file_recording(&spec.marker_path(side_models_root), &mut failed);
+    remove_staging(side_models_root, spec, &mut failed);
+    for file in spec.files.iter().rev() {
+        let path = join_relative(&dir, file.path);
+        if held_by_sibling(side_models_root, spec, file, related) {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                report.kept_shared.push(file.path);
+            }
+        } else if remove_file_recording(&path, &mut failed) {
+            report.removed.push(file.path);
+        }
+    }
+    if failed.is_empty() {
+        if spec.layout == DirLayout::Exclusive {
+            remove_file_recording(&spec.tombstone_path(side_models_root), &mut failed);
+        }
+        prune_empty_dirs(&dir, spec.files.iter().map(|file| file.path));
+        if spec.layout == DirLayout::Exclusive && failed.is_empty() {
+            remove_dir_if_empty(&dir);
+        }
+    }
+    super::store_revision::bump();
+    log_delete_result(spec.id, &dir, &report, &failed);
+    finish_delete(report, failed)
+}
+
+/// Writes `spec`'s tombstone. From here on the spec reads `Missing` and is not adoptable, so a
+/// file delete that fails later cannot bring it back.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_tombstone(side_models_root: &Path, spec: &ExternalModelSpec) -> Result<(), DeleteError> {
+    let deleted_at_unix_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+    write_json_atomically(&spec.tombstone_path(side_models_root), &Tombstone { deleted: Marker::for_spec(spec), deleted_at_unix_secs }).map_err(|error| match error {
+        ExternalModelError::Io { path, source } => delete_error(&path, source),
+        other => DeleteError::InvalidSpec(other.to_string()),
+    })
+}
+
+/// Removes `spec`'s staging and, in a `Shared` directory, the common `.download/` once empty.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_staging(side_models_root: &Path, spec: &ExternalModelSpec, failed: &mut Vec<(PathBuf, std::io::Error)>) {
+    let staging = spec.staging_dir(side_models_root);
+    match std::fs::remove_dir_all(&staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => failed.push((staging, source)),
+    }
+    if spec.layout == DirLayout::Shared {
+        remove_dir_if_empty(&spec.local_dir(side_models_root).join(STAGING_DIR));
+    }
+}
+
+/// Whether a sibling of `spec` keeps `file` on disk (see [`delete_external_models`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn held_by_sibling(side_models_root: &Path, spec: &ExternalModelSpec, file: &ExternalFile, related: &[&'static ExternalModelSpec]) -> bool {
+    if spec.layout != DirLayout::Shared {
+        return false;
+    }
+    let dir = spec.local_dir(side_models_root);
+    related.iter().any(|other| other.id != spec.id && other.local_dir(side_models_root) == dir && other.files.iter().any(|candidate| candidate.path == file.path) && holds_its_files(side_models_root, other))
+}
+
+/// Whether `spec` counts as a holder of its files: installed, or a download of this exact
+/// identity is running or can be resumed.
+#[cfg(not(target_arch = "wasm32"))]
+fn holds_its_files(side_models_root: &Path, spec: &ExternalModelSpec) -> bool {
+    if spec.is_tombstoned(side_models_root) {
+        return false;
+    }
+    let in_progress = read_json::<Marker>(&spec.staging_dir(side_models_root).join(IN_PROGRESS_MARKER));
+    in_progress.as_ref() == Some(&Marker::for_spec(spec)) || external_model_status(side_models_root, spec) == ExternalModelStatus::Installed
+}
+
+/// Files of `spec` still on disk under its tombstone, by catalog path: what a failed delete
+/// left, to retry or to name. Empty without a tombstone (a spec nobody deleted leaves nothing)
+/// and never lists a file a sibling in `related` holds: that one is meant to stay.
+///
+/// Stat-only; worker threads only, never the GUI thread.
+#[must_use]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn delete_leftovers(side_models_root: &Path, spec: &ExternalModelSpec, related: &[&'static ExternalModelSpec]) -> Vec<&'static str> {
+    if !spec.is_tombstoned(side_models_root) {
+        return Vec::new();
+    }
+    let dir = spec.local_dir(side_models_root);
+    spec.files.iter().filter(|file| std::fs::symlink_metadata(join_relative(&dir, file.path)).is_ok() && !held_by_sibling(side_models_root, spec, file, related)).map(|file| file.path).collect()
+}
+
+/// Web build: nothing is ever deleted here.
+#[must_use]
+#[cfg(target_arch = "wasm32")]
+pub fn delete_leftovers(_side_models_root: &Path, _spec: &ExternalModelSpec, _related: &[&'static ExternalModelSpec]) -> Vec<&'static str> {
+    Vec::new()
+}
+
+/// The first symbolic link or reparse point among the directories `relative_dir` names under
+/// `base`, deepest last; `base` itself is the caller's and is not looked at. The walk ends at the
+/// first component that does not exist: nothing can be reached through it.
+///
+/// # Errors
+/// The error of a component that cannot be inspected.
+pub(super) fn find_link_component(base: &Path, relative_dir: &Path) -> Result<Option<PathBuf>, std::io::Error> {
+    let mut current = base.to_path_buf();
+    for component in relative_dir.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if is_link_or_reparse_point(&metadata) => return Ok(Some(current)),
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `metadata` (of `symlink_metadata`) describes a symbolic link.
+#[cfg(not(windows))]
+fn is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// Whether `metadata` (of `symlink_metadata`) describes a reparse point: a symbolic link, a
+/// junction, or any other entry whose path Windows redirects.
+#[cfg(windows)]
+fn is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` of the Win32 API.
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Checks every directory of `relative_dirs` with [`find_link_component`].
+///
+/// # Errors
+/// [`DeleteError::Symlinked`] naming the link; `InUse` / `Io` when a component cannot be inspected.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn refuse_symlinked_dirs(base: &Path, relative_dirs: impl Iterator<Item = PathBuf>) -> Result<(), DeleteError> {
+    for relative_dir in relative_dirs {
+        match find_link_component(base, &relative_dir) {
+            Ok(None) => {}
+            Ok(Some(path)) => {
+                ms_log::runtime_log::log_warn(format!("{LOG_TAG} delete refused, a directory on the way is a link: path={}", path.display()));
+                return Err(DeleteError::Symlinked { path });
+            }
+            Err(source) => return Err(delete_error(&base.join(&relative_dir), source)),
+        }
+    }
+    Ok(())
+}
+
+/// [`refuse_symlinked_dirs`] for a store whose `root` the delete owns as a whole: `root` itself is
+/// checked too, the way a pinned model's directory is checked under `side_models`, and then
+/// `relative_dir` below it.
+///
+/// # Errors
+/// As [`refuse_symlinked_dirs`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn refuse_symlinked_store(root: &Path, relative_dir: &Path) -> Result<(), DeleteError> {
+    match (root.parent(), root.file_name()) {
+        (Some(parent), Some(name)) => refuse_symlinked_dirs(parent, std::iter::once(Path::new(name).join(relative_dir))),
+        // A filesystem root has no parent to look from.
+        _ => refuse_symlinked_dirs(root, std::iter::once(relative_dir.to_path_buf())),
+    }
+}
+
+/// Removes the file at `path`, returning whether it was there. `NotFound` is success: a delete
+/// re-runs over its own earlier work. Any other error is recorded in `failed` so the caller
+/// finishes its other files first.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn remove_file_recording(path: &Path, failed: &mut Vec<(PathBuf, std::io::Error)>) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(source) => {
+            failed.push((path.to_path_buf(), source));
+            false
+        }
+    }
+}
+
+/// Removes `path` if it is an empty directory. A directory that is absent or still holds
+/// something is the normal case; any other refusal only leaves an empty directory behind, so it
+/// is a logged warning, never a failed delete.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn remove_dir_if_empty(path: &Path) {
+    match std::fs::remove_dir(path) {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty) => {}
+        Err(error) => ms_log::runtime_log::log_warn(format!("{LOG_TAG} delete: an empty directory could not be removed: path={} error={error}", path.display())),
+    }
+}
+
+/// Removes the empty directories that held `relative_files` (`/`-separated, relative to `base`),
+/// deepest first, never `base` itself. `remove_dir` only: anything else in such a directory
+/// stays, and so does the directory.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn prune_empty_dirs<'a>(base: &Path, relative_files: impl Iterator<Item = &'a str>) {
+    let mut dirs: Vec<&str> = relative_files.flat_map(|file| file.rmatch_indices('/').map(|(slash, _)| &file[..slash])).collect();
+    dirs.sort_unstable_by_key(|dir| std::cmp::Reverse((dir.matches('/').count(), *dir)));
+    dirs.dedup();
+    for dir in dirs {
+        remove_dir_if_empty(&join_relative(base, dir));
+    }
+}
+
+/// Whether `error` reads as [`DeleteError::InUse`], in use or not permitted: Windows
+/// `ERROR_SHARING_VIOLATION` (32), `ERROR_LOCK_VIOLATION` (33), `ERROR_USER_MAPPED_FILE` (1224)
+/// and `ERROR_ACCESS_DENIED` (5). The last is what deleting a memory-mapped file answers once its
+/// handle is closed and the section is alive, exactly the loaded-weights case, but also what an
+/// ACL answers, so a retry may not converge. Other systems unlink an open file, so no error there
+/// means "in use".
+#[cfg(not(target_arch = "wasm32"))]
+fn is_in_use_error(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 1224))
+}
+
+/// The typed form of a failure on `path`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn delete_error(path: &Path, source: std::io::Error) -> DeleteError {
+    let path = path.to_path_buf();
+    if is_in_use_error(&source) { DeleteError::InUse { path, source } } else { DeleteError::Io { path, source } }
+}
+
+/// `report`, or the first of `failed` as an error.
+///
+/// # Errors
+/// [`delete_error`] of the first failure.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn finish_delete(report: DeleteReport, failed: Vec<(PathBuf, std::io::Error)>) -> Result<DeleteReport, DeleteError> {
+    match failed.into_iter().next() {
+        Some((path, source)) => Err(delete_error(&path, source)),
+        None => Ok(report),
+    }
+}
+
+/// The one result line of a delete: `id` is the spec or entry, `dir` where it lived.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn log_delete_result(id: &str, dir: &Path, report: &DeleteReport, failed: &[(PathBuf, std::io::Error)]) {
+    let line = format!("{LOG_TAG} delete finished: id={id} dir={} removed={:?} kept_shared={:?} failed={failed:?}", dir.display(), report.removed, report.kept_shared);
+    if failed.is_empty() {
+        ms_log::runtime_log::log_info(line);
+    } else {
+        ms_log::runtime_log::log_error(line);
+    }
+}
+
 /// Result of [`verify_external_model`]: every file of the spec, by catalog path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyReport {
@@ -1120,6 +1749,22 @@ pub(crate) fn verify_with(
     validate_spec(spec)?;
     // The same guard as a download of this spec: never hash files a download is replacing.
     let _active = BusyGuard::try_acquire(spec.id).map_err(|_busy| ExternalModelError::Busy { id: spec.id })?;
+    let result = run_verify(side_models_root, spec, related, cancel, retry, progress);
+    // Also after an error: files removed before it stay removed.
+    super::store_revision::bump();
+    result
+}
+
+/// Body of [`verify_with`] under the busy guard.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_verify(
+    side_models_root: &Path,
+    spec: &'static ExternalModelSpec,
+    related: &[&'static ExternalModelSpec],
+    cancel: &AtomicBool,
+    retry: &RetryPolicy<'_>,
+    progress: &mut dyn FnMut(&ExternalDownloadProgress),
+) -> Result<VerifyReport, ExternalModelError> {
     let dir = spec.local_dir(side_models_root);
     let mut report = VerifyReport::default();
     let mut done_before = 0_u64;
@@ -1259,6 +1904,7 @@ fn source_label(spec: &ExternalModelSpec) -> String {
     match spec.source {
         ExternalSource::HuggingFace { repo_id, revision, .. } => format!("{repo_id}@{revision}"),
         ExternalSource::Url { base_url } => base_url.to_owned(),
+        ExternalSource::GoogleDrive { file_id } => format!("google-drive:{file_id}"),
     }
 }
 
@@ -1329,7 +1975,7 @@ fn remove_stale_files(dir: &Path, staging: &Path, spec: &ExternalModelSpec) -> R
         if spec.files.iter().any(|file| file.path == old.as_str()) {
             continue;
         }
-        if !is_safe_relative_path(old) || old.split('/').next() == Some(STAGING_DIR) || old.starts_with(COMPLETE_MARKER_PREFIX) {
+        if !is_safe_relative_path(old) || old.split('/').next() == Some(STAGING_DIR) || old.starts_with(COMPLETE_MARKER_PREFIX) || old.starts_with(TOMBSTONE_PREFIX) {
             ms_log::runtime_log::log_warn(format!("{LOG_TAG} ignoring unsafe stale path in a staging record: id={} path={old:?}", spec.id));
             continue;
         }
@@ -1431,11 +2077,22 @@ struct AbandonedFiles {
     paths: Vec<String>,
 }
 
+/// Content of a deletion tombstone. Only its existence is read: the identity and the time are
+/// there for a person looking at the directory.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Serialize)]
+struct Tombstone {
+    deleted: Marker,
+    /// Seconds since the Unix epoch; 0 when the clock is before it.
+    deleted_at_unix_secs: u64,
+}
+
 impl Marker {
     fn for_spec(spec: &ExternalModelSpec) -> Self {
         let (repo_id, revision, url) = match spec.source {
             ExternalSource::HuggingFace { repo_id, revision, .. } => (Some(repo_id.to_owned()), Some(revision.to_owned()), None),
             ExternalSource::Url { base_url } => (None, None, Some(base_url.to_owned())),
+            ExternalSource::GoogleDrive { file_id } => (None, None, Some(google_drive_url(file_id))),
         };
         Self {
             id: spec.id.to_owned(),
@@ -1486,7 +2143,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 /// Length of a regular file, `None` when absent or not a file.
-fn file_len(path: &Path) -> Option<u64> {
+pub(super) fn file_len(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|metadata| metadata.len())
 }
 
@@ -1502,13 +2159,13 @@ fn join_relative(base: &Path, relative: &str) -> PathBuf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn is_lower_hex(value: &str, len: usize) -> bool {
+pub(crate) fn is_lower_hex(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 /// A path component that cannot escape or re-root a join on any supported OS.
-fn is_safe_component(part: &str) -> bool {
+pub(crate) fn is_safe_component(part: &str) -> bool {
     !part.is_empty() && part != "." && part != ".." && !part.contains(['\\', ':', '\0'])
 }
 

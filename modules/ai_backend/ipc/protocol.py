@@ -194,8 +194,16 @@ from __future__ import annotations
 # rewritten): the bubble order is a canvas parameter, stored per title as
 # `composition.method` by the canvas settings writer. The backend reads none of
 # them.
+# 26: the backend never downloads a model. `inpaint.flux_fill` requires `gguf_path`
+# + `components_dir` (`quant` removed from `params` and the response, no
+# `phase:"download"` frames, `downloaded_quants` / `components_ready` removed from
+# its health entry); `watermark.detect` / `.remove` require `model_dir` (no
+# `phase:"download"` frames); `reline.process` requires `params.upscale.model_path`
+# when upscaling (`model_name` / `model_url` removed, `model_dir` removed from the
+# health entry); `ocr.manga` requires `manga_torch_dir` for `base_torch`.
+# `inpaint.flux_fill.status`, `watermark.status` and `reline.models` removed.
 # ============================================================================
-PROTOCOL_VERSION = 25
+PROTOCOL_VERSION = 26
 
 # ============================================================================
 # FRAME SIZE GUARDS
@@ -292,9 +300,8 @@ METHOD_INPAINT_AOT = "inpaint.aot"                          # POST /inpaint/aot
 METHOD_INPAINT_AOT_UNLOAD = "inpaint.aot.unload"            # POST /inpaint/aot/unload
 METHOD_INPAINT_SDXL = "inpaint.sdxl"                        # POST /inpaint/sdxl (streams progress)
 METHOD_INPAINT_SDXL_UNLOAD = "inpaint.sdxl.unload"          # POST /inpaint/sdxl/unload
-METHOD_INPAINT_FLUX_FILL = "inpaint.flux_fill"             # FLUX.1-Fill (streams download+gen)
+METHOD_INPAINT_FLUX_FILL = "inpaint.flux_fill"             # FLUX.1-Fill (streams generation)
 METHOD_INPAINT_FLUX_FILL_UNLOAD = "inpaint.flux_fill.unload"
-METHOD_INPAINT_FLUX_FILL_STATUS = "inpaint.flux_fill.status"  # quant catalog + download state
 # FLUX.2 klein 9B region editing: the mask is a PERMISSION TO CHANGE and every
 # pixel outside it comes back byte-identical. All weights are user-supplied
 # paths, so there is no download phase — the streamed phases are `load`/`generate`.
@@ -334,11 +341,10 @@ METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_IMPORT = "inpaint.flux3_klein.prompt_cac
 
 # --- Visible watermark removal ---
 # Primary flow is `watermark.detect` (mask only, fed to the existing inpainters);
-# `watermark.remove` is the experimental direct network pass. Both stream the
-# FLUX-style two-phase progress (`download` bytes / `generate` tiles).
+# `watermark.remove` is the experimental direct network pass. Both stream
+# `generate` progress (tiles).
 METHOD_WATERMARK_DETECT = "watermark.detect"  # predicted watermark mask PNG
 METHOD_WATERMARK_REMOVE = "watermark.remove"  # cleaned image ++ mask (experimental)
-METHOD_WATERMARK_STATUS = "watermark.status"  # model catalog + on-disk state
 METHOD_WATERMARK_UNLOAD = "watermark.unload"  # drop the resident network
 
 # --- Text detection (forward-only since v4) ---
@@ -355,7 +361,6 @@ METHOD_DEVICE_SET = "device.set"                          # POST /device/set
 METHOD_DEVICE_CUDA_DIAGNOSTICS = "device.cuda_diagnostics"  # GET /device/cuda_diagnostics
 
 # --- Reline ---
-METHOD_RELINE_MODELS = "reline.models"    # GET /reline/models
 METHOD_RELINE_PROCESS = "reline.process"  # POST /reline/process
 
 # --- Browser scraping (Selenium / CloakBrowser) ---
@@ -402,7 +407,6 @@ ALL_METHODS = frozenset(
         METHOD_INPAINT_SDXL_UNLOAD,
         METHOD_INPAINT_FLUX_FILL,
         METHOD_INPAINT_FLUX_FILL_UNLOAD,
-        METHOD_INPAINT_FLUX_FILL_STATUS,
         METHOD_INPAINT_FLUX2_KLEIN,
         METHOD_INPAINT_FLUX2_KLEIN_STATUS,
         METHOD_INPAINT_FLUX2_KLEIN_UNLOAD,
@@ -420,7 +424,6 @@ ALL_METHODS = frozenset(
         METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_IMPORT,
         METHOD_WATERMARK_DETECT,
         METHOD_WATERMARK_REMOVE,
-        METHOD_WATERMARK_STATUS,
         METHOD_WATERMARK_UNLOAD,
         METHOD_TEXTDETECTOR_CTD_FORWARD,
         METHOD_TEXTDETECTOR_PADDLE_FORWARD,
@@ -428,7 +431,6 @@ ALL_METHODS = frozenset(
         METHOD_DEVICE_GET,
         METHOD_DEVICE_SET,
         METHOD_DEVICE_CUDA_DIAGNOSTICS,
-        METHOD_RELINE_MODELS,
         METHOD_RELINE_PROCESS,
         METHOD_BROWSER_COMMAND,
         METHOD_LARGE_MODELS_PROFILES,

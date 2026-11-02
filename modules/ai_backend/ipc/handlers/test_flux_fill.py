@@ -2,18 +2,16 @@
 File: modules/ai_backend/ipc/handlers/test_flux_fill.py
 
 Purpose:
-Unit tests for the cancellation wiring of the `inpaint.flux_fill` IPC handler
+Unit tests for the `inpaint.flux_fill` IPC handler
 (`modules/ai_backend/ipc/handlers/flux_fill.py`), called directly with a fake
 `AppState.flux_fill_inpaint` service (no torch, no weights, no network).
 
 Coverage:
-- the handler hands `cancel_event.is_set` to the service as `should_cancel`, so
-  the weight download observes a cancel while it transfers or waits to retry;
-- a `DownloadCancelled` raised by the download while the event is set becomes
-  the dispatcher's `Interrupted`;
-- a retry announced through the service's progress callback reaches the wire as
-  an ordinary `download` frame: same four header fields, only the `label` text
-  differs (no protocol change).
+- `gguf_path` and `components_dir` are required, a missing or empty one is a
+  `ValueError` naming it, and both reach the service verbatim;
+- `quant` is gone from the response, `inpaint.flux_fill.status` from the registry;
+- a set cancel event becomes the dispatcher's `Interrupted`;
+- progress reaches the wire as a `generate` frame.
 """
 
 from __future__ import annotations
@@ -24,37 +22,29 @@ from typing import Any, Callable
 
 import pytest
 
-from modules.ai_backend.engines.model_download import DownloadCancelled
-from modules.ai_backend.ipc.protocol import METHOD_INPAINT_FLUX_FILL
+from modules.ai_backend.ipc.protocol import ALL_METHODS, METHOD_INPAINT_FLUX_FILL
 from modules.ai_backend.ipc.registry import HandlerContext, Interrupted, get_handler
 
 IMAGE_PNG = b"\x89PNG-image"
 MASK_PNG = b"MASK"
+GGUF = "/m/flux/flux1-fill-dev-Q8_0.gguf"
+COMPONENTS = "/m/flux/components"
 
 
 class _FakeFluxService:
-    """Stand-in for `AppState.flux_fill_inpaint` that records `should_cancel`.
+    """Stand-in for `AppState.flux_fill_inpaint` that records the call.
 
-    `behaviour(progress_callback, should_cancel)` runs inside
-    `inpaint_image_bytes` and may raise to model a failed download.
+    `behaviour(progress_callback)` runs inside `inpaint_image_bytes` and may raise.
     """
 
-    def __init__(self, behaviour: Callable[[Any, Callable[[], bool] | None], None]) -> None:
+    def __init__(self, behaviour: Callable[[Any], None] = lambda _cb: None) -> None:
         self._behaviour = behaviour
-        self.should_cancel: Callable[[], bool] | None = None
+        self.kwargs: dict[str, Any] | None = None
 
-    def inpaint_image_bytes(
-        self,
-        image_bytes: bytes,
-        mask_bytes: bytes,
-        *,
-        params: dict[str, Any] | None = None,
-        progress_callback: Any = None,
-        should_cancel: Callable[[], bool] | None = None,
-    ) -> dict[str, Any]:
-        self.should_cancel = should_cancel
-        self._behaviour(progress_callback, should_cancel)
-        return {"image_png": b"RESULT", "source_size": [1, 1], "device": "cpu", "mode": "inpaint", "quant": "Q8_0"}
+    def inpaint_image_bytes(self, image_bytes: bytes, mask_bytes: bytes, **kwargs: Any) -> dict[str, Any]:
+        self.kwargs = kwargs
+        self._behaviour(kwargs["progress_callback"])
+        return {"image_png": b"RESULT", "source_size": [1, 1], "device": "cpu", "mode": "inpaint"}
 
 
 class _RecordingEmitter:
@@ -74,45 +64,64 @@ def _ctx(svc: _FakeFluxService, emitter: _RecordingEmitter | None = None) -> Han
     return ctx
 
 
-def _header() -> dict[str, Any]:
-    return {"image_len": len(IMAGE_PNG), "mask_len": len(MASK_PNG), "params": {}}
+def _header(**overrides: Any) -> dict[str, Any]:
+    header = {"image_len": len(IMAGE_PNG), "mask_len": len(MASK_PNG), "gguf_path": GGUF, "components_dir": COMPONENTS, "params": {}}
+    header.update(overrides)
+    return header
 
 
-def test_the_cancel_event_reaches_the_service_as_should_cancel() -> None:
-    svc = _FakeFluxService(lambda _cb, _cancel: None)
+def test_the_paths_reach_the_service_and_quant_leaves_the_response() -> None:
+    svc = _FakeFluxService()
+
+    fields, blob = get_handler(METHOD_INPAINT_FLUX_FILL)(_ctx(svc), _header(), IMAGE_PNG + MASK_PNG, threading.Event())
+
+    assert svc.kwargs is not None
+    assert (svc.kwargs["gguf_path"], svc.kwargs["components_dir"]) == (GGUF, COMPONENTS)
+    assert fields == {"engine": "flux_fill", "source_size": [1, 1], "device": "cpu", "mode": "inpaint"}
+    assert blob == b"RESULT"
+
+
+@pytest.mark.parametrize("field", ["gguf_path", "components_dir"])
+@pytest.mark.parametrize("value", [None, "", "   ", 7])
+def test_a_missing_path_field_is_refused_naming_it(field: str, value: Any) -> None:
+    svc = _FakeFluxService()
+
+    with pytest.raises(ValueError, match=field):
+        get_handler(METHOD_INPAINT_FLUX_FILL)(_ctx(svc), _header(**{field: value}), IMAGE_PNG + MASK_PNG, threading.Event())
+
+    assert svc.kwargs is None
+
+
+def test_the_status_method_is_gone() -> None:
+    assert "inpaint.flux_fill.status" not in ALL_METHODS
+
+
+def test_a_cancel_during_the_run_becomes_interrupted() -> None:
     cancel = threading.Event()
 
-    get_handler(METHOD_INPAINT_FLUX_FILL)(_ctx(svc), _header(), IMAGE_PNG + MASK_PNG, cancel)
-
-    assert svc.should_cancel is not None
-    assert svc.should_cancel() is False
-    cancel.set()
-    assert svc.should_cancel() is True
-
-
-def test_a_cancelled_download_becomes_interrupted() -> None:
-    cancel = threading.Event()
-
-    def download_then_cancel(_cb: Any, should_cancel: Callable[[], bool] | None) -> None:
+    def cancel_then_fail(_cb: Any) -> None:
         cancel.set()
-        assert should_cancel is not None and should_cancel()
-        raise DownloadCancelled("cancelled during the retry wait")
+        raise RuntimeError("the run failed after the cancel")
 
-    svc = _FakeFluxService(download_then_cancel)
+    with pytest.raises(Interrupted):
+        get_handler(METHOD_INPAINT_FLUX_FILL)(_ctx(_FakeFluxService(cancel_then_fail)), _header(), IMAGE_PNG + MASK_PNG, cancel)
+
+
+def test_a_cancel_before_the_start_never_reaches_the_service() -> None:
+    svc = _FakeFluxService()
+    cancel = threading.Event()
+    cancel.set()
 
     with pytest.raises(Interrupted):
         get_handler(METHOD_INPAINT_FLUX_FILL)(_ctx(svc), _header(), IMAGE_PNG + MASK_PNG, cancel)
 
+    assert svc.kwargs is None
 
-def test_a_retry_label_travels_in_the_existing_frame_shape() -> None:
-    label = "Сеть недоступна, повтор через 2 с (попытка 1/5): flux1-fill-dev-Q8_0.gguf"
 
-    def report_retry(cb: Any, _cancel: Any) -> None:
-        cb("download", 4096, 40960, label)
-
+def test_progress_travels_as_a_generate_frame() -> None:
     emitter = _RecordingEmitter()
-    svc = _FakeFluxService(report_retry)
+    svc = _FakeFluxService(lambda cb: cb("generate", 3, 28, "Генерация"))
 
     get_handler(METHOD_INPAINT_FLUX_FILL)(_ctx(svc, emitter), _header(), IMAGE_PNG + MASK_PNG, threading.Event())
 
-    assert emitter.frames == [{"phase": "download", "step": 4096, "total": 40960, "label": label}]
+    assert emitter.frames == [{"phase": "generate", "step": 3, "total": 28, "label": "Генерация"}]

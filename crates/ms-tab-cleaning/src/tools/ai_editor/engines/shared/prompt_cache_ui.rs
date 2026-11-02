@@ -23,7 +23,7 @@ is a `cleaning.tools.prompt_library.*` key, the engine's already-localized encod
 one of its note lines; the egui id salts are the engine's literals.
 */
 
-use super::hf_download_ui::gated_button;
+use ms_model_store::hf_token_row::gated_button;
 use super::prompt_cache::{CacheBlock, CacheButton, PromptCacheAction, PromptCacheController, PromptCacheGates, PromptCacheLine};
 use super::prompt_library::{MAX_PRESET_NAME_CHARS, PromptLibraryEntry, apply_pick};
 use super::prompt_library_ui::draw_prompt_library_picker;

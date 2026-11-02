@@ -82,7 +82,7 @@ impl CleaningTool for WatermarkRemovalTool {
             }
         } else {
             ui.small(t!("cleaning.tools.watermark.description_hint"));
-            ui.small(t!("cleaning.tools.watermark.download_hint"));
+            ui.small(t!("cleaning.tools.watermark.explicit_download_hint"));
             ui.small(t!("cleaning.tools.watermark.experimental_warning"));
         }
         // A chapter job outlives its editor window, so its progress belongs here too.
@@ -207,7 +207,7 @@ impl CleaningTool for WatermarkRemovalTool {
         input: &InputFrame,
     ) {
         self.poll_settings_load();
-        self.poll_and_maybe_query_status();
+        self.poll_downloads(ctx);
         self.poll_unload();
         self.poll_chapter_job(canvas);
         // The library panel's workers are polled HERE, not from its dock body: the body does
@@ -247,7 +247,6 @@ impl CleaningTool for WatermarkRemovalTool {
         }
 
         let mut settings_changed = false;
-        let mut want_status = false;
         let mut unload_requested = false;
         let mut chapter_request = None;
         {
@@ -255,7 +254,7 @@ impl CleaningTool for WatermarkRemovalTool {
                 region_base,
                 session,
                 settings,
-                status,
+                downloads,
                 unload_status,
                 progress,
                 ai_backend_available,
@@ -268,7 +267,7 @@ impl CleaningTool for WatermarkRemovalTool {
             let mut editor_ctx = WatermarkEditorCtx {
                 session,
                 settings,
-                status: status.as_ref(),
+                downloads,
                 unload_status,
                 progress,
                 ai_backend_available: *ai_backend_available,
@@ -277,7 +276,6 @@ impl CleaningTool for WatermarkRemovalTool {
                 series_watermark_library: *series_watermark_library,
                 chapter,
                 settings_changed: &mut settings_changed,
-                want_status: &mut want_status,
                 unload_requested: &mut unload_requested,
                 chapter_request: &mut chapter_request,
             };
@@ -295,9 +293,6 @@ impl CleaningTool for WatermarkRemovalTool {
 
         if settings_changed {
             self.dirty = true;
-        }
-        if want_status {
-            self.status_wanted = true;
         }
         if let Some(request) = chapter_request {
             self.start_chapter_request(request, canvas, project);

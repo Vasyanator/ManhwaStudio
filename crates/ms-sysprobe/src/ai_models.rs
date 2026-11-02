@@ -3,7 +3,11 @@ FILE OVERVIEW: crates/ms-sysprobe/src/ai_models.rs
 Application-managed AI model resolver and lazy Hugging Face downloader.
 
 Main responsibilities:
-- Define the canonical ManhwaStudio_AI_Models file layout for Rust callers.
+- Resolve the ManhwaStudio_AI_Models file layout (the file tables are `registry::MainRepoEntry`
+  statics) for Rust callers: `ensure_main_repo_entry` and its thin `ensure_*` wrappers.
+- `main_repo_status` / `main_repo_on_disk_bytes` (stat-only, worker threads) and
+  `main_repo_manifest_size` (the generated size listing `ai_models/main_repo_manifest.json`).
+- `delete_main_repo_entry`: removes one entry's files and the hidden entries only it needed.
 - Download missing files of the `main` revision directly into ManhwaStudio_AI_Models (no HF
   cache blobs or symlinks) through `ms_download::fetch_verified` (`Expected::Announced`):
   `<file>.part` staging next to the target, HTTP `Range` resume, retry with capped backoff,
@@ -15,9 +19,9 @@ Main responsibilities:
 - Return concrete local paths for Rust model initialization code.
 
 - Mount the `external` (pinned third-party model downloader), `external_catalog`,
-  `easyocr`, `hf_url` (Hugging Face resolve URLs) and `hf_access` (gated-repository access
-  probe) submodules; see
-  `ai_models/MODULE_README.md`.
+  `easyocr`, `hf_url` (Hugging Face resolve URLs), `hf_access` (gated-repository access
+  probe), `registry` (the model tree), `store_revision`, `disk_usage`, `reline` and `waifu2x`
+  submodules; see `ai_models/MODULE_README.md`.
 
 Notes:
 - Third-party models (EasyOCR, Surya, SDXL configs, Baberu, PaddleOCR-VL) are the pinned
@@ -27,7 +31,7 @@ Notes:
   announced number of bytes is staged, its `.part` resumes only while the server names the
   same object (`ms_download` identity binding: the LFS sha256 / git-blob ETag of the first
   response), and an LFS sha256 the server announces is checked before publishing. The one
-  pinned file is LaMa-MPE (`LAMA_MPE_SIZE` / `LAMA_MPE_SHA256`, `ensure_lama_mpe`), trusted
+  pinned file is LaMa-MPE (`LAMA_MPE_SIZE` / `LAMA_MPE_SHA256`, `registry::LAMA_MPE`), trusted
   without hashing only through its `<file>.verified.json` marker (unix: dev + inode + mtime +
   ctime, ctime older than the marker; elsewhere hashed on every call). Requests carry no Hugging
   Face token (the repository is public).
@@ -41,7 +45,9 @@ Notes:
 // build.
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, PoisonError};
 use std::sync::atomic::AtomicBool;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,9 +55,12 @@ use hf_url::hf_resolve_url;
 #[cfg(not(target_arch = "wasm32"))]
 use ms_download::busy::BusyGuard;
 #[cfg(not(target_arch = "wasm32"))]
-use ms_download::resumable::{RangeFetcher, ResumableFetch, RetryPolicy, StreamEvent, UreqFetcher};
+use ms_download::resumable::{RangeFetcher, ResumableFetch, RetryPolicy, StreamEvent};
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+use ms_download::resumable::UreqFetcher;
 #[cfg(not(target_arch = "wasm32"))]
 use ms_download::{DownloadError, Expected, FileEvent, FileRequest, fetch_verified};
+use registry::{MainRepoEntry, PADDLE_LANGUAGES, PaddleLanguageSpec};
 
 /// Pinned external (third-party) model downloader and status probe; see `ai_models/MODULE_README.md`.
 pub mod external;
@@ -66,7 +75,17 @@ mod hf_url;
 /// Gated Hugging Face repository access: the Hub's auth-check probe and the typed
 /// per-repository state (`HfAccess`) of the pinned catalog's gated sources.
 pub mod hf_access;
-/// Tests of the main-repository downloader `download_hf_file_with`.
+/// The model tree (Type -> Model -> Part -> Variant) and the main-repository file tables.
+pub mod registry;
+/// Process-wide revision of the on-disk model store.
+pub mod store_revision;
+pub mod disk_usage;
+/// Reline upscaling models: the live catalog, the installed files, download and delete.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod reline;
+/// The waifu2x package: its pin, probe, install and delete.
+pub mod waifu2x;
+/// Tests of the main-repository downloader, its `ensure_*` and its status probes.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod main_repo_tests;
 
@@ -79,89 +98,11 @@ const HF_REVISION: &str = "main";
 #[cfg(not(target_arch = "wasm32"))]
 const LOG_TAG: &str = "[ai-models]";
 
-const PADDLE_DET_ONNX: &str = "ONNX/PaddleOCR/detection/v5/det.onnx";
-const PADDLE_DET_CONFIG: &str = "ONNX/PaddleOCR/detection/v5/config.json";
-
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum MangaOcrOnnxModel {
     Base,
     Model2025,
 }
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-struct PaddleLanguageSpec {
-    key: &'static str,
-    dir_name: &'static str,
-}
-
-const PADDLE_LANGUAGES: &[PaddleLanguageSpec] = &[
-    PaddleLanguageSpec {
-        key: "english_v5",
-        dir_name: "english",
-    },
-    PaddleLanguageSpec {
-        key: "latin_v5",
-        dir_name: "latin",
-    },
-    PaddleLanguageSpec {
-        key: "eslav_v5",
-        dir_name: "eslav",
-    },
-    PaddleLanguageSpec {
-        key: "korean_v5",
-        dir_name: "korean",
-    },
-    PaddleLanguageSpec {
-        key: "chinese_v5",
-        dir_name: "chinese",
-    },
-    PaddleLanguageSpec {
-        key: "thai_v5",
-        dir_name: "thai",
-    },
-    PaddleLanguageSpec {
-        key: "greek_v5",
-        dir_name: "greek",
-    },
-    PaddleLanguageSpec {
-        key: "arabic_v3",
-        dir_name: "arabic",
-    },
-    PaddleLanguageSpec {
-        key: "hindi_v3",
-        dir_name: "hindi",
-    },
-    PaddleLanguageSpec {
-        key: "telugu_v3",
-        dir_name: "telugu",
-    },
-    PaddleLanguageSpec {
-        key: "tamil_v3",
-        dir_name: "tamil",
-    },
-];
-
-const MANGA_OCR_BASE_FILES: &[&str] = &[
-    "README.md",
-    "config.json",
-    "decoder_model.onnx",
-    "encoder_model.onnx",
-    "generation_config.json",
-    "preprocessor_config.json",
-];
-
-const MANGA_OCR_2025_FILES: &[&str] = &[
-    "README.md",
-    "config.json",
-    "decoder_model.onnx",
-    "encoder_model.onnx",
-    "generation_config.json",
-    "preprocessor_config.json",
-    "special_tokens_map.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "vocab.txt",
-];
 
 /// Cancel switch and progress sink of one `ensure_*` call.
 ///
@@ -241,8 +182,8 @@ pub enum ModelEnsureError {
 /// # Errors
 /// [`ModelEnsureError`]; worker thread only (may download).
 pub fn ensure_paddle_ocr_detector(models_root: &Path, ctx: &mut EnsureCtx<'_>) -> Result<PathBuf, ModelEnsureError> {
-    ensure_remote_files(models_root, &[PADDLE_DET_CONFIG, PADDLE_DET_ONNX], ctx)?;
-    Ok(models_root.join(PADDLE_DET_ONNX))
+    ensure_main_repo_entry(models_root, &registry::PADDLE_DETECTOR, ctx)?;
+    Ok(models_root.join(registry::PADDLE_DET_ONNX))
 }
 
 /// Local paths of the PaddleOCR model files for one language: the shared detector
@@ -264,7 +205,7 @@ pub struct PaddleOcrModelPaths {
 /// recognizer + dictionary) is present locally, downloading missing ones, and
 /// returns their resolved on-disk paths.
 ///
-/// `model_key` is a PaddleOCR language key (see [`PADDLE_LANGUAGES`] / the alias
+/// `model_key` is a PaddleOCR language key (see `registry::PADDLE_LANGUAGES` / the alias
 /// map in `paddle_language_spec`); unknown keys resolve to the default language
 /// rather than failing.
 ///
@@ -272,15 +213,11 @@ pub struct PaddleOcrModelPaths {
 /// [`ModelEnsureError`]; worker thread only (may download).
 pub fn ensure_paddle_ocr_full(models_root: &Path, model_key: &str, ctx: &mut EnsureCtx<'_>) -> Result<PaddleOcrModelPaths, ModelEnsureError> {
     let spec = paddle_language_spec(model_key);
-    let lang_dir = format!("ONNX/PaddleOCR/languages/{}", spec.dir_name);
-    let rec_model = format!("{lang_dir}/rec.onnx");
-    let rec_dict = format!("{lang_dir}/dict.txt");
-    let rec_config = format!("{lang_dir}/config.json");
-    ensure_remote_files(models_root, &[PADDLE_DET_CONFIG, PADDLE_DET_ONNX, &rec_config, &rec_dict, &rec_model], ctx)?;
+    ensure_main_repo_entry(models_root, spec.entry, ctx)?;
     Ok(PaddleOcrModelPaths {
-        det: models_root.join(PADDLE_DET_ONNX),
-        rec: models_root.join(&rec_model),
-        dict: models_root.join(&rec_dict),
+        det: models_root.join(registry::PADDLE_DET_ONNX),
+        rec: models_root.join(spec.rec),
+        dict: models_root.join(spec.dict),
     })
 }
 
@@ -289,16 +226,11 @@ pub fn ensure_paddle_ocr_full(models_root: &Path, model_key: &str, ctx: &mut Ens
 /// # Errors
 /// [`ModelEnsureError`]; worker thread only (may download).
 pub fn ensure_manga_ocr_onnx(models_root: &Path, model: MangaOcrOnnxModel, ctx: &mut EnsureCtx<'_>) -> Result<PathBuf, ModelEnsureError> {
-    let (dir_name, files) = match model {
-        MangaOcrOnnxModel::Base => ("base", MANGA_OCR_BASE_FILES),
-        MangaOcrOnnxModel::Model2025 => ("2025", MANGA_OCR_2025_FILES),
+    let (dir_name, entry) = match model {
+        MangaOcrOnnxModel::Base => ("base", &registry::MANGA_OCR_BASE_ONNX),
+        MangaOcrOnnxModel::Model2025 => ("2025", &registry::MANGA_OCR_2025_ONNX),
     };
-    let remote_files = files
-        .iter()
-        .map(|file| format!("ONNX/MangaOCR/{dir_name}/{file}"))
-        .collect::<Vec<_>>();
-    let remote_refs = remote_files.iter().map(String::as_str).collect::<Vec<_>>();
-    ensure_remote_files(models_root, &remote_refs, ctx)?;
+    ensure_main_repo_entry(models_root, entry, ctx)?;
     Ok(models_root.join("ONNX").join("MangaOCR").join(dir_name))
 }
 
@@ -319,9 +251,8 @@ pub fn manga_ocr_model_from_key(model_key: &str) -> Option<MangaOcrOnnxModel> {
 /// # Errors
 /// [`ModelEnsureError`]; worker thread only (may download).
 pub fn ensure_comic_text_detector_torch(models_root: &Path, ctx: &mut EnsureCtx<'_>) -> Result<PathBuf, ModelEnsureError> {
-    let remote = "Torch/ComicTextDetector/comictextdetector.pt";
-    ensure_remote_files(models_root, &[remote], ctx)?;
-    Ok(models_root.join(remote))
+    ensure_main_repo_entry(models_root, &registry::COMIC_TEXT_DETECTOR, ctx)?;
+    Ok(models_root.join(registry::COMIC_TEXT_DETECTOR_REMOTE))
 }
 
 /// Ensures the AOT inpainting checkpoint and returns its path.
@@ -329,13 +260,10 @@ pub fn ensure_comic_text_detector_torch(models_root: &Path, ctx: &mut EnsureCtx<
 /// # Errors
 /// [`ModelEnsureError`]; worker thread only (may download).
 pub fn ensure_aot(models_root: &Path, ctx: &mut EnsureCtx<'_>) -> Result<PathBuf, ModelEnsureError> {
-    let remote = "Torch/AOT/inpainting.ckpt";
-    ensure_remote_files(models_root, &[remote], ctx)?;
-    Ok(models_root.join(remote))
+    ensure_main_repo_entry(models_root, &registry::AOT, ctx)?;
+    Ok(models_root.join(registry::AOT_REMOTE))
 }
 
-/// Repository path of the LaMa-MPE checkpoint.
-const LAMA_MPE_REMOTE: &str = "Torch/LaMa_MPE/inpainting_lama_mpe.ckpt";
 /// Exact size of the LaMa-MPE checkpoint in bytes. The main-repository copy is byte-identical
 /// to the upstream manga-image-translator `beta-0.3` release asset (verified when pinned).
 pub const LAMA_MPE_SIZE: u64 = 108_580_583;
@@ -355,8 +283,8 @@ pub const LAMA_MPE_SHA256: &str = "d625aa1b3e0d0408acfd6928aa84f005867aa8dbb9162
 /// # Errors
 /// [`ModelEnsureError`]; worker thread only (may hash 100 MB and download).
 pub fn ensure_lama_mpe(models_root: &Path, ctx: &mut EnsureCtx<'_>) -> Result<PathBuf, ModelEnsureError> {
-    ensure_pinned_remote_file(models_root, LAMA_MPE_REMOTE, LAMA_MPE_SIZE, LAMA_MPE_SHA256, ctx)?;
-    Ok(models_root.join(LAMA_MPE_REMOTE))
+    ensure_main_repo_entry(models_root, &registry::LAMA_MPE, ctx)?;
+    Ok(models_root.join(registry::LAMA_MPE_REMOTE))
 }
 
 /// Ensures the LaMa-v2 config plus the checkpoint `model_file_name` (unknown names map to the
@@ -365,11 +293,253 @@ pub fn ensure_lama_mpe(models_root: &Path, ctx: &mut EnsureCtx<'_>) -> Result<Pa
 /// # Errors
 /// [`ModelEnsureError`]; worker thread only (may download).
 pub fn ensure_lama_model(models_root: &Path, model_file_name: &str, ctx: &mut EnsureCtx<'_>) -> Result<PathBuf, ModelEnsureError> {
-    let model_file_name = canonical_lama_model_file(model_file_name);
-    let config = "Torch/LaMa/config.yaml";
-    let model = format!("Torch/LaMa/models/{model_file_name}");
-    ensure_remote_files(models_root, &[config, &model], ctx)?;
-    Ok(models_root.join(model))
+    let (entry, remote) = canonical_lama_checkpoint(model_file_name);
+    ensure_main_repo_entry(models_root, entry, ctx)?;
+    Ok(models_root.join(remote))
+}
+
+/// Makes `entry` present under `models_root`: a pinned entry is verified against its pin (see
+/// [`ensure_lama_mpe`]), any other one needs its `requires` files and its own to be non-empty
+/// regular files, and the missing ones are fetched in that order. What the model manager's
+/// explicit download runs, and the one body of every `ensure_*` wrapper.
+///
+/// Holds the read side of the main-repository transaction lock for the whole call, `requires`
+/// included: a delete between two of its files could otherwise remove a `requires` file and leave
+/// this call answering `Ok` for an entry that cannot run. It takes the lock once, here: nothing
+/// below calls it again.
+///
+/// # Errors
+/// [`ModelEnsureError`]; worker thread only (may hash and download).
+pub fn ensure_main_repo_entry(models_root: &Path, entry: &MainRepoEntry, ctx: &mut EnsureCtx<'_>) -> Result<(), ModelEnsureError> {
+    // A poisoned lock guards no data: only a panic elsewhere, nothing to recover.
+    let _transaction = main_repo_transaction_lock().read().unwrap_or_else(PoisonError::into_inner); // RAII: held until return
+    match entry.pin {
+        Some(pin) => entry.files.iter().try_for_each(|remote| ensure_pinned_remote_file(models_root, remote, pin.size, pin.sha256, ctx)),
+        None => ensure_remote_files(models_root, &entry.files_with_requires(), ctx),
+    }
+}
+
+/// One main-repository ensure or delete at a time per kind: any number of ensures hold the read
+/// side, a delete the write side. Per-file busy keys alone leave a gap between two files of one
+/// ensure. Coarse on purpose: a delete refused while a download runs is the whole cost.
+#[cfg(not(all(test, not(target_arch = "wasm32"))))]
+static MAIN_REPO_TRANSACTION: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// The transaction lock (see [`MAIN_REPO_TRANSACTION`]).
+#[cfg(not(all(test, not(target_arch = "wasm32"))))]
+fn main_repo_transaction_lock() -> &'static std::sync::RwLock<()> {
+    &MAIN_REPO_TRANSACTION
+}
+
+// Tests run in parallel and each uses its own root, so each thread gets its own lock.
+#[cfg(all(not(target_arch = "wasm32"), test))]
+use main_repo_tests::main_repo_transaction_lock;
+
+/// Stat-only install state of one main-repository entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainRepoStatus {
+    /// Its own files and everything it `requires` are present.
+    Present,
+    /// Some of its OWN bytes are on disk, but the entry cannot run yet: a file or a `requires`
+    /// file is missing. An entry whose own files are all absent is never `Partial`, whatever
+    /// its `requires` hold, so one shared detector does not mark every recognizer as started.
+    Partial {
+        /// [`main_repo_on_disk_bytes`] of the entry.
+        bytes_on_disk: u64,
+        /// How many of its own files are present.
+        files_present: usize,
+    },
+    /// None of its own bytes are on disk.
+    Missing,
+}
+
+/// The stat-only install state of `entry` under `models_root` (pass `ms_config::models_dir()`).
+///
+/// A file is present when it is a non-empty regular file, or for a pinned entry a regular file
+/// of the pinned size. Hashes nothing and never touches the network; still filesystem I/O, so
+/// worker threads only, never the GUI thread.
+#[must_use]
+pub fn main_repo_status(models_root: &Path, entry: &MainRepoEntry) -> MainRepoStatus {
+    if main_repo_entry_complete(models_root, entry) {
+        return MainRepoStatus::Present;
+    }
+    let files_present = entry.files.iter().filter(|remote| main_repo_file_present(models_root, entry, remote)).count();
+    let bytes_on_disk = main_repo_on_disk_bytes(models_root, entry);
+    if files_present == 0 && bytes_on_disk == 0 {
+        MainRepoStatus::Missing
+    } else {
+        MainRepoStatus::Partial { bytes_on_disk, files_present }
+    }
+}
+
+/// Bytes `entry`'s OWN files occupy under `models_root`: each regular file, its `.part` and its
+/// `.verified.json`. The `requires` entries are not counted, so a sum over entries counts a
+/// shared file once. Stat-only; worker threads only, never the GUI thread.
+#[must_use]
+pub fn main_repo_on_disk_bytes(models_root: &Path, entry: &MainRepoEntry) -> u64 {
+    let on_disk = |path: &Path| external::file_len(path).unwrap_or(0);
+    entry.files.iter().fold(0_u64, |total, remote| {
+        let local = models_root.join(remote);
+        let staged = part_path_for(&local).map_or(0, |part| on_disk(&part));
+        total.saturating_add(on_disk(&local)).saturating_add(staged).saturating_add(on_disk(&verified_marker_path(&local)))
+    })
+}
+
+/// Deletes `entry` from `models_root`: every file of it with its `.part`, the `.part`'s identity
+/// sidecar and its `.verified.json`, then each entry in its `requires` that is NOT a registry
+/// leaf and that no other entry with bytes on disk requires (the last LaMa-v2 checkpoint takes the
+/// hidden config with it; the Paddle detector is a leaf of its own and stays), then the
+/// directories that became empty. Idempotent; no tombstone: `ensure_*` downloads a deleted file
+/// again on use, by design.
+///
+/// Before any file changes: the write side of the transaction lock and the busy id of every file
+/// (the one a download of it takes) are claimed, every directory below `models_root` on the way is
+/// checked for links, the hook runs, and the claim is taken again. The hook runs between two
+/// claims, never under one: a load blocked in an ensure by a held lock could be just what the
+/// hook is waiting for. So `Busy`, `Symlinked` and `Unload` leave every file alone, though a `Busy`
+/// of the second claim comes after an unload. A claim is one attempt: a transfer can take hours,
+/// which no delete should wait for. A final-file link is removed as a link. Blocking, worker
+/// threads only; bumps `store_revision`.
+///
+/// # Errors
+/// [`DeleteError::Busy`], [`DeleteError::Symlinked`], [`DeleteError::Unload`]; `InUse` / `Io` for
+/// the first failure after every other file of `entry` was tried, its `requires` left alone. On
+/// wasm always `Unsupported`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn delete_main_repo_entry(models_root: &Path, entry: &MainRepoEntry) -> Result<external::DeleteReport, external::DeleteError> {
+    delete_main_repo_with(models_root, entry, external::before_delete_hook())
+}
+
+/// Web build: there is no blocking file job here, so a delete is rejected explicitly.
+///
+/// # Errors
+/// Always `DeleteError::Unsupported`.
+#[cfg(target_arch = "wasm32")]
+pub fn delete_main_repo_entry(_models_root: &Path, _entry: &MainRepoEntry) -> Result<external::DeleteReport, external::DeleteError> {
+    Err(external::DeleteError::Unsupported)
+}
+
+/// The non-leaf entries `entry` reaches through `requires`, parents first. A leaf stops the walk:
+/// it is deleted only as itself.
+#[cfg(not(target_arch = "wasm32"))]
+fn hidden_requires(entry: &MainRepoEntry) -> Vec<&'static MainRepoEntry> {
+    entry.requires.iter().copied().filter(|required| registry::leaf(required.id).is_none()).flat_map(|required| std::iter::once(required).chain(hidden_requires(required))).collect()
+}
+
+/// Core of [`delete_main_repo_entry`] with the hook injected, so parallel tests do not share the
+/// process-global one.
+#[cfg(not(target_arch = "wasm32"))]
+fn delete_main_repo_with(models_root: &Path, entry: &MainRepoEntry, hook: Option<external::BeforeDeleteHook>) -> Result<external::DeleteReport, external::DeleteError> {
+    let hidden = hidden_requires(entry);
+    let touched = entry.files.iter().chain(hidden.iter().flat_map(|required| required.files)).copied().collect::<Vec<&'static str>>();
+    drop(claim_main_repo_files(models_root, entry, &touched)?);
+    external::refuse_symlinked_dirs(models_root, touched.iter().filter_map(|remote| Path::new(remote).parent().map(Path::to_path_buf)))?;
+    external::run_before_delete(hook, &external::DeleteTarget::MainRepo(entry))?;
+    let _claim = claim_main_repo_files(models_root, entry, &touched)?; // RAII: held until return
+    ms_log::runtime_log::log_info(format!("{LOG_TAG} delete start: id={} files={} dir={}", entry.id, entry.files.len(), models_root.display()));
+    let mut report = external::DeleteReport::default();
+    let mut failed = Vec::new();
+    delete_main_repo_files(models_root, entry, &mut report, &mut failed);
+    if failed.is_empty() {
+        let others = registry::all_main_repo_entries();
+        let mut gone = vec![entry.id];
+        for required in hidden.iter().copied() {
+            let needed = others.iter().any(|other| !gone.contains(&other.id) && other.requires.iter().any(|needs| needs.id == required.id) && main_repo_status(models_root, other) != MainRepoStatus::Missing);
+            if needed {
+                report.kept_shared.extend(required.files.iter().copied().filter(|remote| models_root.join(remote).exists()));
+            } else {
+                delete_main_repo_files(models_root, required, &mut report, &mut failed);
+                gone.push(required.id);
+            }
+        }
+    }
+    // By the file tables, not by `removed`: a re-run after a failure finds its files gone.
+    external::prune_empty_dirs(models_root, touched.iter().copied());
+    store_revision::bump();
+    external::log_delete_result(entry.id, models_root, &report, &failed);
+    external::finish_delete(report, failed)
+}
+
+/// The write side of the transaction lock plus the busy key of every file in `touched`.
+#[cfg(not(target_arch = "wasm32"))]
+struct MainRepoClaim {
+    _transaction: std::sync::RwLockWriteGuard<'static, ()>,
+    _files: Vec<BusyGuard>,
+}
+
+/// Claims `touched` for a delete of `entry`, one attempt each.
+///
+/// # Errors
+/// `DeleteError::Busy` when an ensure runs or a file's key is held.
+#[cfg(not(target_arch = "wasm32"))]
+fn claim_main_repo_files(models_root: &Path, entry: &MainRepoEntry, touched: &[&str]) -> Result<MainRepoClaim, external::DeleteError> {
+    let busy = || external::DeleteError::Busy { id: entry.id };
+    let transaction = match main_repo_transaction_lock().try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
+    };
+    let files = touched.iter().map(|remote| BusyGuard::try_acquire(&busy_key(&models_root.join(remote)))).collect::<Result<Vec<_>, _>>().map_err(|_held| busy())?;
+    Ok(MainRepoClaim { _transaction: transaction, _files: files })
+}
+
+/// Removes every file of `entry` with its staging and sidecars, recording what happened.
+#[cfg(not(target_arch = "wasm32"))]
+fn delete_main_repo_files(models_root: &Path, entry: &MainRepoEntry, report: &mut external::DeleteReport, failed: &mut Vec<(PathBuf, std::io::Error)>) {
+    for remote in entry.files.iter().rev() {
+        let local = models_root.join(remote);
+        // The cache hint goes first: it must never outlive the file it speaks for.
+        external::remove_file_recording(&verified_marker_path(&local), failed);
+        if let Some(part) = part_path_for(&local) {
+            let mut identity = part.clone().into_os_string();
+            // `<part>.identity`: `ms_download::file` keeps a resume's server identity there.
+            identity.push(".identity");
+            external::remove_file_recording(&PathBuf::from(identity), failed);
+            external::remove_file_recording(&part, failed);
+        }
+        if external::remove_file_recording(&local, failed) {
+            report.removed.push(remote);
+        }
+    }
+}
+
+/// Whether `entry`'s own files and those of everything it `requires` are present.
+fn main_repo_entry_complete(models_root: &Path, entry: &MainRepoEntry) -> bool {
+    entry.files.iter().all(|remote| main_repo_file_present(models_root, entry, remote)) && entry.requires.iter().all(|required| main_repo_entry_complete(models_root, required))
+}
+
+/// Whether the file `remote` of `entry` is present (see [`main_repo_status`]).
+fn main_repo_file_present(models_root: &Path, entry: &MainRepoEntry, remote: &str) -> bool {
+    let local = models_root.join(remote);
+    match entry.pin {
+        Some(pin) => external::file_len(&local) == Some(pin.size),
+        None => is_nonempty_file(&local),
+    }
+}
+
+/// The generated size listing of the main repository, repository path -> bytes.
+const MAIN_REPO_MANIFEST: &str = include_str!("ai_models/main_repo_manifest.json");
+
+/// Parses the shape of [`MAIN_REPO_MANIFEST`].
+fn parse_main_repo_manifest(text: &str) -> Result<HashMap<String, u64>, serde_json::Error> {
+    serde_json::from_str(text)
+}
+
+/// Size of the repository file `path` per the generated listing, for display next to a file
+/// not on disk yet; `None` when it is not listed. The repository is unpinned, so this is an
+/// estimate, never a check. Parses the embedded listing once; no I/O.
+#[must_use]
+pub fn main_repo_manifest_size(path: &str) -> Option<u64> {
+    static SIZES: OnceLock<HashMap<String, u64>> = OnceLock::new();
+    SIZES
+        .get_or_init(|| {
+            parse_main_repo_manifest(MAIN_REPO_MANIFEST).unwrap_or_else(|error| {
+                ms_log::runtime_log::log_error(format!("[ai-models] the embedded main_repo_manifest.json is invalid, sizes are unknown: {error}"));
+                HashMap::new()
+            })
+        })
+        .get(path)
+        .copied()
 }
 
 /// Web stub: the Hugging Face download stack is compiled out on wasm, so model
@@ -397,9 +567,9 @@ fn ensure_pinned_remote_file(models_root: &Path, remote: &str, size: u64, sha256
     fs::create_dir_all(models_root).map_err(|err| {
         ModelEnsureError::Failed(tf!("ai_models.create_root_error", models_root = models_root.display(), err = err))
     })?;
-    let fetcher = UreqFetcher::new(None);
+    let fetcher = main_repo_fetcher();
     let retry = RetryPolicy::standard();
-    ensure_pinned_file_with(&fetcher, &retry, models_root, remote, size, sha256, ctx)
+    ensure_pinned_file_with(fetcher.as_ref(), &retry, models_root, remote, size, sha256, ctx)
 }
 
 /// Core of [`ensure_pinned_remote_file`] over an injected fetcher and retry schedule (tests).
@@ -435,10 +605,18 @@ fn ensure_pinned_file_with(
     }
     let url = hf_resolve_url(&format!("{HF_OWNER}/{HF_REPO_NAME}"), HF_REVISION, remote);
     download_hf_file_with(fetcher, retry, ctx.cancel, &HfFile { url: &url, local_path: &local, remote, expected: Expected::SizeSha256 { size, sha256 } }, &mut report)?;
+    store_revision::bump();
     if let Err(error) = VerifiedMarker::record(&local, size, sha256) {
         ms_log::runtime_log::log_warn(format!("{LOG_TAG} verified marker not written (the file is hashed again next time): file={remote} error={error}"));
     }
     Ok(())
+}
+
+/// Path of the [`VerifiedMarker`] sidecar of `file`.
+fn verified_marker_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(".verified.json");
+    PathBuf::from(name)
 }
 
 /// Sidecar `<file>.verified.json` saying "this exact file version was verified against
@@ -473,13 +651,6 @@ struct VerifiedMarker {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl VerifiedMarker {
-    /// Path of the marker of `file`.
-    fn path_for(file: &Path) -> PathBuf {
-        let mut name = file.as_os_str().to_os_string();
-        name.push(".verified.json");
-        PathBuf::from(name)
-    }
-
     /// The marker the file at `file` would need now; `None` when it is not a regular file of
     /// the pinned size, or the platform gives no cheap identity (then nothing is trusted
     /// unhashed).
@@ -525,7 +696,7 @@ impl VerifiedMarker {
     /// comment). Stat + one small read; never hashes.
     fn confirms(file: &Path, size: u64, sha256: &str) -> bool {
         let Some(expected) = Self::describe(file, size, sha256) else { return false };
-        let marker = Self::path_for(file);
+        let marker = verified_marker_path(file);
         let Some(written_at) = Self::marker_written_at(&marker) else { return false };
         let recorded = fs::read(&marker).ok().and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
         expected.ctime < written_at && recorded == Some(expected)
@@ -541,9 +712,19 @@ impl VerifiedMarker {
         let Some(marker) = Self::describe(file, size, sha256) else { return Ok(()) };
         let bytes = serde_json::to_vec(&marker).map_err(|err| err.to_string())?;
         let options = ms_atomic_file::AtomicWriteOptions { skip_if_identical: false, ..ms_atomic_file::AtomicWriteOptions::new(ms_atomic_file::Durability::Contents) };
-        ms_atomic_file::write_atomic_with(&Self::path_for(file), &bytes, &options).map_err(|err| err.to_string())
+        ms_atomic_file::write_atomic_with(&verified_marker_path(file), &bytes, &options).map_err(|err| err.to_string())
     }
 }
+
+/// The fetcher of the public `ensure_*` calls: the real HTTP client, without a token.
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+fn main_repo_fetcher() -> Box<dyn RangeFetcher> {
+    Box::new(UreqFetcher::new(None))
+}
+
+// Tests replace the HTTP client, so they drive the public `ensure_*` without any network.
+#[cfg(all(not(target_arch = "wasm32"), test))]
+use main_repo_tests::main_repo_fetcher;
 
 /// Makes every `remote_files` entry present under `models_root` (a present file is a
 /// non-empty regular file), downloading the missing ones from the main repository.
@@ -557,9 +738,9 @@ fn ensure_remote_files(models_root: &Path, remote_files: &[&str], ctx: &mut Ensu
     })?;
     // The main repository is public: no token (only pinned external models use the user's
     // Hugging Face token).
-    let fetcher = UreqFetcher::new(None);
+    let fetcher = main_repo_fetcher();
     let retry = RetryPolicy::standard();
-    ensure_files_with(&fetcher, &retry, models_root, remote_files, ctx)
+    ensure_files_with(fetcher.as_ref(), &retry, models_root, remote_files, ctx)
 }
 
 /// Core of [`ensure_remote_files`] over an injected fetcher and retry schedule (tests).
@@ -603,6 +784,8 @@ fn ensure_files_with(
         if !is_nonempty_file(&local) {
             return Err(ModelEnsureError::Failed(tf!("ai_models.file_missing_after_download", local = local.display())));
         }
+        // Per file, not per call: a later failure keeps the files already published.
+        store_revision::bump();
     }
     Ok(())
 }
@@ -696,14 +879,12 @@ fn map_download_error(remote: &str, error: DownloadError) -> ModelEnsureError {
 }
 
 /// `<file name>.part` next to `local_path`; `None` when the path has no file name.
-#[cfg(not(target_arch = "wasm32"))]
 fn part_path_for(local_path: &Path) -> Option<PathBuf> {
     let mut name = local_path.file_name()?.to_os_string();
     name.push(".part");
     Some(local_path.with_file_name(name))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn is_nonempty_file(path: &Path) -> bool {
     path.metadata()
         .map(|metadata| metadata.is_file() && metadata.len() > 0)
@@ -735,13 +916,14 @@ fn paddle_language_spec(model_key: &str) -> PaddleLanguageSpec {
         .unwrap_or(PADDLE_LANGUAGES[0])
 }
 
-fn canonical_lama_model_file(model_file_name: &str) -> &'static str {
+/// The registry entry and the repository path of the LaMa-v2 checkpoint named
+/// `model_file_name`; an unknown name selects the default checkpoint.
+fn canonical_lama_checkpoint(model_file_name: &str) -> (&'static MainRepoEntry, &'static str) {
     match model_file_name.trim() {
-        "best.ckpt" => "best.ckpt",
-        "lama_large_512px.ckpt" => "lama_large_512px.ckpt",
-        "1anime-manga-big-lama.pt" => "1anime-manga-big-lama.pt",
-        "anime-manga-big-lama.pt" => "anime-manga-big-lama.pt",
-        _ => "anime-manga-big-lama.pt",
+        "best.ckpt" => (&registry::LAMA_BEST, registry::LAMA_BEST_REMOTE),
+        "lama_large_512px.ckpt" => (&registry::LAMA_LARGE_512PX, registry::LAMA_LARGE_512PX_REMOTE),
+        "1anime-manga-big-lama.pt" => (&registry::LAMA_1ANIME_MANGA_BIG, registry::LAMA_1ANIME_MANGA_BIG_REMOTE),
+        _ => (&registry::LAMA_ANIME_MANGA_BIG, registry::LAMA_ANIME_MANGA_BIG_REMOTE),
     }
 }
 

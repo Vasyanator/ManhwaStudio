@@ -21,11 +21,10 @@ Submodules:
   prompt translator through `translate_texts_via_translator`.
 - `mt_transport`: the live per-service MT transport (built-in / browser), seeded at startup.
 - `ocr`: OCR controller/worker and backend transport.
-- `ocr_model_download`: status/download controller of the app-managed external model bundles
-  (Baberu OCR, PaddleOCR-VL variants, EasyOCR scripts, Surya checkpoints; the Cleaning tab's
-  SDXL configs) that panels download explicitly.
-- `model_download_status`: the one owner of how an app-managed model download is shown
-  (latest event, text, progress bar); `pub` because the Cleaning tools draw it too.
+- `ocr_model_download`: compatibility path of `ms_model_store::controller`, the status/download
+  controller of the app-managed external model bundles that panels download explicitly.
+- `model_download_status`: compatibility path of `ms_model_store::status_view`, the one owner
+  of how an app-managed model download is shown (latest event, text, progress bar).
 - `ocr_case_fix`: pure post-OCR "ALL CAPS" -> sentence-case normalization.
 - `neurolate`: the tab's NeuroLate settings (language, comic type, "create mask") with the one
   owner of their "Auto" rules and request parameters, and their shared settings view.
@@ -73,9 +72,8 @@ mod ocr;
 mod ocr_case_fix;
 // The one uv selection -> page pixel rect rule, shared by the OCR crop and region detection.
 mod page_crop;
-// `pub` rather than crate-private: the `cleaning` tab's SDXL engine downloads its pinned
-// config specs through the same controller and draws the same block
-// (`panels::ocr_model_download`).
+// `pub` rather than crate-private: the `cleaning` tab's engines reach the shared controller and
+// block (`panels::ocr_model_download`) through these paths.
 pub mod ocr_model_download;
 pub mod panels;
 mod tab;

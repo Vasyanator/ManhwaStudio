@@ -498,6 +498,7 @@ impl SettingsPageState {
                             #[cfg(feature = "tutorial")]
                             id @ (SettingsSectionId::General
                             | SettingsSectionId::AiBackend
+                            | SettingsSectionId::Models
                             | SettingsSectionId::Tutorials) => {
                                 let outcome = self.shared.draw(
                                     id,
@@ -513,7 +514,7 @@ impl SettingsPageState {
                                 // `outcome.memory_profile_changed` is intentionally ignored.
                             }
                             #[cfg(not(feature = "tutorial"))]
-                            id @ (SettingsSectionId::General | SettingsSectionId::AiBackend) => {
+                            id @ (SettingsSectionId::General | SettingsSectionId::AiBackend | SettingsSectionId::Models) => {
                                 let outcome = self.shared.draw(
                                     id,
                                     ui,

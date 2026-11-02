@@ -10,19 +10,27 @@ diffusers configs, the curated SDXL inpainting model and the FLUX.2 klein 4B and
 (BFL bf16 files + unsloth GGUF transformer and Qwen3 encoder quants; for 9B also the gated
 uncensored encoder with its GGUF quants, and the stock encoder's configs as their own spec)
 and the FLUX.3 klein package (gated BFL base + native DiTs + bf16 Qwen3-VL encoder, unsloth
-GGUF DiT quants, official Qwen GGUF encoder quants). The Python backend never downloads
-these; it receives the resolved directory or file paths from Rust and loads offline. Plus
-`hf_url.rs`, the URLs BOTH downloaders use; the HTTP stream they share is the `ms-download`
-crate.
+GGUF DiT quants, official Qwen GGUF encoder quants), FLUX.1 Fill (GGUF quants + the diffusers
+components of `ostris/Flex.1-alpha`), the three watermark-removal networks (checkpoints on Google
+Drive, upstream code at pinned GitHub commits) and MangaOCR PyTorch. The Python backend never
+downloads these; it receives the resolved directory or file paths from Rust and loads offline. Plus
+`hf_url.rs`, the URLs BOTH downloaders use (the HTTP stream they share is the `ms-download`
+crate), `registry.rs`, the tree of every model of both families together with the main-repository
+file tables, `store_revision.rs`, the signal that the files on disk changed, and the two stores
+that are not file lists of a catalog: `reline.rs` (a third party's live model list) and `waifu2x.rs`
+(a pinned native package under `<data_dir>/waifu2x`).
 
 ## Architecture
 - `external_catalog.rs` is DATA: one `ExternalModelSpec` per model (`ExternalSource`:
-  `HuggingFace { repo_id, revision, gated }` or `Url { base_url }`; file allowlist with exact size +
+  `HuggingFace { repo_id, revision, gated }`, `Url { base_url }` or `GoogleDrive { file_id }`
+  (one file, tokenless, URL rule `external::google_drive_url`, the fetcher wrapped in
+  `ms_download::RejectHtml` so Drive's HTML quota page fails permanently; the marker records the
+  URL in its `url` field); file allowlist with exact size +
   sha256; target directory relative to `side_models`; `DirLayout`), the typed
   `PaddleVlVariant` selector, the Baberu layout helper `baberu_files`, the FLUX.2 klein
   lookups and `all_specs()`.
 - FLUX.2 klein (`external_catalog/flux2_klein.rs`, re-exported by `external_catalog`; detail in
-  `external_catalog/MODULE_README.md`): 11 `Shared` specs for 4B and 17 for 9B under
+  `external_catalog/MODULE_README.md`): 12 `Shared` specs for 4B and 17 for 9B under
   `<side_models>/<Flux2Variant::dir_name()>/` (base, bf16 component(s), GGUF quants per
   `ms_config::Flux2WeightFormat`; 9B adds the gated uncensored encoder source, an ADOPT-ONLY
   legacy diffusers transformer and the stock encoder's configs, bundled for the stock source
@@ -40,6 +48,11 @@ crate.
   `flux3_klein_encoder_relative_path` (package-root-relative component paths, valid for a
   manual root too), `flux3_klein_spec_role`. The format lists are `ms_config`'s
   (`Flux3DitFormat`, `Flux3EncoderFormat`).
+- FLUX.1 Fill, watermark, MangaOCR PyTorch (`external_catalog/flux1_fill.rs`, `watermark.rs`,
+  `manga_ocr.rs`, detail in `external_catalog/MODULE_README.md`): the first two keep the layouts
+  the backend's former downloads wrote, so existing files are adopted by hash. The quant list is
+  `ms_config::Flux1FillQuant`; the watermark code pins are `code_manifest.json`, shared with the
+  backend.
 - `easyocr.rs` is the ONE owner of EasyOCR decisions: `normalize_easyocr_langs` (raw setting
   -> canonical codes sent to the backend), `easyocr_script_for` (mirror of easyocr 1.7.2
   `Reader.__init__`), `EasyOcrScript`, `easyocr_spec`. Every script spec lives in the ONE
@@ -69,9 +82,50 @@ crate.
   `hf_repo_access_with` and `access_from_status` (200 granted; 401 -> no token / token
   rejected by whether a token was sent; 403 -> terms not accepted; 404 -> no repository),
   which the downloader also applies to a 401 / 403 met during a transfer.
-- Neither reads config: callers pass the side-models root (`ms_config::side_models_dir()`).
+- `registry.rs` is the model tree: `ModelEntry` (`ModelType`, product name) -> `PartEntry` ->
+  `LeafEntry`, a leaf being the unit of download, verification and deletion. `Artifact` says
+  what a leaf is: a pinned spec (its leaf id IS the spec id) or a `MainRepoEntry` (same rule).
+  The file tables of the unpinned main repository live ONLY here; `ai_models.rs` reads them
+  (`ensure_main_repo_entry`, wrapped by every `ensure_*`). `MainRepoEntry::requires` names the
+  entries a run also needs: an ensure fetches them first, in one call, so the shared Paddle
+  detector and the LaMa config are listed once. `lama_v2_config` is reachable only that way, it
+  has no leaf. `ModelRuntime` is the registry's own runtime enum: `ms-local-ai` sits above this
+  crate and owns the mapping (`model_runtime_platform_feature`,
+  `model_runtime_availability`). Pure data; the tree holds no filesystem or network access. Its
+  one runtime-built row is `watermark_removal` (the code specs come from a parsed manifest, so a
+  `static` cannot name them): read the tree through `all_models()`, never `MODELS`. That row's
+  `name` is an English fallback; `ms_model_store::display::model_display_name` localizes it.
+- `ai_models.rs` adds the stat-only main-repository view (worker threads only):
+  `main_repo_status` (`Present` = own and required files present; `Partial` needs some of the
+  entry's OWN bytes on disk, so a shared detector alone leaves every recognizer `Missing`) and
+  `main_repo_on_disk_bytes` (own files + `.part` + `.verified.json`, never the `requires`).
+  `main_repo_manifest_size` reads the generated listing `main_repo_manifest.json`
+  (`path -> bytes`, embedded; an estimate, the repository is unpinned).
+- `external_model_disk_facts` (`ExternalDiskFacts`) is the same measure split by file, with whether
+  a download of this identity started; `ExternalModelSpec::shares_file_with` is the pure "a sibling
+  of this `Shared` directory lists this path too". Together they let a view show a script that
+  only sees a sibling's shared file as not downloaded, and count that file once.
+- `external_model_on_disk_bytes`: published files at their exact `file.size` plus staged bytes;
+  never `total_bytes()`, which is network bytes. A file shared by several specs counts for each.
+- `store_revision.rs`: one process-wide `AtomicU64` (`current`, `bump`), bumped after every
+  download, verify, adoption, main-repository publish, Reline or waifu2x install and delete.
+- Delete: `delete_external_models` (`external.rs`) and `delete_main_repo_entry` (`ai_models.rs`);
+  `set_before_delete_hook` registers the one function that releases loaded models first.
+  `disk_usage.rs` measures the real roots and owns the stale Python leftovers.
+- `reline.rs` (native only): `fetch_catalog` (one capped small fetch, `CatalogUnavailable` when it
+  fails), `installed_models` / `find_installed` (stat-only, so a UI works offline), `download_model`
+  (`Expected::Announced` into `.staging/<lowercase stem>/`, bound to its source; a `.tar.xz` / `.txz` is listed, its first
+  checkpoint member staged and renamed to `<stem><suffix>`), `merge_rows` (catalog + installed as one
+  list: launcher and Settings pane both read it), `find_catalog_entry`, `entry_from_url`,
+  `delete_model`. Rule of the Reline root:
+  a model is a checkpoint file directly in it.
+- `waifu2x.rs` + `waifu2x/install.rs`: the pin table, `probe` (every target), and on native builds
+  `install` (fetch, unpack through `.staging/`, rename to `gen-<sha256 prefix>/`, atomic `active`
+  switch, older generations last) and `delete`. `ms-launcher` keeps the controller and `libloading`.
+- The external modules read no config: callers pass the root (`ms_config::side_models_dir()`, the
+  Reline root, `<data_dir>/waifu2x`).
 - Threading: none of it may run on the GUI thread; the OCR download controller in
-  `ms-tab-translation` owns the worker and polls the progress it is given.
+  `ms-model-store` owns the worker and polls the progress it is given.
 
 Download flow for one spec (`<side_models>/<spec.dir>`; marker and staging per `DirLayout`:
 `Exclusive` = `.ms_model_complete.json` + `.download/`, `Shared` =
@@ -114,9 +168,9 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
 ## Files and submodules
 - `external.rs`: spec/source/layout/origin/status/progress/error types, probe, pinned
   downloader, the repair path `verify_external_model` (hash every file, delete
-  mismatching ones plus the markers of every spec listing them) and adoption
-  (`unmarked_files_present` + `adopt_external_model`). Edit for staging layout, marker format,
-  zip-member flow, verification or adoption.
+  mismatching ones plus the markers of every spec listing them), adoption
+  (`unmarked_files_present` + `adopt_external_model`) and delete. Edit for staging layout,
+  marker format, zip-member flow, verification, adoption, tombstone or the shared-file refcount.
 - `easyocr.rs` + `easyocr/tests.rs`: EasyOCR language rule, scripts and specs; tests against
   the fixture.
 - `hf_url.rs`: resolve / `Url`-source URLs and their tests (encoding, endpoint override).
@@ -127,8 +181,25 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
 - `main_repo_tests.rs`: tests of the main-repository downloader
   `ai_models::ensure_files_with` over `ms_download::test_support::ScriptedFetcher` (publish,
   resume, failure, progress thinning, cancel mid-transfer / mid-backoff / while waiting for
-  another download of the same file, identity-bound resume, announced LFS sha256) and of the
-  pinned LaMa-MPE path `ensure_pinned_file_with` (repair, keep-by-hash, verified marker).
+  another download of the same file, identity-bound resume, announced LFS sha256), of the
+  pinned LaMa-MPE path `ensure_pinned_file_with` (repair, keep-by-hash, verified marker), the
+  exact ordered URL list of every public `ensure_*` (through the fetcher seam
+  `main_repo_fetcher`, whose test twin lives here) and `main_repo_status`.
+- `registry.rs` + `registry/main_repo_coverage_tests.rs`: the tree and the main-repository
+  file tables; the tests hold it against `all_specs()`, the FLUX bundle lookups and the embedded
+  listing. Edit to add a leaf, change a main-repository file list or a leaf's runtimes.
+- `main_repo_manifest.json`: generated listing of main-repository sizes
+  (`tools/model_pins` `hf_tree_sizes`, command in its `MODULE_README.md`). Never edited by hand;
+  regenerated whenever the main repository changes. A test keeps it equal to the registry's files.
+- `reline.rs` + `reline/tests.rs`: catalog parse, file-name rules, download, tar.xz, scan, delete.
+  Edit when the catalog's shape or the host changes. The tests hold inline tar.xz fixtures.
+- `waifu2x.rs` + `waifu2x/install.rs` + `waifu2x/tests.rs`: the package. Edit `PLATFORM_PACKAGE` to
+  move a pin; a new pin is a new generation folder.
+- `disk_usage.rs`: `scan` over the roots (links never followed), `LEGACY_LEFTOVER_GLOBS` (the
+  one list of what the former Python downloader leaves), `remove_leftovers`. Edit when a
+  leftover name changes.
+- `store_revision.rs`: the revision counter. Edit never for a new caller: call `bump` after a
+  change of the files.
 - `external/tests.rs`: downloader tests over an in-memory fetcher in a self-removing temp
   dir (including hand-built STORED zips for the member flow, shared directories and the
   legacy marker bytes), plus one opt-in `#[ignore]` real download (`MS_TEST_EXTERNAL_DOWNLOAD=1`).
@@ -136,10 +207,21 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
   model or move a pin.
 - `external_catalog/flux2_klein.rs`: the FLUX.2 klein 4B / 9B specs, lookups and their tests
   (see `external_catalog/MODULE_README.md`).
+- `external_catalog/flux1_fill.rs`, `watermark.rs`, `manga_ocr.rs`: FLUX.1 Fill, the watermark
+  networks and MangaOCR PyTorch (same document).
 - `external_catalog/flux3_klein.rs`: the FLUX.3 klein specs, lookups and their tests (same
   readme).
 
 ## Contracts and invariants
+- The registry references catalog specs and never copies them. Every `all_specs()` id is in
+  exactly one leaf, every main-repository path in exactly one entry, every `depends_on` resolves
+  (coverage tests). `depends_on` is logical: shown before a delete, never fetched; only
+  `MainRepoEntry::requires` is fetched.
+- Leaves that later packages add stay out until their model exists: no stubs, no unused
+  `Artifact` or `ModelRuntime` variants. `Artifact::Reline` and `Artifact::Waifu2x` are one leaf
+  each, named after the store: the model list of a store is not registry data.
+- `paddle_language_spec` and `canonical_lama_checkpoint` map an unknown key to a default
+  (accepted behaviour, inherited); only the registry's typed entries are exact.
 - The catalog (with `easyocr.rs` for EasyOCR) is the ONLY owner of source, revision, file
   list and directory of these models; no other crate or the backend spells them.
   `baberu_files` uses the same `const` path strings as the `BABERU_OCR` file table.
@@ -166,7 +248,76 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
   (`NotDownloaded` / `SizeMismatch` / `HashMismatch`) and NOTHING is deleted or rewritten, so a
   regular download then keeps the matching files (by hash) and fetches only the others. No
   network: it takes no fetcher. When to adopt (once per process) is the download controller's
-  decision in `ms-tab-translation`.
+  decision in `ms-model-store`.
+- Delete contract (`delete_external_models`): worker thread, idempotent, re-runnable, over a whole
+  bundle. Every refusal first, across all its specs: the busy guard of each spec and, in a `Shared`
+  directory, the `external-member:<final path>` key of each of its zip-member files (one attempt
+  each, a set, held to the end; `Busy` touches nothing); the link check; the before-delete hook, once
+  for the bundle (`Unload` touches nothing). Then per spec: tombstone; marker; staging; files in
+  reverse catalog order; with no failure the Exclusive tombstone, then empty directories by
+  `remove_dir` only. An I/O failure stops at that spec: the earlier ones stay deleted
+  (`BundleDelete::report`), the later ones untouched, a re-run finishes. Never
+  `remove_dir_all` of a model directory; only the spec's own staging goes that way. A failed file
+  does not stop the loop; the first failure is returned, `InUse` for the Windows codes
+  5 / 32 / 33 / 1224, `Io` otherwise, and `delete_leftovers` lists what remains. `InUse` means in
+  use or not permitted: 5 is both a mapped file (loaded weights) and an ACL, so a retry may not
+  converge and UI text says both.
+- Links: a linked model folder is a normal case and a delete refuses it. Before anything changes,
+  every directory from the supplied root (itself the caller's choice, not checked) to each target
+  is inspected with `symlink_metadata`; a symbolic link or reparse point there is
+  `DeleteError::Symlinked { path }`, nothing touched, the link's target never modified. A
+  final-file link is removed as a link. `find_link_component` is the one walk.
+- Tombstone (`.ms_model_deleted[.<id>].json`): its existence means the spec reads `Missing` and is
+  not adoptable (`unmarked_files_present`, `adopt_external_model`), whatever pin wrote it and
+  whatever files are left. Only a download ends it, right after its `in_progress.json`, and then
+  keeps matching files by hash. A `Shared` tombstone stays after a complete delete.
+- Shared-file refcount: a file stays only while a sibling with the same directory and path reads
+  `Installed` or has its own `in_progress.json` of its exact identity, without a tombstone. The
+  `Partial` of a never-installed sibling (no marker, a shared file at its size) holds nothing, or
+  it would keep the shared file forever. That sibling still reads `Partial` while another one keeps
+  the file, without owning a byte of it: a UI must not present that as a started download. An
+  adoptable sibling (every file present, no marker) does not hold either.
+- Main-repository delete (`delete_main_repo_entry`): no tombstone, `ensure_*` fetches a deleted
+  file again on use. Busy keys of every file first, then the hook. After an entry, each entry in
+  its `requires` that is not a registry leaf and that no other entry with bytes on disk requires
+  goes too (`lama_v2_config`); a leaf in `requires` stays (the Paddle detector). Removes
+  `.verified.json`, `.part` and the `.part`'s `.identity` sidecar with the file.
+- Main-repository transaction lock (one private `RwLock` in `ai_models.rs`): every
+  `ensure_main_repo_entry` holds the read side for its whole run, taken once there, so no delete
+  falls between a `requires` file and the entry's own; a delete takes `try_write` and answers
+  `Busy`, so any main-repository download refuses every main-repository delete. The before-delete
+  hook runs between two claims, never under the lock: a load blocked in an ensure could be what
+  it waits for. The per-file busy keys stay.
+- Leftovers (`disk_usage`): never resumed, never removed without the explicit
+  `remove_leftovers(roots, paths)`, which refuses a path outside the approved roots (component-wise,
+  no `..`, no link on the way), outside `LEGACY_LEFTOVER_GLOBS`, or not a regular file at the last
+  moment. No pattern reaches into a pinned model's `.download/`.
+- The Rust Reline download stages in `Reline/` + `disk_usage::RELINE_STAGING_DIR`, never in
+  `Reline/.download/`: that directory is Python's, and a file there is a leftover by name.
+- Reline size ceiling: `MAX_MODEL_BYTES` (8 GiB) refuses an announced body and an archive member
+  with `RelineError::TooLarge`; a ceiling, not a pin.
+- Reline resume: no hash exists to catch a splice afterwards, so staged bytes are bound to their
+  source up front. `source.url` in the staging directory holds the canonical URL: another URL under
+  the same name, or no record, discards what is staged before any request, a complete archive
+  included. Within one URL `ms_download` binds the `.part` to the strong entity tag
+  (`<part>.identity`): a changed tag restarts from zero, and without a tag a `.part` of an earlier
+  run restarts too. Only the retries of one run resume on a server that sends no tag.
+- Reline trust: nothing is pinned, so a model is as trustworthy as the catalog's host. A size the
+  server never announces is refused (`DownloadError::Http`, `.part` kept). Only `https` URLs are
+  requested, nothing is ever authenticated, and the catalog's file names are hostile input
+  (`safe_filename`: one component, no `..`, no `:`, no control character). What a checkpoint may do
+  when loaded is the backend adapter's business (resselt: allow-listing unpickler for `.pth` /
+  `.ckpt`, `torch.jit.load` first for `.pt`).
+- Reline delete: only a checkpoint directly in the root (`InvalidSpec` otherwise), with its staging
+  directory, under a busy key per model shared with the download. A stopped download of a model
+  that was never installed goes by the same call, naming the file it would have become.
+- waifu2x delete: the busy key shared with `install`, the link check (root included, down to the
+  model folder), the hook, the `active` marker, then `gen-<pin>/` only. Never the root, never
+  `.download/`, never another generation. `install` waits for that key, `delete` refuses it. The
+  hook reaches the launcher's runtime through `ms-model-store`: a run refuses the delete, and an idle
+  library is unloaded before the marker goes. A library that a run loaded after that, on Windows,
+  comes back as `InUse`; the marker is already gone then, so the package reads missing and the same
+  call finishes the job.
 - Gated access: `gated` is catalog data (never part of the marker identity). The preflight
   runs only inside `download_external_model` / `download_with`; adoption and
   `verify_external_model` never touch the network, and a complete install of a gated spec
@@ -219,7 +370,11 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
 ## Editing map
 - New external model: add a spec (and any layout helper) in `external_catalog.rs` and to
   `all_specs()`; the catalog tests check validation, unique ids/dirs and totals — add its
-  total there. Pins come from `tools/model_pins/compute_pins.py`.
+  total there. Pins come from `tools/model_pins/compute_pins.py`. Then add its leaf in
+  `registry.rs`: the coverage test fails until it is there.
+- New main-repository file or model: `registry.rs` (`MainRepoEntry` static + leaf), then a thin
+  `ensure_*` in `ai_models.rs` if code needs its path; the URL characterization tests pin the
+  order of every existing one.
 - New EasyOCR version: regenerate the fixture from the installed library, re-pin the zips,
   update `easyocr.rs` until its tests pass.
 - New FLUX.2 klein weight format or encoder source: extend `ms_config::Flux2WeightFormat` /
@@ -233,6 +388,9 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
   plus the row in `tools/model_pins/sources.json`.
 - Moving a pin: change revision and the changed file rows together; installs of the old pin
   then read `Missing` and a re-download keeps unchanged files.
+- Delete behaviour, tombstone, refcount: `external.rs` + `external/tests.rs`; main-repository
+  delete: `ai_models.rs` + `main_repo_tests.rs`; Reline and waifu2x: their own modules, sharing
+  `external::refuse_symlinked_store`, `delete_error` and `run_before_delete`.
 - Pinned-download behaviour (verification, marker, staging, gated preflight): `external.rs` +
   `external/tests.rs`. Classification of Hugging Face access answers: `hf_access.rs`. Resume / retry / HTTP behaviour of both downloaders: the `ms-download` crate
   (`crates/ms-download/src/resumable.rs` + its tests; the pinned retry tests stay in

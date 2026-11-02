@@ -543,7 +543,7 @@ Host contracts:
   error line is still drawn.
 - **The engine picker is disabled while the frame is locked (D15)** — a switch re-creates the
   mask stack — and while the SELECTED engine's `switch_block_reason()` stands (work no frame
-  state describes, e.g. a model download). The frame lock is tested first and keeps its wording;
+  state describes, e.g. a model job on that engine's bundle). The frame lock is tested first and keeps its wording;
   `select_engine` refuses on the same answers, so the control and the action cannot drift apart.
 - **A switch never resizes the frame.** A rectangle the new engine refuses turns red, blocks
   «Обработать» and gets its requirements spelled out in the main panel (`constraint_lines`, one

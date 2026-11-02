@@ -1,0 +1,83 @@
+{
+  "slbr": {
+    "owner": "bcmi",
+    "repo": "SLBR-Visible-Watermark-Removal",
+    "commit": "47c665f1855ab6624cd52b28cefa797a9c8b96f7",
+    "files": [
+      {
+        "path": "src/utils/model_init.py",
+        "size": 1752,
+        "sha256": "c3c7dd30573e1bfc0eafc93eeb2478c12b9144179db9317169454ce089abebcb",
+        "module": "src.utils.model_init"
+      },
+      {
+        "path": "src/networks/blocks.py",
+        "size": 15124,
+        "sha256": "af28741b6da3f8d6330b571f324051ec33cae924aca32657669dcb84c9fcc384",
+        "module": "src.networks.blocks"
+      },
+      {
+        "path": "src/networks/resunet.py",
+        "size": 14143,
+        "sha256": "ce41660178cea58ea372f713b817c6a3d0e55cf11c956d8d40119dfe96bba636",
+        "module": "src.networks.resunet"
+      }
+    ]
+  },
+  "wdnet": {
+    "owner": "MRUIL",
+    "repo": "WDNet",
+    "commit": "6788d33cde4432934b11fc951382fce82d892144",
+    "files": [
+      {
+        "path": "unet_parts.py",
+        "size": 2444,
+        "sha256": "6aab7316bf0a0f413d2b58a76bd15484af5a526d2dd200d1a21cc169e9691010",
+        "module": "unet_parts"
+      },
+      {
+        "path": "WDNet.py",
+        "size": 12427,
+        "sha256": "d5f8fac2bf45b09c34a56f8c98900fac3f79622868ead4af272e1eb6a34bcd0f",
+        "module": "ms_watermark_wdnet_net"
+      }
+    ]
+  },
+  "splitnet": {
+    "owner": "vinthony",
+    "repo": "deep-blind-watermark-removal",
+    "commit": "72f0e61b9f06a60b2ffcd51b6efd26dfba73a1b5",
+    "files": [
+      {
+        "path": "scripts/utils/model_init.py",
+        "size": 1752,
+        "sha256": "c3c7dd30573e1bfc0eafc93eeb2478c12b9144179db9317169454ce089abebcb",
+        "module": "scripts.utils.model_init"
+      },
+      {
+        "path": "scripts/models/blocks.py",
+        "size": 10365,
+        "sha256": "02e14fdb65c564950cbaa448725e45e21328f7fad54fa71d7433583cee1a5a36",
+        "module": "scripts.models.blocks"
+      },
+      {
+        "path": "scripts/models/rasc.py",
+        "size": 5778,
+        "sha256": "e5d9b7b86bad8323963b71080cd56ae0f880a8547d36fced3e41a148f161f01e",
+        "module": "scripts.models.rasc"
+      },
+      {
+        "path": "scripts/models/unet.py",
+        "size": 7038,
+        "sha256": "a89979fbe9f3d7e8eb239008a5820c7262ca3158812556f98c54044d46e13728",
+        "module": "scripts.models.unet"
+      },
+      {
+        "path": "scripts/models/sa_resunet.py",
+        "size": 22050,
+        "sha256": "bb669313d6d88717b9d39fbe5afca124d9481e8aa5c8e2ccebb92feba38e6d3a",
+        "module": "scripts.models.sa_resunet"
+      }
+    ]
+  }
+}

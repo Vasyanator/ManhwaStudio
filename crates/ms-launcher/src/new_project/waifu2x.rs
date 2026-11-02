@@ -5,16 +5,17 @@ Purpose:
 Background waifu2x pipeline for the New Project launcher window.
 
 Main responsibilities:
-- resolve the waifu2x shared library and model directory for the current platform, or the
-  typed "not on this platform" answer of `PlatformFeature::Waifu2xUpscaler` (macOS, Android
-  and wasm have no package);
-- download the pinned platform package (`ms_download::fetch_verified`: size + sha256,
-  retry with backoff, `.part` resume, cancel on window close) and unpack it through a
-  `.staging/` tree that is renamed into place;
+- resolve the waifu2x shared library and model directory through `ms_sysprobe::ai_models::waifu2x`
+  (which owns the pinned package, the probe, the install and the delete), or the typed "not on
+  this platform" answer of `PlatformFeature::Waifu2xUpscaler` (macOS, Android and wasm have no
+  package), and turn those answers into the launcher's texts;
 - lazily load the shared library on first use and keep the model/context alive while the
   New Project window stays open;
 - process ribbon pages directly from memory in a worker thread and stream progress back to egui;
-- cancel active processing and unload the runtime when the New Project window closes.
+- cancel active processing and unload the runtime when the New Project window closes;
+- answer the model manager's delete: every runtime of the process is listed in `LIVE_RUNTIMES`, and
+  `release_for_delete` (registered with `ms_model_store::set_waifu2x_release_hook`) refuses while a
+  run holds the library and otherwise drops the context and the `Library`.
 
 Key structures:
 - Waifu2xController
@@ -26,12 +27,14 @@ Key structures:
 Notes:
 The backend is dynamically loaded at runtime via `libloading`; the application must start
 without the library present. If the shared library or model directory is missing, the worker
-downloads the platform archive (`PLATFORM_PACKAGE`, pinned) into
-`data_dir()/waifu2x/.download/`, unpacks it into `data_dir()/waifu2x/.staging/`, renames that
-tree to the pin's generation folder `gen-<sha256 prefix>/` and then atomically switches the
-`active` marker to it; older generations are removed only after the switch. The probe accepts
-only the generation the marker names. A `.part` survives a failure or cancel and is resumed
-by the next run; a stale `.staging/` is deleted.
+installs the package implicitly, under `data_dir()/waifu2x`, on the same path as an explicit
+install from the model manager. A run reads the disk again first: the manager may have deleted or
+installed the package since the window opened.
+
+`state` is locked for a run's whole load and process, so a failed `try_lock` is exactly "a run holds
+the library". A run that starts after `release_for_delete` answered, in the instant before the
+files go, meets the deleted package like any other run: a typed load error, or on Windows the
+retryable `InUse`. The install is outside this: it shares the delete's busy key.
 */
 
 use ms_config as config;
@@ -44,13 +47,11 @@ use libloading::Library;
 #[cfg(not(target_arch = "wasm32"))]
 use std::ffi::{CString, c_char, c_int, c_void};
 #[cfg(not(target_arch = "wasm32"))]
-use std::fs::{self, File};
+use ms_model_store::display::waifu2x_install_error_message;
+use ms_sysprobe::ai_models::waifu2x as package_store;
 #[cfg(not(target_arch = "wasm32"))]
-use ms_download::resumable::{RangeFetcher, ResumableFetch, RetryPolicy, StreamEvent, UreqFetcher};
-#[cfg(not(target_arch = "wasm32"))]
-use ms_download::{DownloadError, Expected, FileEvent, FileRequest, fetch_verified};
-#[cfg(not(target_arch = "wasm32"))]
-use std::io;
+use ms_sysprobe::ai_models::waifu2x::{Waifu2xInstallError, Waifu2xInstallProgress};
+use ms_sysprobe::ai_models::waifu2x::Waifu2xProbeState;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,11 +59,11 @@ use std::sync::mpsc::{self, Receiver};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::Sender;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
+#[cfg(not(target_arch = "wasm32"))]
+use ms_model_store::{Waifu2xBusy, set_waifu2x_release_hook};
 #[cfg(not(target_arch = "wasm32"))]
 use ms_thread as thread;
-#[cfg(not(target_arch = "wasm32"))]
-use zip::ZipArchive;
 
 #[derive(Clone)]
 pub struct Waifu2xInputImage {
@@ -155,6 +156,44 @@ struct Waifu2xSharedRuntime {
     shutdown_requested: AtomicBool,
 }
 
+/// Every runtime of the process: the windows' and the batch executor's. The one process-wide owner
+/// the model manager's delete reaches them through; a runtime leaves by being dropped.
+#[cfg(not(target_arch = "wasm32"))]
+static LIVE_RUNTIMES: Mutex<Vec<Weak<Waifu2xSharedRuntime>>> = Mutex::new(Vec::new());
+
+/// The waifu2x release hook: lets go of the library in every runtime of the process.
+#[cfg(not(target_arch = "wasm32"))]
+fn release_for_delete() -> Result<(), Waifu2xBusy> {
+    // Upgraded under the lock, released outside it: unloading a library may take a while.
+    let runtimes: Vec<Arc<Waifu2xSharedRuntime>> = LIVE_RUNTIMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
+    release_runtimes(&runtimes)
+}
+
+/// Asks every runtime first, so a refusal unloads nothing, then releases them. A run that starts
+/// between the two is caught by the second pass.
+#[cfg(not(target_arch = "wasm32"))]
+fn release_runtimes(runtimes: &[Arc<Waifu2xSharedRuntime>]) -> Result<(), Waifu2xBusy> {
+    if runtimes.iter().any(|runtime| runtime.is_running()) {
+        return Err(Waifu2xBusy);
+    }
+    runtimes.iter().try_for_each(|runtime| runtime.release_if_idle())
+}
+
+/// Empties `slot` unless someone holds its lock; `before_drop` runs first, under the lock, so nothing
+/// can start on the slot in between. A poisoned slot is emptied too: a panicked run is over, and
+/// what it left must not keep the library loaded.
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_if_idle<T>(slot: &Mutex<Option<T>>, before_drop: impl FnOnce()) -> Result<(), Waifu2xBusy> {
+    let mut held = match slot.try_lock() {
+        Ok(held) => held,
+        Err(TryLockError::WouldBlock) => return Err(Waifu2xBusy),
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
+    before_drop();
+    *held = None;
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 struct Waifu2xCancelHandle {
@@ -242,7 +281,7 @@ impl Waifu2xController {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Self {
         let backend = probe_waifu2x_backend();
-        let runtime = Some(Arc::new(Waifu2xSharedRuntime::new(backend.clone())));
+        let runtime = Some(Waifu2xSharedRuntime::registered(backend.clone()));
         Self {
             pending: None,
             backend,
@@ -283,7 +322,7 @@ impl Waifu2xController {
     pub fn begin(&mut self, images: Vec<Waifu2xInputImage>, options: Waifu2xOptions) {
         let runtime = self
             .runtime
-            .get_or_insert_with(|| Arc::new(Waifu2xSharedRuntime::new(self.backend.clone())))
+            .get_or_insert_with(|| Waifu2xSharedRuntime::registered(self.backend.clone()))
             .clone();
         self.pending = Some(PendingWaifu2x {
             rx: spawn_waifu2x_worker(runtime, images, options),
@@ -399,6 +438,28 @@ impl Waifu2xSharedRuntime {
         }
     }
 
+    /// A new runtime the model manager's delete can reach. Every runtime is made here, so the hook
+    /// exists before any library can be loaded.
+    fn registered(backend: Waifu2xBackendProbe) -> Arc<Self> {
+        set_waifu2x_release_hook(release_for_delete);
+        let runtime = Arc::new(Self::new(backend));
+        let mut live = LIVE_RUNTIMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.retain(|known| known.strong_count() > 0);
+        live.push(Arc::downgrade(&runtime));
+        runtime
+    }
+
+    /// Whether a run holds the library right now.
+    fn is_running(&self) -> bool {
+        matches!(self.state.try_lock(), Err(TryLockError::WouldBlock))
+    }
+
+    /// Drops the context and the `Library`, or refuses while a run holds them. The cancel handle
+    /// goes first: a concurrent `cancel` must not reach a context that is about to go.
+    fn release_if_idle(&self) -> Result<(), Waifu2xBusy> {
+        clear_if_idle(&self.state, || set_cancel_handle(&self.cancel_handle, None))
+    }
+
     fn process_images(
         &self,
         images: &[Waifu2xInputImage],
@@ -480,21 +541,15 @@ impl Waifu2xSharedRuntime {
             user_message: t!("launcher.new_project.waifu2x.failed_error").to_string(),
             log_message: "waifu2x backend mutex poisoned".to_string(),
         })?;
+        // Never trust the answer from the window's start: the model manager installs and deletes
+        // the package on its own.
+        *backend = probe_waifu2x_backend();
         if backend.is_available() {
             return Ok(backend.clone());
         }
-        let package = match waifu2x_package() {
-            Ok(package) => package,
-            Err(unavailable) => {
-                return Err(Waifu2xError {
-                    user_message: unavailable.user_message(),
-                    log_message: format!("waifu2x is not available on this platform: {unavailable:?}"),
-                });
-            }
-        };
 
         // Window close sets `shutdown_requested`; it cancels the transfer and the backoff too.
-        install_waifu2x_backend(package, &self.shutdown_requested, progress_tx)?;
+        package_store::install(&waifu2x_root(), &self.shutdown_requested, &mut |step| send_install_progress(progress_tx, step)).map_err(|err| install_error(&err))?;
         *backend = probe_waifu2x_backend();
         if backend.is_available() {
             Ok(backend.clone())
@@ -676,469 +731,49 @@ impl Drop for Waifu2xRuntime {
     }
 }
 
-/// The pinned waifu2x release package of one platform: where it unpacks and what the
-/// download must match. Pins come from the release assets themselves (GitHub's size and
-/// `sha256:` digest agree with the hashed bytes).
-#[derive(Debug, Clone, Copy)]
-// The download fields are read only by the native installer; the web build has no waifu2x.
-#[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "the archive/url/size/sha256 pins are read only by the native installer; the web build has no waifu2x"))]
-struct Waifu2xPackage {
-    /// Top-level folder of the archive, unpacked as `data_dir()/waifu2x/<dir>`.
-    dir: &'static str,
-    /// The shared library inside `dir`.
-    library: &'static str,
-    /// The model folder inside `dir`.
-    model_dir: &'static str,
-    /// Archive file name (also the staged `.download/<archive>` name).
-    archive: &'static str,
-    /// Release asset URL.
-    url: &'static str,
-    /// Exact archive size in bytes.
-    size: u64,
-    /// sha256 of the archive (64 lowercase hex digits).
-    sha256: &'static str,
-}
-
-/// The package of this build. Which OS builds have a package at all is decided by
-/// `PlatformFeature::Waifu2xUpscaler` (Linux and Windows); this only picks the data.
-#[cfg(target_os = "windows")]
-const PLATFORM_PACKAGE: Waifu2xPackage = Waifu2xPackage {
-    dir: "Win",
-    library: "waifu2x-ncnn-vulkan.dll",
-    model_dir: "models-cunet",
-    archive: "Win.zip",
-    url: "https://github.com/Vasyanator/libwaifu2x-ncnn-vulkan/releases/download/1.0/Win.zip",
-    size: 36_873_220,
-    sha256: "8a087d5f5f35a4eeaa29e95a10741cad1c7890d19c8ddff9a5f0eb78c8844fbb",
-};
-
-/// The package of this build (see the Windows twin above).
-#[cfg(not(target_os = "windows"))]
-const PLATFORM_PACKAGE: Waifu2xPackage = Waifu2xPackage {
-    dir: "Lin",
-    library: "libwaifu2x-ncnn-vulkan.so",
-    model_dir: "models-cunet",
-    archive: "Lin.zip",
-    url: "https://github.com/Vasyanator/libwaifu2x-ncnn-vulkan/releases/download/1.0/Lin.zip",
-    size: 36_131_839,
-    sha256: "6379c582c3966173504f2ddc0da00fbb29f41528c12b108fe2691317ded2cc06",
-};
-
-/// The waifu2x package of this platform, or the typed "not on this platform" answer of the
-/// capability table (macOS, Android and wasm have no package).
-fn waifu2x_package() -> Result<&'static Waifu2xPackage, ms_platform::Unavailable> {
-    ms_platform::PlatformFeature::Waifu2xUpscaler.require().map(|()| &PLATFORM_PACKAGE)
-}
-
-/// `data_dir()/waifu2x`: every package unpacks below it.
+/// Every package unpacks below it.
 fn waifu2x_root() -> PathBuf {
-    config::data_dir().join("waifu2x")
+    config::waifu2x_dir()
 }
 
-/// Name of the marker file in the waifu2x root that names the ACTIVE generation folder. It is
-/// replaced atomically (`ms_atomic_file`: temp + fsync + rename + directory fsync), so it
-/// always names one complete generation.
-const ACTIVE_MARKER: &str = "active";
-
-/// The generation folder of `package`: `gen-<first 16 hex digits of its sha256>`. A new pin
-/// unpacks into a new folder, so the current generation is never touched while the next one
-/// is being published.
-fn generation_name(package: &Waifu2xPackage) -> String {
-    let prefix = package.sha256.get(..16).unwrap_or(package.sha256);
-    format!("gen-{prefix}")
-}
-
-/// Resolves the backend of this platform: unsupported platform, missing library or model
-/// folder, or available. Reads the small active-generation marker and probes two paths; no
-/// network.
+/// Resolves the backend of this platform and words the answer. Reads the small active-generation
+/// marker and probes two paths; no network.
 fn probe_waifu2x_backend() -> Waifu2xBackendProbe {
-    let root = waifu2x_root();
-    let package = match waifu2x_package() {
-        Ok(package) => package,
-        Err(unavailable) => {
-            return Waifu2xBackendProbe {
-                library_path: root.clone(),
-                model_dir: root,
-                availability: Waifu2xAvailability::PlatformUnsupported { user_message: unavailable.user_message() },
-            };
-        }
-    };
-    probe_package(&root, package)
-}
-
-/// [`probe_waifu2x_backend`] for a supported platform under an explicit `root`: available
-/// only when the marker names THIS pin's generation and that generation holds the library
-/// and the model folder. A tree without the marker (a legacy unversioned install, or a
-/// generation whose switch never completed) is not available and gets reinstalled.
-fn probe_package(root: &Path, package: &Waifu2xPackage) -> Waifu2xBackendProbe {
-    let generation = generation_name(package);
-    let generation_dir = root.join(&generation);
-    let library_path = generation_dir.join(package.dir).join(package.library);
-    let model_dir = generation_dir.join(package.dir).join(package.model_dir);
-    let active = std::fs::read_to_string(root.join(ACTIVE_MARKER)).is_ok_and(|marker| marker.trim() == generation);
-    let availability = if !active || !library_path.is_file() {
-        Waifu2xAvailability::Missing {
-            user_message: tf!("launcher.new_project.waifu2x.library_missing_error", library_path = library_path.display()),
-        }
-    } else if !model_dir.is_dir() {
-        Waifu2xAvailability::Missing {
-            user_message: tf!("launcher.new_project.waifu2x.models_dir_missing_error", model_dir = model_dir.display()),
-        }
-    } else {
-        Waifu2xAvailability::Available
+    let probe = package_store::probe(&waifu2x_root());
+    let availability = match probe.state {
+        Waifu2xProbeState::Available => Waifu2xAvailability::Available,
+        Waifu2xProbeState::LibraryMissing => Waifu2xAvailability::Missing {
+            user_message: tf!("launcher.new_project.waifu2x.library_missing_error", library_path = probe.library_path.display()),
+        },
+        Waifu2xProbeState::ModelsDirMissing => Waifu2xAvailability::Missing {
+            user_message: tf!("launcher.new_project.waifu2x.models_dir_missing_error", model_dir = probe.model_dir.display()),
+        },
+        Waifu2xProbeState::PlatformUnsupported(unavailable) => Waifu2xAvailability::PlatformUnsupported { user_message: unavailable.user_message() },
     };
     Waifu2xBackendProbe {
-        library_path,
-        model_dir,
+        library_path: probe.library_path,
+        model_dir: probe.model_dir,
         availability,
     }
 }
 
-/// Downloads the platform package and unpacks it under `waifu2x_root()`.
-///
-/// The archive is fetched by `ms_download::fetch_verified` against the pinned size and
-/// sha256 (retry with backoff, `Range` resume of `.download/<archive>.part` across runs,
-/// cancel through `cancel`), then unpacked by [`extract_waifu2x_package`] and deleted.
-///
-/// # Errors
-/// A [`Waifu2xError`] for the download (see [`waifu2x_download_error`]) or the extraction.
+/// Forwards one install step as the worker's progress: `download_waifu2x` (bytes staged / total),
+/// `verify_waifu2x` (bytes hashed of an existing prefix), `download_waifu2x_retry` (retry `k` of
+/// `n` after a transient network failure) and `extract_waifu2x` (entries unpacked).
 #[cfg(not(target_arch = "wasm32"))]
-fn install_waifu2x_backend(package: &Waifu2xPackage, cancel: &AtomicBool, progress_tx: &Sender<Waifu2xWorkerEvent>) -> Result<(), Waifu2xError> {
-    let root = waifu2x_root();
-    let fetcher = UreqFetcher::new(None);
-    let retry = RetryPolicy::standard();
-    let archive_path = download_waifu2x_package(&fetcher, &retry, cancel, package, &root, progress_tx)?;
-    extract_waifu2x_package(&archive_path, &root, &generation_name(package), cancel, progress_tx)?;
-    if let Err(err) = fs::remove_file(&archive_path) {
-        ms_log::runtime_log::log_warn(format!(
-            "[new-project] failed to remove the unpacked waifu2x archive '{}': {err}",
-            archive_path.display()
-        ));
-    }
-    Ok(())
-}
-
-/// Makes `<root>/.download/<archive>` present and verified, and returns its path.
-///
-/// An archive left by an earlier run that already matches the pins is kept without a
-/// request; a `.part` is resumed. Progress: `download_waifu2x` (bytes staged / total),
-/// `verify_waifu2x` (bytes hashed of an existing prefix) and `download_waifu2x_retry`
-/// (retry `k` of `n` after a transient network failure).
-///
-/// # Errors
-/// A [`Waifu2xError`] mapped from the `DownloadError` by [`waifu2x_download_error`].
-#[cfg(not(target_arch = "wasm32"))]
-fn download_waifu2x_package(
-    fetcher: &dyn RangeFetcher,
-    retry: &RetryPolicy<'_>,
-    cancel: &AtomicBool,
-    package: &Waifu2xPackage,
-    root: &Path,
-    progress_tx: &Sender<Waifu2xWorkerEvent>,
-) -> Result<PathBuf, Waifu2xError> {
-    let download_dir = root.join(".download");
-    let archive_path = download_dir.join(package.archive);
-    let part_path = download_dir.join(format!("{}.part", package.archive));
-    send_progress(progress_tx, "download_waifu2x", 0, 0);
-    ms_log::runtime_log::log_info(format!(
-        "[new-project] downloading waifu2x backend: url={} dest='{}' size={}",
-        package.url,
-        archive_path.display(),
-        package.size
-    ));
-    let context = format!("waifu2x package {}", package.archive);
-    let engine = ResumableFetch {
-        fetcher,
-        retry,
-        cancel,
-        log_tag: "[new-project]",
-        log_context: &context,
-    };
-    let request = FileRequest {
-        url: package.url,
-        part: &part_path,
-        dest: &archive_path,
-        expected: Expected::SizeSha256 { size: package.size, sha256: package.sha256 },
-    };
-    let mut on_event = |event: FileEvent| match event {
-        FileEvent::Waiting => send_progress(progress_tx, "download_waifu2x", 0, 0),
-        FileEvent::Verifying { done, total } => {
-            send_progress(progress_tx, "verify_waifu2x", saturating_usize(done), saturating_usize(total));
-        }
-        FileEvent::Stream(StreamEvent::Downloading { staged, total }) => {
-            send_progress(progress_tx, "download_waifu2x", saturating_usize(staged), total.map_or(0, saturating_usize));
-        }
-        FileEvent::Stream(StreamEvent::Retrying { attempt, max_attempts, .. }) => {
-            send_progress(progress_tx, "download_waifu2x_retry", saturating_usize(u64::from(attempt)), saturating_usize(u64::from(max_attempts)));
-        }
-    };
-    match fetch_verified(&engine, &request, &mut on_event) {
-        Ok(_) => {
-            ms_log::runtime_log::log_info(format!("[new-project] waifu2x package ready: '{}'", archive_path.display()));
-            Ok(archive_path)
-        }
-        Err(err) => Err(waifu2x_download_error(package.url, &err)),
+fn send_install_progress(progress_tx: &Sender<Waifu2xWorkerEvent>, step: Waifu2xInstallProgress) {
+    match step {
+        Waifu2xInstallProgress::Downloading { done, total } => send_progress(progress_tx, "download_waifu2x", saturating_usize(done), saturating_usize(total)),
+        Waifu2xInstallProgress::Verifying { done, total } => send_progress(progress_tx, "verify_waifu2x", saturating_usize(done), saturating_usize(total)),
+        Waifu2xInstallProgress::Retrying { attempt, max_attempts } => send_progress(progress_tx, "download_waifu2x_retry", saturating_usize(u64::from(attempt)), saturating_usize(u64::from(max_attempts))),
+        Waifu2xInstallProgress::Extracting { done, total } => send_progress(progress_tx, "extract_waifu2x", done, total),
     }
 }
 
-/// Maps a download failure to the user text and a log line with the typed detail.
+/// The user text of a failed install, with the typed detail as the log line.
 #[cfg(not(target_arch = "wasm32"))]
-fn waifu2x_download_error(url: &str, err: &DownloadError) -> Waifu2xError {
-    let user_message = match err {
-        DownloadError::Cancelled => t!("launcher.new_project.waifu2x.stopped_on_close"),
-        DownloadError::Http { .. } => t!("launcher.new_project.waifu2x.download_error_check_internet"),
-        DownloadError::Io { .. } => t!("launcher.new_project.waifu2x.write_archive_error"),
-        DownloadError::Busy { .. }
-        | DownloadError::InvalidRequest { .. }
-        | DownloadError::SizeMismatch { .. }
-        | DownloadError::HashMismatch { .. }
-        | DownloadError::Archive { .. } => t!("launcher.new_project.waifu2x.download_error"),
-    };
-    Waifu2xError {
-        user_message: user_message.to_string(),
-        log_message: format!("waifu2x download failed for '{url}': {err}"),
-    }
-}
-
-/// Unpacks `archive_path` into `<root>/.staging/`, fsyncing every file and directory, then
-/// publishes it as generation `generation` through [`publish_generation`].
-///
-/// The active generation is never written: a stale `.staging/` is incomplete by definition
-/// and is deleted at the next start, and nothing becomes available before the marker
-/// switch. Entries escaping the archive root are rejected.
-///
-/// # Errors
-/// A [`Waifu2xError`] for an unreadable archive, an unsafe entry, a filesystem failure, or
-/// `cancel` (checked per entry).
-#[cfg(not(target_arch = "wasm32"))]
-fn extract_waifu2x_package(
-    archive_path: &Path,
-    root: &Path,
-    generation: &str,
-    cancel: &AtomicBool,
-    progress_tx: &Sender<Waifu2xWorkerEvent>,
-) -> Result<(), Waifu2xError> {
-    send_progress(progress_tx, "extract_waifu2x", 0, 0);
-    let archive_file = File::open(archive_path).map_err(|err| Waifu2xError {
-        user_message: t!("launcher.new_project.waifu2x.open_archive_error").to_string(),
-        log_message: format!(
-            "failed to open waifu2x archive '{}': {err}",
-            archive_path.display()
-        ),
-    })?;
-    let mut archive = ZipArchive::new(archive_file).map_err(|err| Waifu2xError {
-        user_message: t!("launcher.new_project.waifu2x.read_archive_error").to_string(),
-        log_message: format!(
-            "failed to parse waifu2x zip archive '{}': {err}",
-            archive_path.display()
-        ),
-    })?;
-    let staging = root.join(".staging");
-    let folder_error = |path: &Path, err: io::Error| Waifu2xError {
-        user_message: t!("launcher.new_project.waifu2x.prepare_folder_error").to_string(),
-        log_message: format!("failed to prepare waifu2x folder '{}': {err}", path.display()),
-    };
-    if staging.exists() {
-        // Left by an interrupted extraction: never published, so never complete.
-        fs::remove_dir_all(&staging).map_err(|err| folder_error(&staging, err))?;
-    }
-    fs::create_dir_all(&staging).map_err(|err| folder_error(&staging, err))?;
-
-    let total = archive.len();
-    for index in 0..total {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(Waifu2xError {
-                user_message: t!("launcher.new_project.waifu2x.stopped_on_close").to_string(),
-                log_message: "waifu2x extraction cancelled because the new project window closed".to_string(),
-            });
-        }
-        let mut entry = archive.by_index(index).map_err(|err| Waifu2xError {
-            user_message: t!("launcher.new_project.waifu2x.extract_archive_error").to_string(),
-            log_message: format!(
-                "failed to access entry {index} in '{}': {err}",
-                archive_path.display()
-            ),
-        })?;
-        let Some(relative_path) = entry.enclosed_name() else {
-            return Err(Waifu2xError {
-                user_message: t!("launcher.new_project.waifu2x.unsafe_path_error").to_string(),
-                log_message: format!(
-                    "unsafe waifu2x zip entry '{}' in '{}'",
-                    entry.name(),
-                    archive_path.display()
-                ),
-            });
-        };
-        let output_path = staging.join(relative_path);
-        if entry.is_dir() {
-            fs::create_dir_all(&output_path).map_err(|err| Waifu2xError {
-                user_message: t!("launcher.new_project.waifu2x.create_dir_from_archive_error").to_string(),
-                log_message: format!(
-                    "failed to create waifu2x extracted dir '{}': {err}",
-                    output_path.display()
-                ),
-            })?;
-        } else {
-            if let Some(parent) = output_path.parent() {
-                fs::create_dir_all(parent).map_err(|err| Waifu2xError {
-                    user_message: t!("launcher.new_project.waifu2x.create_dir_from_archive_error").to_string(),
-                    log_message: format!(
-                        "failed to create waifu2x extracted parent '{}': {err}",
-                        parent.display()
-                    ),
-                })?;
-            }
-            let write_error = |err: io::Error| Waifu2xError {
-                user_message: t!("launcher.new_project.waifu2x.write_file_from_archive_error").to_string(),
-                log_message: format!(
-                    "failed to write waifu2x extracted file '{}': {err}",
-                    output_path.display()
-                ),
-            };
-            let mut output = File::create(&output_path).map_err(write_error)?;
-            io::copy(&mut entry, &mut output).map_err(|err| Waifu2xError {
-                user_message: t!("launcher.new_project.waifu2x.extract_file_error").to_string(),
-                log_message: format!(
-                    "failed to extract waifu2x file '{}' to '{}': {err}",
-                    entry.name(),
-                    output_path.display()
-                ),
-            })?;
-            // Durable before the publishing rename below.
-            output.sync_all().map_err(write_error)?;
-        }
-        send_progress(
-            progress_tx,
-            "extract_waifu2x",
-            index.saturating_add(1),
-            total,
-        );
-    }
-    sync_tree(&staging).map_err(|err| folder_error(&staging, err))?;
-    publish_generation(&staging, root, generation, &|from, to| fs::rename(from, to))
-}
-
-/// The tree rename (step 2) of [`publish_generation`], injectable so tests can make it fail;
-/// the marker switch (step 3) is `ms_atomic_file`'s own rename (tests use its `arm_fault`).
-#[cfg(not(target_arch = "wasm32"))]
-type RenameFn<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
-
-/// Publishes the complete, fsynced `staging` tree as generation `generation` of `root` and
-/// makes it the active one, without ever touching the generation that is active now:
-///
-/// 1. a leftover `<root>/<generation>` (a switch that never reached step 3, or a broken
-///    tree of the same pin) is removed;
-/// 2. `staging` is renamed to `<root>/<generation>` (one directory rename) and `root` is
-///    fsynced;
-/// 3. the [`ACTIVE_MARKER`] is replaced atomically through `ms_atomic_file` (hidden temp,
-///    fsync, rename, `root` fsynced) to name it: this is the switch;
-/// 4. only then other generations and legacy unversioned package folders are removed
-///    (failures are logged; they only cost disk space).
-///
-/// A failure or crash before step 3 leaves the marker naming the previous generation, which
-/// stays usable; [`probe_package`] never reports a generation the marker does not name.
-///
-/// # Errors
-/// A [`Waifu2xError`] naming the step that failed (steps 1-3).
-#[cfg(not(target_arch = "wasm32"))]
-fn publish_generation(staging: &Path, root: &Path, generation: &str, rename: RenameFn<'_>) -> Result<(), Waifu2xError> {
-    let publish_error = |path: &Path, err: io::Error| Waifu2xError {
-        user_message: t!("launcher.new_project.waifu2x.prepare_folder_error").to_string(),
-        log_message: format!("failed to publish the unpacked waifu2x generation at '{}': {err}", path.display()),
-    };
-    let target = root.join(generation);
-    // `symlink_metadata`: a link in place of the generation folder is removed, not followed.
-    match fs::symlink_metadata(&target) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target).map_err(|err| publish_error(&target, err))?,
-        Ok(_) => fs::remove_file(&target).map_err(|err| publish_error(&target, err))?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(publish_error(&target, err)),
-    }
-    rename(staging, &target).map_err(|err| publish_error(&target, err))?;
-    sync_dir(root).map_err(|err| publish_error(root, err))?;
-
-    let marker = root.join(ACTIVE_MARKER);
-    ms_atomic_file::write_atomic(&marker, format!("{generation}\n").as_bytes(), ms_atomic_file::Durability::ContentsAndDirectory)
-        .map_err(|err| publish_error(&marker, err.into()))?;
-    ms_log::runtime_log::log_info(format!("[new-project] waifu2x generation '{generation}' is active in '{}'", root.display()));
-
-    remove_stale_generations(root, generation);
-    Ok(())
-}
-
-/// Removes every generation folder other than `active` and the legacy unversioned package
-/// folders (`Lin`, `Win`, `Mac`) of `root`, plus crash leftovers of the marker switch
-/// ([`is_stale_marker_temp`]). Runs only after the switch; failures are logged.
-#[cfg(not(target_arch = "wasm32"))]
-fn remove_stale_generations(root: &Path, active: &str) {
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(err) => {
-            ms_log::runtime_log::log_warn(format!("[new-project] failed to list '{}' for waifu2x cleanup: {err}", root.display()));
-            return;
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                ms_log::runtime_log::log_warn(format!("[new-project] failed to read an entry of '{}' for waifu2x cleanup: {err}", root.display()));
-                continue;
-            }
-        };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if is_stale_marker_temp(name) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            if let Err(err) = fs::remove_file(entry.path()) {
-                ms_log::runtime_log::log_warn(format!(
-                    "[new-project] failed to remove the leftover waifu2x marker temp '{}': {err}",
-                    entry.path().display()
-                ));
-            }
-            continue;
-        }
-        let stale = (name.starts_with("gen-") && name != active) || matches!(name, "Lin" | "Win" | "Mac");
-        if !stale || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        if let Err(err) = fs::remove_dir_all(entry.path()) {
-            ms_log::runtime_log::log_warn(format!(
-                "[new-project] failed to remove the stale waifu2x folder '{}': {err}",
-                entry.path().display()
-            ));
-        }
-    }
-}
-
-/// Whether `name` (an entry of the waifu2x root) is a crash leftover of an [`ACTIVE_MARKER`]
-/// write: the hidden `ms_atomic_file` temp `.active.<pid>[.<serial>].tmp`, or the fixed
-/// `active.tmp` older builds staged the marker in. Only the marker is written into the root
-/// through a temp, so such a file is never data.
-#[cfg(not(target_arch = "wasm32"))]
-fn is_stale_marker_temp(name: &str) -> bool {
-    name == format!("{ACTIVE_MARKER}.tmp") || (name.starts_with(&format!(".{ACTIVE_MARKER}.")) && ms_atomic_file::is_temp_artifact(Path::new(name)))
-}
-
-/// fsyncs every directory of the tree under `dir` (children first), so the entries the
-/// extraction created are durable before the tree is published. No-op off unix.
-#[cfg(not(target_arch = "wasm32"))]
-fn sync_tree(dir: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            sync_tree(&entry.path())?;
-        }
-    }
-    sync_dir(dir)
-}
-
-/// fsyncs the directory `dir` through `ms_atomic_file::sync_directory` (unix: makes renames
-/// and creations inside it durable; a documented no-op elsewhere).
-#[cfg(not(target_arch = "wasm32"))]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    ms_atomic_file::sync_directory(dir).map_err(io::Error::from)
+fn install_error(err: &Waifu2xInstallError) -> Waifu2xError {
+    Waifu2xError { user_message: waifu2x_install_error_message(err), log_message: err.to_string() }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1450,7 +1085,7 @@ pub fn run_waifu2x_sync(
     if !backend.is_available() {
         return Err(backend.missing_error().log_message);
     }
-    let runtime = Waifu2xSharedRuntime::new(backend);
+    let runtime = Waifu2xSharedRuntime::registered(backend);
     let (dummy_tx, _rx) = mpsc::channel::<Waifu2xWorkerEvent>();
     runtime
         .process_images(&images, options, &dummy_tx)
@@ -1467,240 +1102,109 @@ pub fn run_waifu2x_sync(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use ms_download::test_support::{ScriptedFetcher, Step};
-    use sha2::{Digest, Sha256};
-    use std::io::{Cursor, Write};
-    use std::time::Duration;
-    use zip::write::SimpleFileOptions;
 
-    /// Retry schedule without real waits.
-    fn instant_retry() -> RetryPolicy<'static> {
-        RetryPolicy {
-            max_retries: 5,
-            first_delay: Duration::ZERO,
-            max_delay: Duration::ZERO,
-            retry_after_cap: Duration::ZERO,
-            wait_slice: Duration::from_millis(1),
-            sleep: &|_| {},
-        }
-    }
-
-    /// A stored (uncompressed) zip holding `entries` (name, content).
-    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        for (name, content) in entries {
-            writer.start_file(*name, options).expect("start zip entry");
-            writer.write_all(content).expect("write zip entry");
-        }
-        writer.finish().expect("finish zip").into_inner()
-    }
-
-    /// A package pinned to `body` (or to `sha256` when given).
-    fn package_for(body: &[u8], sha256: Option<&'static str>) -> Waifu2xPackage {
-        // The pin must be `'static` like the production table; leaking one short string per
-        // test is harmless.
-        let sha256 = sha256.unwrap_or_else(|| Box::leak(format!("{:x}", Sha256::digest(body)).into_boxed_str()));
-        Waifu2xPackage {
-            dir: "Lin",
-            library: "lib.so",
-            model_dir: "models-cunet",
-            archive: "Lin.zip",
-            url: "https://example.invalid/Lin.zip",
-            size: u64::try_from(body.len()).expect("test body fits u64"),
-            sha256,
-        }
+    /// The typed detail reaches the log and the text comes from the variant, one table per kind of
+    /// failure the user can do something about.
+    #[test]
+    fn install_errors_keep_their_detail_for_the_log() {
+        let cancelled = install_error(&Waifu2xInstallError::Download { url: "https://example.invalid/x.zip", source: ms_download::DownloadError::Cancelled });
+        assert!(cancelled.log_message.contains("cancelled"), "{}", cancelled.log_message);
+        let unsafe_entry = install_error(&Waifu2xInstallError::UnsafeEntry { entry: "../evil".to_owned(), path: PathBuf::from("/tmp/x.zip") });
+        assert!(unsafe_entry.log_message.contains("../evil"), "{}", unsafe_entry.log_message);
+        assert_ne!(cancelled.user_message, unsafe_entry.user_message);
     }
 
     #[test]
-    fn platform_package_follows_the_capability_table() {
-        let available = ms_platform::PlatformFeature::Waifu2xUpscaler.is_available();
-        assert_eq!(waifu2x_package().is_ok(), available);
-        assert_eq!(PLATFORM_PACKAGE.sha256.len(), 64);
-        assert!(PLATFORM_PACKAGE.sha256.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
-        assert!(PLATFORM_PACKAGE.url.starts_with("https://") && PLATFORM_PACKAGE.url.ends_with(PLATFORM_PACKAGE.archive));
-        if !available {
-            assert!(!probe_waifu2x_backend().is_available());
-        }
-    }
-
-    #[test]
-    fn download_resumes_after_a_drop_and_reports_the_retry() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let body: Vec<u8> = (0..50_000_u32).map(|i| u8::try_from(i % 251).expect("< 256")).collect();
-        let package = package_for(&body, None);
-        let fetcher = ScriptedFetcher::new(&body, &[Step::Drop(10_000)]);
+    fn every_install_step_becomes_its_progress_stage() {
         let (tx, rx) = mpsc::channel();
-        let cancel = AtomicBool::new(false);
-        let archive = download_waifu2x_package(&fetcher, &instant_retry(), &cancel, &package, root.path(), &tx).expect("download");
-        assert_eq!(fs::read(&archive).expect("archive"), body);
-        assert!(!root.path().join(".download/Lin.zip.part").exists());
-        assert_eq!(fetcher.offsets(), vec![0, 10_000]);
-        let stages: Vec<&str> = rx.try_iter().filter_map(|event| match event {
-            Waifu2xWorkerEvent::Progress { stage, .. } => Some(stage),
+        for step in [
+            Waifu2xInstallProgress::Downloading { done: 5, total: 9 },
+            Waifu2xInstallProgress::Verifying { done: 1, total: 2 },
+            Waifu2xInstallProgress::Retrying { attempt: 1, max_attempts: 5 },
+            Waifu2xInstallProgress::Extracting { done: 3, total: 4 },
+        ] {
+            send_install_progress(&tx, step);
+        }
+        let stages: Vec<(&str, usize, usize)> = rx.try_iter().filter_map(|event| match event {
+            Waifu2xWorkerEvent::Progress { stage, current, total } => Some((stage, current, total)),
             Waifu2xWorkerEvent::Finished(_) => None,
         }).collect();
-        assert!(stages.contains(&"download_waifu2x_retry"), "{stages:?}");
+        assert_eq!(stages, vec![("download_waifu2x", 5, 9), ("verify_waifu2x", 1, 2), ("download_waifu2x_retry", 1, 5), ("extract_waifu2x", 3, 4)]);
+    }
 
-        // A second run finds the verified archive and makes no request.
-        let idle = ScriptedFetcher::new(&body, &[]);
-        download_waifu2x_package(&idle, &instant_retry(), &cancel, &package, root.path(), &tx).expect("second run");
-        assert!(idle.offsets().is_empty());
+    /// Records its drop, as the context and the `Library` would be released.
+    struct Loaded<'a>(&'a Mutex<Vec<&'static str>>);
+
+    impl Drop for Loaded<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("dropped");
+        }
     }
 
     #[test]
-    fn hash_mismatch_fails_and_drops_the_staged_bytes() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let body = vec![7_u8; 4096];
-        let package = package_for(&body, Some("0000000000000000000000000000000000000000000000000000000000000000"));
-        let fetcher = ScriptedFetcher::new(&body, &[]);
-        let (tx, _rx) = mpsc::channel();
-        let err = download_waifu2x_package(&fetcher, &instant_retry(), &AtomicBool::new(false), &package, root.path(), &tx).expect_err("mismatch");
-        assert!(err.log_message.contains("sha256 mismatch"), "{}", err.log_message);
-        assert!(!root.path().join(".download/Lin.zip").exists());
-        assert!(!root.path().join(".download/Lin.zip.part").exists());
+    fn an_idle_runtime_clears_the_cancel_handle_then_drops_what_it_holds() {
+        let log = Mutex::new(Vec::new());
+        let slot = Mutex::new(Some(Loaded(&log)));
+        let released = clear_if_idle(&slot, || log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("handle cleared"));
+        assert_eq!(released, Ok(()));
+        assert_eq!(*log.lock().unwrap_or_else(std::sync::PoisonError::into_inner), ["handle cleared", "dropped"]);
     }
 
     #[test]
-    fn cancel_stops_the_download_and_keeps_the_part() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let body = vec![3_u8; 8192];
-        let package = package_for(&body, None);
-        // The first attempt drops after 1000 bytes; the cancel set meanwhile ends the backoff.
-        let cancel = AtomicBool::new(false);
-        let sleep_cancel = |_: Duration| cancel.store(true, Ordering::SeqCst);
-        let retry = RetryPolicy { sleep: &sleep_cancel, first_delay: Duration::from_millis(5), max_delay: Duration::from_millis(5), ..instant_retry() };
-        let fetcher = ScriptedFetcher::new(&body, &[Step::Drop(1000)]);
-        let (tx, _rx) = mpsc::channel();
-        let err = download_waifu2x_package(&fetcher, &retry, &cancel, &package, root.path(), &tx).expect_err("cancelled");
-        assert!(err.log_message.contains("cancelled"), "{}", err.log_message);
-        assert_eq!(fs::metadata(root.path().join(".download/Lin.zip.part")).expect("part kept").len(), 1000);
+    fn a_run_holding_the_slot_refuses_and_keeps_it() {
+        let log = Mutex::new(Vec::new());
+        let slot = Mutex::new(Some(Loaded(&log)));
+        let run = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(clear_if_idle(&slot, || panic!("a refusal changes nothing")), Err(Waifu2xBusy));
+        assert!(run.is_some());
+        assert!(log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty());
     }
 
-    const OLD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const NEW_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    /// A package archive with the library and one model file.
-    fn package_zip(root: &Path) -> PathBuf {
-        let archive = root.join(".download").join("pkg.zip");
-        fs::create_dir_all(archive.parent().expect("has parent")).expect("download dir");
-        fs::write(&archive, zip_bytes(&[("Lin/lib.so", b"library"), ("Lin/models-cunet/model.bin", b"weights")])).expect("write zip");
-        archive
+    /// A panicked run is over: what it left must not keep the library loaded.
+    #[test]
+    fn a_poisoned_slot_is_released() {
+        let log = Mutex::new(Vec::new());
+        let slot = Mutex::new(Some(Loaded(&log)));
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                let _held = slot.lock();
+                panic!("deliberate test panic");
+            });
+            assert!(run.join().is_err());
+        });
+        assert_eq!(clear_if_idle(&slot, || {}), Ok(()));
+        assert_eq!(*log.lock().unwrap_or_else(std::sync::PoisonError::into_inner), ["dropped"]);
     }
 
-    /// Installs `package` as the active generation by hand (the state after a good install).
-    fn install_by_hand(root: &Path, package: &Waifu2xPackage) {
-        let generation = root.join(generation_name(package));
-        fs::create_dir_all(generation.join("Lin/models-cunet")).expect("generation dirs");
-        fs::write(generation.join("Lin/lib.so"), b"old library").expect("library");
-        fs::write(root.join(ACTIVE_MARKER), format!("{}\n", generation_name(package))).expect("marker");
+    fn runtime() -> Arc<Waifu2xSharedRuntime> {
+        Waifu2xSharedRuntime::registered(Waifu2xBackendProbe { library_path: PathBuf::from("lib"), model_dir: PathBuf::from("models"), availability: Waifu2xAvailability::Available })
+    }
+
+    /// The delete reaches a runtime through the process-wide list, and one run anywhere refuses it.
+    #[test]
+    fn one_running_runtime_refuses_the_release_of_all() {
+        let (idle, running) = (runtime(), runtime());
+        let run = running.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(release_runtimes(&[Arc::clone(&idle), Arc::clone(&running)]), Err(Waifu2xBusy));
+        assert_eq!(release_for_delete(), Err(Waifu2xBusy));
+        drop(run);
+        assert_eq!(release_runtimes(&[idle, running]), Ok(()));
     }
 
     #[test]
-    fn extraction_publishes_a_new_generation_and_switches_the_marker() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let old = package_for(b"x", Some(OLD_SHA));
-        let new = package_for(b"x", Some(NEW_SHA));
-        install_by_hand(root.path(), &old);
-        // Leftovers: an interrupted extraction and a legacy unversioned install.
-        fs::create_dir_all(root.path().join(".staging/Lin")).expect("stale staging");
-        fs::write(root.path().join(".staging/Lin/junk"), b"junk").expect("stale staging file");
-        fs::create_dir_all(root.path().join("Lin")).expect("legacy tree");
-        // Crash leftovers of earlier marker switches (old fixed name and the hidden temp) and
-        // an unrelated file that must survive.
-        fs::write(root.path().join("active.tmp"), b"gen-old\n").expect("old marker temp");
-        fs::write(root.path().join(".active.4242.tmp"), b"gen-old\n").expect("hidden marker temp");
-        fs::write(root.path().join("notes.tmp"), b"keep").expect("unrelated file");
-        let archive = package_zip(root.path());
-        let (tx, _rx) = mpsc::channel();
-        extract_waifu2x_package(&archive, root.path(), &generation_name(&new), &AtomicBool::new(false), &tx).expect("extract");
-
-        let generation = root.path().join(generation_name(&new));
-        assert_eq!(fs::read(generation.join("Lin/lib.so")).expect("library"), b"library");
-        assert_eq!(fs::read(generation.join("Lin/models-cunet/model.bin")).expect("model"), b"weights");
-        assert!(!generation.join("Lin/junk").exists());
-        assert!(probe_package(root.path(), &new).is_available());
-        assert!(!probe_package(root.path(), &old).is_available());
-        assert!(!root.path().join(generation_name(&old)).exists());
-        assert!(!root.path().join("Lin").exists());
-        assert!(!root.path().join(".staging").exists());
-        let leftovers: Vec<_> = fs::read_dir(root.path()).expect("list root").filter_map(Result::ok).map(|entry| entry.path()).filter(|path| ms_atomic_file::is_temp_artifact(path)).collect();
-        assert!(leftovers.is_empty(), "leftover marker temp: {leftovers:?}");
-        assert!(!root.path().join("active.tmp").exists(), "the old fixed marker temp is swept");
-        assert!(root.path().join("notes.tmp").is_file(), "only marker temps are swept");
+    fn a_dropped_runtime_leaves_the_list() {
+        let gone = Arc::downgrade(&runtime());
+        drop(runtime());
+        assert_eq!(gone.strong_count(), 0);
+        assert!(!LIVE_RUNTIMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|known| known.ptr_eq(&gone)), "the next registration prunes it");
     }
 
+    /// A platform without a package answers with the capability text, and nothing else is probed.
     #[test]
-    fn a_failed_rename_keeps_the_old_generation_usable_and_the_next_run_repairs() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let old = package_for(b"x", Some(OLD_SHA));
-        let new = package_for(b"x", Some(NEW_SHA));
-        install_by_hand(root.path(), &old);
-        let (tx, _rx) = mpsc::channel();
-        let unpack = |root: &Path| {
-            let archive = package_zip(root);
-            let staging = root.join(".staging");
-            fs::create_dir_all(&staging).expect("staging");
-            let mut zip = ZipArchive::new(File::open(&archive).expect("open zip")).expect("read zip");
-            zip.extract(&staging).expect("extract to staging");
-            staging
-        };
-
-        // Step 2 (tree rename) fails: nothing new is visible.
-        let staging = unpack(root.path());
-        let fail_all = |_: &Path, _: &Path| Err(io::Error::other("injected rename failure"));
-        assert!(publish_generation(&staging, root.path(), &generation_name(&new), &fail_all).is_err());
-        assert!(probe_package(root.path(), &old).is_available());
-        assert!(!probe_package(root.path(), &new).is_available());
-
-        // Step 3 (marker switch) fails: the new tree exists but is not active. The marker write
-        // is `ms_atomic_file`'s, so the failure is injected there (this thread only).
-        ms_atomic_file::arm_fault(Some(ms_atomic_file::FaultPoint::TempWrite));
-        let marker_switch = publish_generation(&staging, root.path(), &generation_name(&new), &|from, to| fs::rename(from, to));
-        ms_atomic_file::arm_fault(None);
-        assert!(marker_switch.is_err());
-        assert!(root.path().join(generation_name(&new)).join("Lin/lib.so").is_file());
-        assert!(probe_package(root.path(), &old).is_available());
-        assert!(!probe_package(root.path(), &new).is_available());
-
-        // The next run repairs the interrupted switch.
-        let archive = package_zip(root.path());
-        extract_waifu2x_package(&archive, root.path(), &generation_name(&new), &AtomicBool::new(false), &tx).expect("repair");
-        assert!(probe_package(root.path(), &new).is_available());
-        assert!(!root.path().join(generation_name(&old)).exists());
-    }
-
-    #[test]
-    fn an_unmarked_tree_is_never_available() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let package = package_for(b"x", Some(NEW_SHA));
-        install_by_hand(root.path(), &package);
-        fs::remove_file(root.path().join(ACTIVE_MARKER)).expect("drop marker");
-        assert!(!probe_package(root.path(), &package).is_available());
-        fs::write(root.path().join(ACTIVE_MARKER), "gen-somethingelse\n").expect("foreign marker");
-        assert!(!probe_package(root.path(), &package).is_available());
-    }
-
-    #[test]
-    fn extraction_rejects_unsafe_entries_and_publishes_nothing() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let archive = root.path().join("pkg.zip");
-        fs::write(&archive, zip_bytes(&[("Lin/lib.so", b"library"), ("../evil", b"x")])).expect("write zip");
-        let (tx, _rx) = mpsc::channel();
-        let err = extract_waifu2x_package(&archive, root.path(), "gen-test", &AtomicBool::new(false), &tx).expect_err("unsafe entry");
-        assert!(err.log_message.contains("unsafe waifu2x zip entry"), "{}", err.log_message);
-        assert!(!root.path().join("gen-test").exists());
-        assert!(!root.path().join(ACTIVE_MARKER).exists());
-    }
-
-    #[test]
-    fn extraction_honours_cancel() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let archive = root.path().join("pkg.zip");
-        fs::write(&archive, zip_bytes(&[("Lin/lib.so", b"library")])).expect("write zip");
-        let (tx, _rx) = mpsc::channel();
-        let err = extract_waifu2x_package(&archive, root.path(), "gen-test", &AtomicBool::new(true), &tx).expect_err("cancelled");
-        assert!(err.log_message.contains("cancelled"), "{}", err.log_message);
-        assert!(!root.path().join("gen-test").exists());
+    fn the_probe_follows_the_capability_table() {
+        assert_eq!(package_store::package().is_ok(), ms_platform::PlatformFeature::Waifu2xUpscaler.is_available());
+        if package_store::package().is_err() {
+            assert!(!probe_waifu2x_backend().is_available());
+        }
     }
 }

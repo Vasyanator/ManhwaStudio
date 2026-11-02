@@ -5,6 +5,7 @@ File: tools/model_pins/test_compute_pins.py
 Covers: plain and resumed downloads, a server that ignores Range, transient retries with the
 injected sleep (budget reset after progress), short bodies, permanent 4xx, 416 on a complete
 part, the Drive interstitial, HF revision/tree resolution with LFS and git-blob cross-checks,
+listing-only pins (``sha_from_tree``, ``hf_tree_sizes``),
 Surya manifest expansion with path-traversal refusal, zip-member md5 cross-checks, GitHub asset
 digest checks, per-source failure isolation and the scratch-inside-repo refusal.
 
@@ -245,6 +246,74 @@ class SourceTest(Base):
         self.assertEqual([r["path"] for r in res["rows"]], ["unet/config.json", "unet/model.fp16.safetensors"])
         self.assertTrue(res["rows"][0]["checks"]["tree_git_blob_match"])
         self.assertTrue(res["rows"][1]["checks"]["tree_lfs_sha256_match"])
+
+    def _hf_script(self, tree: list[dict[str, Any]]) -> tuple[str, dict[str, list[Any]]]:
+        """A scripted ``o/r`` repository at one commit (revision API + tree page)."""
+        commit = "b" * 40
+        h = cp.HF_ENDPOINT
+        return commit, {
+            f"{h}/api/models/o/r/revision/main": [ok(json.dumps({"sha": commit}).encode())],
+            f"{h}/api/models/o/r/tree/{commit}?recursive=1": [ok(json.dumps(tree).encode())],
+        }
+
+    def test_sha_from_tree_pins_lfs_without_a_request_and_hashes_small_files(self) -> None:
+        cfg = b'{"x": 1}'
+        git = hashlib.sha1(f"blob {len(cfg)}\0".encode() + cfg).hexdigest()
+        big_sha = sha(b"never fetched")
+        tree = [
+            {"type": "file", "path": "config.json", "size": len(cfg), "oid": git},
+            {"type": "file", "path": "m.gguf", "size": 12 << 30, "oid": "z", "lfs": {"oid": big_sha, "size": 12 << 30}},
+        ]
+        commit, script = self._hf_script(tree)
+        config_url = f"{cp.HF_ENDPOINT}/o/r/resolve/{commit}/config.json"
+        script[config_url] = [ok(cfg)]
+        ctx, opener = self.ctx(script)
+        res = cp.process_source(ctx, {"id": "h", "kind": "hf_repo", "repo": "o/r", "sha_from_tree": True, "paths": ["config.json", "m.gguf"]})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual([url for url, _ in opener.requests if "/resolve/" in url], [config_url], "only the small file is fetched")
+        config, weights = res["rows"]
+        self.assertEqual((weights["size"], weights["sha256"]), (12 << 30, big_sha))
+        self.assertEqual(weights["checks"]["tree_lfs_sha256_match"], "listing")
+        self.assertEqual(config["sha256"], sha(cfg))
+        self.assertTrue(config["checks"]["tree_git_blob_match"])
+
+    def test_sha_from_tree_refuses_a_large_non_lfs_file_and_a_malformed_lfs_entry(self) -> None:
+        huge = {"type": "file", "path": "weights.bin", "size": cp.SMALL_BODY_LIMIT + 1, "oid": "z"}
+        bad_lfs = {"type": "file", "path": "m.gguf", "size": 10, "oid": "z", "lfs": {"oid": "not-hex", "size": 10}}
+        for entry in (huge, bad_lfs):
+            _, script = self._hf_script([entry])
+            ctx, opener = self.ctx(script)
+            res = cp.process_source(ctx, {"id": "h", "kind": "hf_repo", "repo": "o/r", "sha_from_tree": True, "paths": [entry["path"]]})
+            self.assertEqual(res["status"], "failed", res)
+            self.assertFalse([url for url, _ in opener.requests if "/resolve/" in url])
+
+    def test_hf_tree_sizes_lists_without_a_download_and_writes_sorted_json(self) -> None:
+        tree = [
+            {"type": "file", "path": "b/two.bin", "size": 2, "oid": "x"},
+            {"type": "file", "path": "a/one.bin", "size": 1, "oid": "y", "lfs": {"oid": "0" * 64, "size": 1}},
+            {"type": "directory", "path": "a"},
+        ]
+        commit, script = self._hf_script(tree)
+        ctx, opener = self.ctx(script)
+        res = cp.process_source(ctx, {"id": "m", "kind": "hf_tree_sizes", "repo": "o/r"})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(res["commit"], commit)
+        self.assertEqual(list(res["sizes"].items()), [("a/one.bin", 1), ("b/two.bin", 2)])
+        self.assertEqual(len(opener.requests), 2)
+        out = self.tmp / "sizes.json"
+        cp.write_sizes([res], out)
+        self.assertEqual(json.loads(out.read_text()), {"a/one.bin": 1, "b/two.bin": 2})
+        self.assertIn('"a/one.bin": 1', cp.render_snippets([res]))
+
+    def test_hf_tree_sizes_filters_and_write_sizes_refuses_a_failed_listing(self) -> None:
+        _, script = self._hf_script([{"type": "file", "path": "a.bin", "size": 1, "oid": "x"}, {"type": "file", "path": "b.txt", "size": 2, "oid": "y"}])
+        ctx, _ = self.ctx(script)
+        res = cp.process_source(ctx, {"id": "m", "kind": "hf_tree_sizes", "repo": "o/r", "allow_patterns": ["*.bin"]})
+        self.assertEqual(res["sizes"], {"a.bin": 1})
+        out = self.tmp / "sizes.json"
+        with self.assertRaises(cp.PinError):
+            cp.write_sizes([{"id": "m", "status": "failed"}], out)
+        self.assertFalse(out.exists())
 
     def test_manifest_source_expands_files_and_refuses_traversal(self) -> None:
         base = "https://models.test/det/v1"

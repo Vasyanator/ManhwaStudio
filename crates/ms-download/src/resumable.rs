@@ -8,7 +8,7 @@ Rust downloader uses it: today the pinned external-model downloader
 main-repository downloader (`ms_sysprobe::ai_models`, size learned from the server).
 
 Key items:
-- `RangeFetcher` + `FetchResponse` (+ `RemoteIdentity`) + `FetchError` + `classify_status()`: the HTTP seam;
+- `RangeFetcher` + `FetchResponse` (+ `RemoteIdentity`, `content_type`) + `FetchError` + `classify_status()`: the HTTP seam;
   `UreqFetcher` (built from `FetcherConfig`: user agent, bearer, extra headers, timeouts) is
   the production implementation, tests inject in-memory ones.
 - `RetryPolicy`: capped exponential backoff with an injected sleep.
@@ -61,6 +61,10 @@ pub struct FetchResponse {
     /// Which version of the remote object answered, when the server said so (see
     /// [`RemoteIdentity`]); `None` when it sent no entity tag.
     pub identity: Option<RemoteIdentity>,
+    /// The final response's `Content-Type` header as sent (parameters included), `None` when
+    /// absent. Fetchers that have no such notion (scripted test servers) answer `None`; the
+    /// value decides nothing in this module, [`crate::reject_html::RejectHtml`] reads it.
+    pub content_type: Option<String>,
     /// The streamed body.
     pub body: Box<dyn Read + Send>,
 }
@@ -736,7 +740,8 @@ impl RangeFetcher for UreqFetcher {
                 other => return Err(FetchError::Permanent { detail: format!("unexpected HTTP status {other}"), status: Some(other) }),
             };
             let identity = RemoteIdentity::from_headers(linked_etag.as_deref(), response.header("ETag"));
-            return Ok(FetchResponse { status, total_len, identity, body: Box::new(response.into_reader()) });
+            let content_type = response.header("Content-Type").map(str::to_owned);
+            return Ok(FetchResponse { status, total_len, identity, content_type, body: Box::new(response.into_reader()) });
         }
         Err(FetchError::Permanent { detail: format!("more than {MAX_REDIRECTS} redirects"), status: None })
     }

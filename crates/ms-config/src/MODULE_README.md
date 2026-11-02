@@ -92,6 +92,9 @@ that defines the type.
   sends as `params.prompt_cache_precision_order` and the backend treats as opaque ids.
   The files of each offered format are pinned in `ms_sysprobe::ai_models::external_catalog`;
   the Python backend lists no quants (the ids are opaque to it).
+- `flux1_fill.rs`: `Flux1FillQuant`, the ONE list of FLUX.1 Fill GGUF quants (frozen tokens,
+  default `Q8_0`, an unknown token is refused); the file of each is pinned in
+  `ms_sysprobe::ai_models::external_catalog`.
 - `flux3_weight_format.rs`: `Flux3DitFormat` (native `bf16` / `fp8r` / `nvfp4` + GGUF `q8_0` /
   `q6_k` / `q5_k_m` / `q4_k_m`; default `fp8r`; `all()` in quality order bf16 > fp8r > q8_0 >
   q6_k > q5_k_m > nvfp4 > q4_k_m; `is_native` = the BFL formats the backend locates itself) and
@@ -312,6 +315,8 @@ binary that installs a UI locale). Those crates enable `test-support` from their
   `inpaint/flux2_klein/components.py` (guarded by a test in `lib.rs`).
 - A new FLUX.2 klein weight format or a change of which variant offers it:
   `flux2_weight_format.rs`, then its pinned spec in `ms_sysprobe::ai_models::external_catalog`.
+- A new FLUX.1 Fill quant: `flux1_fill.rs`, then its pinned spec in
+  `ms_sysprobe::ai_models::external_catalog` (`flux1_fill.rs`; its exhaustive match forces it).
 - A new FLUX.3 klein DiT or encoder format: `flux3_weight_format.rs`, then its pinned spec in
   `ms_sysprobe::ai_models::external_catalog` (`flux3_klein.rs`; its exhaustive matches force it).
   Which runtime may run it: `Flux3DitFormat::offered_on`.

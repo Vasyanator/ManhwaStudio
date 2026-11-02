@@ -92,7 +92,7 @@ use ms_config::ImageEditRuntime;
 // and the explicit-download controller and panel block shared with the Translation tab.
 use ms_sysprobe::ai_models::external::ExternalModelSpec;
 use ms_sysprobe::ai_models::external_catalog::{FLUX3_KLEIN_BFL_REPO, flux3_klein_dit_relative_path, flux3_klein_dit_spec, flux3_klein_encoder_relative_path, flux3_klein_encoder_spec, flux3_klein_package_specs_for, flux3_klein_sdcpp_paths};
-use ms_tab_translation::ocr_model_download::{OcrModelDownloadController, OcrModelDownloadState, OcrModelPanelSnapshot, bundle_key};
+use ms_tab_translation::ocr_model_download::{JobKind, OcrModelDownloadController, OcrModelDownloadState, OcrModelPanelSnapshot, bundle_key};
 use ms_tab_translation::panels::ocr_model_download::{ModelDownloadAction, draw_ocr_model_download};
 use crate::tools::base::RegionEditToolBase;
 use crate::tools::region_edit_v2::geometry::{AspectLimit, FrameConstraints};

@@ -11,7 +11,7 @@ Key items:
 Notes:
 The struct and its `Default` are declared in `mod.rs`.
 */
-use crate::tools::mask_generation::{poll_watermark_status, spawn_watermark_status_query};
+use crate::tools::mask_generation::watermark_model_spec;
 use crate::tools::watermark_library::{list_entries, save_entry};
 use crate::tools::watermark_library_window::{
     LibraryArm, LibraryCaptureRefusal, LibraryPanelRequest, remove_scratch_crop,
@@ -97,19 +97,9 @@ impl WatermarkRemovalTool {
         });
     }
 
-    /// Polls the catalog query and arms a new one when it is wanted and nothing
-    /// else is running. The query is never issued while a run is in flight, so
-    /// the backend is not asked mid-download.
-    pub(super) fn poll_and_maybe_query_status(&mut self) {
-        poll_watermark_status(&mut self.status, &mut self.status_rx);
-        if self.status_wanted
-            && self.ai_backend_available
-            && self.status_rx.is_none()
-            && self.session.run_rx.is_none()
-        {
-            self.status_wanted = false;
-            self.status_rx = Some(spawn_watermark_status_query());
-        }
+    /// Keeps the models' download state current.
+    pub(super) fn poll_downloads(&mut self, ctx: &egui::Context) {
+        self.downloads.poll(ctx, watermark_model_spec(&self.settings.model));
     }
 
     /// Snapshot of every page of the chapter, taken on the GUI thread before the editor

@@ -123,11 +123,9 @@ class InpaintLeaseHintTests(unittest.TestCase):
         components = self.root / "components"
         _write(components / "vae" / "w.safetensors", 700)
         with ExitStack() as stack:
-            _service, invoke = _case_flux_fill(stack, self.manager)
-            stack.enter_context(patch.object(flux_fill, "gguf_path", lambda _quant: str(gguf)))
-            stack.enter_context(patch.object(flux_fill, "_components_dir", lambda: str(components)))
+            service, _invoke = _case_flux_fill(stack, self.manager)
             stack.enter_context(patch.object(flux_fill, "resolve_discrete_backend_device", lambda *_a, **_k: "cpu"))
-            self._run(invoke)
+            self._run(lambda: service.inpaint_image_bytes(IMAGE_PNG, MASK_PNG, gguf_path=str(gguf), components_dir=str(components), params={}))
         self._assert_single_call(flux_fill._LEASE_OWNER, _cpu_hint(6700))
 
     def test_flux_fill_cpu_offload_is_host_accounted_without_probing_the_gpu(self) -> None:
@@ -140,10 +138,8 @@ class InpaintLeaseHintTests(unittest.TestCase):
 
         with ExitStack() as stack:
             service, _invoke = _case_flux_fill(stack, self.manager)
-            stack.enter_context(patch.object(flux_fill, "gguf_path", lambda _quant: str(gguf)))
-            stack.enter_context(patch.object(flux_fill, "_components_dir", lambda: str(components)))
             stack.enter_context(patch.object(flux_fill, "resolve_discrete_backend_device", no_probe))
-            self._run(lambda: service.inpaint_image_bytes(IMAGE_PNG, MASK_PNG, params={"cpu_offload": True}))
+            self._run(lambda: service.inpaint_image_bytes(IMAGE_PNG, MASK_PNG, gguf_path=str(gguf), components_dir=str(components), params={"cpu_offload": True}))
         self._assert_single_call(flux_fill._LEASE_OWNER, _cpu_hint(6000))
 
 

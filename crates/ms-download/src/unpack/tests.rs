@@ -8,11 +8,15 @@ already-matching destination kept without opening the archive, replacement of a 
 destination, and the busy guard on a shared destination. Unit tests of `stage_members`:
 zip / tar.gz / tar.zst staging with sizes and digests in `wanted` order, the all-or-nothing
 rule (a missing member removes every temporary), `./` tar-key normalization with symlink and
-directory entries skipped, and the open / read error variants.
+directory entries skipped, and the open / read error variants. Unit tests of `list_members`:
+regular files only, keys usable by `stage_members`, unsafe names refused. tar.xz: staging and
+listing, a truncated or corrupt stream refused after the tar end marker, the decoder memory
+limit.
 
 Notes:
-- Archives are written with `zip::ZipWriter` / `tar::Builder` into self-removing temp
-  directories.
+- Archives are written with `zip::ZipWriter` / `tar::Builder` / `lzma_rust2::XzWriter` into
+  self-removing temp directories. `tar::Builder` refuses unsafe names, so the hostile tar header
+  is written by hand.
 */
 
 use super::*;
@@ -298,4 +302,170 @@ fn unreadable_archives_are_typed_errors() {
 #[test]
 fn staging_path_is_a_tmp_sibling() {
     assert_eq!(staging_path(Path::new("/cache/lib.so.1")), PathBuf::from("/cache/lib.so.1.tmp"));
+}
+
+/// What `list_members` must answer for an archive of [`tar_bytes`]`(lib)`.
+fn tar_listing(lib: &[u8]) -> Vec<(String, u64)> {
+    vec![("pkg/lib.so".to_owned(), len_u64(lib)), ("pkg/other.txt".to_owned(), 5)]
+}
+
+#[test]
+fn zip_listing_names_regular_files_with_sizes() {
+    let root = temp_root("ms-download-list-");
+    let archive = root.path().join("pkg.zip");
+    make_zip(&archive, &[("capi/lib.dll", b"library"), ("readme.txt", b"hi")]);
+    let listed = list_members(&archive, ArchiveKind::Zip).unwrap_or_else(|err| panic!("list: {err}"));
+    // `make_zip` also adds a `dir/` entry, which must not be listed.
+    assert_eq!(listed, vec![("capi/lib.dll".to_owned(), 7), ("readme.txt".to_owned(), 2)]);
+}
+
+#[test]
+fn tar_listing_skips_links_and_its_keys_stage() {
+    let root = temp_root("ms-download-list-");
+    let lib = content(2_500, 9);
+    let archive = root.path().join("pkg.tar.zst");
+    write(&archive, &zstd::stream::encode_all(tar_bytes(&lib).as_slice(), 1).unwrap_or_else(|err| panic!("zstd: {err}")));
+    let listed = list_members(&archive, ArchiveKind::TarZst).unwrap_or_else(|err| panic!("list: {err}"));
+    assert_eq!(listed, tar_listing(&lib));
+
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&tar_bytes(&lib)).unwrap_or_else(|err| panic!("gzip: {err}"));
+    let gz_archive = root.path().join("pkg.tgz");
+    write(&gz_archive, &gz.finish().unwrap_or_else(|err| panic!("gzip finish: {err}")));
+    assert_eq!(list_members(&gz_archive, ArchiveKind::TarGz).ok(), Some(tar_listing(&lib)));
+
+    // A listed key is exactly what `stage_members` matches, `./` prefix or not.
+    let out = root.path().join("out");
+    let pairs: Vec<(&str, PathBuf)> = listed.iter().enumerate().map(|(index, (name, _))| (name.as_str(), out.join(format!("{index}.bin")))).collect();
+    let staged = stage_members(&archive, ArchiveKind::TarZst, &wanted(&pairs)).unwrap_or_else(|err| panic!("stage: {err}"));
+    assert_eq!(staged.iter().map(|member| member.size).collect::<Vec<_>>(), listed.iter().map(|(_, size)| *size).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_parent_escaping_member_refuses_the_whole_listing() {
+    let root = temp_root("ms-download-list-");
+    let archive = root.path().join("evil.zip");
+    make_zip(&archive, &[("good.bin", b"x"), ("../evil.bin", b"y")]);
+    let err = list_members(&archive, ArchiveKind::Zip).err();
+    assert!(matches!(&err, Some(ListError::UnsafeMemberPath { member }) if member == "../evil.bin"), "{err:?}");
+}
+
+#[test]
+fn member_path_safety() {
+    for safe in ["model.pth", "dir/model.pth", "a..b/c..", "dir/.hidden"] {
+        assert!(is_safe_member_path(safe), "{safe}");
+    }
+    for unsafe_name in ["", "/etc/passwd", r"\\share\x", r"C:\x", "C:/x", "../x", "a/../../x", r"a\..\x", ".."] {
+        assert!(!is_safe_member_path(unsafe_name), "{unsafe_name}");
+    }
+}
+
+#[test]
+fn listing_an_unreadable_archive_is_a_typed_error() {
+    let root = temp_root("ms-download-list-");
+    let missing = list_members(&root.path().join("absent.zip"), ArchiveKind::Zip).err();
+    assert!(matches!(missing, Some(ListError::Read(UnpackError::OpenArchive { .. }))), "{missing:?}");
+    let junk = root.path().join("junk.bin");
+    write(&junk, b"not an archive at all");
+    let not_zip = list_members(&junk, ArchiveKind::Zip).err();
+    assert!(matches!(not_zip, Some(ListError::Read(UnpackError::ZipRead { .. }))), "{not_zip:?}");
+}
+
+/// `plain` compressed as one xz stream with the fastest preset.
+fn xz_bytes(plain: &[u8]) -> Vec<u8> {
+    let options = lzma_rust2::XzOptions::with_preset(1);
+    let mut writer = lzma_rust2::XzWriter::new(Vec::new(), options).unwrap_or_else(|err| panic!("xz writer: {err}"));
+    writer.write_all(plain).unwrap_or_else(|err| panic!("xz write: {err}"));
+    writer.finish().unwrap_or_else(|err| panic!("xz finish: {err}"))
+}
+
+/// A tar holding one regular file named `name`, whose header is written by hand: the name goes
+/// straight into the header field, past `tar::Builder`'s own path checks.
+fn tar_with_raw_name(name: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_old();
+    header.as_old_mut().name[..name.len()].copy_from_slice(name);
+    header.set_size(len_u64(body));
+    header.set_mode(0o644);
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_cksum();
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.append(&header, body).unwrap_or_else(|err| panic!("raw entry: {err}"));
+    builder.into_inner().unwrap_or_else(|err| panic!("finish tar: {err}"))
+}
+
+#[test]
+fn tar_xz_members_are_listed_and_staged() {
+    let root = temp_root("ms-download-xz-");
+    let lib = content(200_000, 11);
+    let archive = root.path().join("pkg.tar.xz");
+    write(&archive, &xz_bytes(&tar_bytes(&lib)));
+    assert_eq!(list_members(&archive, ArchiveKind::TarXz).ok(), Some(tar_listing(&lib)));
+    let out = root.path().join("out");
+    let pairs = [("pkg/lib.so", out.join("lib.so"))];
+    let staged = stage_members(&archive, ArchiveKind::TarXz, &wanted(&pairs)).unwrap_or_else(|err| panic!("stage: {err}"));
+    assert_eq!(staged, vec![StagedMember { archive_path: "pkg/lib.so".to_owned(), size: len_u64(&lib), sha256: sha256_hex(&lib) }]);
+    assert_eq!(read(&out.join("lib.so.tmp")), lib);
+}
+
+#[test]
+fn concatenated_xz_streams_decode_as_one_tar() {
+    let root = temp_root("ms-download-xz-");
+    let lib = content(30_000, 12);
+    let plain = tar_bytes(&lib);
+    let (head, tail) = plain.split_at(1024);
+    let archive = root.path().join("pkg.tar.xz");
+    write(&archive, &[xz_bytes(head), xz_bytes(tail)].concat());
+    assert_eq!(list_members(&archive, ArchiveKind::TarXz).ok(), Some(tar_listing(&lib)));
+}
+
+/// The members all precede the tar end marker, so only the check after it notices the damage.
+#[test]
+fn a_tar_xz_without_its_footer_is_refused_and_nothing_stays_staged() {
+    let root = temp_root("ms-download-xz-");
+    let lib = content(5_000, 13);
+    let packed = xz_bytes(&tar_bytes(&lib));
+    let archive = root.path().join("cut.tar.xz");
+    write(&archive, &packed[..packed.len() - 12]);
+    let out = root.path().join("out");
+    let pairs = [("pkg/lib.so", out.join("lib.so"))];
+    let err = stage_members(&archive, ArchiveKind::TarXz, &wanted(&pairs)).err();
+    assert!(matches!(err, Some(UnpackError::TarRead { .. })), "{err:?}");
+    assert_no_staging(&out);
+    let err = list_members(&archive, ArchiveKind::TarXz).err();
+    assert!(matches!(err, Some(ListError::Read(UnpackError::TarRead { .. }))), "{err:?}");
+}
+
+#[test]
+fn a_stream_that_is_not_xz_is_a_typed_error() {
+    let root = temp_root("ms-download-xz-");
+    let junk = root.path().join("junk.tar.xz");
+    write(&junk, b"not an archive at all");
+    let out = root.path().join("out");
+    let pairs = [("m.bin", out.join("m.bin"))];
+    let err = stage_members(&junk, ArchiveKind::TarXz, &wanted(&pairs)).err();
+    assert!(matches!(err, Some(UnpackError::TarRead { .. } | UnpackError::TarEntry { .. })), "{err:?}");
+    assert_no_staging(&out);
+}
+
+#[test]
+fn a_stream_over_the_decoder_memory_limit_is_refused() {
+    let root = temp_root("ms-download-xz-");
+    let archive = root.path().join("pkg.tar.xz");
+    write(&archive, &xz_bytes(&tar_bytes(b"x")));
+    let open = || File::open(&archive).unwrap_or_else(|err| panic!("open: {err}"));
+    let err = list_tar_xz(open(), 1).err();
+    assert!(matches!(err, Some(ListError::Read(UnpackError::TarRead { .. } | UnpackError::TarEntry { .. }))), "{err:?}");
+    assert!(list_tar_xz(open(), XZ_MEMORY_LIMIT_KB).is_ok());
+}
+
+#[test]
+fn an_unsafe_tar_member_refuses_the_listing() {
+    let root = temp_root("ms-download-xz-");
+    for name in [b"../evil.bin".as_slice(), b"/etc/evil.bin", b"a/../../evil.bin"] {
+        let archive = root.path().join("evil.tar.xz");
+        write(&archive, &xz_bytes(&tar_with_raw_name(name, b"payload")));
+        let err = list_members(&archive, ArchiveKind::TarXz).err();
+        let expected = String::from_utf8_lossy(name).into_owned();
+        assert!(matches!(&err, Some(ListError::UnsafeMemberPath { member }) if *member == expected), "{err:?}");
+    }
 }

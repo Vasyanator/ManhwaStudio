@@ -52,20 +52,19 @@ def progress_forwarder(ctx: HandlerContext, method: str) -> "Any":
     """Bind the request's `ProgressEmitter` into a service `progress_callback` for `method`.
 
     Shared by every streaming method of the FLUX handler groups (generation,
-    `component_action`, `prompt_cache.build`, `download.start`): all stream the
-    same `{phase, step, total, label}` frame with an empty blob. A dead peer must never abort the work (a download
-    or a run outlives one client connection), so an emit failure never reaches
+    `component_action`, `prompt_cache.build`): all stream the same
+    `{phase, step, total, label}` frame with an empty blob. A dead peer must never abort the work (a run
+    outlives one client connection), so an emit failure never reaches
     the service: the FIRST one of the request is logged at WARNING with the
     method and the frame (later frames are still attempted; their failures are
     not logged again). A disconnect therefore does not cancel a FLUX.2 run;
     the `cancel` frame is observed only before the service call and after it
     returns (mid-run cancellation is a separate, future feature).
 
-    The three keyword-only arguments are the download's SECOND progress level and
-    are additive: `step`/`total` keep meaning the OVERALL level, so every existing
-    single-level consumer stays correct, and a caller that passes four positional
-    arguments — every service callback that existed before the download — emits
-    exactly the frame it always did. A field left `None` is omitted from the
+    The `file_*` keyword-only arguments are a SECOND, per-file progress level and
+    are additive: `step`/`total` keep meaning the OVERALL level, so a single-level
+    consumer stays correct, and a caller that passes four positional arguments
+    emits exactly the four-field frame. A field left `None` is omitted from the
     frame; a consumer that does not know the three ignores them. `stage` is
     likewise optional: a stable machine id of the step (FLUX.3 klein's
     `region.progress_stages()`) the client localizes, omitted when `None`.

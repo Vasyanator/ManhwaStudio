@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 # The settings surface ManhwaStudio's two shells share: the launcher's settings page and
-# the studio's Settings tab both render the SAME General / AI-backend / Tutorials panes
+# the studio's Settings tab both render the SAME General / AI-backend / Models / Tutorials panes
 # through the double-interface pattern, and both drive the SAME AI-backend supervisor.
 # Neither shell may own them, so they live here.
 #
@@ -97,10 +97,16 @@ ms-os-integration = { path = "../ms-os-integration" }
 ms-sdcpp = { path = "../ms-sdcpp" }
 # `PackageProgress` / `PackageStage`: the progress the sd.cpp install reports to the tab.
 ms-native-package = { path = "../ms-native-package" }
+# The Models pane: the process-global job service, display names, the token row. Below every
+# tab, so this crate still depends on no tab crate.
+ms-model-store = { path = "../ms-model-store" }
 
 [dev-dependencies]
-# Isolated user-config files for the persistence tests (tutorial progress).
+# Isolated user-config files for the persistence tests (tutorial progress) and temp model roots.
 tempfile.workspace = true
+# Same crate as in `[dependencies]`, re-declared only to switch on `test-support`: the locale lock
+# the Models pane's text tests hold.
+ms-config = { path = "../ms-config", features = ["test-support"] }
 
 # The tutorial overlay demo (`examples/tutorial_test/`) imports the crate's own
 # `tutorial::engine`, which exists only with the `tutorial` feature:

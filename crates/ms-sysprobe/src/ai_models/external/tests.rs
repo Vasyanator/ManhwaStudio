@@ -3,13 +3,14 @@ File: crates/ms-sysprobe/src/ai_models/external/tests.rs
 
 Purpose:
 Unit tests of the external-model downloader core (`download_with`), its transient-failure
-retry, and the stat-only status probe (including `Partial` for an unmarked directory
+retry, the stat-only disk-use sum, and the stat-only status probe (including `Partial` for an unmarked directory
 holding some files, whose download fetches only the others), driven by in-memory `RangeFetcher`s (one plain, one
 scripted with drops / short bodies / error statuses) and an injected backoff sleep that only
 records — plus the repair path `verify_with` (shared-file corruption invalidating every
 spec that lists it) and adoption of present-but-unmarked files (`unmarked_files_present`,
 `adopt_external_model`; a fetcher that panics proves no request is made) and the gated-access
-preflight / `AccessDenied` mapping (an injected, recording access probe) — no network, no real waiting, scratch data only under a unique `tempfile`
+preflight / `AccessDenied` mapping (an injected, recording access probe) and delete (tombstone,
+shared-file refcount, failure and re-run, hook, busy keys) — no network, no real waiting, scratch data only under a unique `tempfile`
 directory removed on drop. One opt-in `#[ignore]` test downloads the real Baberu
 spec when `MS_TEST_EXTERNAL_DOWNLOAD=1`.
 
@@ -75,9 +76,9 @@ impl RangeFetcher for FakeFetcher {
         if self.mode == RangeMode::Honour && offset > 0 {
             let start = usize::try_from(offset).map_err(permanent)?;
             let suffix = body.get(start..).ok_or_else(|| classify_status(416, None))?.to_vec();
-            return Ok(FetchResponse { status: FetchStatus::Partial, total_len: Some(total_len(body)), identity: None, body: Box::new(Cursor::new(suffix)) });
+            return Ok(FetchResponse { status: FetchStatus::Partial, total_len: Some(total_len(body)), identity: None, content_type: None, body: Box::new(Cursor::new(suffix)) });
         }
-        Ok(FetchResponse { status: FetchStatus::Full, total_len: Some(total_len(body)), identity: None, body: Box::new(Cursor::new(body.clone())) })
+        Ok(FetchResponse { status: FetchStatus::Full, total_len: Some(total_len(body)), identity: None, content_type: None, body: Box::new(Cursor::new(body.clone())) })
     }
 }
 
@@ -99,6 +100,69 @@ fn url_of(file: &ExternalFile) -> String {
 fn no_probe(repo_id: &str, _cancel: &AtomicBool) -> HfAccess {
     panic!("unexpected access probe of {repo_id}")
 }
+
+/// A one-file Drive spec for a fetcher answering `body` at [`url_of`].
+fn drive_spec(id: &'static str, file_id: &'static str, body: &[u8]) -> &'static ExternalModelSpec {
+    let sha = Box::leak(sha_hex(body).into_boxed_str());
+    let size = u64::try_from(body.len()).expect("a test body fits");
+    let files = Box::leak(Box::new([ExternalFile::direct("weights.pth", size, sha)]));
+    Box::leak(Box::new(ExternalModelSpec { id, source: ExternalSource::GoogleDrive { file_id }, dir: "drive", layout: DirLayout::Shared, files }))
+}
+
+/// Answers every request with an HTML page and HTTP 200, as Drive does at its quota.
+struct HtmlInterstitial;
+
+impl RangeFetcher for HtmlInterstitial {
+    fn fetch(&self, _url: &str, _offset: u64) -> Result<FetchResponse, FetchError> {
+        let page = b"<html>quota exceeded</html>".to_vec();
+        Ok(FetchResponse { status: FetchStatus::Full, total_len: Some(total_len(&page)), identity: None, content_type: Some("text/html; charset=utf-8".to_owned()), body: Box::new(Cursor::new(page)) })
+    }
+}
+
+#[test]
+fn a_drive_interstitial_is_a_permanent_failure_and_nothing_is_staged() {
+    let temp = temp_root();
+    let spec = drive_spec("drive_html", "abc-DEF_1", b"the real file");
+    let cancel = AtomicBool::new(false);
+    let result = download_with(&HtmlInterstitial, &PUBLIC, temp.path(), spec, &cancel, &RetryPolicy::standard(), &mut |_| {});
+    assert!(matches!(result, Err(ExternalModelError::Http { .. })), "{result:?}");
+    let dir = spec.local_dir(temp.path());
+    assert!(!dir.join("weights.pth").exists());
+    assert!(!dir.join(".download").join(spec.id).join("weights.pth.part").exists());
+}
+
+#[test]
+fn a_drive_spec_downloads_and_its_marker_records_the_url_without_a_repo() {
+    let temp = temp_root();
+    let body = b"the real file".to_vec();
+    let spec = drive_spec("drive_ok", "abc-DEF_2", &body);
+    let fetcher = FakeFetcher::new(BTreeMap::from([(url_of(&spec.files[0]), body)]), RangeMode::Honour);
+    let cancel = AtomicBool::new(false);
+    let dir = download_with(&fetcher, &PUBLIC, temp.path(), spec, &cancel, &RetryPolicy::standard(), &mut |_| {}).expect("downloads");
+    assert_eq!(external_model_status(temp.path(), spec), ExternalModelStatus::Installed);
+    let marker = std::fs::read_to_string(spec.marker_path(temp.path())).expect("marker written");
+    let marker: serde_json::Value = serde_json::from_str(&marker).expect("marker parses");
+    assert_eq!(marker["url"], "https://drive.usercontent.google.com/download?id=abc-DEF_2&export=download&confirm=t");
+    assert!(marker.get("repo_id").is_none() && marker.get("revision").is_none());
+    assert!(dir.join("weights.pth").is_file());
+}
+
+#[test]
+fn a_drive_spec_is_refused_unless_it_is_one_direct_file_with_a_plain_id() {
+    let ok = drive_spec("drive_valid", "abc-DEF_3", b"x");
+    assert!(validate_spec(ok).is_ok());
+    assert_eq!(ok.gated_repo(), None);
+    for file_id in ["", "a/b", "a&b=c", "a b"] {
+        let bad = ExternalModelSpec { id: "drive_bad_id", source: ExternalSource::GoogleDrive { file_id }, dir: "drive", layout: DirLayout::Shared, files: ok.files };
+        assert!(matches!(validate_spec(&bad), Err(ExternalModelError::InvalidSpec(_))), "{file_id:?}");
+    }
+    static TWO: [ExternalFile; 2] = [ExternalFile::direct("a", 1, ZERO_SHA), ExternalFile::direct("b", 1, ZERO_SHA)];
+    let two = ExternalModelSpec { id: "drive_two", source: ExternalSource::GoogleDrive { file_id: "abc" }, dir: "drive", layout: DirLayout::Shared, files: &TWO };
+    assert!(matches!(validate_spec(&two), Err(ExternalModelError::InvalidSpec(_))));
+}
+
+/// Any well-formed digest, for specs that only reach validation.
+const ZERO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The remote of an ungated test spec: in-memory URLs, no token, no access probe.
 const PUBLIC: RemoteSource<'static> = RemoteSource { url: &url_of, token_sent: false, probe: &no_probe };
@@ -572,7 +636,7 @@ impl RangeFetcher for ScriptedFetcher {
             Some(Step::Short(len)) => Box::new(Cursor::new(rest[..len.min(rest.len())].to_vec())),
             Some(Step::Status(code, retry_after)) => return Err(classify_status(code, retry_after)),
         };
-        Ok(FetchResponse { status, total_len: Some(total_len(&self.body)), identity: None, body })
+        Ok(FetchResponse { status, total_len: Some(total_len(&self.body)), identity: None, content_type: None, body })
     }
 }
 
@@ -1480,4 +1544,555 @@ fn every_unmarked_file_present_stays_missing_for_adoption_and_a_foreign_marker_i
     let (repin, _) = make_spec("unmarked_all", REV_B, &[("first.bin", &first), ("third.bin", &content(50, 37))]);
     write_json_atomically(&spec.marker_path(root.path()), &Marker::for_spec(spec)).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(external_model_status(root.path(), repin), ExternalModelStatus::Missing);
+}
+
+/// A zip member is 1000 bytes on disk although a download transfers 300.
+#[test]
+fn disk_use_counts_published_sizes_and_staging_never_network_sizes() {
+    let data = content(1000, 40);
+    let archive_body = content(300, 41);
+    let spec = shared_spec("disk_use", "disk_use", vec![member_file("weights.pth", &data, "v1/weights.zip", &archive_body)]);
+    let root = temp_root();
+    assert_eq!(external_model_on_disk_bytes(root.path(), spec), 0);
+
+    let staging = spec.staging_dir(root.path());
+    std::fs::create_dir_all(staging.join("v1")).unwrap_or_else(|err| panic!("{err}"));
+    let part = part_path(&staging, &spec.files[0]);
+    std::fs::write(&part, content(120, 42)).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(external_model_on_disk_bytes(root.path(), spec), 120);
+
+    std::fs::remove_file(&part).unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(join_relative(&staging, "v1/weights.zip"), &archive_body).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(external_model_on_disk_bytes(root.path(), spec), 300);
+
+    std::fs::remove_dir_all(&staging).unwrap_or_else(|err| panic!("{err}"));
+    place(root.path(), spec, "weights.pth", &content(999, 43));
+    assert_eq!(external_model_on_disk_bytes(root.path(), spec), 0, "a file of the wrong size is no published file");
+
+    place(root.path(), spec, "weights.pth", &data);
+    assert_eq!(external_model_on_disk_bytes(root.path(), spec), 1000);
+    assert_eq!(spec.total_bytes(), 300);
+}
+
+// Delete, tombstone and the shared-file refcount.
+
+/// `delete_with` without a hook.
+fn delete(root: &Path, spec: &'static ExternalModelSpec, related: &[&'static ExternalModelSpec]) -> Result<DeleteReport, DeleteError> {
+    delete_with(root, spec, related, None)
+}
+
+/// A delete of `spec` alone, as a plain result.
+fn delete_with(root: &Path, spec: &'static ExternalModelSpec, related: &[&'static ExternalModelSpec], hook: Option<BeforeDeleteHook>) -> Result<DeleteReport, DeleteError> {
+    let outcome = delete_bundle_with(root, &[spec], related, hook);
+    outcome.failure.map_or(Ok(outcome.report), Err)
+}
+
+/// Specs `<prefix>_<n>` of one `Shared` directory: each lists the common detector and a
+/// recognizer of its own, every file a zip member, like EasyOCR. Returns the specs and the server.
+fn detector_family(prefix: &str, count: u8) -> (Vec<&'static ExternalModelSpec>, BTreeMap<String, Vec<u8>>) {
+    let detector = content(800, 61);
+    let det_zip = stored_zip("craft.pth", &detector);
+    let det = member_file("craft.pth", &detector, "craft.zip", &det_zip);
+    let mut bodies = BTreeMap::from([("mem://craft.zip".to_owned(), det_zip)]);
+    let specs = (0..count)
+        .map(|index| {
+            let recognizer = content(300, index);
+            let (name, archive) = (format!("rec_{index}.pth"), format!("rec_{index}.zip"));
+            let zip = stored_zip(&name, &recognizer);
+            let file = member_file(&name, &recognizer, &archive, &zip);
+            bodies.insert(format!("mem://{archive}"), zip);
+            shared_spec(&format!("{prefix}_{index}"), "Family/common", vec![det, file])
+        })
+        .collect();
+    (specs, bodies)
+}
+
+fn install(fetcher: &dyn RangeFetcher, root: &Path, spec: &'static ExternalModelSpec) {
+    run(fetcher, root, spec, &AtomicBool::new(false)).unwrap_or_else(|err| panic!("{err}"));
+}
+
+/// Every name directly inside `dir`, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|err| panic!("{}: {err}", dir.display()));
+    let mut names: Vec<String> = entries.map(|entry| entry.unwrap_or_else(|err| panic!("{err}")).file_name().to_string_lossy().into_owned()).collect();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn deleting_the_only_installed_spec_removes_the_shared_file_and_no_sibling_reads_partial() {
+    // Correction scenario: one script of fourteen installed, then deleted. The thirteen never
+    // installed ones read `Partial` through the detector until it goes; they must not keep it.
+    let (specs, bodies) = detector_family("only_one", 14);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), specs[0]);
+    assert!(matches!(external_model_status(root.path(), specs[1]), ExternalModelStatus::Partial { .. }));
+
+    let report = delete(root.path(), specs[0], &specs).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(report.removed, vec!["rec_0.pth", "craft.pth"]);
+    assert!(report.kept_shared.is_empty());
+    let dir = specs[0].local_dir(root.path());
+    assert!(!dir.join("craft.pth").exists());
+    for spec in &specs {
+        assert_eq!(external_model_status(root.path(), spec), ExternalModelStatus::Missing, "{}", spec.id);
+    }
+    assert_eq!(listing(&dir), vec![format!("{TOMBSTONE_PREFIX}.only_one_0.json")], "a Shared tombstone stays, nothing else");
+}
+
+#[test]
+fn a_shared_file_stays_while_a_sibling_is_installed_and_goes_with_the_last_one() {
+    let (specs, bodies) = detector_family("two_of_three", 3);
+    let root = temp_root();
+    let fetcher = FakeFetcher::new(bodies, RangeMode::Honour);
+    install(&fetcher, root.path(), specs[0]);
+    install(&fetcher, root.path(), specs[1]);
+    let dir = specs[0].local_dir(root.path());
+
+    let report = delete(root.path(), specs[0], &specs).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!((report.removed, report.kept_shared), (vec!["rec_0.pth"], vec!["craft.pth"]));
+    assert!(dir.join("craft.pth").exists());
+    assert_eq!(external_model_status(root.path(), specs[0]), ExternalModelStatus::Missing, "the tombstone, not the kept file, decides");
+    assert!(!unmarked_files_present(root.path(), specs[0]));
+    assert!(delete_leftovers(root.path(), specs[0], &specs).is_empty(), "a kept file is not a leftover");
+    assert_eq!(external_model_status(root.path(), specs[1]), ExternalModelStatus::Installed);
+    // Known reading for the manager pane: a never-installed sibling still reads `Partial` here.
+    assert!(matches!(external_model_status(root.path(), specs[2]), ExternalModelStatus::Partial { .. }));
+
+    let report = delete(root.path(), specs[1], &specs).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(report.removed, vec!["rec_1.pth", "craft.pth"], "the tombstoned first spec holds nothing");
+    assert!(!dir.join("craft.pth").exists());
+    assert_eq!(external_model_status(root.path(), specs[2]), ExternalModelStatus::Missing);
+}
+
+#[test]
+fn a_siblings_in_progress_record_holds_the_shared_file_a_foreign_one_does_not() {
+    let (specs, bodies) = detector_family("in_progress", 2);
+    let (root, other_root) = (temp_root(), temp_root());
+    let fetcher = FakeFetcher::new(bodies, RangeMode::Honour);
+    let record = |root: &Path, marker: &Marker| {
+        let staging = specs[1].staging_dir(root);
+        std::fs::create_dir_all(&staging).unwrap_or_else(|err| panic!("{err}"));
+        write_json_atomically(&staging.join(IN_PROGRESS_MARKER), marker).unwrap_or_else(|err| panic!("{err}"));
+    };
+    install(&fetcher, root.path(), specs[0]);
+    record(root.path(), &Marker::for_spec(specs[1]));
+    let report = delete(root.path(), specs[0], &specs).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(report.kept_shared, vec!["craft.pth"]);
+    assert!(specs[1].staging_dir(root.path()).join(IN_PROGRESS_MARKER).exists(), "a sibling's staging is not touched");
+
+    install(&fetcher, other_root.path(), specs[0]);
+    record(other_root.path(), &Marker::for_spec(specs[0]));
+    let report = delete(other_root.path(), specs[0], &specs).unwrap_or_else(|err| panic!("{err}"));
+    assert!(report.kept_shared.is_empty(), "the record names another identity");
+}
+
+#[test]
+fn a_tombstone_means_missing_and_refuses_adoption_of_any_pin() {
+    let (spec, bodies) = make_spec("tombstoned", REV_A, &[("a.bin", &content(40, 1)), ("b.bin", &content(50, 2))]);
+    let (moved, _) = make_spec("tombstoned", REV_B, &[("a.bin", &content(40, 1)), ("b.bin", &content(50, 2))]);
+    let root = temp_root();
+    place_files(root.path(), spec, &bodies);
+    assert!(unmarked_files_present(root.path(), spec));
+    write_tombstone(root.path(), spec).unwrap_or_else(|err| panic!("{err}"));
+
+    for candidate in [spec, moved] {
+        assert_eq!(external_model_status(root.path(), candidate), ExternalModelStatus::Missing);
+        assert!(!unmarked_files_present(root.path(), candidate));
+        let adopted = adopt_external_model(root.path(), candidate, &AtomicBool::new(false), &mut |_| {});
+        assert!(matches!(adopted, Err(ExternalModelError::NotDownloaded { .. })), "{adopted:?}");
+    }
+    assert!(!spec.local_dir(root.path()).join(COMPLETE_MARKER).exists());
+}
+
+#[test]
+fn a_download_ends_the_tombstone_and_keeps_matching_files_by_hash() {
+    let (spec, bodies) = make_spec("redownload", REV_A, &[("a.bin", &content(40, 3)), ("b.bin", &content(50, 4))]);
+    let root = temp_root();
+    let fetcher = FakeFetcher::new(bodies.clone(), RangeMode::Honour);
+    place_files(root.path(), spec, &bodies);
+    write_tombstone(root.path(), spec).unwrap_or_else(|err| panic!("{err}"));
+
+    install(&fetcher, root.path(), spec);
+    assert!(fetcher.calls().is_empty(), "both files hash to their pin");
+    assert!(!spec.tombstone_path(root.path()).exists());
+    assert_eq!(external_model_status(root.path(), spec), ExternalModelStatus::Installed);
+}
+
+#[test]
+fn an_exclusive_delete_prunes_the_directory_and_is_idempotent() {
+    let (spec, bodies) = make_spec("exclusive_delete", REV_A, &[("sub/deep/a.bin", &content(40, 5)), ("b.bin", &content(50, 6))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), spec);
+    let dir = spec.local_dir(root.path());
+    std::fs::create_dir_all(dir.join(STAGING_DIR)).unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(dir.join(STAGING_DIR).join("left.part"), b"x").unwrap_or_else(|err| panic!("{err}"));
+    let before = crate::ai_models::store_revision::current();
+
+    let report = delete(root.path(), spec, &[spec]).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(report.removed, vec!["b.bin", "sub/deep/a.bin"]);
+    assert!(!dir.exists(), "a complete Exclusive delete leaves no directory, no tombstone");
+    assert!(crate::ai_models::store_revision::current() > before);
+
+    let again = delete(root.path(), spec, &[spec]).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(again, DeleteReport::default());
+    assert!(!dir.exists(), "a re-run recreates nothing");
+}
+
+#[test]
+fn an_exclusive_delete_keeps_a_directory_holding_a_stranger() {
+    let (spec, bodies) = make_spec("exclusive_stranger", REV_A, &[("sub/a.bin", &content(40, 7))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), spec);
+    let dir = spec.local_dir(root.path());
+    std::fs::write(dir.join("sub/notes.txt"), b"mine").unwrap_or_else(|err| panic!("{err}"));
+
+    delete(root.path(), spec, &[spec]).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(read(&dir.join("sub/notes.txt")), b"mine", "never remove_dir_all");
+    assert_eq!(listing(&dir), vec!["sub".to_owned()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_file_delete_leaves_the_tombstone_and_the_leftovers_and_a_rerun_finishes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (spec, bodies) = make_spec("failed_delete", REV_A, &[("b.bin", &content(40, 8)), ("sub/a.bin", &content(50, 9))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), spec);
+    let dir = spec.local_dir(root.path());
+    let locked = dir.join("sub");
+    let mode = |bits| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(bits)).unwrap_or_else(|err| panic!("{err}"));
+    mode(0o555);
+    if std::fs::write(locked.join("probe"), b"x").is_ok() {
+        // Running as root: permissions stop nothing, so the failure cannot be staged.
+        ms_log::runtime_log::log_info("skipping the failed-delete test: permissions are not enforced here");
+        mode(0o755);
+        return;
+    }
+
+    let result = delete(root.path(), spec, &[spec]);
+    mode(0o755);
+    assert!(matches!(&result, Err(DeleteError::Io { path, .. }) if path.ends_with("sub/a.bin")), "{result:?}");
+    assert!(spec.tombstone_path(root.path()).exists());
+    assert!(!dir.join(COMPLETE_MARKER).exists());
+    assert!(!dir.join("b.bin").exists(), "the loop finished after the failure");
+    assert_eq!(delete_leftovers(root.path(), spec, &[spec]), vec!["sub/a.bin"]);
+    assert_eq!(external_model_status(root.path(), spec), ExternalModelStatus::Missing);
+    assert!(!unmarked_files_present(root.path(), spec));
+
+    let report = delete(root.path(), spec, &[spec]).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(report.removed, vec!["sub/a.bin"]);
+    assert!(!dir.exists());
+    assert!(delete_leftovers(root.path(), spec, &[spec]).is_empty());
+}
+
+std::thread_local! {
+    /// The root the observing hook below inspects: a hook is a plain `fn`, it captures nothing.
+    static HOOK_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Refuses, and asserts the tombstone is not there yet.
+fn refusing_hook(target: &DeleteTarget<'_>) -> Result<(), String> {
+    let DeleteTarget::Pinned(specs) = target else { return Err("not pinned".to_owned()) };
+    HOOK_ROOT.with_borrow(|root| {
+        let root = root.as_deref().unwrap_or_else(|| panic!("no hook root"));
+        assert!(specs.iter().all(|spec| !spec.tombstone_path(root).exists()), "the hook runs before any tombstone");
+    });
+    Err("still loaded".to_owned())
+}
+
+std::thread_local! {
+    /// The bundles the counting hook below saw.
+    static HOOK_BUNDLES: std::cell::RefCell<Vec<Vec<&'static str>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records the bundle and lets the delete go on.
+fn counting_hook(target: &DeleteTarget<'_>) -> Result<(), String> {
+    let DeleteTarget::Pinned(specs) = target else { return Err("not pinned".to_owned()) };
+    HOOK_BUNDLES.with_borrow_mut(|bundles| bundles.push(specs.iter().map(|spec| spec.id).collect()));
+    Ok(())
+}
+
+/// The hook covers the bundle in one call, and only what is on disk.
+#[test]
+fn a_bundle_unloads_once_and_deletes_every_spec() {
+    let (first, bodies) = make_spec("bundle_first", REV_A, &[("a.bin", &content(40, 41))]);
+    let (second, more) = make_spec("bundle_second", REV_A, &[("b.bin", &content(40, 42))]);
+    let (absent, _) = make_spec("bundle_absent", REV_A, &[("c.bin", &content(40, 43))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), first);
+    install(&FakeFetcher::new(more, RangeMode::Honour), root.path(), second);
+    HOOK_BUNDLES.set(Vec::new());
+
+    let specs = [first, absent, second];
+    let outcome = delete_bundle_with(root.path(), &specs, &specs, Some(counting_hook));
+    assert!(outcome.failure.is_none(), "{:?}", outcome.failure);
+    assert_eq!(outcome.report.removed, vec!["a.bin", "b.bin"]);
+    assert_eq!(HOOK_BUNDLES.take(), vec![vec![first.id, second.id]]);
+    assert_eq!(external_model_status(root.path(), first), ExternalModelStatus::Missing);
+    assert_eq!(external_model_status(root.path(), second), ExternalModelStatus::Missing);
+}
+
+/// Nothing on disk at all: nothing to release.
+#[test]
+fn a_bundle_with_nothing_on_disk_runs_no_hook() {
+    let (spec, _) = make_spec("bundle_nothing", REV_A, &[("a.bin", &content(40, 44))]);
+    let root = temp_root();
+    HOOK_BUNDLES.set(Vec::new());
+    let outcome = delete_bundle_with(root.path(), &[spec], &[spec], Some(counting_hook));
+    assert!(outcome.failure.is_none(), "{:?}", outcome.failure);
+    assert!(HOOK_BUNDLES.take().is_empty());
+}
+
+/// A guard is not reentrant, so a member two specs of one bundle share must be claimed once.
+#[test]
+fn a_bundle_of_siblings_sharing_a_member_is_not_busy_with_itself() {
+    let (specs, bodies) = detector_family("bundle_family", 2);
+    let root = temp_root();
+    let fetcher = FakeFetcher::new(bodies, RangeMode::Honour);
+    install(&fetcher, root.path(), specs[0]);
+    install(&fetcher, root.path(), specs[1]);
+    let dir = specs[0].local_dir(root.path());
+
+    let outcome = delete_bundle_with(root.path(), &specs, &specs, None);
+    assert!(outcome.failure.is_none(), "{:?}", outcome.failure);
+    assert!(!dir.join("craft.pth").exists(), "the last holder took the shared file with it");
+}
+
+/// The first spec stays installed, not half deleted, when the second cannot go.
+#[test]
+fn a_busy_later_spec_refuses_the_whole_bundle() {
+    let (first, bodies) = make_spec("bundle_free", REV_A, &[("a.bin", &content(40, 45))]);
+    let (held, _) = make_spec("bundle_held", REV_A, &[("b.bin", &content(40, 46))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), first);
+    let before = listing(&first.local_dir(root.path()));
+
+    let _running = BusyGuard::try_acquire(held.id).unwrap_or_else(|_busy| panic!("the id is free"));
+    let specs = [first, held];
+    let outcome = delete_bundle_with(root.path(), &specs, &specs, Some(unreachable_bundle_hook));
+    assert!(matches!(outcome.failure, Some(DeleteError::Busy { id }) if id == held.id), "{:?}", outcome.failure);
+    assert_eq!(outcome.report, DeleteReport::default());
+    assert_eq!(listing(&first.local_dir(root.path())), before);
+    assert_eq!(external_model_status(root.path(), first), ExternalModelStatus::Installed);
+    assert!(!first.tombstone_path(root.path()).exists());
+}
+
+/// A hook a refused bundle must never reach.
+fn unreachable_bundle_hook(_target: &DeleteTarget<'_>) -> Result<(), String> {
+    panic!("every refusal of a bundle comes before the hook")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_later_spec_refuses_the_whole_bundle() {
+    let (first, bodies) = make_spec("bundle_plain", REV_A, &[("a.bin", &content(40, 47))]);
+    let (linked, _) = make_spec("bundle_linked", REV_A, &[("b.bin", &content(40, 48))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), first);
+    let before = listing(&first.local_dir(root.path()));
+    let outside = outside_with("b.bin");
+    let linked_dir = linked.local_dir(root.path());
+    std::fs::create_dir_all(linked_dir.parent().unwrap_or_else(|| panic!("no parent"))).unwrap_or_else(|err| panic!("{err}"));
+    std::os::unix::fs::symlink(outside.path(), &linked_dir).unwrap_or_else(|err| panic!("{err}"));
+
+    let specs = [first, linked];
+    let outcome = delete_bundle_with(root.path(), &specs, &specs, Some(unreachable_bundle_hook));
+    assert!(matches!(&outcome.failure, Some(DeleteError::Symlinked { path }) if *path == linked_dir), "{:?}", outcome.failure);
+    assert_eq!(outcome.report, DeleteReport::default());
+    assert_eq!(listing(&first.local_dir(root.path())), before, "no tombstone, no marker, no file");
+    assert_eq!(external_model_status(root.path(), first), ExternalModelStatus::Installed);
+    assert_eq!(listing(outside.path()), vec!["b.bin".to_owned()]);
+}
+
+/// Real I/O in the middle is the documented partial: what went is reported, what follows stays.
+#[cfg(unix)]
+#[test]
+fn an_io_failure_stops_the_bundle_and_reports_what_went() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (first, bodies) = make_spec("bundle_io_first", REV_A, &[("a.bin", &content(40, 49))]);
+    let (stuck, stuck_bodies) = make_spec("bundle_io_stuck", REV_A, &[("sub/b.bin", &content(40, 50))]);
+    let (last, last_bodies) = make_spec("bundle_io_last", REV_A, &[("c.bin", &content(40, 51))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), first);
+    install(&FakeFetcher::new(stuck_bodies, RangeMode::Honour), root.path(), stuck);
+    install(&FakeFetcher::new(last_bodies, RangeMode::Honour), root.path(), last);
+    let locked = stuck.local_dir(root.path()).join("sub");
+    let mode = |bits| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(bits)).unwrap_or_else(|err| panic!("{err}"));
+    mode(0o555);
+    if std::fs::write(locked.join("probe"), b"x").is_ok() {
+        // Running as root: permissions stop nothing, so the failure cannot be staged.
+        ms_log::runtime_log::log_info("skipping the bundle I/O test: permissions are not enforced here");
+        mode(0o755);
+        return;
+    }
+
+    let specs = [first, stuck, last];
+    let outcome = delete_bundle_with(root.path(), &specs, &specs, None);
+    mode(0o755);
+    assert!(matches!(&outcome.failure, Some(DeleteError::Io { path, .. }) if path.ends_with("sub/b.bin")), "{:?}", outcome.failure);
+    assert_eq!(outcome.report.removed, vec!["a.bin"]);
+    assert_eq!(external_model_status(root.path(), first), ExternalModelStatus::Missing);
+    assert_eq!(external_model_status(root.path(), last), ExternalModelStatus::Installed, "a spec after the failure stays");
+}
+
+#[test]
+fn a_hook_failure_touches_nothing() {
+    let (spec, bodies) = make_spec("hook_refuses", REV_A, &[("a.bin", &content(40, 10))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), spec);
+    let dir = spec.local_dir(root.path());
+    let before = listing(&dir);
+    HOOK_ROOT.set(Some(root.path().to_path_buf()));
+
+    let result = delete_with(root.path(), spec, &[spec], Some(refusing_hook));
+    assert!(matches!(&result, Err(DeleteError::Unload(text)) if text == "still loaded"), "{result:?}");
+    assert_eq!(listing(&dir), before);
+    assert_eq!(external_model_status(root.path(), spec), ExternalModelStatus::Installed);
+}
+
+#[test]
+fn a_held_spec_guard_or_shared_member_key_is_busy_and_touches_nothing() {
+    let (specs, bodies) = detector_family("busy_delete", 2);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), specs[0]);
+    let dir = specs[0].local_dir(root.path());
+    let before = listing(&dir);
+
+    let spec_guard = BusyGuard::try_acquire(specs[0].id).unwrap_or_else(|_busy| panic!("spec id is free"));
+    assert!(matches!(delete(root.path(), specs[0], &specs), Err(DeleteError::Busy { id }) if id == specs[0].id));
+    drop(spec_guard);
+
+    // A sibling extracting the shared detector holds this key.
+    let member = BusyGuard::try_acquire(&member_key(&dir.join("craft.pth"))).unwrap_or_else(|_busy| panic!("member key is free"));
+    assert!(matches!(delete(root.path(), specs[0], &specs), Err(DeleteError::Busy { id }) if id == specs[0].id));
+    drop(member);
+
+    assert_eq!(listing(&dir), before);
+    assert_eq!(external_model_status(root.path(), specs[0]), ExternalModelStatus::Installed);
+    delete(root.path(), specs[0], &specs).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn only_the_windows_sharing_codes_mean_in_use() {
+    for code in [5, 32, 33, 1224] {
+        let error = delete_error(Path::new("x"), std::io::Error::from_raw_os_error(code));
+        assert_eq!(matches!(error, DeleteError::InUse { .. }), cfg!(windows), "os error {code}");
+    }
+    let error = delete_error(Path::new("x"), std::io::Error::from_raw_os_error(2));
+    assert!(matches!(error, DeleteError::Io { .. }));
+}
+
+/// A directory outside the root holding `name`, for a link to point at.
+#[cfg(unix)]
+fn outside_with(name: &str) -> tempfile::TempDir {
+    let outside = temp_root();
+    std::fs::write(outside.path().join(name), b"precious").unwrap_or_else(|err| panic!("{err}"));
+    outside
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_model_directory_refuses_the_delete_and_its_target_is_untouched() {
+    let (spec, _) = make_spec("linked_dir", REV_A, &[("a.bin", &content(40, 12))]);
+    let root = temp_root();
+    let outside = outside_with("a.bin");
+    let dir = spec.local_dir(root.path());
+    std::fs::create_dir_all(dir.parent().unwrap_or_else(|| panic!("no parent"))).unwrap_or_else(|err| panic!("{err}"));
+    std::os::unix::fs::symlink(outside.path(), &dir).unwrap_or_else(|err| panic!("{err}"));
+
+    let result = delete_with(root.path(), spec, &[spec], Some(unreachable_hook));
+    assert!(matches!(&result, Err(DeleteError::Symlinked { path }) if *path == dir), "{result:?}");
+    assert_eq!(listing(outside.path()), vec!["a.bin".to_owned()], "no tombstone, no marker, no removal");
+    assert!(dir.is_symlink());
+}
+
+/// A hook a refused delete must never reach.
+#[cfg(unix)]
+fn unreachable_hook(_target: &DeleteTarget<'_>) -> Result<(), String> {
+    panic!("the link check comes before the hook")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_subdirectory_or_staging_refuses_the_delete() {
+    let (spec, bodies) = make_spec("linked_sub", REV_A, &[("sub/a.bin", &content(40, 13)), ("b.bin", &content(50, 14))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), spec);
+    let dir = spec.local_dir(root.path());
+    let outside = outside_with("a.bin");
+    std::fs::remove_dir_all(dir.join("sub")).unwrap_or_else(|err| panic!("{err}"));
+    std::os::unix::fs::symlink(outside.path(), dir.join("sub")).unwrap_or_else(|err| panic!("{err}"));
+
+    assert!(matches!(delete(root.path(), spec, &[spec]), Err(DeleteError::Symlinked { path }) if path == dir.join("sub")));
+    assert!(dir.join("b.bin").exists(), "the refusal covers the whole delete");
+    assert!(dir.join(COMPLETE_MARKER).exists());
+    assert_eq!(read(&outside.path().join("a.bin")), b"precious");
+
+    std::fs::remove_file(dir.join("sub")).unwrap_or_else(|err| panic!("{err}"));
+    let outside_staging = outside_with("left.part");
+    std::os::unix::fs::symlink(outside_staging.path(), dir.join(STAGING_DIR)).unwrap_or_else(|err| panic!("{err}"));
+    assert!(matches!(delete(root.path(), spec, &[spec]), Err(DeleteError::Symlinked { path }) if path == dir.join(STAGING_DIR)));
+    assert_eq!(read(&outside_staging.path().join("left.part")), b"precious");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_final_file_symlink_is_unlinked_and_its_target_stays() {
+    let (spec, _) = make_spec("linked_file", REV_A, &[("a.bin", &content(40, 15))]);
+    let root = temp_root();
+    let outside = outside_with("weights.bin");
+    let dir = spec.local_dir(root.path());
+    std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("{err}"));
+    std::os::unix::fs::symlink(outside.path().join("weights.bin"), dir.join("a.bin")).unwrap_or_else(|err| panic!("{err}"));
+
+    let report = delete(root.path(), spec, &[spec]).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(report.removed, vec!["a.bin"]);
+    assert!(!dir.exists());
+    assert_eq!(read(&outside.path().join("weights.bin")), b"precious");
+}
+
+#[test]
+fn a_catalog_file_cannot_be_named_like_a_tombstone() {
+    let (spec, _) = make_spec("reserved_tombstone", REV_A, &[(".ms_model_deleted.json", b"x")]);
+    assert!(matches!(validate_spec(spec), Err(ExternalModelError::InvalidSpec(_))));
+    assert!(matches!(delete(Path::new("unused"), spec, &[spec]), Err(DeleteError::InvalidSpec(_))));
+}
+
+#[test]
+fn every_install_and_verify_moves_the_store_revision() {
+    let (spec, bodies) = make_spec("revision", REV_A, &[("a.bin", &content(40, 11))]);
+    let root = temp_root();
+    let before = crate::ai_models::store_revision::current();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), spec);
+    let installed = crate::ai_models::store_revision::current();
+    assert!(installed > before);
+    verify(root.path(), spec, &[spec]).unwrap_or_else(|err| panic!("{err}"));
+    assert!(crate::ai_models::store_revision::current() > installed);
+}
+
+/// A shared file present for a sibling is a published fact of every spec listing it, and only a
+/// spec's own download marks it started.
+#[test]
+fn disk_facts_separate_a_siblings_shared_file_from_a_started_download() {
+    use crate::ai_models::easyocr::{EASYOCR_DETECTOR_FILE, EASYOCR_DIR, EasyOcrScript, easyocr_spec};
+
+    let root = temp_root();
+    let english = easyocr_spec(EasyOcrScript::ALL[0]);
+    let second = easyocr_spec(EasyOcrScript::ALL[1]);
+    assert!(english.shares_file_with(second, EASYOCR_DETECTOR_FILE));
+    assert!(!english.shares_file_with(english, EASYOCR_DETECTOR_FILE), "a spec is no sibling of itself");
+    assert!(!english.shares_file_with(second, "no_such_file.pth"));
+
+    let detector = english.files.iter().find(|file| file.path == EASYOCR_DETECTOR_FILE).expect("every script lists the detector");
+    let dir = root.path().join(EASYOCR_DIR);
+    std::fs::create_dir_all(&dir).expect("dir");
+    // Sparse: only the length is read.
+    std::fs::File::create(dir.join(EASYOCR_DETECTOR_FILE)).and_then(|file| file.set_len(detector.size)).expect("detector");
+
+    let facts = external_model_disk_facts(root.path(), english);
+    assert_eq!(facts, ExternalDiskFacts { published: vec![(EASYOCR_DETECTOR_FILE, detector.size)], staged_bytes: 0, download_started: false });
+    assert_eq!(facts.total_bytes(), external_model_on_disk_bytes(root.path(), english));
+    assert!(matches!(external_model_status(root.path(), english), ExternalModelStatus::Partial { .. }), "the status alone cannot tell this from a started download");
 }

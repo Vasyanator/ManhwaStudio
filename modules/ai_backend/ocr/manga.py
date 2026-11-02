@@ -4,6 +4,8 @@ Hybrid MangaOCR service with ONNX and optional PyTorch backends.
 
 Main responsibilities:
 - Resolve local MangaOCR ONNX weights from `ManhwaStudio_AI_Models/ONNX/MangaOCR/*`.
+- Check the local PyTorch model directory the request names (`manga_torch_dir`); this
+  backend never downloads it, the Rust model catalog does.
 - Build and reuse encoder/decoder ONNX Runtime sessions for the selected provider.
 - Lazily load the original `manga_ocr` PyTorch package only when the PyTorch variant is selected.
 - Keep MangaOCR preprocessing and text postprocessing compatible with the original package.
@@ -117,6 +119,8 @@ class _LeaseContext:
     model_key: str
     settings: ProviderSettings
     needs_load: bool
+    #: The checked `manga_torch_dir` of a `base_torch` run, `None` for the ONNX variants.
+    torch_model_dir: Path | None = None
 
     def mark_loaded(self, unload_callback) -> None:
         self.lease.mark_loaded(unload_callback=unload_callback)
@@ -317,12 +321,13 @@ class _OnnxMangaOcrRuntime:
 class _TorchMangaOcrRuntime:
     """MangaOCR inference backed by the original `manga_ocr` PyTorch package.
 
-    Weights come from the locally cached `kha-white/manga-ocr-base` repository;
-    the runtime never downloads. `force_cpu=True` keeps the model on the CPU even
-    when an accelerator is present; otherwise CUDA/ROCm is preferred over MPS.
+    Weights come from `model_dir`, the application's download of
+    `kha-white/manga-ocr-base`; the runtime never downloads. `force_cpu=True` keeps
+    the model on the CPU even when an accelerator is present; otherwise CUDA/ROCm
+    is preferred over MPS.
     """
 
-    def __init__(self, force_cpu: bool) -> None:
+    def __init__(self, force_cpu: bool, model_dir: Path) -> None:
         try:
             import torch  # type: ignore
             from manga_ocr.ocr import MangaOcrModel, post_process  # type: ignore
@@ -331,24 +336,16 @@ class _TorchMangaOcrRuntime:
             raise RuntimeError(f"manga_ocr runtime imports failed: {exc}") from exc
 
         try:
-            self._processor = ViTImageProcessor.from_pretrained(
-                "kha-white/manga-ocr-base",
-                local_files_only=True,
-            )
-            self._tokenizer = AutoTokenizer.from_pretrained(
-                "kha-white/manga-ocr-base",
-                local_files_only=True,
-            )
-            self._model = MangaOcrModel.from_pretrained(
-                "kha-white/manga-ocr-base",
-                local_files_only=True,
-            )
+            # A `str`: a `Path` is not a repository id, and `local_files_only`
+            # keeps a damaged directory from ever turning into a Hub request.
+            source = str(model_dir)
+            self._processor = ViTImageProcessor.from_pretrained(source, local_files_only=True)
+            self._tokenizer = AutoTokenizer.from_pretrained(source, local_files_only=True)
+            self._model = MangaOcrModel.from_pretrained(source, local_files_only=True)
             self._post_process = post_process
         except Exception as exc:
             raise RuntimeError(
-                "MangaOCR PyTorch init failed. "
-                "The package is available, but its weights are not cached locally or could not be loaded offline: "
-                f"{exc}"
+                f"MangaOCR PyTorch init failed: could not load the model from {model_dir}: {exc}"
             ) from exc
 
         if not force_cpu and torch.cuda.is_available():
@@ -434,7 +431,7 @@ class MangaOcrService:
         lease_ctx = self._begin_model_use()
         try:
             with self._lock:
-                runtime = self._ensure_loaded_locked(lease_ctx.model_key, lease_ctx.settings)
+                runtime = self._ensure_loaded_locked(lease_ctx)
                 # Under the lock and unconditionally: the lease protocol in
                 # `runtime/model_manager.py`.
                 lease_ctx.mark_loaded(
@@ -458,11 +455,21 @@ class MangaOcrService:
         join_newlines: bool = True,
         reflect_strings: bool = False,
         manga_model: Any = None,
+        manga_torch_dir: str | None = None,
     ) -> dict[str, Any]:
-        lease_ctx = self._begin_model_use(manga_model)
+        """Recognize `image_bytes` with the `manga_model` variant.
+
+        `manga_torch_dir` is required for `base_torch` (absolute directory of the
+        downloaded model) and ignored by the ONNX variants.
+
+        # Raises
+        What `_require_torch_model_dir` raises, before any lease is taken;
+        `RuntimeError` for a failed load or inference.
+        """
+        lease_ctx = self._begin_model_use(manga_model, manga_torch_dir)
         try:
             with self._lock:
-                runtime = self._ensure_loaded_locked(lease_ctx.model_key, lease_ctx.settings)
+                runtime = self._ensure_loaded_locked(lease_ctx)
                 # Under the lock and unconditionally: the lease protocol in
                 # `runtime/model_manager.py`.
                 lease_ctx.mark_loaded(
@@ -493,34 +500,36 @@ class MangaOcrService:
             "text": output_text.strip(),
         }
 
-    def _begin_model_use(self, manga_model: Any = None) -> _LeaseContext:
+    def _begin_model_use(self, manga_model: Any = None, manga_torch_dir: str | None = None) -> _LeaseContext:
         settings = self._selected_provider_settings()
         selected_model = self._normalize_model_name(manga_model)
+        torch_model_dir = _require_torch_model_dir(manga_torch_dir) if selected_model == "base_torch" else None
         model_key = f"{self.MODEL_KEY_PREFIX}:{selected_model}:{settings.cache_key()}"
         lease = self._model_manager.begin_model_use(
             model_key,
             unload_callback=lambda: self._unload_key(model_key),
             owner=_LEASE_OWNER,
-            hint=self._footprint_hint(selected_model, settings),
+            hint=self._footprint_hint(selected_model, settings, torch_model_dir),
         )
         return _LeaseContext(
             lease=lease,
             model_key=model_key,
             settings=settings,
             needs_load=bool(lease.needs_load),
+            torch_model_dir=torch_model_dir,
         )
 
-    def _footprint_hint(self, model_name: str, settings: ProviderSettings) -> FootprintHint:
+    def _footprint_hint(
+        self, model_name: str, settings: ProviderSettings, torch_model_dir: Path | None = None
+    ) -> FootprintHint:
         """Pre-load size of `model_name` for the residency arbiter.
 
         ONNX: the encoder + decoder files `_OnnxMangaOcrRuntime` opens, on the
-        EP's device. PyTorch: the weights sit in the Hugging Face cache, whose
-        files are not resolved before the load, so only the device is given
-        (the arbiter's unknown-size default, replaced after a clean load).
+        EP's device. PyTorch: the whole of `torch_model_dir`, on the torch device.
         """
-        if model_name == "base_torch":
+        if torch_model_dir is not None:
             selected_device = str(self._ai_device_service.get_state().get("selected_device") or "cpu")
-            return FootprintHint(device="cpu" if self._torch_force_cpu(selected_device) else selected_device)
+            return hint_from_files([torch_model_dir], "cpu" if self._torch_force_cpu(selected_device) else selected_device)
         model_dir = self._model_dir(model_name)
         return hint_from_files([model_dir / ENCODER_FILE_NAME, model_dir / DECODER_FILE_NAME], settings.footprint_device(), onnx=True)
 
@@ -597,9 +606,10 @@ class MangaOcrService:
 
     def _ensure_loaded_locked(
         self,
-        model_key: str,
-        settings: ProviderSettings,
+        lease_ctx: _LeaseContext,
     ) -> _OnnxMangaOcrRuntime | _TorchMangaOcrRuntime:
+        model_key = lease_ctx.model_key
+        settings = lease_ctx.settings
         if self._runtime is not None and self._runtime_key == model_key:
             return self._runtime
 
@@ -609,11 +619,17 @@ class MangaOcrService:
         model_name = self._normalize_model_name(model_key.split(":")[1] if ":" in model_key else None)
         try:
             if model_name == "base_torch":
+                # `_begin_model_use` set `torch_model_dir` for every `base_torch`
+                # key: the key's variant and the directory come from one decision.
+                torch_model_dir = lease_ctx.torch_model_dir
+                if torch_model_dir is None:
+                    raise RuntimeError("MangaOCR PyTorch lease carries no model directory.")
                 selected_device = str(
                     self._ai_device_service.get_state().get("selected_device") or "cpu"
                 )
                 runtime = _TorchMangaOcrRuntime(
-                    force_cpu=self._torch_force_cpu(selected_device)
+                    force_cpu=self._torch_force_cpu(selected_device),
+                    model_dir=torch_model_dir,
                 )
                 log.info(
                     "MangaOCR PyTorch runtime ready: model=%s selected_device=%s",
@@ -665,6 +681,26 @@ class MangaOcrService:
         self._model_manager.mark_unloaded(model_key)
         log.info("MangaOCR runtime unloaded: model_key=%s", model_key)
         return True
+
+
+def _require_torch_model_dir(manga_torch_dir: str | None) -> Path:
+    """Return `manga_torch_dir` as a `Path` when it is an existing absolute directory.
+
+    # Raises
+    `ValueError` for an absent, empty or relative value (naming the field);
+    `FileNotFoundError` ("not downloaded") for a missing directory. The user-facing
+    "download it" text and its button are Rust's: it refuses the run before sending
+    the request.
+    """
+    normalized = str(manga_torch_dir or "").strip()
+    if not normalized:
+        raise ValueError("Field 'manga_torch_dir' is required for the base_torch model.")
+    path = Path(normalized)
+    if not path.is_absolute():
+        raise ValueError(f"Field 'manga_torch_dir' must be an absolute path: {normalized}")
+    if not path.is_dir():
+        raise FileNotFoundError(f"MangaOCR PyTorch model is not downloaded: directory does not exist: {normalized}")
+    return path
 
 
 def _log_softmax(logits: np.ndarray) -> np.ndarray:

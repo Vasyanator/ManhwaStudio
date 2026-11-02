@@ -2,7 +2,7 @@
 
 ## Purpose
 The settings surface ManhwaStudio's TWO shells share. The launcher's settings page and the
-studio's Settings tab render the same General / AI-backend / Tutorials panes and drive the
+studio's Settings tab render the same General / AI-backend / Models / Tutorials panes and drive the
 same AI-backend supervisor, so neither shell may own them. Re-exported by the binary under
 the module names its call sites already use (`crate::settings_shared`,
 `crate::general_settings_panel`, `crate::ai_backend_supervisor`,
@@ -33,7 +33,8 @@ Layer position: above `ms-widgets` / `ms-config` / `ms-sysprobe` / `ms-backend-i
 package and its progress type) / `ms-project` (the storage-mode driver) / `ms-os-integration`
 (native only: the OS-record probe behind the registration warnings) and `ms-local-ai`
 (`backend_health`: the health snapshot and probe-command model; `local_ai`: the process's
-local-AI availability and effective runtime). It depends on NO tab crate, and the tabs never
+local-AI availability and effective runtime) / `ms-model-store` (native only: the Models pane's
+job service, names and token row). It depends on NO tab crate, and the tabs never
 depend back on this crate; if a reference in either direction appears, the layering is wrong,
 not the dependency list.
 
@@ -42,9 +43,9 @@ not the dependency list.
 - `../examples/`: the `tutorial_test` overlay demo (`required-features = ["tutorial"]`); see
   `../examples/MODULE_README.md`.
 - `settings_shared.rs`: the menu-level layer — `SettingsSectionId`, `sections_for`,
-  `title_key`, `SharedSettingsPanels`, which owns the three shared panes, and
+  `title_key`, `SharedSettingsPanels`, which owns the four shared panes, and
   `with_item_badge`, the one layout rule for an item's inline warning badge. The studio
-  Settings tab shows six sections: the shared General, AiBackend and Tutorials (the last only
+  Settings tab shows seven sections: the shared General, AiBackend, Models and Tutorials (the last only
   with the `tutorial` feature) plus its own CanvasRibbon, Typesetting and Hotkeys; the launcher
   adds its own SystemInfo, AiComputations, TorchUpgrade, PythonEnvironment and (Windows and
   Linux only, a `cfg`-gated `SECTIONS` row) SystemRegistration. `SettingsDeepLink`
@@ -80,6 +81,9 @@ not the dependency list.
   the locale-catalog helpers the launcher's first-run language modal reuses. Its projects-root
   "Browse" button uses the non-blocking `ms_platform::file_dialog` (`PickDirectoryPath`, polled
   each frame) and is drawn only where `PlatformFeature::PersistentDirectoryPicker` is available.
+- `models_panel/`: the Models pane (own `MODULE_README.md`, native only, section order 45 on both
+  surfaces): every registry model with its state, size and Download / Resume / Verify / Delete,
+  disk use and leftovers, over `ms_model_store::jobs`. View state only; the job is process-global.
 - `large_models_panel.rs`: the AI pane's «Большие модели» section, drawn under the small-model
   limit (`draw_model_manager`): one line per pool entry (from the PUSHED health snapshot,
   `AiBackendHealthSnapshot::large_pool` — no polling), the two hard caps (`ByteCapEdit`, sent
@@ -225,6 +229,7 @@ not the dependency list.
   `storage_mode.rs`.
 - To add a settings section, see `settings_shared.rs` (`SettingsSectionId`, `sections_for`,
   `title_key`) and add both halves of the double interface in the new pane.
+- To change what the Models pane shows or does, see `models_panel/MODULE_README.md`.
 - To change what the large-model section shows or does, see `large_models_panel.rs` (the wire
   client and its types are `ms_local_ai::large_models`).
 - To change how native builds are grouped or labelled, or the wording of a fallback reason, see

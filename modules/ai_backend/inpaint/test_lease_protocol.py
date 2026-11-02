@@ -179,17 +179,21 @@ def _case_flux_fill(
 ) -> tuple[Any, Callable[[], None]]:
     service = flux_fill.FluxFillInpaintService(manager)
 
-    def ensure(_normalized: dict[str, Any], model_key: str) -> _StubModel:
+    def ensure(_normalized: dict[str, Any], _gguf: str, _components: str, model_key: str) -> _StubModel:
         service._pipe = _StubModel()
         service._active_key = model_key
         return service._pipe
 
     stack.enter_context(patch.object(flux_fill, "_clear_torch_cache", lambda: None))
-    stack.enter_context(patch.object(service, "ensure_model", lambda _quant, _cb, _cancel=None: None))
+    stack.enter_context(patch.object(flux_fill, "require_paths", lambda gguf, components: (gguf, components)))
     stack.enter_context(patch.object(service, "_ensure_pipeline_locked", ensure))
     stack.enter_context(patch.object(service, "_generate_locked", _explode))
     return service, lambda: service.inpaint_image_bytes(
-        IMAGE_PNG, MASK_PNG, params={"mode": "inpaint"}
+        IMAGE_PNG,
+        MASK_PNG,
+        gguf_path="/models/flux.gguf",
+        components_dir="/models/flux-components",
+        params={"mode": "inpaint"},
     )
 
 

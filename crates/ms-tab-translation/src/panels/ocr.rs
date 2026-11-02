@@ -40,9 +40,10 @@ UI specifics:
   and a Cancel -> `OcrPanelActions::cancel_model_download`.
 - Legacy local PaddleOCR engine keys are normalized back to `PaddleOCR`
   by the Translation tab loader.
-- External-model engines (Baberu OCR, PaddleOCR-VL, EasyOCR, Surya) show the shared download
-  block (`panels::ocr_model_download`) for their bundle (`ocr::external_model_specs`: EasyOCR
-  the model of the selected languages' script, Surya both checkpoints) under their options;
+- External-model engines (Baberu OCR, PaddleOCR-VL, EasyOCR, Surya, MangaOCR's PyTorch choice)
+  show the shared download block (`panels::ocr_model_download`) for their bundle
+  (`ocr::external_model_specs`: EasyOCR the model of the selected languages' script, Surya both
+  checkpoints) under their options;
   their load button is enabled only once the bundle is `Installed`. An EasyOCR language list
   easyocr cannot read is explained by a red line (`ocr::easyocr_lang_error_message`) and
   blocks the load button instead. Baberu OCR sits on the second engine
@@ -69,11 +70,12 @@ UI specifics:
 use crate::model_download_status::draw_model_download_status;
 use crate::ocr::{
     CharReplacementRule, OcrEngine, OcrLoadState, OcrRecognizeResult, default_ai_api_ocr_instruction,
-    easyocr_lang_error_message, easyocr_selection, external_model_specs, is_default_ai_api_ocr_instruction,
+    easyocr_lang_error_message, easyocr_selection, external_model_specs, is_default_ai_api_ocr_instruction, manga_model_is_torch,
 };
 use crate::ocr_model_download::{OcrModelPanelSnapshot, bundle_key};
 use crate::panels::ocr_model_download::{ModelDownloadAction, draw_ocr_model_download, load_blocked_reason};
 use crate::panels::section_header_button;
+pub(crate) use ms_model_store::display::paddle_vl_variant_label;
 use ms_sysprobe::ai_models::ModelDownloadEvent;
 use ms_sysprobe::ai_models::external_catalog::PaddleVlVariant;
 use ms_ai_api::{AiApiConnectionActions, AiApiConnectionState, GenerationSnapshot, draw_connection, draw_generation_status};
@@ -371,11 +373,7 @@ pub(crate) fn selected_mode_requirement(options: &OcrPanelOptions) -> Option<AiR
         // MangaOCR runs on the runtime of its selected model: the `base_torch`
         // export needs PyTorch, the ONNX exports need onnxruntime.
         OcrEngine::MangaOcr => {
-            if options
-                .manga_model
-                .trim()
-                .eq_ignore_ascii_case("base_torch")
-            {
+            if manga_model_is_torch(&options.manga_model) {
                 Some(AiRequirement::Torch)
             } else {
                 Some(AiRequirement::Onnx)
@@ -692,7 +690,7 @@ pub(crate) fn draw_ocr_panel(
     // The snapshot was taken before this frame's engine / variant widgets: right after a
     // switch it describes the previous model, so it is drawn only for the spec it belongs
     // to (the next frame brings the new spec's snapshot).
-    let selected_specs = external_model_specs(options.engine, options.paddle_vl_model, &options.easy_langs);
+    let selected_specs = external_model_specs(options.engine, &options.manga_model, options.paddle_vl_model, &options.easy_langs);
     let selected_key = bundle_key(&selected_specs);
     if !selected_specs.is_empty()
         && let Some(snapshot) = model.download
@@ -1006,16 +1004,6 @@ fn disabled_manga_model_choice(
         return true;
     }
     false
-}
-
-/// Localized label of a PaddleOCR-VL weight variant (the persisted identity is
-/// `PaddleVlVariant::key`, never this text).
-pub(crate) fn paddle_vl_variant_label(variant: PaddleVlVariant) -> &'static str {
-    match variant {
-        PaddleVlVariant::Official16 => t!("translation.ocr_panel.paddle_vl_model_official_1_6"),
-        PaddleVlVariant::Official15 => t!("translation.ocr_panel.paddle_vl_model_official_1_5"),
-        PaddleVlVariant::MangaJa => t!("translation.ocr_panel.paddle_vl_model_manga_ja"),
-    }
 }
 
 /// The PaddleOCR-VL weight-variant dropdown (modeled on the MangaOCR model dropdown) plus

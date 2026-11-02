@@ -47,7 +47,7 @@ root package (src/: lib.rs + thin main.rs, startup/, shell/, studio.rs, tabs/set
   <- ms-tools
   <- ms-canvas
   <- ms-models / ms-tabs-simple / ms-installer / ms-ai-api
-  <- ms-studio-tab / ms-region-postprocess
+  <- ms-studio-tab / ms-region-postprocess / ms-model-store
   <- ms-project / ms-widgets / ms-native-runtime / ms-local-ai
   <- ms-page-ops / ms-sysprobe / ms-onnx-runtime / ms-sdcpp / ms-window-geometry / ms-os-integration / ms-input
   <- ms-config / ms-text-render / ms-native-package
@@ -169,6 +169,16 @@ shared wiki view). The studio never references
   global and local CIELAB colour match, inward feather, composite over the original, the cached
   re-derivation `RegionPostprocessor`, the cv2-exact ellipse dilation (also the FLUX.2 latent mask
   built before a run) and the «Постобработка» section body UI. Core GUI-free, no I/O, no logging.
+- `ms-model-store` — the app-managed model download stack shared by the tabs (and, above it, any
+  surface without a tab crate): the per-spec install status and bundle download / verify /
+  adoption controller, how a running model download reads (`status_view`), the download block,
+  the model display names and byte-size text, the Hugging Face token row, the process-global
+  job service (`jobs`: one download / verify / adoption / delete at a time, outliving every
+  screen; a controller is a per-screen view of it) and the before-delete hook (`unload`). Catalog,
+  pins and the blocking downloader stay in `ms-sysprobe`; this crate runs them off the GUI thread
+  and shows them. Below `ms-settings-ui`, the tab crates and `ms-launcher`; `ms-tab-translation`
+  keeps compatibility paths (`ocr_model_download`, `model_download_status`,
+  `panels::ocr_model_download`) that `ms-tab-cleaning` also imports.
 - `ms-studio-tab` — the `StudioTab` trait: order-free per-tab hooks (input declarations and
   contexts, dock default
   layout, GPU eviction, source-page window, background poll, exit settings, teardown store
@@ -442,9 +452,11 @@ change) through `ms_studio_tab::StudioTab`; drawing and every ordered sequence s
 - **Characters / Terms / Notes / Wiki** — `ms-tabs-simple`: title documents via `ms-docstore`;
   Notes assembles a prompt from characters and terms; `CharactersChanged` makes the app notify
   Notes and Translation. Wiki is shared with the launcher.
-- **Settings** — `src/tabs/settings/` + panes in `ms-settings-ui` (General, AI backend,
+- **Settings** — `src/tabs/settings/` + panes in `ms-settings-ui` (General, AI backend, Models,
   Tutorials are double-interface widgets also used by the launcher); in-app deep links via
-  `navigate_to(SettingsDeepLink)`.
+  `navigate_to(SettingsDeepLink)`. Models (`ms-settings-ui/src/models_panel/`) is the downloaded-models
+  manager: the registry tree Type -> Model -> Part -> Variant, disk use, and download / verify /
+  delete through the job service; its status and disk scans run on workers.
 
 ## 8. Text rendering and fonts
 
@@ -543,23 +555,39 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
   tiling, cuts equal-size RGB tiles and post-processes the stitched maps;
   `textdetector.{ctd,paddle,surya}.forward` only runs the network and returns u8 probability
   maps (wire codec: `ms_backend_ipc::textdetector`).
-- **App-managed models** live under `ManhwaStudio_AI_Models/` and are fetched by Rust through
-  `ms_sysprobe::ai_models` (engine: `ms-download`) before a backend feature initializes them; every
-  download is explicit (never implicit on use), resumable and cancellable. The main model repo is
-  unpinned (size + server identity, LFS sha256 when announced). Third-party models — Baberu OCR,
+- **App-managed models** live under `ManhwaStudio_AI_Models/`, and **Rust is the only downloader**:
+  `ms_sysprobe::ai_models` (engine: `ms-download`) fetches everything before a backend feature
+  initializes it, resumably and cancellably. The Python backend has no download code: its entry
+  sets the Hugging Face offline variables before any library import, and a static test forbids
+  network clients in its model domains. Pinned catalog models are downloaded explicitly, never
+  implicitly on use (a run with missing files is refused naming the button); main-repo models
+  still download on first use, Reline models before processing, waifu2x at its first upscale.
+  **Model registry:** `ai_models::registry` is one static tree (type, model, part, variant leaf ->
+  its artifact, runtimes, dependencies) over the catalog and the main-repo entries; coverage tests
+  require every artifact to have exactly one leaf. `ms_model_store::jobs` runs one job at a time
+  process-wide, and `ai_models::store_revision` moves after every install, verify, adoption and
+  delete, so each panel re-probes. Delete is per file with a refcount over sibling specs, under the
+  spec's busy guard, behind a before-delete unload hook; a tombstone keeps a deleted spec from
+  reading partial or being adopted back, and a symlinked directory is refused untouched.
+  The main model repo is unpinned (size + server identity, LFS sha256 when announced; pre-download
+  sizes come from the generated `main_repo_manifest.json`). Third-party models — Baberu OCR,
   the PaddleOCR-VL variants, EasyOCR (one shared dir, detector stored once), Surya, the SDXL configs,
   the one curated SDXL inpaint repo, FLUX.2 klein 4B and 9B (the BFL packages, the GGUF
-  transformer and Qwen3 encoder quants, the 9B uncensored encoder) and FLUX.3 klein (the BFL package,
-  the unsloth DiT and Qwen3-VL encoder GGUF quants; existing unmarked files are
-  adopted by hash, never re-downloaded) — come from the pinned external catalog
+  transformer and Qwen3 encoder quants, the 9B uncensored encoder), FLUX.3 klein (the BFL package,
+  the unsloth DiT and Qwen3-VL encoder GGUF quants), FLUX.1 Fill (GGUF quants + Flex.1-alpha
+  components), the watermark checkpoints (Google Drive) with their upstream source files and the
+  MangaOCR PyTorch export (existing unmarked files are adopted by hash, never re-downloaded) — come
+  from the pinned external catalog
   (`ai_models::external_catalog`: source, commit/URL, per-file size + sha256; regenerated with
   `tools/model_pins/`), the one owner of those facts. Rust sends the backend absolute paths and the
   backend loads them offline only (`local_files_only`, no library downloads); EasyOCR / Surya
   library versions are pinned to match the catalog. Gated Hugging Face repositories get an
   access preflight (`ai_models::hf_access`: no token / token rejected / terms not accepted) before
-  any transfer, and a 401/403 maps to the same typed answer. The backend itself still downloads
-  only FLUX.1 Fill, watermark and Reline weights, through
-  `engines/model_download.py` (same network rules).
+  any transfer, and a 401/403 maps to the same typed answer. Reline stays a live catalog read by
+  Rust (`ai_models::reline`, unpinned, identity-bound resume, size ceiling); the backend gets
+  `model_path`. waifu2x is a pinned model + library package (`ai_models::waifu2x`) outside the
+  models root. The watermark code pins live in `watermark/code_manifest.json`, read by both sides;
+  the backend re-hashes each file at load and executes the hashed bytes.
 - **GGUF weights.** FLUX.2 klein's (4B and 9B) transformer and text encoder may be GGUF files (format ids
   from `ms_config::Flux2WeightFormat`, opaque to the backend, which reads the quant from the file).
   Every weight file goes through ONE container seam (`runtime/tensor_container`: safetensors or
@@ -643,6 +671,7 @@ logged error); the GUI thread only polls and applies results.
 | sd.cpp package install / removal / status refresh; device probe (short-lived worker); generation in the warm `--sdcpp-worker` child | `ms-sdcpp` (`install`, `status`, `client`, `worker`), driven by `ms-settings-ui` `ai_backend_panel/sdcpp_tab.rs` and the cleaning engines' `shared/sdcpp_run.rs` |
 | Large-model run (admission, per-phase loads and block moves with prefetch, degrade retries) | `modules/ai_backend/runtime/large_models/` (`Session`), driven by the FLUX klein services |
 | Storage-mode conversion job | `ms-settings-ui/src/storage_mode_job.rs` |
+| Model job service (one job at a time: download, verify, adoption, delete; survives launcher <-> studio; a panicking job frees the slot) | `ms-model-store/src/jobs.rs`, viewed by every `OcrModelDownloadController` |
 | Structural page ops, thumbnails, viewer clean decode | `ms-tab-page-manager` + `ms-page-ops` |
 | Typing live render (latest-wins), save, export | `ms-tab-typing/src/tab/` |
 | Custom font compile (one job per recipe key, memory LRU, disk cache, prune) and the editor's latest-wins subset preview | `ms-tab-typing/src/custom_fonts/` + `hybrid_editor/`, compiler `ms-custom-fonts` |

@@ -200,6 +200,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 
 - **Several generations on one region frame** — in the Cleaning region editors, running a generation again before Apply or Cancel keeps the earlier results and adds a new generation, even with a changed prompt or parameters. A row under the frame's buttons switches between them with arrows or a list, «Generation #1: 2/4»; Apply takes the variant on screen, and Cancel stops a running generation or, with none running, drops all results. FLUX, SDXL and the cloud editor have a «Variants per run» setting from 1 to 8: variants are generated one after another, and a pinned seed moves by one per variant. In the cloud editor each variant is a separate paid request. LaMa has no such setting: it has no randomness, so a repeat only differs after changing its parameters. While a result is pending, the mask stays locked, «Erase mask» included.
 - **Merging bubbles from the canvas menu** — the right-click menu of a text bubble on the Translation canvas has «Merge with previous» and «Merge with next». Each item shows a grey piece of the bubble it will merge with (its translation, or its original if the translation is empty). That bubble is removed and its original and translation are added to the current bubble on a new line, at the start or at the end. Image and hint bubbles are skipped, the merge can cross pages, and one undo brings both bubbles back. The order is the one set in the Composition panel.
+- **Downloaded models manager** — a new Models tab in Settings, next to AI backend, in both the launcher and the studio. It lists every model by type, model, part and variant, shows what is downloaded and how much disk all models take, and lets you download, verify and delete any of them without opening its tool. Deleting warns what depends on the model. Reline models and waifu2x are there too.
 
 ### Improvements
 
@@ -208,12 +209,18 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 ### Behaviour changes
 
 - **Bubble order belongs to the canvas** — the order switch in the Composition panel now sets a canvas parameter of the title, and titles keep the order they had. Composition presets no longer store the order: selecting a preset leaves it as it is, and the order no longer counts as a difference from the preset.
+- **Model downloads continue across screens** — a download started anywhere keeps running when you switch between the launcher and the studio, and any screen can show or cancel it. One model job runs at a time.
+- **FLUX.1 Fill, watermark removal and MangaOCR (PyTorch) download explicitly** — these models no longer download by themselves on the first run: their panels have the same download block as FLUX.2 and SDXL, and a run with missing files tells you which button to press. Files already on disk are recognized without downloading them again.
+- **Reline** — the model list is read by the app itself: downloaded models stay visible offline, and a typed model path must be absolute (`~` is no longer expanded).
+- **AI backend works offline** — the backend no longer contacts the network for models; all model downloads go through the app.
 
 ### Fixes
 
 - **Undo of bubble text edits** — after undoing the first edit of a bubble its card kept showing the new text, and the next save could write it back. Undo now restores the card too; the same applies to paste and to machine translation results.
 - **Bubble panel fields no longer jump back** — a character or text entered in the Bubbles panel could briefly or permanently return to the old value right after being saved, and the next keystroke could build on it.
 - **LaMa-MPE in the region editor** — the model no longer stops with the error that the `lama_modernised` folder was not found: it works without this folder, and there is nothing extra to install.
+- **FLUX.1 Fill and Hugging Face access** — loading the model no longer contacts a gated Hugging Face repository for its configuration, so it works without a login.
+- **MangaOCR (PyTorch)** — the option now works: its model can be downloaded, previously nothing could supply it.
 
 ---
 
@@ -421,6 +428,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 
 - **Несколько генераций в одной рамке** — в редакторах области на вкладке «Клин» повторная генерация до применения или отмены сохраняет прежние результаты и добавляет новую, в том числе с изменённым промптом или параметрами. Ряд под кнопками рамки переключает их стрелками или списком: «Генерация #1: 2/4». «Применить» берёт вариант на экране, а «Отменить» останавливает идущую генерацию, а если её нет — убирает все результаты. В FLUX, SDXL и облачном редакторе появилась настройка «Вариантов за запуск» от 1 до 8: варианты создаются по очереди, а закреплённый seed сдвигается на единицу для каждого. В облачном редакторе каждый вариант — отдельный платный запрос. У LaMa такой настройки нет: в ней нет случайности, поэтому повтор отличается только при смене параметров. Пока результат не применён, маска заблокирована, включая кнопку «Стереть маску».
 - **Объединение пузырей из меню холста** — в меню ПКМ текстового пузыря на холсте перевода появились пункты «Объединить с предыдущим» и «Объединить со следующим». В пункте серым показан кусок пузыря, с которым произойдёт объединение (перевод, а если он пуст — оригинал). Этот пузырь удаляется, а его оригинал и перевод добавляются в текущий новой строкой, в начале или в конце. Пузыри-картинки и подсказки пропускаются, объединять можно через границу страниц, одна отмена возвращает оба пузыря. Порядок задаётся на панели компоновки.
+- **Менеджер скачанных моделей** — в настройках появилась вкладка «Модели» рядом с «ИИ бэкендом», и в лаунчере, и в студии. Она показывает все модели по типу, модели, части и варианту, что скачано и сколько места занимают все модели, и позволяет скачать, проверить и удалить любую из них, не открывая инструмент. Перед удалением предупреждает, что от модели зависит. Модели Reline и waifu2x тоже здесь.
 
 ### Улучшения
 
@@ -429,9 +437,15 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 ### Изменения поведения
 
 - **Порядок пузырей стал параметром холста** — переключатель порядка на панели компоновки теперь меняет параметр холста тайтла, а тайтлы сохраняют свой порядок. Пресеты компоновки больше не хранят порядок: выбор пресета его не меняет, и порядок не считается отличием от пресета.
+- **Скачивание моделей переживает смену экрана** — начатая загрузка продолжается при переходе между лаунчером и студией, показать или отменить её можно с любого экрана. Одновременно выполняется одна задача над моделями.
+- **FLUX.1 Fill, удаление водяных знаков и MangaOCR (PyTorch) скачиваются явно** — эти модели больше не загружаются сами при первом запуске: в их панелях появился тот же блок скачивания, что у FLUX.2 и SDXL, а запуск без файлов подскажет, какую кнопку нажать. Уже лежащие на диске файлы распознаются без повторной загрузки.
+- **Reline** — список моделей читает само приложение: скачанные модели видны и без сети, а введённый вручную путь к модели должен быть абсолютным (`~` больше не раскрывается).
+- **ИИ бэкенд работает без сети** — бэкенд больше не обращается в сеть за моделями, все загрузки идут через приложение.
 
 ### Исправления
 
 - **Отмена правок текста пузыря** — после отмены первой правки карточка пузыря продолжала показывать новый текст, а следующее сохранение могло вернуть его обратно. Теперь отмена восстанавливает и карточку; то же относится к вставке и результатам машинного перевода.
 - **Поля панели пузырей больше не откатываются** — персонаж или текст, введённые на панели пузырей, сразу после сохранения могли на время или насовсем вернуться к старому значению, а следующий ввод мог лечь поверх него.
 - **LaMa-MPE в редакторе области** — модель больше не останавливается с ошибкой о ненайденной папке `lama_modernised`: она работает без этой папки, ничего дополнительно устанавливать не нужно.
+- **FLUX.1 Fill и доступ к Hugging Face** — загрузка модели больше не обращается к закрытому репозиторию Hugging Face за конфигурацией, поэтому вход в аккаунт не нужен.
+- **MangaOCR (PyTorch)** — вариант заработал: его модель теперь можно скачать, раньше её неоткуда было взять.

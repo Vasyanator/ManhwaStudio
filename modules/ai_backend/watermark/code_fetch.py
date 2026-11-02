@@ -2,29 +2,27 @@
 File: modules/ai_backend/watermark/code_fetch.py
 
 Purpose:
-Runtime fetch and import of the three upstream watermark-removal networks
-(SLBR, WDNet, SplitNet). None of the three repositories carries a LICENSE file,
-so their source is NEVER vendored into ManhwaStudio: it is downloaded onto the
-user's machine on first use, into
-`ManhwaStudio_AI_Models/side_models/WatermarkRemoval/<model>/src/`, verified by
-SHA-256, and imported without ever being modified.
+Verification and import of the three upstream watermark-removal networks (SLBR,
+WDNet, SplitNet). None of the three repositories carries a LICENSE file, so their
+source is NEVER vendored into ManhwaStudio. The application downloads it onto the
+user's machine (Rust: `ms_sysprobe::ai_models`) into `<model_dir>/src/`, and this
+module hashes it and imports it without ever modifying it. It reaches no network.
 
 Main responsibilities:
-- own the pinned manifest (commit SHA + per-file size and SHA-256) of the ten
-  files that make up the three closures;
-- download them through the shared retrying transfer
-  (`engines.model_download.download_http_to_path`: retry with backoff, `Range`
-  resume, staged `.part` + atomic `os.replace`) and reject any byte that does
-  not match its pinned size and hash;
-- import them without touching `sys.path` and without ever handing a path to the
-  import system: every file's bytes are read ONCE, hashed, and executed from
+- read and validate `code_manifest.json`, the one pin table (commit SHA + per-file
+  size and SHA-256 of the ten files that make up the three closures) shared with
+  the Rust downloader, refusing any entry that could not be a pin;
+- refuse a run whose code checkout is missing or does not match the manifest
+  (`require_model_code`);
+- import the files without touching `sys.path` and without ever handing a path to
+  the import system: every file's bytes are read ONCE, hashed, and executed from
   memory, under pinned-`__path__` package stubs for SLBR (`src.*`) and SplitNet
   (`scripts.*`) plus `types.ModuleType` stubs for the training-only imports;
 - construct an untrained `torch.nn.Module` per model with the exact constructor
   arguments the released checkpoints were saved with.
 
 Key functions:
-- `code_root()`, `is_code_ready()`, `ensure_model_code()`
+- `code_root()`, `require_model_code()`
 - `build_network()`, `input_size_multiple()`, `requires_square_input()`
 
 Notes:
@@ -37,12 +35,11 @@ Notes:
   directory named `src/` (the Rust tree), which implicit-namespace resolution
   would happily merge into the `src` package.
 - Downloaded code is executed. The SHA-256 check is therefore a hard failure,
-  not a warning, and the pinned commit SHAs must never be replaced by branch
-  names. The download-time check (inside the shared transfer) only decides what
-  gets published; the guarantee that matters is the LOAD-time one:
-  verification and execution operate on the same in-memory bytes
-  (`_read_verified_source`), so a file swapped between the two cannot slip
-  through.
+  not a warning, the manifest's commits must never be branch names, and a
+  manifest entry that is not a well-formed pin is refused as a whole. The
+  guarantee that matters is the LOAD-time one: verification and execution
+  operate on the same in-memory bytes (`_read_verified_source`), so a file
+  swapped between the two cannot slip through.
 - The loader leaves `sys.modules` exactly as it found it: names as generic as
   `src`, `scripts`, `unet_parts`, `vgg` or `dataloader` are shadowed only for
   the duration of the import and every pre-existing entry is restored.
@@ -52,33 +49,29 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import logging
+import re
 import sys
 import threading
 import types
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
-
-from ..engines.model_download import (
-    GetFn,
-    HashMismatchError,
-    RetryEvent,
-    SizeMismatchError,
-    download_http_to_path,
-    retry_progress_label,
-)
-from ..runtime.paths import side_models_root
+from typing import Any
 
 log = logging.getLogger(__name__)
-
-# Progress callback: (phase, done, total, label). Only "download" is emitted here.
-ProgressCb = Callable[[str, int, int, str], None]
 
 #: Catalog order. `MODEL_IDS[0]` is the default model everywhere in this domain.
 MODEL_IDS: tuple[str, ...] = ("slbr", "wdnet", "splitnet")
 
-_RAW_URL = "https://raw.githubusercontent.com/{owner}/{repo}/{commit}/{path}"
+#: The pin table, shared with Rust (which embeds this same file). It is read from
+#: next to this module, so it moves with the package.
+_MANIFEST_PATH = Path(__file__).resolve().with_name("code_manifest.json")
+
+#: A full commit SHA: a branch name would silently change what the user executes.
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+#: A lowercase hex SHA-256 digest.
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -86,7 +79,7 @@ class _RemoteFile:
     """One upstream source file, pinned by size and SHA-256.
 
     `path` is relative to the repository root and is reproduced verbatim under
-    `code_root(model_id)`, because the files use package-absolute imports
+    `code_root(model_dir)`, because the files use package-absolute imports
     (`from src.networks.blocks import ...`) that a flat dump cannot satisfy.
 
     `module` is the `sys.modules` name the file is executed as. The loader never
@@ -102,7 +95,7 @@ class _RemoteFile:
 
 @dataclass(frozen=True)
 class _RepoSpec:
-    """An upstream repository pinned to one commit, plus the files we fetch.
+    """An upstream repository pinned to one commit, plus the files of its closure.
 
     `commit` is always a full 40-hex commit SHA: a branch name would silently
     change what the user executes.
@@ -118,99 +111,6 @@ class _RepoSpec:
     files: tuple[_RemoteFile, ...]
 
 
-# Verified manifest (dev-docs/watermark_removal_plan.md §3.7). Sizes and hashes
-# were cross-checked against the GitHub tree entries at the pinned commits.
-# Each repo's tuple is in dependency order; see `_RepoSpec.files`.
-_REPOS: dict[str, _RepoSpec] = {
-    "slbr": _RepoSpec(
-        owner="bcmi",
-        repo="SLBR-Visible-Watermark-Removal",
-        commit="47c665f1855ab6624cd52b28cefa797a9c8b96f7",
-        files=(
-            _RemoteFile(
-                "src/utils/model_init.py",
-                1752,
-                "c3c7dd30573e1bfc0eafc93eeb2478c12b9144179db9317169454ce089abebcb",
-                "src.utils.model_init",
-            ),
-            _RemoteFile(
-                "src/networks/blocks.py",
-                15124,
-                "af28741b6da3f8d6330b571f324051ec33cae924aca32657669dcb84c9fcc384",
-                "src.networks.blocks",
-            ),
-            _RemoteFile(
-                "src/networks/resunet.py",
-                14143,
-                "ce41660178cea58ea372f713b817c6a3d0e55cf11c956d8d40119dfe96bba636",
-                "src.networks.resunet",
-            ),
-        ),
-    ),
-    "wdnet": _RepoSpec(
-        owner="MRUIL",
-        repo="WDNet",
-        commit="6788d33cde4432934b11fc951382fce82d892144",
-        files=(
-            # `WDNet.py` does an absolute `from unet_parts import *`, so
-            # `unet_parts` must already be in `sys.modules` when it executes.
-            _RemoteFile(
-                "unet_parts.py",
-                2444,
-                "6aab7316bf0a0f413d2b58a76bd15484af5a526d2dd200d1a21cc169e9691010",
-                "unet_parts",
-            ),
-            # Renamed on import: `WDNet` is a generic top-level name and this
-            # module is only ever reached through `_loaded_modules`.
-            _RemoteFile(
-                "WDNet.py",
-                12427,
-                "d5f8fac2bf45b09c34a56f8c98900fac3f79622868ead4af272e1eb6a34bcd0f",
-                "ms_watermark_wdnet_net",
-            ),
-        ),
-    ),
-    "splitnet": _RepoSpec(
-        owner="vinthony",
-        repo="deep-blind-watermark-removal",
-        commit="72f0e61b9f06a60b2ffcd51b6efd26dfba73a1b5",
-        files=(
-            # Byte-identical to SLBR's src/utils/model_init.py (same upstream
-            # template) - the shared hash is expected, not a copy-paste slip.
-            _RemoteFile(
-                "scripts/utils/model_init.py",
-                1752,
-                "c3c7dd30573e1bfc0eafc93eeb2478c12b9144179db9317169454ce089abebcb",
-                "scripts.utils.model_init",
-            ),
-            _RemoteFile(
-                "scripts/models/blocks.py",
-                10365,
-                "02e14fdb65c564950cbaa448725e45e21328f7fad54fa71d7433583cee1a5a36",
-                "scripts.models.blocks",
-            ),
-            _RemoteFile(
-                "scripts/models/rasc.py",
-                5778,
-                "e5d9b7b86bad8323963b71080cd56ae0f880a8547d36fced3e41a148f161f01e",
-                "scripts.models.rasc",
-            ),
-            _RemoteFile(
-                "scripts/models/unet.py",
-                7038,
-                "a89979fbe9f3d7e8eb239008a5820c7262ca3158812556f98c54044d46e13728",
-                "scripts.models.unet",
-            ),
-            _RemoteFile(
-                "scripts/models/sa_resunet.py",
-                22050,
-                "bb669313d6d88717b9d39fbe5afca124d9481e8aa5c8e2ccebb92feba38e6d3a",
-                "scripts.models.sa_resunet",
-            ),
-        ),
-    ),
-}
-
 #: Module (from the manifest) that defines each model's network class.
 _NETWORK_MODULE: dict[str, str] = {
     "slbr": "src.networks.resunet",
@@ -220,7 +120,7 @@ _NETWORK_MODULE: dict[str, str] = {
 
 # Package directories that must exist as pinned-`__path__` stubs before the
 # closure is imported, mapped model id -> ((package fullname, subdir), ...).
-# The subdir is relative to `code_root(model_id)`.
+# The subdir is relative to `code_root(model_dir)`.
 _PACKAGE_STUBS: dict[str, tuple[tuple[str, str], ...]] = {
     "slbr": (
         ("src", "src"),
@@ -279,30 +179,103 @@ _SIZE_MULTIPLE: dict[str, int] = {"slbr": 16, "wdnet": 1, "splitnet": 16}
 # refinement is on. We pad to a square instead of editing someone else's file.
 _REQUIRES_SQUARE: dict[str, bool] = {"slbr": True, "wdnet": False, "splitnet": False}
 
-# Guards the download and the import; both are process-wide side effects.
+# Guards the manifest read and the import; both are process-wide state.
 _lock = threading.RLock()
+
+# The validated manifest, read once per process; `None` until the first read. A
+# refused manifest is not cached, so the next run reads it again.
+_repos_cache: dict[str, _RepoSpec] | None = None
 
 # model id -> the imported module object that owns the network class.
 _loaded_modules: dict[str, types.ModuleType] = {}
 
 
-def _watermark_dir() -> Path:
-    """Root of the on-disk layout: `side_models/WatermarkRemoval`.
+def parse_manifest(text: str) -> dict[str, _RepoSpec]:
+    """Parse and validate the text of `code_manifest.json`.
 
-    Derived from `runtime.paths.side_models_root()`, the backend's single owner
-    of the side-model root; stdlib-only, so this module stays importable in a
-    bare test process.
+    The manifest decides which bytes get executed, so anything that could not be
+    a pin refuses the WHOLE manifest rather than one entry: a model set other than
+    `MODEL_IDS`, a commit that is not 40 lowercase hex characters, a digest that is
+    not 64, a non-positive size, a path that could leave the checkout, or a module
+    name outside the model's owned namespace (it would survive the import in
+    `sys.modules`). A key neither side knows is refused too, as Rust refuses it.
+
+    # Raises
+    `ValueError` naming the offending entry.
     """
-    return side_models_root() / "WatermarkRemoval"
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"not valid JSON: {exc}") from exc
+    if not isinstance(raw, dict) or set(raw) != set(MODEL_IDS):
+        keys = sorted(raw) if isinstance(raw, dict) else type(raw).__name__
+        raise ValueError(f"the models are {keys}, expected {list(MODEL_IDS)}")
+    return {model_id: _parse_repo(model_id, raw[model_id]) for model_id in MODEL_IDS}
 
 
-def model_dir(model_id: str) -> Path:
-    """Per-model directory holding the checkpoint and the `src/` code checkout."""
-    return _watermark_dir() / _validate_model_id(model_id)
+def _parse_repo(model_id: str, raw: Any) -> _RepoSpec:
+    """One validated manifest repository row (rules: `parse_manifest`)."""
+    if not isinstance(raw, dict) or set(raw) != {"owner", "repo", "commit", "files"}:
+        raise ValueError(f"{model_id}: a repository needs exactly owner, repo, commit and files")
+    owner, repo, commit, files = raw["owner"], raw["repo"], raw["commit"], raw["files"]
+    if not isinstance(owner, str) or not owner or not isinstance(repo, str) or not repo:
+        raise ValueError(f"{model_id}: owner and repo must be non-empty strings")
+    if not isinstance(commit, str) or _COMMIT_RE.fullmatch(commit) is None:
+        raise ValueError(f"{model_id}: commit {commit!r} is not 40 lowercase hex characters")
+    if not isinstance(files, list) or not files:
+        raise ValueError(f"{model_id}: no files")
+    parsed = tuple(_parse_file(model_id, entry) for entry in files)
+    return _RepoSpec(owner=owner, repo=repo, commit=commit, files=parsed)
 
 
-def code_root(model_id: str) -> Path:
-    """Checkout root of `model_id`'s downloaded network code.
+def _parse_file(model_id: str, raw: Any) -> _RemoteFile:
+    """One validated manifest file row (rules: `parse_manifest`)."""
+    if not isinstance(raw, dict) or set(raw) != {"path", "size", "sha256", "module"}:
+        raise ValueError(f"{model_id}: a file needs exactly path, size, sha256 and module")
+    path, size, sha256, module = raw["path"], raw["size"], raw["sha256"], raw["module"]
+    if not isinstance(path, str) or not _is_safe_relative_path(path):
+        raise ValueError(f"{model_id}: unsafe file path {path!r}")
+    # `bool` is an `int` subclass, and `true` is no size.
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise ValueError(f"{model_id}: file {path!r} has size {size!r}")
+    if not isinstance(sha256, str) or _SHA256_RE.fullmatch(sha256) is None:
+        raise ValueError(f"{model_id}: file {path!r} has sha256 {sha256!r}, not 64 lowercase hex characters")
+    if not isinstance(module, str) or not _is_owned(module, _OWNED_NAMESPACES[model_id]):
+        raise ValueError(f"{model_id}: file {path!r} runs as module {module!r}, outside the model's namespace")
+    return _RemoteFile(path=path, size=size, sha256=sha256, module=module)
+
+
+def _is_safe_relative_path(path: str) -> bool:
+    """Whether `path` is a forward-slash relative path that stays under its root."""
+    parts = path.split("/")
+    return bool(path) and "\\" not in path and ":" not in path and all(part not in ("", ".", "..") for part in parts)
+
+
+def _repos() -> dict[str, _RepoSpec]:
+    """The validated manifest, read once per process.
+
+    Read on first use, not at import: a damaged manifest must refuse the watermark
+    runs, not the backend's start.
+
+    # Raises
+    `RuntimeError` when the file is unreadable or `parse_manifest` refuses it. The
+    run is refused and nothing is executed.
+    """
+    global _repos_cache
+    with _lock:
+        if _repos_cache is not None:
+            return _repos_cache
+        try:
+            repos = parse_manifest(_MANIFEST_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.error("watermark: refusing the code manifest %s: %s", _MANIFEST_PATH, exc)
+            raise RuntimeError(f"Watermark code manifest refused ({_MANIFEST_PATH}): {exc}") from exc
+        _repos_cache = repos
+        return repos
+
+
+def code_root(model_dir: Path) -> Path:
+    """Checkout root of the downloaded network code under `model_dir`.
 
     Upstream repository-relative paths are reproduced verbatim underneath, so
     SLBR's `src/networks/resunet.py` lands at
@@ -310,18 +283,7 @@ def code_root(model_id: str) -> Path:
     upstream path meeting our directory name and is intentional: the closures
     use package-absolute imports and do not import from a flat dump.
     """
-    return model_dir(model_id) / "src"
-
-
-def manifest(model_id: str) -> tuple[tuple[str, int, str], ...]:
-    """Pinned `(repo-relative path, size, sha256)` triples for `model_id`."""
-    spec = _REPOS[_validate_model_id(model_id)]
-    return tuple((f.path, f.size, f.sha256) for f in spec.files)
-
-
-def pinned_commit(model_id: str) -> str:
-    """Full commit SHA the code of `model_id` is pinned to."""
-    return _REPOS[_validate_model_id(model_id)].commit
+    return model_dir / "src"
 
 
 def input_size_multiple(model_id: str) -> int:
@@ -334,129 +296,37 @@ def requires_square_input(model_id: str) -> bool:
     return _REQUIRES_SQUARE[_validate_model_id(model_id)]
 
 
-def is_code_ready(model_id: str) -> bool:
-    """Whether every manifest file of `model_id` is present AND hash-valid.
+def require_model_code(model_id: str, model_dir: Path) -> None:
+    """Refuse a run whose checkout under `model_dir` does not match the manifest.
 
-    Hashing ten files totalling ~90 KiB is cheap enough to do on every status
-    query, and it is the only thing that distinguishes a complete checkout from
-    a truncated or tampered one.
+    The backend never fetches a missing file: Rust owns the download. Hashing ten
+    files totalling ~90 KiB is cheap, and it is the only thing that distinguishes
+    a complete checkout from a truncated one.
 
-    This is a STATUS probe for `watermark.status` and for deciding whether to
-    offer a download. It is deliberately NOT the gate the loader relies on: a
-    result computed here says nothing about the bytes `_load_module` will
+    This is the run's precondition, deliberately NOT the gate the loader relies
+    on: a result computed here says nothing about the bytes `_load_module` will
     execute later, so that function verifies its own read instead.
-    """
-    root = code_root(model_id)
-    for entry in _REPOS[_validate_model_id(model_id)].files:
-        dest = root / Path(entry.path)
-        try:
-            if not dest.is_file() or dest.stat().st_size != entry.size:
-                return False
-            if _sha256_file(dest) != entry.sha256:
-                return False
-        except OSError:
-            return False
-    return True
-
-
-def ensure_model_code(
-    model_id: str,
-    progress_callback: ProgressCb | None = None,
-    *,
-    should_cancel: Callable[[], bool] | None = None,
-    get: GetFn | None = None,
-    sleep: Callable[[float], None] | None = None,
-) -> None:
-    """Download the pinned network code of `model_id` if it is not already valid.
-
-    Files that are present with the right size and hash are skipped, so a second
-    call is a no-op plus ten hashes. A file present with the wrong bytes is
-    deleted first (proven wrong) and fetched again. Every download goes through
-    the shared retrying transfer, is verified against its pinned size and
-    SHA-256 and only then renamed into place.
-
-    Progress is reported as `progress_callback("download", done, total, label)`
-    in bytes, matching the FLUX two-phase contract; a wait before a network
-    retry reports `retry_progress_label` as its label. `get` / `sleep` are the
-    transport and clock seams of the shared transfer (`None`: `requests.get` /
-    `time.sleep`); tests inject them. `should_cancel` is polled per chunk and
-    during retry waits.
 
     # Raises
-    `ValueError` for an unknown `model_id`; `RuntimeError` when a download
-    fails permanently or exhausts its retries, or when a downloaded file does not
-    match its pinned size/SHA-256 - a hash mismatch is never tolerated, because
-    these files are executed. `DownloadCancelled` when `should_cancel` stopped
-    a download.
+    `ValueError` for an unknown `model_id`; `RuntimeError` for a refused manifest;
+    `FileNotFoundError` naming every missing or mismatching file. The user-facing
+    "download it" text and its button are Rust's: it refuses the run before sending
+    the request.
     """
-    spec = _REPOS[_validate_model_id(model_id)]
-    root = code_root(model_id)
-
-    with _lock:
-        missing = [f for f in spec.files if not _file_matches(root / Path(f.path), f)]
-        if not missing:
-            return
-
-        total_bytes = sum(f.size for f in missing)
-        done_bytes = 0
-
-        def report(label: str) -> None:
-            if progress_callback is None:
-                return
-            try:
-                progress_callback("download", int(done_bytes), int(max(total_bytes, 1)), label)
-            except Exception:
-                # A broken progress sink must never abort a download.
-                log.debug("watermark: progress callback raised", exc_info=True)
-
-        log.info(
-            "watermark: fetching %d source file(s) for %r from %s/%s@%s (%d bytes)",
-            len(missing),
-            model_id,
-            spec.owner,
-            spec.repo,
-            spec.commit[:12],
-            total_bytes,
+    spec = _repos()[_validate_model_id(model_id)]
+    root = code_root(model_dir)
+    bad = [entry.path for entry in spec.files if not _file_matches(root / Path(entry.path), entry)]
+    if bad:
+        raise FileNotFoundError(
+            f"Watermark model code of {model_id!r} is not downloaded or is damaged under {root}: "
+            f"{', '.join(bad)}"
         )
-        report("Подготовка загрузки кода модели…")
-        for entry in missing:
-            url = _RAW_URL.format(
-                owner=spec.owner, repo=spec.repo, commit=spec.commit, path=entry.path
-            )
-            dest = root / Path(entry.path)
-            name = dest.name
-            base = done_bytes
-
-            def on_chunk(count: int, _base: int = base, _name: str = name) -> None:
-                nonlocal done_bytes
-                done_bytes = _base + count
-                report(f"Скачивание {_name}")
-
-            def on_retry(event: RetryEvent, _base: int = base, _name: str = name) -> None:
-                nonlocal done_bytes
-                done_bytes = _base + event.staged_bytes
-                report(retry_progress_label(_name, event))
-
-            # Present with the wrong bytes (that is why it is in `missing`):
-            # proven wrong, and the transfer would otherwise take a file at the
-            # pinned size for a finished one.
-            _unlink_quietly(dest)
-            _download_verified(
-                url, dest, entry, on_chunk, on_retry,
-                should_cancel=should_cancel, get=get, sleep=sleep,
-            )
-            done_bytes = base + entry.size
-            report(f"Скачано {name}")
-
-        # A fresh checkout invalidates whatever we imported from the old one.
-        _loaded_modules.pop(model_id, None)
 
 
-def build_network(model_id: str) -> Any:
+def build_network(model_id: str, model_dir: Path) -> Any:
     """Construct the untrained network of `model_id` as a `torch.nn.Module`.
 
-    The code must already be on disk (call `ensure_model_code` first). No
-    weights are loaded and no device placement happens here; the caller owns
+    The code must already be on disk under `model_dir`. No weights are loaded and no device placement happens here; the caller owns
     both. The constructor arguments are the ones the released checkpoints were
     saved with and are load-bearing: SLBR's `k_center` defaults to 1 in
     `options.py` while the released checkpoint's own `scripts/test.sh` overrides
@@ -464,10 +334,11 @@ def build_network(model_id: str) -> Any:
 
     # Raises
     `ValueError` for an unknown `model_id`; `FileNotFoundError` when the code
-    has not been downloaded; `RuntimeError` when a file on disk no longer
-    matches its pinned SHA-256, or when the import or the construction fails.
+    has not been downloaded; `RuntimeError` for a refused manifest, when a file
+    on disk no longer matches its pinned SHA-256, or when the import or the
+    construction fails.
     """
-    module = _load_module(_validate_model_id(model_id))
+    module = _load_module(_validate_model_id(model_id), model_dir)
 
     if model_id == "slbr":
         # All eight `args` fields the closure reads are set explicitly - see the
@@ -506,7 +377,7 @@ def build_network(model_id: str) -> Any:
 # =====================================================================
 #  Import plumbing
 # =====================================================================
-def _load_module(model_id: str) -> types.ModuleType:
+def _load_module(model_id: str, model_dir: Path) -> types.ModuleType:
     """Import (once per process) the module that owns `model_id`'s network class.
 
     Everything happens under `_lock`, so concurrent first uses cannot race each
@@ -520,16 +391,17 @@ def _load_module(model_id: str) -> types.ModuleType:
     contents afterwards, including any entry this loader shadowed.
 
     # Raises
-    `FileNotFoundError` when a manifest file is missing; `RuntimeError` when a
-    file does not match its pinned size/SHA-256 or when execution fails.
+    `FileNotFoundError` when a manifest file is missing; `RuntimeError` for a
+    refused manifest, when a file does not match its pinned size/SHA-256 or when
+    execution fails.
     """
     with _lock:
         cached = _loaded_modules.get(model_id)
         if cached is not None:
             return cached
 
-        root = code_root(model_id)
-        spec = _REPOS[model_id]
+        root = code_root(model_dir)
+        spec = _repos()[model_id]
         # Read and verify everything first: a failure here must not leave a
         # partially registered package behind.
         sources = [
@@ -703,64 +575,8 @@ def _read_verified_source(path: Path, entry: _RemoteFile) -> bytes:
 
 
 # =====================================================================
-#  Download plumbing
+#  File checks
 # =====================================================================
-def _download_verified(
-    url: str,
-    dest: Path,
-    entry: _RemoteFile,
-    on_chunk: Callable[[int], None],
-    on_retry: Callable[[RetryEvent], None],
-    *,
-    should_cancel: Callable[[], bool] | None,
-    get: GetFn | None,
-    sleep: Callable[[float], None] | None,
-) -> None:
-    """Fetch `url` into `dest` through the shared transfer, pinned by size and SHA-256.
-
-    `download_http_to_path` owns the retry, the `Range` resume, the staged
-    `.part` and the atomic rename; it publishes `dest` only after the length and
-    the digest match the manifest, and deletes bytes proven wrong.
-
-    # Raises
-    `RuntimeError` on a size/digest mismatch (with this domain's integrity
-    message), on a permanent HTTP status, or when the retries run out.
-    """
-    import requests
-
-    try:
-        download_http_to_path(
-            url,
-            dest,
-            expected_size=entry.size,
-            expected_sha256=entry.sha256,
-            on_progress=lambda done, _total: on_chunk(done),
-            on_retry=on_retry,
-            should_cancel=should_cancel,
-            get=get,
-            sleep=sleep,
-        )
-    except (SizeMismatchError, HashMismatchError) as exc:
-        log.error(
-            "watermark: integrity check failed for %s (expected %d bytes / %s): %s",
-            url,
-            entry.size,
-            entry.sha256,
-            exc,
-        )
-        raise RuntimeError(
-            "Проверка целостности скачанного кода не пройдена — файл не будет "
-            f"использован.\nФайл: {entry.path}\nИсточник: {url}\n"
-            f"Ожидалось: {entry.size} байт, SHA-256 {entry.sha256}\n{exc}"
-        ) from exc
-    except requests.HTTPError as exc:
-        log.error("watermark: source file request refused for %s: %s", url, exc)
-        raise RuntimeError(
-            f"Не удалось получить файл кода модели.\nИсточник: {url}\nФайл: {dest}\n"
-            f"Ошибка: {exc}"
-        ) from exc
-
-
 def _file_matches(path: Path, entry: _RemoteFile) -> bool:
     """Whether `path` exists with exactly the manifest's size and digest."""
     try:
@@ -780,19 +596,9 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _unlink_quietly(path: Path) -> None:
-    """Remove `path`, ignoring the case where it is already gone."""
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        log.warning("watermark: could not remove partial file %s: %s", path, exc)
-
-
 def _validate_model_id(model_id: str) -> str:
     """Return `model_id` unchanged, or raise for anything outside `MODEL_IDS`."""
-    if model_id not in _REPOS:
+    if model_id not in MODEL_IDS:
         raise ValueError(
             f"Неизвестная модель удаления водяных знаков: {model_id!r}. "
             f"Доступны: {', '.join(MODEL_IDS)}"

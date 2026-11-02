@@ -59,6 +59,8 @@ ms-local-ai = { path = "../ms-local-ai" }
 # size-exact `run_image_edit` pipeline. Already below this crate through `ms-tab-translation`,
 # so the edge adds no build cost and no layering change.
 ms-ai-api = { path = "../ms-ai-api" }
+# The shared Hugging Face token controls of the large-model engines (`hf_token_row`).
+ms-model-store = { path = "../ms-model-store" }
 # Every background worker this tab spawns goes through the project thread wrapper.
 ms-thread = { path = "../ms-thread" }
 # The reusable mask brush, polygon rasterizer, the shared red-black SOR kernel, the dense

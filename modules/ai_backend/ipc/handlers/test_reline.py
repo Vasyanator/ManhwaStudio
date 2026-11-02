@@ -5,28 +5,31 @@ Unit tests for the reline IPC handler group
 (modules/ai_backend/ipc/handlers/reline.py).
 
 Covered:
-    reline.models  — calls list_models(), returns {"models": [...]}, empty blob.
+    reline.models  — removed: not a method any more.
     reline.process — parses image_path/output_path/params from header,
                      calls process_image_file(), returns result dict verbatim,
                      empty blob.
-    cancel         — both hand ``cancel_event.is_set`` to the service as
-                     ``should_cancel``; a cancel before start or a service error
-                     raised while the event is set becomes ``Interrupted``.
+    model_path     — an enabled upscale without one is refused by the real
+                     service through the handler.
+    cancel         — a cancel before start or a service error raised while the
+                     event is set becomes ``Interrupted``.
 
-All service calls are mocked; no torch or real models are needed.
+Service calls are mocked unless a test says otherwise; no torch or real models
+are needed.
 """
 
 from __future__ import annotations
 
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 from modules.ai_backend.ipc.handlers import reline as reline_mod
-from modules.ai_backend.ipc.protocol import METHOD_RELINE_MODELS, METHOD_RELINE_PROCESS
+from modules.ai_backend.ipc.protocol import ALL_METHODS, METHOD_RELINE_PROCESS
 from modules.ai_backend.ipc.registry import HandlerContext, Interrupted, METHOD_HANDLERS
+from modules.ai_backend.reline.service import RelineService
 
 
 # ---------------------------------------------------------------------------
@@ -50,68 +53,13 @@ def _call(handler_fn, ctx, header, blob=b""):
 # Registration
 # ---------------------------------------------------------------------------
 
-def test_reline_models_is_registered():
-    assert METHOD_RELINE_MODELS in METHOD_HANDLERS
+def test_reline_models_is_gone():
+    assert "reline.models" not in ALL_METHODS
+    assert "reline.models" not in METHOD_HANDLERS
 
 
 def test_reline_process_is_registered():
     assert METHOD_RELINE_PROCESS in METHOD_HANDLERS
-
-
-# ---------------------------------------------------------------------------
-# reline.models
-# ---------------------------------------------------------------------------
-
-class TestRelineModels:
-    def test_calls_list_models(self):
-        svc = MagicMock()
-        svc.list_models.return_value = [{"name": "model-a", "filename": "a.pth", "downloaded": True}]
-        ctx = _make_ctx(svc)
-
-        resp, blob = _call(METHOD_HANDLERS[METHOD_RELINE_MODELS], ctx, {})
-
-        svc.list_models.assert_called_once()
-        assert set(svc.list_models.call_args.kwargs) == {"should_cancel"}
-        assert blob == b""
-
-    def test_response_contains_models_key(self):
-        svc = MagicMock()
-        model_list = [{"name": "m1", "filename": "m1.pth", "downloaded": False}]
-        svc.list_models.return_value = model_list
-        ctx = _make_ctx(svc)
-
-        resp, blob = _call(METHOD_HANDLERS[METHOD_RELINE_MODELS], ctx, {})
-
-        assert "models" in resp
-        assert resp["models"] == model_list
-
-    def test_empty_model_list(self):
-        svc = MagicMock()
-        svc.list_models.return_value = []
-        ctx = _make_ctx(svc)
-
-        resp, blob = _call(METHOD_HANDLERS[METHOD_RELINE_MODELS], ctx, {})
-
-        assert resp["models"] == []
-        assert blob == b""
-
-    def test_service_error_is_raised(self):
-        svc = MagicMock()
-        svc.list_models.side_effect = RuntimeError("network error")
-        ctx = _make_ctx(svc)
-
-        with pytest.raises(RuntimeError, match="network error"):
-            _call(METHOD_HANDLERS[METHOD_RELINE_MODELS], ctx, {})
-
-    def test_blob_is_ignored(self):
-        """No-op: reline.models ignores any blob."""
-        svc = MagicMock()
-        svc.list_models.return_value = []
-        ctx = _make_ctx(svc)
-
-        resp, blob = _call(METHOD_HANDLERS[METHOD_RELINE_MODELS], ctx, {}, b"ignored")
-
-        assert blob == b""
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +87,6 @@ class TestRelineProcess:
         assert kwargs["image_path"] == "/in/page.png"
         assert kwargs["output_path"] == "/out/page.png"
         assert kwargs["params"] == {}
-        assert callable(kwargs["should_cancel"])
 
     def test_output_path_none_when_absent(self):
         svc = self._svc()
@@ -300,54 +247,47 @@ class TestRelineProcess:
 
 
 # ---------------------------------------------------------------------------
+# model_path
+# ---------------------------------------------------------------------------
+
+def test_an_upscale_without_a_model_path_is_refused(tmp_path):
+    # The real service: the field is required when upscaling, and nothing downloads.
+    image = tmp_path / "in.png"
+    image.write_bytes(b"not read")
+    ctx = _make_ctx(RelineService())
+    header = {"image_path": str(image), "output_path": str(tmp_path / "out.png"), "params": {"upscale": {"enabled": True, "model_name": "2x_model"}}}
+
+    with pytest.raises(ValueError, match="upscale.model_path"):
+        _call(METHOD_HANDLERS[METHOD_RELINE_PROCESS], ctx, header)
+
+
+# ---------------------------------------------------------------------------
 # cancel
 # ---------------------------------------------------------------------------
 
 _PROCESS_HEADER = {"image_path": "/in/page.png"}
 
 
-@pytest.mark.parametrize(
-    ("method", "service_attr", "header"),
-    [
-        (METHOD_RELINE_MODELS, "list_models", {}),
-        (METHOD_RELINE_PROCESS, "process_image_file", _PROCESS_HEADER),
-    ],
-)
-def test_cancel_before_start_never_reaches_the_service(method, service_attr, header):
+def test_cancel_before_start_never_reaches_the_service():
     svc = MagicMock()
     cancel = threading.Event()
     cancel.set()
 
     with pytest.raises(Interrupted):
-        METHOD_HANDLERS[method](_make_ctx(svc), header, b"", cancel)
+        METHOD_HANDLERS[METHOD_RELINE_PROCESS](_make_ctx(svc), _PROCESS_HEADER, b"", cancel)
 
-    getattr(svc, service_attr).assert_not_called()
+    svc.process_image_file.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("method", "service_attr", "header"),
-    [
-        (METHOD_RELINE_MODELS, "list_models", {}),
-        (METHOD_RELINE_PROCESS, "process_image_file", _PROCESS_HEADER),
-    ],
-)
-def test_a_download_cancelled_through_the_event_is_interrupted(method, service_attr, header):
-    # The service polls `should_cancel`; a cancel mid-download raises
-    # `DownloadCancelled`, which must not be wrapped into a RuntimeError.
-    from modules.ai_backend.engines.model_download import DownloadCancelled
-
+def test_a_service_error_raised_while_cancelled_is_interrupted():
     svc = MagicMock()
     cancel = threading.Event()
-    seen = []
 
-    def run(**kwargs):
-        seen.append(kwargs["should_cancel"]())
+    def run(**_kwargs):
         cancel.set()
-        seen.append(kwargs["should_cancel"]())
-        raise DownloadCancelled("Загрузка файла отменена: model.pth")
+        raise RuntimeError("the pipeline failed after the cancel")
 
-    getattr(svc, service_attr).side_effect = run
+    svc.process_image_file.side_effect = run
 
     with pytest.raises(Interrupted):
-        METHOD_HANDLERS[method](_make_ctx(svc), header, b"", cancel)
-    assert seen == [False, True]
+        METHOD_HANDLERS[METHOD_RELINE_PROCESS](_make_ctx(svc), _PROCESS_HEADER, b"", cancel)

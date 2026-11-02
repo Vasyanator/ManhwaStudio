@@ -2,7 +2,8 @@
 
 ## Purpose
 Submodules of `external_catalog.rs` (the pinned external-model catalog), one per large model
-family: FLUX.2 klein 4B / 9B and FLUX.3 klein. The parent re-exports every public item, so
+family: FLUX.2 klein 4B / 9B, FLUX.3 klein, FLUX.1 Fill, the watermark networks and MangaOCR
+PyTorch. The parent re-exports every public item, so
 callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
 
 ## Files and submodules
@@ -18,7 +19,29 @@ callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
   agreement with `ms_config::flux3_klein_dir`, a sparse-file temp root for the adoption
   contract). `FLUX3_KLEIN_SPECS` is appended by the parent's `all_specs()`.
 
+- `flux1_fill.rs`: the FLUX.1 Fill statics (components + 9 GGUF quants), the lookups from
+  `ms_config::Flux1FillQuant` to specs, the bundle, the role reverse lookup and their tests.
+- `watermark.rs`: `WatermarkModel`, the three checkpoint statics (Google Drive; their sizes come
+  from `modules/ai_backend/watermark/checkpoint_sizes.json`, shared with the backend's run gate),
+  the code specs built from `modules/ai_backend/watermark/code_manifest.json`, the lookups and their
+  tests.
+- `manga_ocr.rs`: `MANGA_OCR_BASE_TORCH`, the model of the `base_torch` OCR choice.
+
 ## Contracts and invariants
+- FLUX.1 Fill layout: every spec is `DirLayout::Shared`; the quants in
+  `<side_models>/FLUX.1-Fill-dev-GGUF/` (`ms_config::flux_fill_dir`), the components in its
+  `components/` (`ms_config::flux_fill_components_dir`) at their repository paths, exactly what
+  the backend's former download wrote. A bundle is components + one quant.
+- Watermark: `code_manifest.json` is the ONE owner of the code pins and is read by both sides
+  (`include_str!` here, the loader's load-time hash check there), because that code is executed. A
+  `static` cannot hold what is parsed at runtime, so the code specs are `OnceLock` + leaked
+  strings, built once, and `registry::all_models` builds the watermark row the same way. A
+  malformed manifest fails a test; at runtime it logs an error and `watermark_code_spec` is `None`,
+  never a panic. Layout: `WatermarkRemoval/<id>/<checkpoint>` and, for the code,
+  `WatermarkRemoval/<id>/src/<upstream path>` (spec dir `<id>/src`, since a remote path equals the
+  catalog path; hence SLBR's doubled `src/src/`).
+- A Drive checkpoint is one direct file (`validate_spec`); it fetches no token and goes through
+  `ms_download::RejectHtml` (`external.rs`).
 - Layout: every spec is `DirLayout::Shared` under `<side_models>/<Flux2Variant::dir_name()>`:
   the package root holds the base part and the bf16 files at exactly the paths the backend's
   former download wrote (`transformer/`, `text_encoder/`, for 9B also

@@ -808,6 +808,7 @@ mod tests {
                                         LocalRuntime::NativeOnnx => "native",
                                         LocalRuntime::PythonBackend => "backend",
                                         LocalRuntime::SdCpp => "sdcpp",
+                                        LocalRuntime::Waifu2xNcnn => "waifu2x",
                                     },
                                     DetectorUnavailable::TorchMissing => "torch",
                                 });

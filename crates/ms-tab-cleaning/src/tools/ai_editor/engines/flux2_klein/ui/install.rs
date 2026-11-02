@@ -382,7 +382,7 @@ mod tests {
     }
 
     /// The FLUX.2 keys of this block (the shared ones are pinned in
-    /// `../../shared/hf_download_ui.rs`, `stream_progress_ui.rs` and `catalog_download.rs`) that every shipped locale
+    /// `ms_model_store::hf_token_row`, `stream_progress_ui.rs` and `catalog_download.rs`) that every shipped locale
     /// carries.
     #[test]
     fn every_catalog_carries_the_download_block_strings() {
