@@ -381,16 +381,18 @@ Reformatting is acceptable only once proven inert this way.
 
 - **`CHANGELOG.md` (tracked) is kept by the agent after every task** whose result a user can
   notice (feature, behaviour change, fix, new setting, removed option). Add the entry in BOTH
-  halves: English under the trailing `## Unreleased`, Russian under the trailing
-  `## Не выпущено`, inside the matching `###` category (New features / Improvements / Behaviour
-  changes / Fixes / Technical; Russian: Новые возможности / Улучшения / Изменения поведения /
+  halves: English under `## Unreleased`, Russian under `## Не выпущено`, inside the matching
+  `###` category (New features / Improvements / Behaviour changes / Fixes / Technical; Russian: Новые возможности / Улучшения / Изменения поведения /
   Исправления / Техническое), creating the category if absent. One bullet per feature,
   `- **Name** — what the user gets`, written for users, no file paths or internal names. Extend
   an existing bullet of the same unreleased feature instead of adding a second one. Pure
-  refactors with no visible effect get no entry. Never edit a released `## N — date` block.
+  refactors with no visible effect get no entry. `CHANGELOG.md` holds ONLY unreleased changes;
+  every released `## N — date` block lives in `CHANGELOG_HISTORY.md` (tracked, oldest first,
+  written only by `release.py`). Never edit a released block.
 - Versions are commit counts (`git rev-list --count`); a release is tag `N` + root `Cargo.toml`
   `N.0.0`, made only by the private `release.py` (its docstring is the manual), which turns the
-  unreleased blocks into `## N — date` and publishes them as the GitHub release notes. Never edit
+  unreleased blocks into `## N — date`, moves them to the end of the matching half of
+  `CHANGELOG_HISTORY.md` and publishes them as the GitHub release notes. Never edit
   the version, create a numeric tag or a GitHub release by hand.
 - Frozen by the installed 3.6.0 updater (it takes the FIRST release in GitHub's list carrying
   `ManhwaStudio.zip` + its platform binary, compares `tag_name` with its own `--version`): the
