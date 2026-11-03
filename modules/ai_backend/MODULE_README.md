@@ -73,8 +73,8 @@ ai_backend.py (repo root)          — process entrypoint: offline fence, puts <
 - `detection/`: forward-only text detectors (`textdetector.{ctd,paddle,surya}.forward`: tiles in,
   probability maps out; Rust plans and post-processes) plus the vendored ComicTextDetector network
   in `detection/textdetector/`. See `detection/MODULE_README.md`.
-- `inpaint/`: inpainting backends (`inpaint.lama_v2` / `.lama_mpe` / `.aot` / `.sdxl` /
-  `.flux_fill` / `.flux2_klein` / `.flux3_klein`), the standalone LaMa V2 runtime module, the
+- `inpaint/`: inpainting backends (`inpaint.lama_v2` / `.lama_mpe` / `.aot` / `.zits` / `.zits_pp` /
+  `.sdxl` / `.flux_fill` / `.flux2_klein` / `.flux3_klein`), the standalone LaMa V2 runtime module, the
   vendored `lama_runtime_bundle/` and the shared region-editor helpers (`region_imaging.py`).
   See `inpaint/MODULE_README.md`.
 - `watermark/`: visible-watermark removal (`watermark.detect` / `.remove` / `.unload`). A domain of
@@ -129,7 +129,8 @@ the convention `browser/` already used.
 - Torch and ONNX model roots are separate: `ManhwaStudio_AI_Models/Torch` vs `.../ONNX`. Do not write
   ONNX weights under `Torch/` or Torch checkpoints under `ONNX/`. PaddleOCR-VL, Baberu OCR,
   EasyOCR, Surya, the SDXL config / curated inpaint repos, the FLUX.1 Fill, FLUX.2 and FLUX.3 klein
-  packages, the watermark checkpoints and network code and the MangaOCR PyTorch model are downloaded
+  packages, the ZITS and ZITS++ checkpoints, the watermark checkpoints and network code and the
+  MangaOCR PyTorch model are downloaded
   by RUST (pinned external catalog, sha256 per file; locations are the catalog's, or a root the user
   picked for the klein models), and so are Reline's live-catalog models (Rust reads the catalog);
   the backend receives their absolute paths per request, loads them offline, never downloads them,

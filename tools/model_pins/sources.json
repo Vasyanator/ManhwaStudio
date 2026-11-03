@@ -151,6 +151,46 @@
       "note": "modules/ai_backend/watermark/checkpoint_sizes.json + the sha256 in the Rust catalog"
     },
     {
+      "id": "zits/lsm_hawp",
+      "kind": "gdrive",
+      "file_id": "1p8vQVZvgswuCxI4aWkDVseOgsV_WWsr8",
+      "file_name": "best_lsm_hawp.pth",
+      "note": "ms_sysprobe external_catalog ZITS_LSM_HAWP (DQiaole/ZITS_inpainting ckpt folder on Google Drive)"
+    },
+    {
+      "id": "zits/tsr",
+      "kind": "gdrive",
+      "file_id": "1akr9072pizIRJ6-HaZao9rpE3Ncf3lTN",
+      "file_name": "best_transformer_places2.pth",
+      "note": "ms_sysprobe external_catalog ZITS_TSR (DQiaole/ZITS_inpainting ckpt folder on Google Drive)"
+    },
+    {
+      "id": "zits/ssu",
+      "kind": "gdrive",
+      "file_id": "1bU-igrtPsAmLAozVL9px5l8qnNeh8hcI",
+      "file_name": "StructureUpsampling.pth",
+      "note": "ms_sysprobe external_catalog ZITS_SSU (DQiaole/ZITS_inpainting ckpt folder on Google Drive)"
+    },
+    {
+      "id": "zits/ftr_hr",
+      "kind": "gdrive",
+      "file_id": "1Jw5NWK_Svw4XjgWJZHtNot7onN42MB4D",
+      "file_name": "InpaintingModel_best_gen.pth",
+      "note": "ms_sysprobe external_catalog ZITS_FTR_HR (DQiaole/ZITS_inpainting ckpt/zits_places2_hr on Google Drive, paired with config_ZITS_HR_places2.yml)"
+    },
+    {
+      "id": "zits-pp/halffried/gyre_zitspp",
+      "kind": "hf_repo",
+      "repo": "halffried/gyre_zitspp",
+      "revision": "e2a179c90ee0405a27038aa40038b74e5a4901fe",
+      "sha_from_tree": true,
+      "paths": [
+        "last.safetensors",
+        "best_lsm_hawp.safetensors"
+      ],
+      "note": "ms_sysprobe external_catalog ZITS_PP: the third-party safetensors conversion of the ZITS++ 512 model and its LSM-HAWP (stablecabal/gyre), Apache-2.0"
+    },
+    {
       "id": "waifu2x/win",
       "kind": "url",
       "url": "https://github.com/Vasyanator/libwaifu2x-ncnn-vulkan/releases/download/1.0/Win.zip",

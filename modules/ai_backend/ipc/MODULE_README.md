@@ -30,7 +30,7 @@ frame_ws_server.py       — WebSocket (TCP) listener; token-authed handshake, s
                 ├── health.py      — health (pull) + TOPIC_HEALTH push via health worker
                 ├── ocr.py         — ocr.manga / ocr.easy / ocr.paddle / ocr.paddle_vl / ocr.surya / ocr.paddle_onnx / ocr.baberu
                 ├── textdetector.py— textdetector.{ctd,paddle,surya}.forward
-                ├── inpaint.py     — inpaint.lama_v2 / .lama_mpe / .aot (+ unloads)
+                ├── inpaint.py     — inpaint.lama_v2 / .lama_mpe / .aot / .zits / .zits_pp (+ unloads)
                 ├── sdxl.py        — inpaint.sdxl (+ unload); streaming via ProgressEmitter
                 ├── flux_fill.py   — inpaint.flux_fill (+ unload); streaming
                 ├── flux2_klein.py — inpaint.flux2_klein (+ status, unload,

@@ -219,7 +219,15 @@ use serde_json::{Map, Value, json};
 /// number, `0 < scale <= 4`, required with a path). The LoRA rides on the pipeline handle (its
 /// residency key gains `|lora=<file>`); the encoder and the prompt library never see it; a LoRA
 /// whose keys or shapes do not match the transformer is refused before admission.
-pub const PROTOCOL_VERSION: u32 = 29;
+/// 30: ZITS and ZITS++ mask inpainting: new methods [`METHOD_INPAINT_ZITS`],
+/// [`METHOD_INPAINT_ZITS_UNLOAD`], [`METHOD_INPAINT_ZITS_PP`], [`METHOD_INPAINT_ZITS_PP_UNLOAD`]
+/// (the AOT shape: blob `image_png ++ mask_png`, `params.inpaint_size`, answer `engine`,
+/// `source_size`, `device`, `inpaint_size` + the final image as the blob). The weights travel per
+/// request in the new header field [`HEADER_MODEL_FILES`] (role -> absolute path; ZITS `ftr`,
+/// `tsr`, `structure_upsample`, `lsm_hawp`; ZITS++ `model`, `lsm_hawp`); a missing, extra or
+/// relative role or a missing file is refused naming it. The `health` payload gains `inpaint.zits`
+/// and `inpaint.zits_pp`.
+pub const PROTOCOL_VERSION: u32 = 30;
 
 // ============================================================================
 // FRAME SIZE GUARDS
@@ -292,6 +300,15 @@ pub const METHOD_INPAINT_LAMA_MPE: &str = "inpaint.lama_mpe";
 pub const METHOD_INPAINT_LAMA_MPE_UNLOAD: &str = "inpaint.lama_mpe.unload";
 pub const METHOD_INPAINT_AOT: &str = "inpaint.aot";
 pub const METHOD_INPAINT_AOT_UNLOAD: &str = "inpaint.aot.unload";
+/// ZITS mask inpainting (v30): the AOT request shape plus [`HEADER_MODEL_FILES`] with the roles
+/// `ftr`, `tsr`, `structure_upsample`, `lsm_hawp`; `params.inpaint_size` 256..2048 (clamped).
+/// Answers `engine: "zits"`, `source_size`, `device`, `inpaint_size` and the final image blob.
+pub const METHOD_INPAINT_ZITS: &str = "inpaint.zits";
+pub const METHOD_INPAINT_ZITS_UNLOAD: &str = "inpaint.zits.unload";
+/// ZITS++ mask inpainting (v30): as [`METHOD_INPAINT_ZITS`] with the roles `model`, `lsm_hawp`;
+/// `params.inpaint_size` 512..2048 (out of range is refused). Answers `engine: "zits_pp"`.
+pub const METHOD_INPAINT_ZITS_PP: &str = "inpaint.zits_pp";
+pub const METHOD_INPAINT_ZITS_PP_UNLOAD: &str = "inpaint.zits_pp.unload";
 pub const METHOD_INPAINT_SDXL: &str = "inpaint.sdxl";
 pub const METHOD_INPAINT_SDXL_UNLOAD: &str = "inpaint.sdxl.unload";
 pub const METHOD_INPAINT_FLUX_FILL: &str = "inpaint.flux_fill";
@@ -498,6 +515,9 @@ pub const HEADER_WATERMARK_MODEL_DIR: &str = "model_dir";
 /// `ocr.manga` (v26): absolute directory of the MangaOCR PyTorch model; required for
 /// `manga_model == "base_torch"`, otherwise `null`.
 pub const HEADER_MANGA_TORCH_DIR: &str = "manga_torch_dir";
+/// `inpaint.zits` / `inpaint.zits_pp` (v30, required): object role -> absolute path of each
+/// weight file the model reads (roles: see [`METHOD_INPAINT_ZITS`] / [`METHOD_INPAINT_ZITS_PP`]).
+pub const HEADER_MODEL_FILES: &str = "model_files";
 
 /// Builds a `hello` frame header (`{ v, id: 0, kind: "hello" }`).
 #[must_use]
@@ -593,6 +613,47 @@ mod tests {
              between the application and the Python backend and must be bumped together.",
             path.display()
         );
+    }
+
+    /// Extracts the value of a top-level `NAME = "value"` string assignment from Python source
+    /// (a trailing `# …` comment allowed); `None` when absent or not a plain double-quoted string.
+    fn parse_python_string_constant<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+        source
+            .lines()
+            .filter_map(|line| line.strip_prefix(name))
+            .filter_map(|rest| rest.trim_start().strip_prefix('='))
+            .find_map(|rest| rest.trim_start().strip_prefix('"').and_then(|quoted| quoted.split_once('"')).map(|(value, _)| value))
+    }
+
+    /// The v30 ZITS / ZITS++ wire names must be spelled identically on both sides: a typo on
+    /// either would surface only as an "unknown method" or a refused request at run time.
+    #[test]
+    fn python_zits_wire_names_match_rust() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PYTHON_PROTOCOL_REL_PATH);
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(err) => panic!("cannot read the Python protocol mirror at {}: {err}", path.display()),
+        };
+        let pairs = [
+            ("METHOD_INPAINT_ZITS", METHOD_INPAINT_ZITS),
+            ("METHOD_INPAINT_ZITS_UNLOAD", METHOD_INPAINT_ZITS_UNLOAD),
+            ("METHOD_INPAINT_ZITS_PP", METHOD_INPAINT_ZITS_PP),
+            ("METHOD_INPAINT_ZITS_PP_UNLOAD", METHOD_INPAINT_ZITS_PP_UNLOAD),
+            ("HEADER_MODEL_FILES", HEADER_MODEL_FILES),
+        ];
+        for (name, rust_value) in pairs {
+            // `NAME =` with a space keeps `METHOD_INPAINT_ZITS` from matching the longer names.
+            let python_value = parse_python_string_constant(&source, &format!("{name} "));
+            assert_eq!(python_value, Some(rust_value), "{name} diverged between protocol.rs and {}", path.display());
+        }
+    }
+
+    #[test]
+    fn python_string_constant_parser_takes_the_quoted_value_only() {
+        let source = "# METHOD_X = \"comment\"\nMETHOD_X = \"a.b\"  # note\nMETHOD_X_LONG = \"c\"\n";
+        assert_eq!(parse_python_string_constant(source, "METHOD_X "), Some("a.b"));
+        assert_eq!(parse_python_string_constant(source, "METHOD_X_LONG "), Some("c"));
+        assert_eq!(parse_python_string_constant("METHOD_Y = 3\n", "METHOD_Y "), None);
     }
 
     #[test]

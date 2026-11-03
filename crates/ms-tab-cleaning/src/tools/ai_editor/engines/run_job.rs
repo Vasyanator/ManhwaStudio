@@ -3,7 +3,8 @@ File: ai_editor/engines/run_job.rs
 
 Purpose:
 The run in flight of an engine whose run may DOWNLOAD an app-managed model before it calls the
-backend (`lama`, and `sdxl` through its LaMa prefill checkpoint): the worker thread, its
+backend (`lama`, `mask_inpaint` for a main-repository checkpoint such as AOT's, and `sdxl` through
+its LaMa prefill checkpoint): the worker thread, its
 message channel and its cancel flag, in one owner.
 
 Key items:

@@ -8,6 +8,10 @@ Methods hosted here:
     inpaint.lama_mpe.unload— unload LaMa-MPE model (METHOD_INPAINT_LAMA_MPE_UNLOAD)
     inpaint.aot            — AOT-GAN inpainting (METHOD_INPAINT_AOT)
     inpaint.aot.unload     — unload AOT model (METHOD_INPAINT_AOT_UNLOAD)
+    inpaint.zits           — ZITS inpainting (METHOD_INPAINT_ZITS)
+    inpaint.zits.unload    — unload ZITS networks (METHOD_INPAINT_ZITS_UNLOAD)
+    inpaint.zits_pp        — ZITS++ inpainting (METHOD_INPAINT_ZITS_PP)
+    inpaint.zits_pp.unload — unload ZITS++ model (METHOD_INPAINT_ZITS_PP_UNLOAD)
 
 Two-image blob convention (shared by all inpaint methods):
     request blob = image_png ++ mask_png
@@ -18,6 +22,12 @@ The underlying ``AppState`` inpaint services return the result PNG as raw bytes
 in the ``image_png`` result key (see e.g.
 ``inpaint/lama.py``'s ``LamaInpaintService.inpaint_image_bytes``);
 these handlers put those bytes straight into the response blob.
+
+ZITS and ZITS++ also read ``model_files`` (``HEADER_MODEL_FILES``: role ->
+absolute path) from the header and hand it to the service unchanged; the
+service owns the role set and refuses a missing / extra / relative role or a
+missing file with ``ValueError`` / ``FileNotFoundError``, which propagates to
+the dispatcher's error response like every other request failure.
 """
 
 from __future__ import annotations
@@ -26,12 +36,17 @@ import threading
 from typing import Any
 
 from ..protocol import (
+    HEADER_MODEL_FILES,
     METHOD_INPAINT_AOT,
     METHOD_INPAINT_AOT_UNLOAD,
     METHOD_INPAINT_LAMA_MPE,
     METHOD_INPAINT_LAMA_MPE_UNLOAD,
     METHOD_INPAINT_LAMA_V2,
     METHOD_INPAINT_LAMA_V2_UNLOAD,
+    METHOD_INPAINT_ZITS,
+    METHOD_INPAINT_ZITS_PP,
+    METHOD_INPAINT_ZITS_PP_UNLOAD,
+    METHOD_INPAINT_ZITS_UNLOAD,
 )
 from ..registry import HandlerContext, Interrupted, register
 
@@ -78,6 +93,20 @@ def _split_image_mask(
     image_bytes = blob[:image_len]
     mask_bytes = blob[image_len : image_len + mask_len]
     return image_bytes, mask_bytes
+
+
+def _read_model_files(header: dict[str, Any]) -> dict[str, Any]:
+    """Read the required ``model_files`` object header field (role -> path).
+
+    Only its presence and shape are checked here; the roles and paths are the
+    service's contract (it names the offending role).
+    """
+    if HEADER_MODEL_FILES not in header:
+        raise ValueError(f"Missing required header field {HEADER_MODEL_FILES!r}.")
+    model_files = header[HEADER_MODEL_FILES]
+    if not isinstance(model_files, dict):
+        raise ValueError(f"Field {HEADER_MODEL_FILES!r} must be an object of role -> absolute path.")
+    return model_files
 
 
 def _result_png_bytes(result: dict[str, Any]) -> bytes:
@@ -252,9 +281,110 @@ def _handle_inpaint_aot_unload(
     return {"unloaded": unloaded}, b""
 
 
+# ---------------------------------------------------------------------------
+# inpaint.zits / inpaint.zits_pp
+# ---------------------------------------------------------------------------
+
+
+def _run_model_files_inpaint(
+    ctx: HandlerContext,
+    header: dict[str, Any],
+    blob: bytes,
+    cancel_event: threading.Event,
+    *,
+    method: str,
+    engine: str,
+    service: Any,
+) -> tuple[dict[str, Any], bytes]:
+    """Shared body of the ``model_files`` inpaint methods (ZITS, ZITS++).
+
+    Request blob = image_png ++ mask_png, split by ``image_len``/``mask_len``;
+    ``params`` (inpaint_size) and ``model_files`` are inline in the header.
+    The result PNG is the response blob; engine/source_size/device/inpaint_size
+    are the header. Request errors (``ValueError`` / ``FileNotFoundError``)
+    and model failures propagate to the dispatcher's error response.
+    """
+    if cancel_event.is_set():
+        raise Interrupted(f"{method} canceled before start.")
+
+    image_bytes, mask_bytes = _split_image_mask(header, blob)
+    params = _read_params(header)
+    model_files = _read_model_files(header)
+
+    result = service.inpaint_image_bytes(
+        image_bytes,
+        mask_bytes,
+        params=params,
+        model_files=model_files,
+    )
+
+    if cancel_event.is_set():
+        raise Interrupted(f"{method} canceled.")
+
+    return (
+        {
+            "engine": engine,
+            "source_size": result["source_size"],
+            "device": result["device"],
+            "inpaint_size": int(result["inpaint_size"]),
+        },
+        _result_png_bytes(result),
+    )
+
+
+def _handle_inpaint_zits(
+    ctx: HandlerContext,
+    header: dict[str, Any],
+    blob: bytes,
+    cancel_event: threading.Event,
+) -> tuple[dict[str, Any], bytes]:
+    """`inpaint.zits`: ZITS inpaint of (image, mask); roles ``ftr``, ``tsr``, ``structure_upsample``, ``lsm_hawp``."""
+    return _run_model_files_inpaint(
+        ctx, header, blob, cancel_event, method=METHOD_INPAINT_ZITS, engine="zits", service=ctx.state.zits_inpaint
+    )
+
+
+def _handle_inpaint_zits_unload(
+    ctx: HandlerContext,
+    header: dict[str, Any],
+    blob: bytes,
+    cancel_event: threading.Event,
+) -> tuple[dict[str, Any], bytes]:
+    """`inpaint.zits.unload`: unload the ZITS networks; report the flag."""
+    unloaded = bool(ctx.state.zits_inpaint.unload())
+    return {"unloaded": unloaded}, b""
+
+
+def _handle_inpaint_zits_pp(
+    ctx: HandlerContext,
+    header: dict[str, Any],
+    blob: bytes,
+    cancel_event: threading.Event,
+) -> tuple[dict[str, Any], bytes]:
+    """`inpaint.zits_pp`: ZITS++ inpaint of (image, mask); roles ``model``, ``lsm_hawp``."""
+    return _run_model_files_inpaint(
+        ctx, header, blob, cancel_event, method=METHOD_INPAINT_ZITS_PP, engine="zits_pp", service=ctx.state.zits_pp_inpaint
+    )
+
+
+def _handle_inpaint_zits_pp_unload(
+    ctx: HandlerContext,
+    header: dict[str, Any],
+    blob: bytes,
+    cancel_event: threading.Event,
+) -> tuple[dict[str, Any], bytes]:
+    """`inpaint.zits_pp.unload`: unload the ZITS++ model; report the flag."""
+    unloaded = bool(ctx.state.zits_pp_inpaint.unload())
+    return {"unloaded": unloaded}, b""
+
+
 register(METHOD_INPAINT_LAMA_V2, _handle_inpaint_lama_v2)
 register(METHOD_INPAINT_LAMA_V2_UNLOAD, _handle_inpaint_lama_v2_unload)
 register(METHOD_INPAINT_LAMA_MPE, _handle_inpaint_lama_mpe)
 register(METHOD_INPAINT_LAMA_MPE_UNLOAD, _handle_inpaint_lama_mpe_unload)
 register(METHOD_INPAINT_AOT, _handle_inpaint_aot)
 register(METHOD_INPAINT_AOT_UNLOAD, _handle_inpaint_aot_unload)
+register(METHOD_INPAINT_ZITS, _handle_inpaint_zits)
+register(METHOD_INPAINT_ZITS_UNLOAD, _handle_inpaint_zits_unload)
+register(METHOD_INPAINT_ZITS_PP, _handle_inpaint_zits_pp)
+register(METHOD_INPAINT_ZITS_PP_UNLOAD, _handle_inpaint_zits_pp_unload)

@@ -81,6 +81,8 @@ from .inpaint.aot import AotInpaintService
 from .inpaint.lama import LamaInpaintService
 from .inpaint.lama_mpe import LamaMpeInpaintService
 from .inpaint.sdxl import SdxlInpaintService
+from .inpaint.zits.service import ZitsInpaintService
+from .inpaint.zits_pp.service import ZitsPpInpaintService
 from .inpaint.flux_fill import FluxFillInpaintService
 from .inpaint.flux2_klein import Flux2KleinInpaintService
 from .inpaint.flux3_klein.service import Flux3KleinService
@@ -132,6 +134,8 @@ class AppState:
     lama_inpaint: LamaInpaintService
     lama_mpe_inpaint: LamaMpeInpaintService
     aot_inpaint: AotInpaintService
+    zits_inpaint: ZitsInpaintService
+    zits_pp_inpaint: ZitsPpInpaintService
     sdxl_inpaint: SdxlInpaintService
     flux_fill_inpaint: FluxFillInpaintService
     flux2_klein_inpaint: Flux2KleinInpaintService
@@ -211,6 +215,8 @@ def _build_health_snapshot(state: AppState) -> dict[str, Any]:
             "lama_v2": _safe_service_health(state.lama_inpaint),
             "lama_mpe": _safe_service_health(state.lama_mpe_inpaint),
             "aot": _safe_service_health(state.aot_inpaint),
+            "zits": _safe_service_health(state.zits_inpaint),
+            "zits_pp": _safe_service_health(state.zits_pp_inpaint),
             "flux_fill": _safe_service_health(state.flux_fill_inpaint),
             "flux2_klein": _safe_service_health(state.flux2_klein_inpaint),
             "flux3_klein": _safe_service_health(state.flux3_klein),
@@ -373,6 +379,8 @@ def build_app_state(app_version: str, *, user_config: Any = None, large_models_c
         lama_inpaint=lama_inpaint_service,
         lama_mpe_inpaint=LamaMpeInpaintService(model_manager),
         aot_inpaint=AotInpaintService(model_manager),
+        zits_inpaint=ZitsInpaintService(model_manager),
+        zits_pp_inpaint=ZitsPpInpaintService(model_manager),
         sdxl_inpaint=SdxlInpaintService(model_manager, lama_inpaint_service),
         flux_fill_inpaint=FluxFillInpaintService(model_manager),
         flux2_klein_inpaint=flux2_klein_service,

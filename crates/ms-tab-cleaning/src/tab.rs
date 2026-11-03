@@ -69,7 +69,7 @@ use super::canvas_input::{StrokeDriver, StrokeEvent, claim_sample};
 use super::input::{self as cleaning_input, CleaningLabels, CleaningLabelsCache, StrokeModes};
 use super::text_mask_storage::read_stored_text_mask;
 use super::tools::{
-    ai_api_editor_tool, ai_editor_tool, AotInpaintTool, CleaningCursorOccluder, CleaningTool,
+    ai_api_editor_tool, ai_editor_tool, CleaningCursorOccluder, CleaningTool,
     FluxFillInpaintTool, GradientFillTool, PatchTool, StampTool,
     StrokePoint, TextureSynthesisInpaintTool, WatermarkRemovalTool,
     ZamazkaTool,
@@ -260,13 +260,13 @@ const CLEANING_TOOL_BUTTON_WIDTH_SLACK_PX: f32 = 4.0;
 const CLEANING_PANEL_CHROME_WIDTH_PX: f32 = 16.0;
 
 const BRUSH_TOOL_INDICES: [usize; 3] = [0, 1, 2];
-const MASK_REMOVAL_TOOL_INDICES: [usize; 3] = [3, 4, 5];
+const MASK_REMOVAL_TOOL_INDICES: [usize; 2] = [3, 4];
 // Инструменты редактирования области (FLUX.1 Fill, удаление водяных знаков,
-// ИИ-редактор области, ИИ редактирование (API)) — отдельной строкой. FLUX.2 klein, Lama и SDXL Inpaint больше
-// не являются самостоятельными инструментами: это движки ИИ-редактора области
+// ИИ-редактор области, ИИ редактирование (API)) — отдельной строкой. FLUX.2 klein, AOT, Lama и SDXL Inpaint
+// больше не являются самостоятельными инструментами: это движки ИИ-редактора области
 // (`tools/ai_editor/engines/`). Индекс, отсутствующий в этих массивах,
 // зарегистрирован, но не рисуется ни в одной группе панели инструментов.
-const AREA_EDIT_TOOL_INDICES: [usize; 4] = [6, 7, 8, 9];
+const AREA_EDIT_TOOL_INDICES: [usize; 4] = [5, 6, 7, 8];
 
 /// Every tool index the «Инструменты клина» tab draws a button for, in draw order.
 ///
@@ -847,7 +847,6 @@ impl Default for CleaningTabState {
             Box::<PatchTool>::default(),
             Box::<GradientFillTool>::default(),
             Box::<TextureSynthesisInpaintTool>::default(),
-            Box::<AotInpaintTool>::default(),
             Box::<FluxFillInpaintTool>::default(),
             Box::<WatermarkRemovalTool>::default(),
             Box::new(ai_editor_tool()),

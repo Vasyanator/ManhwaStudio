@@ -51,6 +51,8 @@ from modules.ai_backend.detection.paddle import PaddleTextDetectorService
 from modules.ai_backend.detection.surya import SuryaTextDetectorService
 from modules.ai_backend.engines.paddle_onnx import RuntimeFactory
 from modules.ai_backend.inpaint.aot import AotInpaintService
+from modules.ai_backend.inpaint.zits.service import ZitsInpaintService
+from modules.ai_backend.inpaint.zits_pp.service import ZitsPpInpaintService
 from modules.ai_backend.inpaint.flux2_klein import Flux2KleinInpaintService
 from modules.ai_backend.inpaint.flux2_klein import hardware as flux2_hardware
 from modules.ai_backend.inpaint.fibo2_edit.service import Fibo2EditService
@@ -155,6 +157,8 @@ def _make_state(*, surya_raises: bool = False) -> SimpleNamespace:
         lama_inpaint=_OkService("lama_v2"),
         lama_mpe_inpaint=_OkService("lama_mpe"),
         aot_inpaint=_OkService("aot"),
+        zits_inpaint=_OkService("zits"),
+        zits_pp_inpaint=_OkService("zits_pp"),
         flux_fill_inpaint=_OkService("flux_fill"),
         flux2_klein_inpaint=_OkService("flux2_klein"),
         flux3_klein=_OkService("flux3_klein"),
@@ -211,6 +215,8 @@ def test_one_raising_service_does_not_kill_snapshot() -> None:
     assert snap["ocr"]["mangaocr"] == {"status": "ok", "name": "mangaocr"}
     assert snap["text_detector"]["ctd"]["status"] == "ok"
     assert snap["inpaint"]["aot"]["status"] == "ok"
+    assert snap["inpaint"]["zits"]["status"] == "ok"
+    assert snap["inpaint"]["zits_pp"]["status"] == "ok"
     assert snap["inpaint"]["flux_fill"]["status"] == "ok"
     assert snap["inpaint"]["flux2_klein"]["status"] == "ok"
     assert snap["inpaint"]["flux3_klein"]["status"] == "ok"
@@ -272,6 +278,8 @@ def _make_real_state(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         lama_inpaint=LamaInpaintService(manager),
         lama_mpe_inpaint=LamaMpeInpaintService(manager),
         aot_inpaint=AotInpaintService(manager),
+        zits_inpaint=ZitsInpaintService(manager),
+        zits_pp_inpaint=ZitsPpInpaintService(manager),
         flux_fill_inpaint=FluxFillInpaintService(manager),
         flux2_klein_inpaint=Flux2KleinInpaintService(manager, large_models=large),
         flux3_klein=Flux3KleinService(large),
@@ -293,8 +301,8 @@ def test_snapshot_builds_while_every_service_lock_is_held(monkeypatch: pytest.Mo
     # Service instance locks only: the large pool's `_lock` is a leaf held for
     # dictionary reads (never across a load), so it is not part of S-014.
     locks = [service._lock for name, service in vars(state).items() if hasattr(service, "_lock") and name != "large_models"]
-    # Six OCR engines, three detectors, seven inpaint engines, watermark.
-    assert len(locks) == 18
+    # Six OCR engines, three detectors, nine inpaint engines, watermark.
+    assert len(locks) == 20
     held = threading.Event()
     release = threading.Event()
 
@@ -332,6 +340,8 @@ def test_snapshot_builds_while_every_service_lock_is_held(monkeypatch: pytest.Mo
         assert entry.get("status") != "error", entry
     assert snap["ocr"]["baberuocr"] == {"ready": False, "device": None, "last_error": None}
     assert snap["inpaint"]["aot"]["ready"] is False
+    assert snap["inpaint"]["zits"] == {"ready": False, "model": "zits", "device": "cpu", "last_error": None}
+    assert snap["inpaint"]["zits_pp"] == {"ready": False, "model": "zits_pp", "device": "cpu", "model_files": None, "last_error": None}
     assert snap["inpaint"]["flux3_klein"]["ready"] is False
     assert snap["inpaint"]["fibo2_edit"]["ready"] is False
     assert snap["inpaint"]["qwen_image21"]["ready"] is False

@@ -65,7 +65,8 @@ subtree and it is one-directional.
   the curated id, nothing for a folder), `download_block_reason` and the "not downloaded"
   message. Edit it to change what the weights field accepts.
 - `wire.rs`: `lama_model_for_run` (the prefill gate), `resolve_sdxl_dirs`, `sdxl_run_header`, `run_sdxl`, `unload_sdxl`,
-  the streaming call, the `CallError` mapping and the request-blob packing (the PNGs come from `tools/region_png.rs`). Edit it to change what
+  the streaming call (the PNGs come from `tools/region_png.rs`; the request-blob packing, the unload call, the strict
+  answer decode and the `CallError` mapping are owned by `tools/backend_call.rs`). Edit it to change what
   travels on the wire — and read the protocol contract below first.
 - `engine.rs`: `SdxlEngine`, its `AiEngine` impl and its parameter panel. Edit it to change the
   panel layout, the run gate or the polling.

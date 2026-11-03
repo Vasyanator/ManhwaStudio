@@ -15,7 +15,7 @@ entry in `tab.rs`; it reaches the user only through the host's panels.
 mod.rs::all_engines()      -> one instance of every engine, in picker order
 AiEngine::constraints()    -> the frame's size rules
 AiEngine::mask_layers()    -> the frame's mask stack (tint + name key per layer)
-AiEngine::draw_progress    -> the pinned top of «Редактор области» (FLUX.2 / SDXL bar; LaMa / SDXL model download)
+AiEngine::draw_progress    -> the pinned top of «Редактор области» (FLUX.2 / SDXL bar; mask_inpaint / LaMa / SDXL model download)
 AiEngine::draw_parameters  -> the scrolled body of «Редактор области» (host marks facts in, a marks mode / colour request out: FLUX.2 klein 4B's object-removal LoRA)
 AiEngine::draw_run_options -> per-run options pinned under «Обработать» (the shared variant count, FLUX.2 klein's attention option)
 AiEngine::variant_count    -> how many runs one «Обработать» makes (LaMa: the default one); `start` reads `variant_index` only for a pinned seed
@@ -52,14 +52,14 @@ functions with unit tests, not conditionals inside the drawing code.
 - `mod.rs`: the catalog — `all_engines()`, the `HostSpec::catalog` of `../mod.rs`. It also decides ONE
   thing beyond the list: the engine at index 0 is the one selected when the tool is created, which
   is why FLUX.2 klein 9B stays at the head and the `reference_edit` entries (`FLUX3`, `FIBO2_EDIT`,
-  `QWEN_IMAGE21`), `lama` then `sdxl` are appended after the FLUX.2 entries. Screen
-  order is unaffected — the picker draws «Без промпта» before «С промптом», so «Lama» appears first
-  regardless.
+  `QWEN_IMAGE21`), the `mask_inpaint` entry `AOT`, `lama`, the `mask_inpaint` entries `ZITS` and
+  `ZITS_PP`, then `sdxl` are appended after the FLUX.2 entries. Each section keeps catalog order, so
+  «Без промпта» reads AOT, Lama, ZITS, ZITS++ (pinned by a test); the picker draws «Без промпта» before «С промптом», so those appear first regardless.
 - `run_job.rs`: `EngineRunJob` — the run in flight of an engine whose run may download an
-  app-managed model before its backend call (`lama`, `sdxl` through its LaMa prefill): worker
+  app-managed model before its backend call (`mask_inpaint`, `lama`, `sdxl` through its LaMa prefill): worker
   thread, message channel (`ModelDownload` events, then `Finished`) and a cancel flag the job's
   DROP sets, so `AiEngine::cancel` and the engine's own drop stop the download. It keeps the
-  latest download event (`download()`), which `lama` / `sdxl` draw in `draw_progress` through
+  latest download event (`download()`), which `mask_inpaint` / `lama` / `sdxl` draw in `draw_progress` through
   `ms_tab_translation::model_download_status` (the one owner of that text and bar).
 - `flux2_klein/`: the FLUX.2 klein engine — a DIRECTORY, because it outgrew one file, and the
   source of TWO picker entries (9B and 4B, one per `config::Flux2Variant`); its own
@@ -160,6 +160,17 @@ functions with unit tests, not conditionals inside the drawing code.
   backoff and flushes at teardown); `mask_for_run` (re-exported from `region_edit_v2::engine`); the Stable-Diffusion.cpp runtime pieces
   (`SdCppRunOptions`, `SdCppRunJob`, the runtime switch, readiness line, options and unload
   widgets). Nothing there names a model. Own `MODULE_README.md`.
+- `mask_inpaint/`: the descriptor-driven NO-PROMPT engine — ONE implementation and one picker entry
+  per `MaskInpaintDescriptor` (`models/`; a new model is a descriptor, never a branch). Today: AOT
+  (`AOT`, entry `aot`; `inpaint.aot` / `.unload`, plain request/response, main-repo checkpoint
+  ensured — and downloaded on first use — on the run's worker), ZITS (`ZITS`, entry `zits`;
+  `inpaint.zits`) and ZITS++ (`ZITS_PP`, entry `zits_pp`; `inpaint.zits_pp`), whose pinned catalog
+  files download only from the block in their panel (a run with missing files is refused naming its
+  button; a job on the own bundle closes the picker) and travel by role in `model_files`. The mask is mandatory and means
+  REMOVE; the answer is final pixels (the backend composites inside the mask). Parameters are
+  descriptor-declared integers persisted in one file per descriptor. Size contract per descriptor
+  (all three: multiple of 8, shortest side >= 8 px, no area or aspect limit). Its own `MODULE_README.md`
+  is the map.
 - `lama/`: the «Lama» engine — a DIRECTORY for the same reason `flux2_klein/` is one, and the source
   of exactly ONE picker entry offering FOUR checkpoints. Its own `MODULE_README.md` is the map. The
   user paints what must be REMOVED and gets the background restored under it; there is no prompt and
@@ -206,14 +217,14 @@ functions with unit tests, not conditionals inside the drawing code.
   `AiEngine::flush_settings_blocking`): a write before the initial load lands would overwrite
   the user's file with the in-memory defaults, so `dirty` is kept pending instead of dropped,
   and at most one writer touches the path at a time.
-- **A user edit outranks a settings load that lands after it** (`lama/`, `sdxl/`). The host draws an
+- **A user edit outranks a settings load that lands after it** (`mask_inpaint/`, `lama/`, `sdxl/`). The host draws an
   engine's panel body earlier in a frame than it polls that engine, so a value changed before the
   load landed would be replaced silently; `poll_settings_load` therefore applies the file only while
   `dirty` is clear, and drops the whole loaded document otherwise.
 - **The run path re-checks the size against `constraints()`, it does not trust the host.** The frame
   snaps and validates a rectangle against the same constraints, but the rectangle and the region an
   engine is handed can disagree, so `AiEngine::start` refuses a violating size instead of encoding
-  it onto the wire. `lama/` and `sdxl/` do it through the shared `region_size_refusal` in
+  it onto the wire. `mask_inpaint/`, `lama/` and `sdxl/` do it through the shared `region_size_refusal` in
   `../../region_edit_v2/engine.rs`, which reads `region_edit_v2::geometry::check_size` — the one
   authority on what a valid size is — and answers in the host's own violation wording
   (`violation_text`); `flux2_klein/` does it through its own
@@ -502,6 +513,9 @@ functions with unit tests, not conditionals inside the drawing code.
   `Flux2KleinSettings::effective_paths` and `Flux2SourceMode` — never a second computation at a
   call site.
 - To add a model of that kind: a descriptor in `reference_edit/models/` and a `push` in `mod.rs`.
+- To add a no-prompt mask-inpaint model (region + removal mask, final pixels): a descriptor in
+  `mask_inpaint/models/` and a `push` in `mod.rs`; to change one (range, method, frame): its file
+  there.
 - To change what one reference-edit model is (Fibo, Qwen): its file in `reference_edit/models/`.
 - To change FLUX.3 klein's parameters, references, weight formats, catalog block or panel:
   `reference_edit/` (its facts: `models/flux3.rs`), whose `MODULE_README.md` says which file owns which (which files a format

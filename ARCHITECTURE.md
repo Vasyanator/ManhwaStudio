@@ -441,7 +441,9 @@ change) through `ms_studio_tab::StudioTab`; drawing and every ordered sequence s
   `AiEngine`, one run = one image; the host keeps a frame's pending generation variants and drives
   the N-variant sequence) — the local AI region editor (`tools/ai_editor`) and the cloud «ИИ редактирование
   (API)» (`tools/ai_api_editor`, no Torch, over `ms_ai_api::image_edit`) — and the watermark
-  engine. The local editor's engines are FLUX.2 klein, LaMa, SDXL and `engines/reference_edit`: ONE
+  engine. The local editor's engines are FLUX.2 klein, LaMa, SDXL, `engines/mask_inpaint` (ONE
+no-prompt engine, one `MaskInpaintDescriptor` per model in `models/`: AOT, ZITS, ZITS++; the backend
+answers final pixels) and `engines/reference_edit`: ONE
   engine with one `EngineDescriptor` per model (`models/`: FLUX.3 klein, Fibo 2.0 Edit Turbo, Qwen
   Image 2.1 Turbo), where a capability a descriptor lacks is neither drawn, polled nor sent. FLUX
   klein, Fibo, Qwen Image and the cloud engine answer RAW model output; the host finishes it through
@@ -610,7 +612,8 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
   transformer and Qwen3 encoder quants, the 9B uncensored encoder), FLUX.3 klein (the BFL package,
   the unsloth DiT and Qwen3-VL encoder GGUF quants), Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo
   (bf16 and GGUF DiT, Qwen3-VL encoder with its GGUF quants and mmproj), FLUX.1 Fill (GGUF quants + Flex.1-alpha
-  components), the watermark checkpoints (Google Drive) with their upstream source files and the
+  components), ZITS (the authors' Google Drive checkpoints) and ZITS++ (a pinned third-party HF
+  safetensors conversion), the watermark checkpoints (Google Drive) with their upstream source files and the
   MangaOCR PyTorch export (existing unmarked files are adopted by hash, never re-downloaded) — come
   from the pinned external catalog
   (`ai_models::external_catalog`: source, commit/URL, per-file size + sha256; regenerated with

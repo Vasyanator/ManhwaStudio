@@ -5,7 +5,8 @@ Purpose:
 Coverage tests of the model tree against its two sources of truth, the pinned catalog
 (`all_specs()`) and the main-repository file tables: every spec id in exactly one leaf, every
 repository path in exactly one entry, unique ids, resolving dependencies, and the FLUX bundles'
-runtimes and dependencies against the catalog's own bundle lookups. Also the embedded size
+runtimes and dependencies against the catalog's own bundle lookups, and the placement of
+the rows the display relies on. Also the embedded size
 listing `main_repo_manifest.json`.
 
 Notes:
@@ -17,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ms_config::{EditDitFormat, EditEncoderFormat, Flux1FillQuant, Flux2EncoderSource, Flux2Variant, Flux2WeightAxis, Flux2WeightFormat, Flux3DitFormat, Flux3EncoderFormat, ImageEditRuntime};
 
 use super::*;
-use crate::ai_models::external_catalog::{Flux2TransformerLayout, all_specs, fibo2_edit_package_specs, flux1_fill_gguf_spec, flux2_klein_package_specs_for, flux3_klein_package_specs_for, qwen_image21_package_specs};
+use crate::ai_models::external_catalog::{Flux2TransformerLayout, all_specs, fibo2_edit_package_specs, flux1_fill_gguf_spec, flux2_klein_package_specs_for, flux3_klein_package_specs_for, qwen_image21_package_specs, zits_bundle};
 use crate::ai_models::{MAIN_REPO_MANIFEST, parse_main_repo_manifest};
 
 /// Every pinned spec the tree references, one per leaf.
@@ -280,4 +281,25 @@ fn flux1_fill_watermark_and_manga_torch_rows() {
     let order = all_models().iter().map(|model| model.id).collect::<Vec<_>>();
     let detector = order.iter().position(|id| *id == "comic_text_detector");
     assert_eq!(order.iter().position(|id| *id == "watermark_removal"), detector.map(|index| index + 1));
+}
+
+/// ZITS and ZITS++ are two inpaint rows next to LaMa, read by the backend only; the ZITS
+/// inpainter warns before one of its priors is deleted, and its leaves follow the catalog's bundle.
+#[test]
+fn zits_and_zits_pp_rows() {
+    let row = |id: &str| all_models().iter().find(|model| model.id == id).unwrap_or_else(|| panic!("the {id} row"));
+    let ids = |model: &ModelEntry| model.parts.iter().flat_map(|part| part.leaves).map(|leaf| leaf.id).collect::<Vec<_>>();
+    let (zits, zits_pp) = (row("zits"), row("zits_pp"));
+    assert_eq!((zits.kind, zits.name, zits_pp.kind, zits_pp.name), (ModelType::Inpaint, "ZITS", ModelType::Inpaint, "ZITS++"));
+    assert_eq!(ids(zits), zits_bundle().map(|spec| spec.id));
+    assert_eq!(ids(zits_pp), [catalog::ZITS_PP.id]);
+    for leaf in zits.parts.iter().chain(zits_pp.parts).flat_map(|part| part.leaves) {
+        assert_eq!(leaf.runtimes, [ModelRuntime::PythonBackend].as_slice(), "{}", leaf.id);
+        assert_eq!(leaf.show, Show::Always, "{}", leaf.id);
+    }
+    assert_eq!(leaf("zits_ftr_hr").map(|found| found.depends_on), Some(["zits_lsm_hawp", "zits_tsr", "zits_ssu"].as_slice()));
+    let order = all_models().iter().map(|model| model.id).collect::<Vec<_>>();
+    let lama = order.iter().position(|id| *id == "lama");
+    assert_eq!(order.iter().position(|id| *id == "zits"), lama.map(|index| index + 1));
+    assert_eq!(order.iter().position(|id| *id == "zits_pp"), lama.map(|index| index + 2));
 }

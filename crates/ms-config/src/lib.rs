@@ -866,6 +866,28 @@ pub fn lama_engine_settings_path() -> PathBuf {
     data_dir().join("lama_engine_settings.json")
 }
 
+/// Dedicated settings file of the AOT entry of the «ИИ-редактор области» no-prompt engine
+/// (its working-size parameter), kept out of `user_config.json` for the same reason as the
+/// Lama file above. One file per model of that engine: each entry is its own picker item.
+#[must_use]
+pub fn aot_engine_settings_path() -> PathBuf {
+    data_dir().join("aot_engine_settings.json")
+}
+
+/// Dedicated settings file of the ZITS entry of the same no-prompt engine (its working-size
+/// parameter); one file per model, as for AOT above.
+#[must_use]
+pub fn zits_engine_settings_path() -> PathBuf {
+    data_dir().join("zits_engine_settings.json")
+}
+
+/// Dedicated settings file of the ZITS++ entry of the same no-prompt engine (its working-size
+/// parameter); one file per model, as for AOT above.
+#[must_use]
+pub fn zits_pp_engine_settings_path() -> PathBuf {
+    data_dir().join("zits_pp_engine_settings.json")
+}
+
 /// Dedicated settings file of the «ИИ редактирование (API)» cleaning tool (the selected
 /// cloud provider, each provider's model and endpoint, the prompt and the mask blend), kept
 /// out of `user_config.json` for the same reason as the engine files above: its background
@@ -1319,6 +1341,21 @@ pub fn watermark_removal_dir() -> PathBuf {
     side_models_dir().join("WatermarkRemoval")
 }
 
+/// ZITS (the authors' Places2 HR checkpoints): one flat folder holding the four checkpoint files
+/// (LSM-HAWP wireframe detector, structure transformer, structure upsampler, FTR inpainter),
+/// written by the pinned `ms_sysprobe::ai_models::external_catalog::zits_bundle` specs (a
+/// catalog test checks the agreement). The backend receives the absolute file paths.
+pub fn zits_dir() -> PathBuf {
+    side_models_dir().join("ZITS")
+}
+
+/// ZITS++ (the third-party safetensors conversion of the 512 model): the model and its LSM-HAWP
+/// file, written by the pinned `ms_sysprobe::ai_models::external_catalog::ZITS_PP` spec (a catalog
+/// test checks the agreement). The backend receives the absolute file paths.
+pub fn zits_pp_dir() -> PathBuf {
+    side_models_dir().join("ZITS_PP")
+}
+
 /// MangaOCR PyTorch weights and tokenizer (`kha-white/manga-ocr-base`), a plain folder the
 /// backend loads with `from_pretrained(dir, local_files_only=True)`; written by the pinned
 /// `ms_sysprobe::ai_models::external_catalog::MANGA_OCR_BASE_TORCH` (a test checks the agreement).
@@ -1354,6 +1391,8 @@ pub fn model_folders() -> Vec<PathBuf> {
         flux_fill_dir(),
         flux_fill_components_dir(),
         watermark_removal_dir(),
+        zits_dir(),
+        zits_pp_dir(),
     ]
 }
 

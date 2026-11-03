@@ -143,7 +143,7 @@ the tab's tool button (`AiButton`, badge from `cleaning_tool_marker`), its width
   consumers `tools/ai_editor/` (a `HostSpec` plus the local AI engine catalog, FLUX.2 klein first)
   and `tools/ai_api_editor/` (one cloud engine over `ms_ai_api::image_edit`), local fill tools, stamp tool, the on-canvas patch tool
   (`tools/patch/`, gradient-domain seamless cloning), the AI-backed
-  inpaint tools (`tools/aot.rs`, FLUX.1 Fill in `tools/flux_fill.rs`), and the watermark tool that hosts the chapter-decomposition UI plus its on-disk
+  inpaint tool FLUX.1 Fill (`tools/flux_fill.rs`; AOT is an `ai_editor` engine), and the watermark tool that hosts the chapter-decomposition UI plus its on-disk
   watermark library, the library management panel and the reference-crop intake that builds an
   entry from the mark supplied on two known uniform backgrounds. See `tools/MODULE_README.md`.
 - `studio_tab.rs`: `impl ms_studio_tab::StudioTab for CleaningTabState` — the studio root's

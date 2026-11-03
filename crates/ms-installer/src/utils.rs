@@ -177,6 +177,8 @@ const TORCH_DEPENDENCIES: &[&str] = &[
     "pytorch-lightning",
     "PyYAML",
     "reline",
+    // `skimage.feature.canny`: the edge prior of ZITS inpainting (`inpaint/zits/`).
+    "scikit-image",
     "shapely",
     "surya-ocr==0.17.1",
     "tqdm",

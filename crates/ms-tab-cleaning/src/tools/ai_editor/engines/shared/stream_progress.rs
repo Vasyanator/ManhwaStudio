@@ -33,7 +33,8 @@ Key functions:
 - `begin_progress_generation()`, `retire_progress_generation()`, `update_progress()`,
   `publish_progress_frame()`
 - `progress_fraction()`, `progress_fractions()`, `transfer_status()`
-- `parse_progress_frame()`, `parse_degraded()`, `stream_call()`, `map_call_error()`,
+- `parse_progress_frame()`, `parse_degraded()`, `stream_call()`, `map_call_error()` (a
+  re-export of `tools::backend_call::map_backend_call_error`),
   `spawn_backend_cancel()`
 - `format_mib_per_second()`, `format_eta()`, `file_component_label()`
 
@@ -798,16 +799,10 @@ where
         .map_err(map_call_error)
 }
 
-/// The user-facing message of a failed backend call: the backend's own refusal verbatim,
-/// an interrupted call named as such, and the shared "backend offline" line for a
-/// transport failure.
-pub(in crate::tools::ai_editor::engines) fn map_call_error(err: CallError) -> String {
-    match err {
-        CallError::Error(msg) => msg,
-        CallError::Interrupted(msg) => tf!("cleaning.inpaint.request_aborted_error", msg = msg),
-        CallError::Transport(_) => ai_backend_offline_error().to_string(),
-    }
-}
+/// The user-facing message of a failed backend call, under the name the engines use: the one
+/// mapping of `tools::backend_call` (the backend's refusal verbatim, an interrupted call named
+/// as such, the shared "backend offline" line for a transport failure).
+pub(in crate::tools::ai_editor::engines) use crate::tools::backend_call::map_backend_call_error as map_call_error;
 
 #[cfg(test)]
 mod tests {

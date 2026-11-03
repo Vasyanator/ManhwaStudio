@@ -2,8 +2,8 @@
 File: modules/ai_backend/inpaint/test_lease_hints.py
 
 Purpose:
-Pins that every small-pool inpaint service (`lama_v2`, `lama_mpe`, `aot`, `sdxl`,
-`flux_fill`) hands the residency arbiter its owner name and a pre-load size
+Pins that every small-pool inpaint service (`lama_v2`, `lama_mpe`, `aot`, `zits`,
+`zits_pp`, `sdxl`, `flux_fill`) hands the residency arbiter its owner name and a pre-load size
 hint built from the very files its load reads.
 
 Main responsibilities:
@@ -28,6 +28,8 @@ from typing import Any
 from unittest.mock import patch
 
 from modules.ai_backend.inpaint import aot, flux_fill, lama, lama_mpe, sdxl
+from modules.ai_backend.inpaint.zits import service as zits
+from modules.ai_backend.inpaint.zits_pp import service as zits_pp
 from modules.ai_backend.inpaint.test_lease_protocol import (
     IMAGE_PNG,
     MASK_PNG,
@@ -36,6 +38,8 @@ from modules.ai_backend.inpaint.test_lease_protocol import (
     _case_lama,
     _case_lama_mpe,
     _case_sdxl,
+    _case_zits,
+    _case_zits_pp,
 )
 from modules.ai_backend.runtime.model_manager import SmallModelManager, ModelUsageLease, UnloadCallback
 from modules.ai_backend.runtime.residency.holdings import FootprintHint, Runtime
@@ -105,6 +109,24 @@ class InpaintLeaseHintTests(unittest.TestCase):
             service._model_path = _write(self.root / "aot.ckpt", 3000)
             self._run(invoke)
         self._assert_single_call(aot._LEASE_OWNER, _cpu_hint(3000))
+
+    def test_zits_hint_is_the_four_role_files(self) -> None:
+        sizes = {"ftr": 5000, "tsr": 600, "structure_upsample": 70, "lsm_hawp": 8}
+        files = {role: str(_write(self.root / f"{role}.pth", size)) for role, size in sizes.items()}
+        with ExitStack() as stack:
+            service, _invoke = _case_zits(stack, self.manager)
+            self._run(lambda: service.inpaint_image_bytes(IMAGE_PNG, MASK_PNG, params={}, model_files=files))
+        self._assert_single_call(zits._LEASE_OWNER, _cpu_hint(sum(sizes.values())))
+
+    def test_zits_pp_hint_is_the_model_and_line_detector_files(self) -> None:
+        files = {
+            "model": str(_write(self.root / "last.safetensors", 9000)),
+            "lsm_hawp": str(_write(self.root / "best_lsm_hawp.safetensors", 400)),
+        }
+        with ExitStack() as stack:
+            service, _invoke = _case_zits_pp(stack, self.manager)
+            self._run(lambda: service.inpaint_image_bytes(IMAGE_PNG, MASK_PNG, params={}, model_files=files))
+        self._assert_single_call(zits_pp._LEASE_OWNER, _cpu_hint(9400))
 
     def test_sdxl_hint_is_the_resolved_source(self) -> None:
         folder = self.root / "sdxl"

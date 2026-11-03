@@ -16,7 +16,7 @@ Key items:
 
 What each owner does while a run is active, read at the source:
 - sd.cpp: `SdCppService::unload` CANCELS a running generation, so `is_generating` refuses first.
-- Backend, small pool (AOT, LaMa, SDXL, FLUX.1 Fill, watermark): a run holds the service's `_lock` for its whole length and
+- Backend, small pool (AOT, ZITS, ZITS++, LaMa, SDXL, FLUX.1 Fill, watermark): a run holds the service's `_lock` for its whole length and
   `unload` takes the same lock, so the call blocks. `UNLOAD_TIMEOUT` turns that into a refusal. The
   handler stays queued in the backend and drops the model after the run: harmless, one reload.
 - Backend, large pool (FLUX klein): a handle in a session is SKIPPED, and the call answers
@@ -41,7 +41,8 @@ Notes:
 
 use ms_backend_ipc::protocol::{
     METHOD_INPAINT_AOT_UNLOAD, METHOD_INPAINT_FIBO2_EDIT_UNLOAD, METHOD_INPAINT_FLUX2_KLEIN_UNLOAD, METHOD_INPAINT_FLUX3_KLEIN_UNLOAD, METHOD_INPAINT_FLUX_FILL_UNLOAD,
-    METHOD_INPAINT_LAMA_MPE_UNLOAD, METHOD_INPAINT_LAMA_V2_UNLOAD, METHOD_INPAINT_QWEN_IMAGE21_UNLOAD, METHOD_INPAINT_SDXL_UNLOAD, METHOD_LARGE_MODELS_STATUS, METHOD_WATERMARK_UNLOAD,
+    METHOD_INPAINT_LAMA_MPE_UNLOAD, METHOD_INPAINT_LAMA_V2_UNLOAD, METHOD_INPAINT_QWEN_IMAGE21_UNLOAD, METHOD_INPAINT_SDXL_UNLOAD, METHOD_INPAINT_ZITS_PP_UNLOAD,
+    METHOD_INPAINT_ZITS_UNLOAD, METHOD_LARGE_MODELS_STATUS, METHOD_WATERMARK_UNLOAD,
 };
 use ms_backend_ipc::{CallError, shared_client};
 use ms_local_ai::large_models::parse_pool_status;
@@ -99,6 +100,8 @@ const BACKEND_OWNERS: &[BackendOwner] = &[
     owner("comic_text_detector", &[], false),
     owner("reline", &[], false),
     owner("aot", &[METHOD_INPAINT_AOT_UNLOAD], false),
+    owner("zits", &[METHOD_INPAINT_ZITS_UNLOAD], false),
+    owner("zits_pp", &[METHOD_INPAINT_ZITS_PP_UNLOAD], false),
     owner("lama", &[METHOD_INPAINT_LAMA_V2_UNLOAD, METHOD_INPAINT_LAMA_MPE_UNLOAD], false),
     owner("sdxl", &[METHOD_INPAINT_SDXL_UNLOAD], false),
     owner("flux1_fill", &[METHOD_INPAINT_FLUX_FILL_UNLOAD], false),
@@ -360,6 +363,16 @@ mod tests {
         }
         for owner in BACKEND_OWNERS {
             assert!(all_models().iter().any(|model| model.id == owner.model), "{}", owner.model);
+        }
+    }
+
+    /// ZITS and ZITS++ are small-pool services, each dropped through its own method.
+    #[test]
+    fn the_zits_models_unload_through_their_own_method_in_the_small_pool() {
+        for (model, method) in [("zits", METHOD_INPAINT_ZITS_UNLOAD), ("zits_pp", METHOD_INPAINT_ZITS_PP_UNLOAD)] {
+            let row = BACKEND_OWNERS.iter().find(|owner| owner.model == model).expect("an owner row");
+            assert_eq!(row.unload, [method]);
+            assert!(!row.large_pool, "{model}");
         }
     }
 

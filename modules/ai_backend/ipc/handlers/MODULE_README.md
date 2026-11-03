@@ -38,7 +38,9 @@ It reaches services only through `ctx.state.<AppState field>`, streams intermedi
   the service's map shape/dtype. Services receive `uint8 [n, h, w, 3]` and return `uint8` maps;
   Surya also requires `surya_detection_dir`, forwarded as the service's `model_dir`. numpy is
   imported inside the handler. The table is mirrored by `ms_backend_ipc::textdetector`.
-- `inpaint.py`: `inpaint.lama_v2` / `.lama_mpe` / `.aot` and their `.unload` methods.
+- `inpaint.py`: `inpaint.lama_v2` / `.lama_mpe` / `.aot` / `.zits` / `.zits_pp` and their `.unload`
+  methods. ZITS and ZITS++ also forward the required `model_files` header object (role ->
+  absolute path) verbatim; the services own the role set and the refusals.
 - `sdxl.py`: `inpaint.sdxl` (+ `.unload`) — streaming, with a latent-preview PNG blob per `progress`.
   Requires `sdxl_config_dir` and forwards the optional `sdxl_model_dir` (type checks only; the
   service resolves the model source, `PROTOCOL.md §5.4`).

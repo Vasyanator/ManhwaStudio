@@ -3,8 +3,8 @@ File: crates/ms-tools/src/png_wire.rs
 
 Purpose:
 The one PNG codec for raster payloads exchanged with the AI backend over the wire: the encoder
-pair for requests (region image + mask) and the mask decoder for responses. The cleaning tools
-AOT and Flux-Fill, the AI-editor engines LaMa, SDXL and FLUX.2 klein and the watermark region
+pair for requests (region image + mask) and the mask decoder for responses. The cleaning tool
+Flux-Fill, the AI-editor engines AOT, LaMa, SDXL and FLUX.2 klein and the watermark region
 source / mask generation all go through here.
 
 Key structures:

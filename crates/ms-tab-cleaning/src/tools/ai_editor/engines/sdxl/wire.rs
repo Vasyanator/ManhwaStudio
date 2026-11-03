@@ -3,8 +3,8 @@ File: cleaning/tools/ai_editor/engines/sdxl/wire.rs
 
 Purpose:
 The engine's whole contract with the Python AI backend: the request header of one run, the
-blob encoding it carries, the streaming call itself, the unload call and the `CallError`
-mapping. Everything here runs on a WORKER thread.
+streaming call itself and the unload call; the blob packing, the plain unload call, the strict
+answer decode and the `CallError` mapping are the shared `tools::backend_call` ones. Everything here runs on a WORKER thread.
 
 Main responsibilities:
 - decide which LaMa prefill checkpoint (if any) rides along with a run
@@ -14,8 +14,8 @@ Main responsibilities:
   not installed;
 - build the request header (`sdxl_run_header`);
 - run one streaming pass (`run_sdxl`) and one unload (`unload_sdxl`);
-- pack the region PNG and the L8 mask PNG (encoded by `tools::region_png`, the cleaning face
-  of `ms_tools::png_wire`) into the two-image request blob;
+- send the region PNG and the L8 mask PNG (encoded by `tools::region_png`, the cleaning face
+  of `ms_tools::png_wire`) as the two-image request blob;
 - decode a streamed latent preview.
 
 Key functions:
@@ -38,6 +38,7 @@ reason everything here is worker-thread only.
 */
 
 use super::*;
+use crate::tools::backend_call::{concat_image_mask, decode_region_answer_png, map_backend_call_error, unload_backend_call};
 
 /// The LaMa prefill checkpoint that travels with a run, `None` when the mode has no prefill.
 ///
@@ -187,20 +188,7 @@ pub(super) fn run_sdxl(
     finish_progress_generation(progress, generation);
 
     let (_response_header, out_bytes) = stream_result?;
-    if out_bytes.is_empty() {
-        return Err(t!("cleaning.inpaint.no_png_result_error").to_string());
-    }
-    let out_rgba = image::load_from_memory(&out_bytes)
-        .map_err(|err| tf!("cleaning.inpaint.corrupt_png_error", err = err))?
-        .to_rgba8();
-    let out_w = usize::try_from(out_rgba.width()).unwrap_or(usize::MAX);
-    let out_h = usize::try_from(out_rgba.height()).unwrap_or(usize::MAX);
-    // Strict equality, never a rescale: the host writes the result back into exactly the
-    // frame rectangle it handed over, so an image of another size is a failure, not a hint.
-    if out_w != width || out_h != height {
-        return Err(tf!("cleaning.inpaint.unexpected_size_error", out_w = out_w, out_h = out_h, width = width, height = height));
-    }
-    Ok(egui::ColorImage::from_rgba_unmultiplied([out_w, out_h], out_rgba.as_raw()))
+    decode_region_answer_png(&out_bytes, width, height)
 }
 
 /// Issues the streaming `inpaint.sdxl` call, reporting each interim frame through
@@ -212,7 +200,7 @@ pub(super) fn run_sdxl(
 /// response header (`engine` / `source_size` / `device` / `mode`).
 ///
 /// # Errors
-/// Returns the localized mapping of `CallError` — see [`map_sdxl_call_error`].
+/// Returns the localized mapping of `CallError` — see [`map_backend_call_error`].
 fn sdxl_stream_call<F>(header: Value, blob: &[u8], mut on_progress: F) -> Result<(Value, Vec<u8>), String>
 where
     F: FnMut(u32, u32, Option<egui::ColorImage>),
@@ -231,7 +219,7 @@ where
             },
             SDXL_BACKEND_CALL_TIMEOUT,
         )
-        .map_err(map_sdxl_call_error)
+        .map_err(map_backend_call_error)
 }
 
 /// Reads one counter out of a `progress` frame header, defaulting to `0`.
@@ -253,35 +241,11 @@ fn progress_frame_counter(header: &Value, field: &str) -> u32 {
 /// # Errors
 /// Returns a localized message when the call fails.
 pub(super) fn unload_sdxl() -> Result<(), String> {
-    let client =
-        backend_ipc::shared_client().map_err(|_| ai_backend_offline_error().to_string())?;
-    let (header, _blob) = client
-        .call(
-            backend_ipc::protocol::METHOD_INPAINT_SDXL_UNLOAD,
-            json!({}),
-            &[],
-            SDXL_BACKEND_CALL_TIMEOUT,
-        )
-        .map_err(map_sdxl_call_error)?;
     // The backend answers `{ "unloaded": bool }`. `false` means "nothing was resident",
     // which is not a failure and has nothing to report beyond the confirmation the caller
     // already prints.
-    let _unloaded = header.get("unloaded").and_then(Value::as_bool);
+    let _unloaded = unload_backend_call(backend_ipc::protocol::METHOD_INPAINT_SDXL_UNLOAD, SDXL_BACKEND_CALL_TIMEOUT)?;
     Ok(())
-}
-
-/// `CallError` -> user-facing string.
-///
-/// - `Error`       -> the backend's own message, verbatim.
-/// - `Interrupted` -> the transient-abort wording.
-/// - `Transport`   -> the unified "backend offline" message, because a framing or connect
-///   failure means the process is not there, not that the model failed.
-fn map_sdxl_call_error(err: CallError) -> String {
-    match err {
-        CallError::Error(msg) => msg,
-        CallError::Interrupted(msg) => tf!("cleaning.inpaint.request_aborted_error", msg = msg),
-        CallError::Transport(_) => ai_backend_offline_error().to_string(),
-    }
 }
 
 /// Decodes a streamed latent preview PNG into a `ColorImage`.
@@ -298,15 +262,6 @@ fn decode_preview_image(bytes: &[u8]) -> Option<egui::ColorImage> {
         usize::try_from(rgba.height()).ok()?,
     ];
     Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
-}
-
-/// Concatenates the region PNG and the mask PNG into the two-image request blob. The
-/// receiver splits it by the `image_len` / `mask_len` header fields.
-fn concat_image_mask(image_png: &[u8], mask_png: &[u8]) -> Vec<u8> {
-    let mut blob = Vec::with_capacity(image_png.len() + mask_png.len());
-    blob.extend_from_slice(image_png);
-    blob.extend_from_slice(mask_png);
-    blob
 }
 
 #[cfg(test)]
@@ -483,20 +438,5 @@ mod tests {
         );
         assert!(decode_preview_image(&[]).is_none());
         assert!(decode_preview_image(b"not a png").is_none(), "a corrupt preview must not fail the run");
-    }
-
-    /// `CallError` mapping keeps the backend message verbatim, pins the interrupt wording and
-    /// turns any transport failure into the unified offline message.
-    #[test]
-    fn call_error_mapping_preserves_messages() {
-        assert_eq!(map_sdxl_call_error(CallError::Error("boom".to_string())), "boom");
-        assert_eq!(
-            map_sdxl_call_error(CallError::Interrupted("MARKER".to_string())),
-            tf!("cleaning.inpaint.request_aborted_error", msg = "MARKER")
-        );
-        assert_eq!(
-            map_sdxl_call_error(CallError::Transport("dead".to_string())),
-            ai_backend_offline_error()
-        );
     }
 }

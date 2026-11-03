@@ -49,7 +49,7 @@ Notes:
 NOTHING here may be called on the GUI thread except the `draw_*` helpers, `poll_*` and
 `spawn_*`: every other function performs a blocking IPC round trip.
 */
-use ms_backend_ipc::{self as backend_ipc, CallError};
+use ms_backend_ipc as backend_ipc;
 use ms_config as config;
 use ms_local_ai::backend_health::ai_backend_offline_error;
 use ms_model_store::controller::{OcrModelDownloadController, OcrModelDownloadState, download_label_for_statuses};
@@ -880,16 +880,10 @@ where
         .map_err(map_watermark_call_error)
 }
 
-/// `CallError` → user-facing message for watermark calls, mirroring the inpaint
-/// tools: backend errors verbatim, an abort notice for an interrupt, and the
-/// unified offline message for a transport failure.
-pub(super) fn map_watermark_call_error(err: CallError) -> String {
-    match err {
-        CallError::Error(msg) => msg,
-        CallError::Interrupted(msg) => tf!("cleaning.inpaint.request_aborted_error", msg = msg),
-        CallError::Transport(_) => ai_backend_offline_error().to_string(),
-    }
-}
+/// `CallError` → user-facing message for watermark calls, under the name the watermark
+/// tool imports: the one mapping of `tools::backend_call` (backend errors verbatim, an abort
+/// notice for an interrupt, the unified offline message for a transport failure).
+pub(super) use super::backend_call::map_backend_call_error as map_watermark_call_error;
 
 #[cfg(test)]
 mod tests {
@@ -1069,24 +1063,6 @@ mod tests {
         assert!(answer.is_err());
         let dir = watermark_dir_with(root, spec, &|_model_spec| ExternalModelStatus::Installed).expect("installed");
         assert_eq!(dir, "/models/side_models/WatermarkRemoval/wdnet");
-    }
-
-    /// Watermark call errors keep the backend message verbatim, label an
-    /// interrupt, and collapse a transport failure into the offline message.
-    #[test]
-    fn watermark_call_error_mapping_preserves_messages() {
-        assert_eq!(
-            map_watermark_call_error(CallError::Error("boom".to_string())),
-            "boom"
-        );
-        assert_eq!(
-            map_watermark_call_error(CallError::Interrupted("MARKER".to_string())),
-            tf!("cleaning.inpaint.request_aborted_error", msg = "MARKER")
-        );
-        assert_eq!(
-            map_watermark_call_error(CallError::Transport("dead".to_string())),
-            ai_backend_offline_error()
-        );
     }
 
     /// Watermark catalog ids are WIRE values sent as `params.model` and are the persisted

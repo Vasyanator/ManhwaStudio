@@ -2,8 +2,8 @@
 File: modules/ai_backend/inpaint/test_lease_protocol.py
 
 Purpose:
-Pins the `SmallModelManager` lease protocol of the five small-pool inpaint
-services (`lama_v2`, `lama_mpe`, `aot`, `sdxl`, `flux_fill`; FLUX.2 klein and
+Pins the `SmallModelManager` lease protocol of the seven small-pool inpaint
+services (`lama_v2`, `lama_mpe`, `aot`, `zits`, `zits_pp`, `sdxl`, `flux_fill`; FLUX.2 klein and
 FLUX.3 klein are large-model manager handles and take no small-pool lease)
 against two specific ways of getting it wrong: reporting a failed
 INFERENCE as a failed LOAD, and not registering a model the service reloaded
@@ -31,7 +31,10 @@ Notes:
   replaced by a stub that installs a stand-in model under the service's own
   model key, and each service's inference step by one that raises. Everything in
   between — the lease calls, their ordering, the `finally` — is the real code.
-- The five services deliberately share one table of cases: the protocol is a
+- ZITS and ZITS++ validate their `model_files` (absolute, existing) before the
+  lease, so their cases write empty stand-in files into a temporary directory
+  the case's `ExitStack` removes.
+- The seven services deliberately share one table of cases: the protocol is a
   cross-service contract, and a fix applied to only some of them is exactly the
   inconsistency these tests exist to catch.
 """
@@ -39,14 +42,18 @@ Notes:
 from __future__ import annotations
 
 import io
+import tempfile
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import patch
 
 from PIL import Image
 
 from modules.ai_backend.inpaint import aot, flux_fill, lama, lama_mpe, sdxl
+from modules.ai_backend.inpaint.zits import service as zits
+from modules.ai_backend.inpaint.zits_pp import service as zits_pp
 from modules.ai_backend.runtime.model_manager import SmallModelManager
 
 #: Message raised by every stand-in inference below.
@@ -150,6 +157,52 @@ def _case_aot(stack: ExitStack, manager: SmallModelManager) -> tuple[Any, Callab
     return service, lambda: service.inpaint_image_bytes(IMAGE_PNG, MASK_PNG)
 
 
+def _stand_in_model_files(stack: ExitStack, roles: tuple[str, ...]) -> dict[str, str]:
+    """Write one empty file per role into a temp dir the stack removes; answer role -> absolute path."""
+    root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ms-lease-files-")))
+    files: dict[str, str] = {}
+    for role in roles:
+        path = root / f"{role}.bin"
+        path.write_bytes(b"")
+        files[role] = str(path)
+    return files
+
+
+def _case_zits(stack: ExitStack, manager: SmallModelManager) -> tuple[Any, Callable[[], None]]:
+    service = zits.ZitsInpaintService(manager)
+    model_files = _stand_in_model_files(stack, zits.MODEL_ROLES)
+
+    def ensure(device: str, files: dict[str, Path], model_key: str) -> _StubModel:
+        service._nets = _StubModel()
+        service._active_device = device
+        service._active_model_key = model_key
+        service._loaded_files = dict(files)
+        return service._nets
+
+    stack.enter_context(patch.object(zits, "_resolve_selected_backend_device", lambda _f: "cpu"))
+    stack.enter_context(patch.object(zits, "_clear_torch_cache", lambda: None))
+    stack.enter_context(patch.object(service, "_ensure_networks_locked", ensure))
+    stack.enter_context(patch.object(service, "_inpaint_locked", _explode))
+    return service, lambda: service.inpaint_image_bytes(IMAGE_PNG, MASK_PNG, params={}, model_files=model_files)
+
+
+def _case_zits_pp(stack: ExitStack, manager: SmallModelManager) -> tuple[Any, Callable[[], None]]:
+    service = zits_pp.ZitsPpInpaintService(manager)
+    model_files = _stand_in_model_files(stack, zits_pp.MODEL_ROLES)
+
+    def ensure(device: str, files: Any, model_key: str) -> Any:
+        service._last_files = files
+        service._loaded = zits_pp._LoadedModel(key=model_key, networks=_StubModel(), detector=_StubModel())
+        service._active_device = device
+        return service._loaded
+
+    stack.enter_context(patch.object(zits_pp, "_resolve_selected_backend_device", lambda _f: "cpu"))
+    stack.enter_context(patch.object(zits_pp, "_clear_torch_cache", lambda: None))
+    stack.enter_context(patch.object(service, "_ensure_model_locked", ensure))
+    stack.enter_context(patch.object(zits_pp, "_inpaint", _explode))
+    return service, lambda: service.inpaint_image_bytes(IMAGE_PNG, MASK_PNG, params={}, model_files=model_files)
+
+
 def _case_sdxl(stack: ExitStack, manager: SmallModelManager) -> tuple[Any, Callable[[], None]]:
     # `server.py` shares ONE `LamaInpaintService` between SDXL and LaMa V2; the
     # prefill that uses it lives inside `_inpaint_locked`, which never runs here.
@@ -202,6 +255,8 @@ _CASES: tuple[tuple[str, CaseBuilder, str], ...] = (
     ("lama_v2", _case_lama, "_ensure_inpainter_locked"),
     ("lama_mpe", _case_lama_mpe, "_ensure_model_locked"),
     ("aot", _case_aot, "_ensure_model_locked"),
+    ("zits", _case_zits, "_ensure_networks_locked"),
+    ("zits_pp", _case_zits_pp, "_ensure_model_locked"),
     ("sdxl", _case_sdxl, "_ensure_pipeline_locked"),
     ("flux_fill", _case_flux_fill, "_ensure_pipeline_locked"),
 )

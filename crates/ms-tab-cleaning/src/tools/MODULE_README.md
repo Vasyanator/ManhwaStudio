@@ -95,25 +95,28 @@ framework also carries the GENERIC host tool over it (`region_edit_v2/host.rs`,
 engine catalog behind the `AiEngine` trait. A consumer tool is a `HostSpec` plus a catalog: the
 local-model `ai_editor/` and the cloud `ai_api_editor/`.
 
-AI-backed tools (`aot.rs`, `flux_fill.rs`, and the engines under `ai_editor/engines/`) send region
+AI-backed tools (`flux_fill.rs` and the engines under `ai_editor/engines/`) send region
 and mask as raw PNG bytes in the IPC request blob (no base64). Every one of them encodes through
 `region_png.rs`, the localized face of the one wire encoder `ms_tools::png_wire` (unmultiplied
 RGBA8 region, L8 mask); no tool or engine owns a PNG encoder. They also ensure required app-managed models through `ai_models.rs`,
 verify backend health, call the Python AI backend via `backend_ipc::shared_client()`, validate the
 returned PNG size (from the response blob), and surface backend errors in the region editor status.
+The `image ++ mask` request blob, the plain (non-streaming) call and unload, the strict decode of a
+region answer PNG and the `CallError` -> message mapping have one owner, `backend_call.rs`; streaming
+callers keep their own `call_streaming` / `begin_call` and use only its mapping.
 Those model downloads are cancellable: the run receives an `ai_models::EnsureCtx` whose flag is
-owned by the run's JOB object and set when the job is dropped — `base.rs::RegionInpaintJob`
-(«Отменить обработку», closing the editor; AOT reaches it through
-`draw_overlay_ui_custom_with_downloads`), `ai_editor/engines/run_job.rs::EngineRunJob` (LaMa,
-SDXL's LaMa prefill; `AiEngine::cancel`, engine drop) and `mask_generation::MaskGenerationJob`
-(both hosts' «cancel generation», editor / host drop; detector models through the
-`text_detector` region helpers). Their download events go into the job's channel as a
-`ModelDownload` message; each job keeps the latest one and its owner draws it (the base editor
-body, `MaskGenerationState::draw_progress`, the engines' `AiEngine::draw_progress`) through
+owned by the run's JOB object and set when the job is dropped —
+`ai_editor/engines/run_job.rs::EngineRunJob` (LaMa, SDXL's LaMa prefill, the `mask_inpaint`
+engines' main-repo checkpoints such as AOT's; `AiEngine::cancel`, engine drop) and
+`mask_generation::MaskGenerationJob` (both hosts' «cancel generation», editor / host drop;
+detector models through the `text_detector` region helpers). No run of `base.rs`'s mask-inpaint
+editor downloads a model: its `RegionInpaintJob` only detaches the worker when dropped. Their
+download events go into the job's channel as a `ModelDownload` message; each job keeps the latest
+one and its owner draws it (`MaskGenerationState::draw_progress`, the engines' `AiEngine::draw_progress`) through
 `ms_tab_translation::model_download_status`, the one owner of that text and bar.
 All backend transport goes through `crate::backend_ipc` (framed IPC over the AF_UNIX socket), in
-three shapes. A method that answers once uses `shared_client().call(...)` — `aot`, the two
-`inpaint.lama_*` methods, and every query/unload method of the other tools and engines. A method
+three shapes. A method that answers once uses `shared_client().call(...)` — the `mask_inpaint`
+engines' run methods (`inpaint.aot`), the two `inpaint.lama_*` methods, and every query/unload method of the other tools and engines. A method
 that streams progress or preview frames uses `call_streaming` with a progress callback —
 `inpaint.sdxl`, `inpaint.flux_fill`, the `watermark.*` run and the streaming detector behind mask
 generation. A method that must also be STOPPABLE backend-side uses `begin_call` + `wait_streaming`
@@ -243,7 +246,8 @@ so the id is what buys a real cancel rather than a detached answer (`flux2_klein
   `WatermarkMode` is the three-way user selection; `WatermarkNetworkMode` is the two-way one that
   reaches the backend, so "which IPC method does the chapter mode call" cannot be asked. The model
   catalog, the ✓/«скачать» hint, the download block, the run gate, the progress bar and the
-  `CallError` mapping are REUSED from `mask_generation.rs` (`pub(super)` items), never duplicated. Settings persist to
+  `CallError` mapping are REUSED from `mask_generation.rs` (`pub(super)` items; the mapping is the
+  `backend_call.rs` one under the name `map_watermark_call_error`), never duplicated. Settings persist to
   `watermark_removal_settings.json` (see `config::watermark_removal_settings_path`) on background
   threads; the chapter parameters in that file are normalized by the ENGINE's own
   `DetectionParams`/`SampleParams`, so the file and the values used cannot disagree.
@@ -359,7 +363,13 @@ so the id is what buys a real cancel rather than a detached answer (`flux2_klein
   model nor a template, so `icon_plan` answers `IconPlan::Empty` and the card says «знака ещё
   нет» in the icon slot instead of inventing a picture; its «Выбрать» control is disabled too,
   because there is no template to correlate a chapter against.
-- `aot.rs`: AOT backend inpaint and `inpaint.aot` IPC calls.
+- `backend_call.rs`: the one owner of the plain backend call shared by the tools and the
+  `ai_editor` engines — `concat_image_mask` (`image_png ++ mask_png`), `plain_backend_call`,
+  `unload_backend_call` (the `unloaded` flag, missing = `false`), `decode_region_answer_png`
+  (empty / corrupt / other size refused, never rescaled) and `map_backend_call_error` (backend
+  message verbatim, `cleaning.inpaint.request_aborted_error`, the shared offline message).
+  `ai_editor/engines/shared/stream_progress.rs` re-exports the mapping as `map_call_error` and
+  `mask_generation.rs` as `map_watermark_call_error`. Worker-thread only, except the pure helpers.
 - `region_png.rs`: the cleaning face of `ms_tools::png_wire` — `encode_color_image_png_rgba`,
   `encode_mask_png_luma` (`alpha > 0 -> 255`), `encode_mask_png_l8` and `decode_mask_png`
   (response mask PNG -> 0/255 alpha), mapping the typed `PngWireError` / `PngDecodeError` /
@@ -636,6 +646,9 @@ so the id is what buys a real cancel rather than a detached answer (`flux2_klein
   dilation is `ms_raster::dilate_square` behind a `bool` adapter; change the morphology there.
 - To change how request PNGs are encoded, edit `ms_tools::png_wire` (bytes) or `region_png.rs`
   (error texts); never add an encoder in a tool or engine.
+- To change the two-image request blob, the plain backend call / unload, the strict result-PNG
+  decode or the wording of a failed backend call, edit `backend_call.rs`: they have one owner,
+  and no tool or engine keeps a copy.
 - To change the standalone watermark tool (modes, tiling/threshold parameters, mask preview, its
   settings file), edit `watermark_removal/` (`settings.rs`, `editor_ui.rs`, `backend.rs`); the
   shared model catalog, status query and progress

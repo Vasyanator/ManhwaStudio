@@ -3,15 +3,15 @@ File: cleaning/tools/ai_editor/engines/lama/wire.rs
 
 Purpose:
 The engine's whole contract with the Python AI backend: the request header of each of the
-two inpaint methods, the blob encoding they carry, the blocking calls themselves and the
-`CallError` mapping. Everything here runs on a WORKER thread.
+two inpaint methods and the blocking run and unload over the shared plain call
+(`tools::backend_call`, which owns the blob packing, the call, the strict answer decode and the
+`CallError` mapping). Everything here runs on a WORKER thread.
 
 Main responsibilities:
 - decide the effective `refine` flag (`effective_refine`) — the one place the rule lives;
 - build the per-method request header (`lama_run_header`);
-- run one inpaint pass (`run_lama`) and one unload (`unload_lama`);
-- pack the region PNG and the L8 mask PNG (encoded by `tools::region_png`, the cleaning face
-  of `ms_tools::png_wire`) into the two-image request blob.
+- run one inpaint pass (`run_lama`) and one unload (`unload_lama`), sending the region PNG and
+  the L8 mask PNG (encoded by `tools::region_png`, the cleaning face of `ms_tools::png_wire`).
 
 Key functions:
 - `effective_refine()`, `lama_run_header()`, `run_lama()`, `unload_lama()`
@@ -29,6 +29,7 @@ and is used by the header builder itself, so no call site can bypass it.
 */
 
 use super::*;
+use crate::tools::backend_call::{concat_image_mask, decode_region_answer_png, plain_backend_call, unload_backend_call};
 
 /// The `refine` flag that actually goes on the wire.
 ///
@@ -102,24 +103,9 @@ pub(super) fn run_lama(
     let header = lama_run_header(spec, settings, image_png.len(), mask_png.len());
     let blob = concat_image_mask(&image_png, &mask_png);
 
-    let (_response_header, out_bytes) = inpaint_call(spec.method.call_method(), header, &blob)?;
-    if out_bytes.is_empty() {
-        return Err(t!("cleaning.inpaint.no_png_result_error").to_string());
-    }
-    let out_rgba = image::load_from_memory(&out_bytes)
-        .map_err(|err| tf!("cleaning.inpaint.corrupt_png_error", err = err))?
-        .to_rgba8();
-    let out_w = usize::try_from(out_rgba.width()).unwrap_or(usize::MAX);
-    let out_h = usize::try_from(out_rgba.height()).unwrap_or(usize::MAX);
-    // Strict equality, never a rescale: the host writes the result back into exactly the
-    // frame rectangle it handed over, so an image of another size is a failure, not a hint.
-    if out_w != width || out_h != height {
-        return Err(tf!("cleaning.inpaint.unexpected_size_error", out_w = out_w, out_h = out_h, width = width, height = height));
-    }
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        [out_w, out_h],
-        out_rgba.as_raw(),
-    ))
+    let (_response_header, out_bytes) =
+        plain_backend_call(spec.method.call_method(), header, &blob, LAMA_BACKEND_CALL_TIMEOUT)?;
+    decode_region_answer_png(&out_bytes, width, height)
 }
 
 /// Asks the backend to drop the model of `method`. Blocking, worker-thread only.
@@ -127,45 +113,11 @@ pub(super) fn run_lama(
 /// # Errors
 /// Returns a localized message when the call fails.
 pub(super) fn unload_lama(method: LamaMethod) -> Result<(), String> {
-    let (header, _blob) = inpaint_call(method.unload_method(), json!({}), &[])?;
     // The backend answers `{ "unloaded": bool }`. `false` means "nothing was resident",
     // which is not a failure and has nothing to report beyond the confirmation the caller
     // already prints.
-    let _unloaded = header.get("unloaded").and_then(Value::as_bool);
+    let _unloaded = unload_backend_call(method.unload_method(), LAMA_BACKEND_CALL_TIMEOUT)?;
     Ok(())
-}
-
-/// Issues one blocking v2 framed call. The result PNG comes from the RESPONSE BLOB (raw
-/// bytes) and the metadata from the response header.
-fn inpaint_call(method: &str, header: Value, blob: &[u8]) -> Result<(Value, Vec<u8>), String> {
-    let client =
-        backend_ipc::shared_client().map_err(|_| ai_backend_offline_error().to_string())?;
-    client
-        .call(method, header, blob, LAMA_BACKEND_CALL_TIMEOUT)
-        .map_err(map_inpaint_call_error)
-}
-
-/// `CallError` -> user-facing string.
-///
-/// - `Error`       -> the backend's own message, verbatim.
-/// - `Interrupted` -> the transient-abort wording.
-/// - `Transport`   -> the unified "backend offline" message, because a framing or connect
-///   failure means the process is not there, not that the model failed.
-fn map_inpaint_call_error(err: CallError) -> String {
-    match err {
-        CallError::Error(msg) => msg,
-        CallError::Interrupted(msg) => tf!("cleaning.inpaint.request_aborted_error", msg = msg),
-        CallError::Transport(_) => ai_backend_offline_error().to_string(),
-    }
-}
-
-/// Concatenates the region PNG and the mask PNG into the two-image request blob. The
-/// receiver splits it by the `image_len` / `mask_len` header fields.
-fn concat_image_mask(image_png: &[u8], mask_png: &[u8]) -> Vec<u8> {
-    let mut blob = Vec::with_capacity(image_png.len() + mask_png.len());
-    blob.extend_from_slice(image_png);
-    blob.extend_from_slice(mask_png);
-    blob
 }
 
 #[cfg(test)]
@@ -244,20 +196,5 @@ mod tests {
     fn a_mask_of_the_wrong_length_is_refused() {
         assert!(encode_mask_png_l8(&[0u8; 5], 2, 2).is_err());
         assert!(encode_mask_png_l8(&[0u8; 4], 2, 2).is_ok());
-    }
-
-    /// `CallError` mapping keeps the backend message verbatim, pins the interrupt wording
-    /// and turns any transport failure into the unified offline message.
-    #[test]
-    fn call_error_mapping_preserves_messages() {
-        assert_eq!(map_inpaint_call_error(CallError::Error("boom".to_string())), "boom");
-        assert_eq!(
-            map_inpaint_call_error(CallError::Interrupted("MARKER".to_string())),
-            tf!("cleaning.inpaint.request_aborted_error", msg = "MARKER")
-        );
-        assert_eq!(
-            map_inpaint_call_error(CallError::Transport("dead".to_string())),
-            ai_backend_offline_error()
-        );
     }
 }

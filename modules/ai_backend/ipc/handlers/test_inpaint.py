@@ -15,7 +15,10 @@ Coverage:
   the service's ``image_png`` result), and the metadata fields ride in the
   response header (the ``image_png`` key is not in the header);
 - a length-mismatch (image_len + mask_len != len(blob)) raises ValueError;
-- the ``.unload`` handlers return ``{"unloaded": bool}`` from ``state.unload()``.
+- the ``.unload`` handlers return ``{"unloaded": bool}`` from ``state.unload()``;
+- ZITS / ZITS++ pass ``model_files`` verbatim, refuse a missing or non-object
+  ``model_files`` before the service runs, and let the service's request
+  errors (``ValueError`` / ``FileNotFoundError``) propagate unchanged.
 """
 
 from __future__ import annotations
@@ -27,12 +30,18 @@ from typing import Any
 import pytest
 
 from modules.ai_backend.ipc.protocol import (
+    ALL_METHODS,
+    HEADER_MODEL_FILES,
     METHOD_INPAINT_AOT,
     METHOD_INPAINT_AOT_UNLOAD,
     METHOD_INPAINT_LAMA_MPE,
     METHOD_INPAINT_LAMA_MPE_UNLOAD,
     METHOD_INPAINT_LAMA_V2,
     METHOD_INPAINT_LAMA_V2_UNLOAD,
+    METHOD_INPAINT_ZITS,
+    METHOD_INPAINT_ZITS_PP,
+    METHOD_INPAINT_ZITS_PP_UNLOAD,
+    METHOD_INPAINT_ZITS_UNLOAD,
 )
 from modules.ai_backend.ipc.registry import HandlerContext, get_handler
 
@@ -266,3 +275,104 @@ def test_zero_mask_len_splits_all_to_image() -> None:
     image_bytes, mask_bytes, _ = svc.calls[0]
     assert image_bytes == IMAGE_PNG
     assert mask_bytes == b""
+
+
+# ---------------------------------------------------------------------------
+# zits / zits_pp: `model_files` travels in the header
+# ---------------------------------------------------------------------------
+
+
+class _FakeModelFilesService:
+    """Records `inpaint_image_bytes(..., params=, model_files=)` calls; may raise a canned error."""
+
+    def __init__(self, result: dict[str, Any], error: Exception | None = None) -> None:
+        self._result = result
+        self._error = error
+        self.calls: list[tuple[bytes, bytes, dict[str, Any], dict[str, Any]]] = []
+        self.unload_calls = 0
+
+    def inpaint_image_bytes(
+        self, image_bytes: bytes, mask_bytes: bytes, *, params: dict[str, Any], model_files: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.calls.append((image_bytes, mask_bytes, params, model_files))
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+    def unload(self) -> bool:
+        self.unload_calls += 1
+        return True
+
+
+#: `(method, unload method, AppState field, engine name, model_files)` per model-files engine.
+_MODEL_FILES_CASES = (
+    (
+        METHOD_INPAINT_ZITS,
+        METHOD_INPAINT_ZITS_UNLOAD,
+        "zits_inpaint",
+        "zits",
+        {"ftr": "/m/ftr.pth", "tsr": "/m/tsr.pth", "structure_upsample": "/m/ssu.pth", "lsm_hawp": "/m/lsm.pth"},
+    ),
+    (
+        METHOD_INPAINT_ZITS_PP,
+        METHOD_INPAINT_ZITS_PP_UNLOAD,
+        "zits_pp_inpaint",
+        "zits_pp",
+        {"model": "/m/last.safetensors", "lsm_hawp": "/m/lsm.safetensors"},
+    ),
+)
+
+
+@pytest.mark.parametrize(("method", "_unload", "field", "engine", "model_files"), _MODEL_FILES_CASES)
+def test_model_files_engines_pass_model_files_and_return_png_blob(
+    method: str, _unload: str, field: str, engine: str, model_files: dict[str, Any]
+) -> None:
+    result = {"image_png": RESULT_PNG, "source_size": [40, 30], "device": "cpu", "inpaint_size": 1024}
+    svc = _FakeModelFilesService(result)
+    params = {"inpaint_size": 1024}
+    header = _concat_header({"params": params, HEADER_MODEL_FILES: model_files})
+
+    resp_header, resp_blob = get_handler(method)(_ctx(**{field: svc}), header, IMAGE_PNG + MASK_PNG, _no_cancel())
+
+    assert svc.calls == [(IMAGE_PNG, MASK_PNG, params, model_files)]
+    assert resp_blob == RESULT_PNG
+    assert resp_header == {"engine": engine, "source_size": [40, 30], "device": "cpu", "inpaint_size": 1024}
+
+
+@pytest.mark.parametrize(("method", "_unload", "field", "_engine", "_files"), _MODEL_FILES_CASES)
+@pytest.mark.parametrize("bad", [None, ["/m/a.pth"], "/m/a.pth"])
+def test_model_files_engines_refuse_a_missing_or_non_object_model_files(
+    method: str, _unload: str, field: str, _engine: str, _files: dict[str, Any], bad: Any
+) -> None:
+    svc = _FakeModelFilesService({"image_png": RESULT_PNG})
+    header = _concat_header({"params": {}})
+    if bad is not None:
+        header[HEADER_MODEL_FILES] = bad
+    with pytest.raises(ValueError, match=HEADER_MODEL_FILES):
+        get_handler(method)(_ctx(**{field: svc}), header, IMAGE_PNG + MASK_PNG, _no_cancel())
+    assert svc.calls == []
+
+
+@pytest.mark.parametrize(("method", "_unload", "field", "_engine", "model_files"), _MODEL_FILES_CASES)
+@pytest.mark.parametrize("error", [ValueError("model_files lacks the role(s) ['tsr']"), FileNotFoundError("model_files['model'] file not found: /m/x")])
+def test_model_files_engines_propagate_the_service_refusal(
+    method: str, _unload: str, field: str, _engine: str, model_files: dict[str, Any], error: Exception
+) -> None:
+    svc = _FakeModelFilesService({}, error=error)
+    header = _concat_header({HEADER_MODEL_FILES: model_files})
+    with pytest.raises(type(error)) as caught:
+        get_handler(method)(_ctx(**{field: svc}), header, IMAGE_PNG + MASK_PNG, _no_cancel())
+    # The very exception (and so its message naming the role) reaches the dispatcher.
+    assert caught.value is error
+    assert len(svc.calls) == 1
+
+
+@pytest.mark.parametrize(("method", "unload", "field", "_engine", "_files"), _MODEL_FILES_CASES)
+def test_model_files_engines_unload_and_are_listed(method: str, unload: str, field: str, _engine: str, _files: dict[str, Any]) -> None:
+    assert method in ALL_METHODS
+    assert unload in ALL_METHODS
+    svc = _FakeModelFilesService({})
+    resp_header, resp_blob = get_handler(unload)(_ctx(**{field: svc}), {}, b"", _no_cancel())
+    assert resp_header == {"unloaded": True}
+    assert resp_blob == b""
+    assert svc.unload_calls == 1

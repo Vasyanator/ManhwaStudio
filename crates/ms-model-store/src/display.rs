@@ -11,7 +11,7 @@ Key items:
 - `external_model_display_name()`: the user-facing name of every catalog spec (FLUX.2 klein,
   FLUX.3 klein, Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo parts through the catalog's reverse
   lookups `flux2_klein_spec_role`, `flux3_klein_spec_role`, `fibo2_edit_spec_role`,
-  `qwen_image21_spec_role`).
+  `qwen_image21_spec_role`; the ZITS networks through `zits_spec_role`).
 - `paddle_vl_variant_label()`: the localized label of a PaddleOCR-VL weight variant.
 - `bundle_display_name()`: a bundle's specs' names joined.
 - `main_repo_display_name()`: the name of a main-repository entry.
@@ -36,8 +36,8 @@ use ms_sysprobe::ai_models::waifu2x::Waifu2xInstallError;
 use ms_sysprobe::ai_models::registry::{Artifact, MainRepoEntry, ModelEntry, all_models};
 use ms_sysprobe::ai_models::external_catalog::{
     BABERU_OCR, EditSpecRole, FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA, Flux1FillSpecRole, Flux2SpecRole, Flux3SpecRole, MANGA_OCR_BASE_TORCH, PaddleVlVariant, SDXL_CONFIG_BASE, SDXL_CONFIG_INPAINT, SDXL_INPAINT_FP16,
-    SURYA_DETECTION_2025_05_07, SURYA_RECOGNITION_2025_09_23, WatermarkSpecRole, fibo2_edit_spec_role, flux1_fill_spec_role, flux2_klein_spec_role, flux3_klein_spec_role, qwen_image21_spec_role,
-    watermark_spec_role,
+    SURYA_DETECTION_2025_05_07, SURYA_RECOGNITION_2025_09_23, WatermarkSpecRole, ZITS_PP, ZitsSpecRole, fibo2_edit_spec_role, flux1_fill_spec_role, flux2_klein_spec_role, flux3_klein_spec_role,
+    qwen_image21_spec_role, watermark_spec_role, zits_spec_role,
 };
 
 /// Localized user-facing text of a failed Reline catalog read or model download. English
@@ -191,6 +191,9 @@ pub fn external_model_short_name(spec: &ExternalModelSpec) -> String {
             Flux1FillSpecRole::Gguf(quant) => gguf_short_name(quant.wire()),
         };
     }
+    if let Some(role) = zits_spec_role(spec.id) {
+        return zits_short_name(role).to_owned();
+    }
     if let Some(variant) = PaddleVlVariant::ALL.into_iter().find(|variant| variant.spec().id == spec.id) {
         return paddle_vl_short_name(variant).to_owned();
     }
@@ -259,6 +262,26 @@ fn edit_model_short_name(spec: &ExternalModelSpec) -> Option<String> {
     Some(name)
 }
 
+/// The short name of a ZITS network under the ZITS row.
+fn zits_short_name(role: ZitsSpecRole) -> &'static str {
+    match role {
+        ZitsSpecRole::LsmHawp => t!("settings.models.short.zits_lsm_hawp"),
+        ZitsSpecRole::Tsr => t!("settings.models.short.zits_tsr"),
+        ZitsSpecRole::StructureUpsampler => t!("settings.models.short.zits_ssu"),
+        ZitsSpecRole::FtrHr => t!("settings.models.short.zits_ftr"),
+    }
+}
+
+/// The full name of a ZITS network: the product name with the network's role.
+fn zits_display_name(role: ZitsSpecRole) -> &'static str {
+    match role {
+        ZitsSpecRole::LsmHawp => t!("translation.ocr_model.zits_lsm_hawp_name"),
+        ZitsSpecRole::Tsr => t!("translation.ocr_model.zits_tsr_name"),
+        ZitsSpecRole::StructureUpsampler => t!("translation.ocr_model.zits_ssu_name"),
+        ZitsSpecRole::FtrHr => t!("translation.ocr_model.zits_ftr_name"),
+    }
+}
+
 /// The short label of a PaddleOCR-VL weight variant.
 fn paddle_vl_short_name(variant: PaddleVlVariant) -> &'static str {
     match variant {
@@ -315,7 +338,8 @@ fn paddle_entry_name(id: &str) -> Option<&'static str> {
 /// object-removal LoRA, which has no package role, by its constant) and the FLUX.3
 /// klein package parts (base, the DiT and the text encoder, each with its format); the
 /// spec id for a spec this table does not know (logged once per call site would be noise: the
-/// id is the diagnostic itself). FLUX.1 Fill and the watermark networks follow the same scheme.
+/// id is the diagnostic itself). FLUX.1 Fill, the watermark networks and the four ZITS networks
+/// follow the same scheme; ZITS++ is its product name.
 #[must_use]
 pub fn external_model_display_name(spec: &ExternalModelSpec) -> String {
     if let Some(name) = flux2_klein_display_name(spec) {
@@ -336,6 +360,13 @@ pub fn external_model_display_name(spec: &ExternalModelSpec) -> String {
             WatermarkSpecRole::Weights(model) => tf!("translation.ocr_model.watermark_weights_name", model = model.product_name()),
             WatermarkSpecRole::Code(model) => tf!("translation.ocr_model.watermark_code_name", model = model.product_name()),
         };
+    }
+    if let Some(role) = zits_spec_role(spec.id) {
+        return zits_display_name(role).to_owned();
+    }
+    if spec.id == ZITS_PP.id {
+        // Product name, not translated: the model and its detector are one download.
+        return "ZITS++".to_owned();
     }
     if spec.id == BABERU_OCR.id {
         // Product name, not translated (the engine selector shows the same literal).
@@ -669,6 +700,30 @@ mod tests {
         assert_eq!(external_model_short_name(&FLUX1_FILL_GGUF_Q8_0), "GGUF Q8_0");
         assert_eq!(external_model_short_name(easyocr_spec(EasyOcrScript::Korean)), t!("settings.models.short.easyocr_korean"));
         assert!(external_model_display_name(&FLUX2_KLEIN_4B_TRANSFORMER_GGUF_Q8_0).contains("FLUX.2 klein 4B"), "the full name is untouched");
+    }
+
+    /// The four ZITS networks have distinct names, full and short, each naming ZITS in full;
+    /// ZITS++ is its product name.
+    #[test]
+    fn zits_parts_have_distinct_names() {
+        use ms_sysprobe::ai_models::external_catalog::zits_bundle;
+        let _locale = crate::english_locale_for_test();
+        let full = zits_bundle().map(external_model_display_name);
+        let short = zits_bundle().map(external_model_short_name);
+        for (name, short_name) in full.iter().zip(&short) {
+            assert!(name.contains("ZITS"), "{name}");
+            assert_ne!(name, short_name, "the short name drops the model");
+        }
+        for names in [full.to_vec(), short.to_vec()] {
+            let mut distinct = names.clone();
+            distinct.sort();
+            distinct.dedup();
+            assert_eq!(distinct.len(), names.len(), "names must be distinct: {names:?}");
+        }
+        assert_eq!(external_model_display_name(&ZITS_PP), "ZITS++");
+        assert_eq!(external_model_short_name(&ZITS_PP), "ZITS++", "no shorter form");
+        let row = |id: &str| all_models().iter().find(|model| model.id == id).expect("a registry row");
+        assert_eq!((model_display_name(row("zits")), model_display_name(row("zits_pp"))), ("ZITS".to_owned(), "ZITS++".to_owned()));
     }
 
     #[test]

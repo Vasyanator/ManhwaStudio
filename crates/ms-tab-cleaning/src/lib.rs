@@ -17,7 +17,7 @@ watermark library, the engines' settings files) go through the level-0 owner `ms
 Modules:
 - `tab`: tab state, `CanvasHooks` implementation and the dock arrangement.
 - `tools`: the whole cleaning tool set (mask brush, patch, region edit v2, the AI editor
-  engines, watermark removal, AOT / Flux-Fill inpainting, mask generation).
+  engines (AOT among them), watermark removal, Flux-Fill inpainting, mask generation).
 - `autoclean`: the batch "clean the whole chapter" driver.
 - `clean_status`: the «Клин» tab's clean-folder status area (worker scan + dismissible warnings).
 - `watermark_chapter`: the GUI-free chapter-level watermark decomposition engine.

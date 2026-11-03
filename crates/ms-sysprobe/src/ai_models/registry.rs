@@ -309,6 +309,8 @@ const NEEDS_PADDLE_DETECTOR: &[&str] = &["paddle_detector"];
 const NEEDS_SURYA_DETECTION: &[&str] = &["surya_detection_2025_05_07"];
 /// Every FLUX.1 Fill quant needs the diffusers components.
 const NEEDS_FLUX1_FILL_COMPONENTS: &[&str] = &["flux1_fill_components"];
+/// The ZITS inpainter runs only on the structure priors of the other three networks.
+const NEEDS_ZITS_PRIORS: &[&str] = &["zits_lsm_hawp", "zits_tsr", "zits_ssu"];
 /// Every FLUX.2 klein 4B leaf needs the base part.
 const NEEDS_4B_BASE: &[&str] = &["flux2_klein_4b_base"];
 /// Every FLUX.2 klein 9B leaf needs the base part.
@@ -373,7 +375,7 @@ const fn model_with_notes(id: &'static str, kind: ModelType, name: &'static str,
 }
 
 /// The whole tree, in display order.
-static MODELS: [ModelEntry; 18] = [
+static MODELS: [ModelEntry; 20] = [
     model("manga_ocr", ModelType::TextRecognition, "MangaOCR", &[untitled(&[main_repo(&MANGA_OCR_BASE_ONNX, NATIVE_AND_BACKEND, &["manga_2025_onnx"]), main_repo(&MANGA_OCR_2025_ONNX, NATIVE_AND_BACKEND, &[]), pinned(&catalog::MANGA_OCR_BASE_TORCH, BACKEND, &[])])]),
     model(
         "paddle_ocr",
@@ -452,6 +454,18 @@ static MODELS: [ModelEntry; 18] = [
             main_repo(&LAMA_MPE, BACKEND, &[]),
         ])],
     ),
+    model(
+        "zits",
+        ModelType::Inpaint,
+        "ZITS",
+        &[untitled(&[
+            pinned(&catalog::ZITS_LSM_HAWP, BACKEND, &[]),
+            pinned(&catalog::ZITS_TSR, BACKEND, &[]),
+            pinned(&catalog::ZITS_SSU, BACKEND, &[]),
+            pinned(&catalog::ZITS_FTR_HR, BACKEND, NEEDS_ZITS_PRIORS),
+        ])],
+    ),
+    model("zits_pp", ModelType::Inpaint, "ZITS++", &[untitled(&[pinned(&catalog::ZITS_PP, BACKEND, &[])])]),
     model_with_notes(
         "sdxl",
         ModelType::Inpaint,

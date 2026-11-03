@@ -146,6 +146,12 @@ the file-size calibration of global §2.5 (recalibrated counts).
   encoder forward, `FIELDS` and phase bodies, never a run order),
   building a truncated Qwen3-VL (`runtime/qwen3vl_encoder.py`) and its mmproj vision tower
   (`runtime/qwen3vl_mmproj.py`; kept layers, tokenization and refusal prefixes are the model's),
+  the plain backend call of a cleaning tool or engine — the `image ++ mask` blob, call / unload,
+  the strict answer-PNG decode and the `CallError` text (`ms-tab-cleaning` `tools::backend_call`),
+  what a no-prompt mask-inpaint model is on the Rust side (`engines/mask_inpaint`: one
+  `MaskInpaintDescriptor` per model in `models/`, never a branch in the engine), the LSM-HAWP line
+  detector (`modules/ai_backend/inpaint/lsm_hawp`) and the working-size fit + inside-mask composite
+  of the line-guided inpainters (`inpaint/mask_region.py`; `aot.py` keeps an older copy, STATE),
   what a reference-edit model is on the Rust side (`ms-tab-cleaning` `engines/reference_edit`: one
   engine, one `EngineDescriptor` per model in `models/`; a new model is a descriptor, never a branch
   in the engine),

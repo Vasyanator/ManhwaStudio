@@ -236,8 +236,17 @@ from __future__ import annotations
 # path). The LoRA rides on the pipeline handle (its residency key gains
 # `|lora=<file>`), the encoder and the prompt library never see it; a LoRA whose
 # keys or shapes do not match the transformer is refused before admission.
+# 30: ZITS and ZITS++ mask inpainting: new methods `inpaint.zits`,
+# `inpaint.zits.unload`, `inpaint.zits_pp`, `inpaint.zits_pp.unload` (the AOT
+# shape: blob `image_png ++ mask_png`, `params.inpaint_size`, answer `engine`,
+# `source_size`, `device`, `inpaint_size` + the final image as the blob). The
+# weights travel per request in the new header field `model_files` (role ->
+# absolute path; ZITS `ftr`, `tsr`, `structure_upsample`, `lsm_hawp`; ZITS++
+# `model`, `lsm_hawp`); a missing, extra or relative role or a missing file is
+# refused naming it. The `health` payload gains `inpaint.zits` and
+# `inpaint.zits_pp`.
 # ============================================================================
-PROTOCOL_VERSION = 29
+PROTOCOL_VERSION = 30
 
 # ============================================================================
 # FRAME SIZE GUARDS
@@ -332,6 +341,11 @@ METHOD_INPAINT_LAMA_MPE = "inpaint.lama_mpe"               # POST /inpaint/lama_
 METHOD_INPAINT_LAMA_MPE_UNLOAD = "inpaint.lama_mpe.unload"  # POST /inpaint/lama_mpe/unload
 METHOD_INPAINT_AOT = "inpaint.aot"                          # POST /inpaint/aot
 METHOD_INPAINT_AOT_UNLOAD = "inpaint.aot.unload"            # POST /inpaint/aot/unload
+# ZITS / ZITS++ (v30): the AOT request shape plus `model_files` (HEADER_MODEL_FILES).
+METHOD_INPAINT_ZITS = "inpaint.zits"
+METHOD_INPAINT_ZITS_UNLOAD = "inpaint.zits.unload"
+METHOD_INPAINT_ZITS_PP = "inpaint.zits_pp"
+METHOD_INPAINT_ZITS_PP_UNLOAD = "inpaint.zits_pp.unload"
 METHOD_INPAINT_SDXL = "inpaint.sdxl"                        # POST /inpaint/sdxl (streams progress)
 METHOD_INPAINT_SDXL_UNLOAD = "inpaint.sdxl.unload"          # POST /inpaint/sdxl/unload
 METHOD_INPAINT_FLUX_FILL = "inpaint.flux_fill"             # FLUX.1-Fill (streams generation)
@@ -450,6 +464,10 @@ ALL_METHODS = frozenset(
         METHOD_INPAINT_LAMA_MPE_UNLOAD,
         METHOD_INPAINT_AOT,
         METHOD_INPAINT_AOT_UNLOAD,
+        METHOD_INPAINT_ZITS,
+        METHOD_INPAINT_ZITS_UNLOAD,
+        METHOD_INPAINT_ZITS_PP,
+        METHOD_INPAINT_ZITS_PP_UNLOAD,
         METHOD_INPAINT_SDXL,
         METHOD_INPAINT_SDXL_UNLOAD,
         METHOD_INPAINT_FLUX_FILL,
@@ -508,3 +526,8 @@ HEADER_TOPIC = "topic"      # str: event topic (VALID_TOPICS).
 HEADER_STATUS = "status"    # str: response status (VALID_STATUSES).
 HEADER_ERROR = "error"      # str: error message.
 HEADER_BACKEND_VERSION = "backend_version"  # str: hello reply backend version.
+
+# --- Model locations sent by Rust (the backend never downloads these models) ---
+# `inpaint.zits` / `inpaint.zits_pp` (v30, required): object role -> absolute path
+# of each weight file the model reads (roles per method: see the v30 history line).
+HEADER_MODEL_FILES = "model_files"

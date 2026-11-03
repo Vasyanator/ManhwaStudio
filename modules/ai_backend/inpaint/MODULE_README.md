@@ -1,8 +1,9 @@
 # Module: modules/ai_backend/inpaint
 
 ## Purpose
-Inpainting and image-generation backends of the Python AI backend: seven services (LaMa V2,
-LaMa MPE, AOT, SDXL, FLUX.1-Fill-dev, FLUX.2 klein, FLUX.3 Image Klein). Each takes an image (a
+Inpainting and image-generation backends of the Python AI backend: eleven services (LaMa V2,
+LaMa MPE, AOT, ZITS, ZITS++, SDXL, FLUX.1-Fill-dev, FLUX.2 klein, FLUX.3 Image Klein, Fibo 2.0 Edit
+Turbo, Qwen Image 2.1 Turbo). Each takes an image (a
 region for the two klein editors) + mask as PNG bytes and returns PNG bytes; they are constructed
 in `server.py`, stored on `AppState`, and reached from Rust through the `inpaint.*` IPC methods
 implemented in `ipc/handlers/`. FLUX.3 klein is a caption + references -> image generator
@@ -15,14 +16,14 @@ Every service follows the same shape and is safe to copy from when adding anothe
 - construction is cheap; torch / diffusers / cv2 are imported lazily inside the methods that need
   them, so importing one inpainter never pulls in another one's dependencies;
 - one resident model at a time, guarded by an `RLock`, keyed by a service-specific `model_key`
-  (`lama_v2:<device>:<ckpt>`, `aot:<device>`, `sdxl:<mode>:<device>:<source>`, `flux_fill:<gguf>:<components>`,
+  (`lama_v2:<device>:<ckpt>`, `aot:<device>`, `zits:<device>:<ftr file>`, `sdxl:<mode>:<device>:<source>`, `flux_fill:<gguf>:<components>`,
   …); the large-model services (FLUX.2 klein, FLUX.3 klein) are handles of the large-model
   manager instead (`runtime.large_models`), keyed by their spec;
 - the key is leased from the shared `runtime.model_manager.SmallModelManager`
   (`begin_model_use` → `mark_loaded` / `mark_load_failed` → `release`), which is what lets an idle
   model be evicted by another service. **Load and inference are two separate `try` scopes**: see
-  the lease-protocol section below. The small-pool services (LaMa V2, LaMa MPE, AOT, SDXL, FLUX
-  Fill) pass `owner=` (a module constant `_LEASE_OWNER`) and `hint=` (the residency footprint
+  the lease-protocol section below. The small-pool services (LaMa V2, LaMa MPE, AOT, ZITS, ZITS++,
+  SDXL, FLUX Fill) pass `owner=` (a module constant `_LEASE_OWNER`) and `hint=` (the residency footprint
   hint from the very checkpoint files the load reads) to `begin_model_use`, so their bytes count in
   the shared budget (`runtime/residency/MODULE_README.md`);
 - the target device comes from `General.ai_device` through the module-level binding
@@ -58,6 +59,13 @@ Every service follows the same shape and is safe to copy from when adding anothe
 - `aot.py`: `AotInpaintService` — AOT-GAN (`inpaint.aot`), including the ported generator
   (`AOTGenerator` and its scaled-weight-standardized conv blocks). Weights:
   `ManhwaStudio_AI_Models/Torch/AOT/inpainting.ckpt`.
+- `zits/`: `ZitsInpaintService` — ZITS (`inpaint.zits`, `AppState.zits_inpaint`): structure-first
+  mask inpainting from the authors' four HR Places2 checkpoints (`model_files` roles `ftr`, `tsr`,
+  `structure_upsample`, `lsm_hawp`, absolute paths Rust sends per request; vendored networks
+  Apache-2.0). Answers final pixels (composited inside the mask). See `zits/MODULE_README.md`.
+- `zits_pp/`: `ZitsPpInpaintService` — ZITS++ (`inpaint.zits_pp`, `AppState.zits_pp_inpaint`): the
+  512 model from the pinned safetensors conversion (`model_files` roles `model`, `lsm_hawp`), same
+  request and answer shape as ZITS. See `zits_pp/MODULE_README.md`.
 - `sdxl.py`: `SdxlInpaintService` — SDXL (`inpaint.sdxl`, streaming). See the SDXL section.
 - `flux_fill.py`: `FluxFillInpaintService` — FLUX.1-Fill-dev (`inpaint.flux_fill`, `.unload`,
   streaming). See the FLUX section.
@@ -100,6 +108,17 @@ Every service follows the same shape and is safe to copy from when adding anothe
   (`VlEditModel`, `VlEditService`). A new model is glue plus DiT plus pipeline over it. Imports no model
   package; ported code keeps its attribution. See `edit_engine/MODULE_README.md`.
 - `test_vl_gguf_route.py`: the GGUF + mmproj encoder of both VL models through the real manager (tiny real files).
+- `lsm_hawp/`: the LSM-HAWP wireframe detector vendored from DQiaole/ZITS_inpainting (Apache-2.0),
+  the ONE line prior of ZITS and ZITS++; `loader.py` reads the authors' `.pth` with
+  `weights_only=True` and builds the detector from any state dict. See `lsm_hawp/MODULE_README.md`.
+- `mask_region.py`: working-size geometry of the mask-only inpainters that answer final pixels
+  (ZITS, ZITS++): `fit_working` (downscale to `inpaint_size`, never up), `pad_square_mod` +
+  `Padding.crop` (IOPaint's square multiple-of-`mod` rule; a mask mirrors like its image, so masked
+  content never becomes known padding), `extent_mod` (the same rule per axis: the region the texture stage
+  runs on), `structure_crop` + `resample_to_extent` (a structure map of the whole square cropped
+  to an extent with the square's sampling grid), `restore_and_composite` (resize back, outside the
+  mask byte-equal). One mask rule: non-zero means inpaint. `aot.py` keeps its own copy of this
+  geometry. Tests: `test_mask_region.py`.
 - `region_imaging.py`: the region editors' wire codecs (FLUX.2 klein, FLUX.3 klein, Fibo, Qwen): strict L8 mask
   and RGB decode, the solid-mask check, the RGB PNG answer. Tests: `test_region_imaging.py`.
 - `test_lease_hints.py`: the owner and the file-size hint each small-pool service hands
@@ -136,7 +155,7 @@ flag and drops its unload callback. Calling it after the load already succeeded 
 still holds the model in `_net`/`_model`/`_pipe` with `_active_key` set and its weights still occupy
 VRAM — makes the manager under-count residency and makes that model permanently non-evictable until
 the same key is used again. Wrapping load and inference in one `try` is therefore a defect, not a
-style choice; `test_lease_protocol.py` pins it for all seven services at once, together with the
+style choice; `test_lease_protocol.py` pins it for all seven small-pool services at once, together with the
 stale-lease reload (`StaleLeaseReloadTests`).
 
 `lease.release()` runs in `finally` in every path. One consequence to keep in mind: because a model
@@ -759,7 +778,9 @@ no network wait, no inference. Everything is a strict no-op off ROCm.
 - Depth-sensitive paths go through `runtime.paths.program_root()`, never a local
   `Path(__file__).resolve().parents[N]`. The single exception is
   `lama_v2_runtime_inpainter.py` (standalone, cannot import it).
-- Allowed dependencies: `..runtime.*` and, inside this package, `sdxl.py` → `lama.py`. This package
+- Allowed dependencies: `..runtime.*` and, inside this package, `sdxl.py` → `lama.py`; any
+  service may import the shared helpers `region_imaging.py`, `mask_region.py` and `lsm_hawp/`,
+  which import no service. This package
   must not import `ipc/`, `server.py`, or a sibling service package.
 - Errors are explicit: a missing package, missing weights, a mode/channel mismatch, or a bad mask
   size raises. No silent fallbacks.
@@ -861,6 +882,11 @@ no network wait, no inference. Everything is a strict no-op off ROCm.
   (`ms_sysprobe::ai_models::external_catalog::fibo2_edit`).
 - To change Qwen Image 2.1, see `qwen_image21/MODULE_README.md`; its package files: the Rust catalog
   (`ms_sysprobe::ai_models::external_catalog::qwen_image21`).
+- To change ZITS or ZITS++, see `zits/MODULE_README.md` / `zits_pp/MODULE_README.md`; their wire
+  (`model_files` roles, `params`) is forwarded by `ipc/handlers/inpaint.py` and their files come from
+  the Rust catalog (`ms_sysprobe::ai_models::external_catalog::zits`).
+- To change how a mask-only inpainter fits, pads or composites its region, see `mask_region.py`;
+  to change the line prior's network or its weight loading, see `lsm_hawp/`.
 - To add a new inpaint backend, copy the service shape above, wire it in `server.py` + `AppState`,
   add an `ipc/handlers/` method and a `METHOD_INPAINT_*` constant in `ipc/protocol.py`, and route any
   GPU weight move through `runtime/rocm_mmap_transfer.py`.

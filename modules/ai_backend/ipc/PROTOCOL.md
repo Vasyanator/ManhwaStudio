@@ -9,7 +9,7 @@ This document is the single source of truth. Both sides are implemented purely
 from it. The Python constants live in `protocol.py`; the Rust side mirrors the
 same string/number values. Any field listed here is part of the contract.
 
-- **Protocol version:** `29` (`PROTOCOL_VERSION`). This is the ONLY compatibility
+- **Protocol version:** `30` (`PROTOCOL_VERSION`). This is the ONLY compatibility
   gate between the two halves: it is compared in the `hello` handshake and lives in
   `protocol.py` mirrored by `crates/ms-backend-ipc/src/protocol.rs`. It MUST be bumped in BOTH
   files on ANY change to this contract, not only on one judged breaking — a new method,
@@ -78,7 +78,7 @@ WebSocket is only a carrier.
 
 | Field             | Type   | Required on            | Meaning                                                                 |
 |-------------------|--------|------------------------|-------------------------------------------------------------------------|
-| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 29. Optional/ignored on others.  |
+| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 30. Optional/ignored on others.  |
 | `id`              | u64    | all framed messages    | Correlation id. `0` means a server-initiated frame (events, hello).     |
 | `kind`            | string | all                    | One of `hello`,`request`,`response`,`progress`,`event`,`cancel`,`error`.|
 | `method`          | string | `request`              | Method name, e.g. `ocr.manga`. See §5.                                  |
@@ -360,8 +360,27 @@ result image. Encoding convention (v2):
 | POST /inpaint/lama_mpe/unload | `inpaint.lama_mpe.unload` | (none)                                                             | none                 | `unloaded: bool`                                                                    | none       | no     | no     |
 | POST /inpaint/aot        | `inpaint.aot`             | `image_len: int`, `mask_len: int`, `params: object` (`inpaint_size`)     | image PNG ++ mask PNG | `engine:"aot"`, `source_size: [w,h]`, `device: string`, `inpaint_size: int`        | result PNG | no     | yes    |
 | POST /inpaint/aot/unload | `inpaint.aot.unload`      | (none)                                                                   | none                 | `unloaded: bool`                                                                    | none       | no     | no     |
+| (none)                   | `inpaint.zits`            | `image_len: int`, `mask_len: int`, `model_files: object` (required, roles below), `params: object` (`inpaint_size`: int, absent = 1024, clamped to 256..2048) | image PNG ++ mask PNG | `engine:"zits"`, `source_size: [w,h]`, `device: string`, `inpaint_size: int` | result PNG | no | yes |
+| (none)                   | `inpaint.zits.unload`     | (none)                                                                   | none                 | `unloaded: bool`                                                                    | none       | no     | no     |
+| (none)                   | `inpaint.zits_pp`         | `image_len: int`, `mask_len: int`, `model_files: object` (required, roles below), `params: object` (`inpaint_size`: int, absent = 1024, 512..2048, out of range is a request error) | image PNG ++ mask PNG | `engine:"zits_pp"`, `source_size: [w,h]`, `device: string`, `inpaint_size: int` | result PNG | no | yes |
+| (none)                   | `inpaint.zits_pp.unload`  | (none)                                                                   | none                 | `unloaded: bool`                                                                    | none       | no     | no     |
 | POST /inpaint/sdxl       | `inpaint.sdxl`            | `image_len: int`, `mask_len: int`, `sdxl_config_dir: string` (required, absolute directory), `sdxl_model_dir: string\|null` (required iff `params.model_path` is the curated repo id), `params: object` (`mode, model_path, positive_prompt, negative_prompt, steps, cfg_scale, denoise_strength, seed, sampler, mask_blur, mask_dilation, lama_model?`) | image PNG ++ mask PNG | `engine:"sdxl"`, `source_size: [w,h]`, `device: string`, `mode: string` | result PNG | **yes** | yes |
 | POST /inpaint/sdxl/unload | `inpaint.sdxl.unload`    | (none)                                                                   | none                 | `unloaded: bool`                                                                    | none       | no     | no     |
+
+**ZITS / ZITS++ model files** (v30; the backend never downloads, Rust sends the
+pinned catalog files). `model_files` maps a role to the absolute path of one weight
+file: `inpaint.zits` takes exactly `ftr` (`InpaintingModel_best_gen.pth`), `tsr`
+(`best_transformer_places2.pth`), `structure_upsample` (`StructureUpsampling.pth`) and
+`lsm_hawp` (`best_lsm_hawp.pth`); `inpaint.zits_pp` takes exactly `model`
+(`last.safetensors`) and `lsm_hawp` (`best_lsm_hawp.safetensors`). A missing or
+non-object `model_files`, a missing, extra, non-string or relative role, or a missing
+file is a request error naming the field, role or path, raised before any decode or
+load. The mask is a strict 8-bit greyscale PNG of the image's size (non-zero =
+inpaint); the answer is the FINAL image: every pixel outside the mask is the
+source's. An empty mask answers the source without loading anything. A checkpoint
+that `torch.load(weights_only=True)` refuses or whose keys do not match is an error
+naming the file, never a partial load. Both are small-pool services (lease owners
+`inpaint.zits` / `inpaint.zits_pp`).
 
 **SDXL model sources** (v12; the backend never downloads, every load is
 `local_files_only=True`):
@@ -1566,7 +1585,7 @@ Events are `kind:"event"`, `id:0`, with a `topic`. Payload fields are inline in
 
 | topic        | trigger                                    | payload (inline header fields)                                                                                                                                                                                                  | blob              |
 |--------------|--------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------|
-| `health`     | periodic (~1s) snapshot push               | `ok: bool`, `service: "mf_ai_backend"`, `backend_version: string`, `snapshot_unix_s: float`, `is_torch_available: bool`, `ocr: {easyocr, mangaocr, paddleocr, paddleocrvl, suryaocr, baberuocr}` (each that service's own `health()` object with at least `ready: bool`; `paddleocrvl` is `{ready, device, model, last_error}` where `model` is the resident variant label or `null`, and `baberuocr` is `{ready, device, last_error}` where `device` is the effective vision device, e.g. `"CUDAExecutionProvider:0"` or `"CPUExecutionProvider"`, or `null` when nothing is resident; its decoders always run on the CPU), `text_detector: {ctd, paddle, surya}`, `inpaint: {lama_v2, lama_mpe, aot, flux_fill, flux2_klein, flux3_klein, fibo2_edit, qwen_image21}` (`flux3_klein` since v15: `Flux3KleinService.health()`; `fibo2_edit` and `qwen_image21` since v27: each service's `health()`, the key set of `.status` above), `watermark: object`, `image_processing: {reline}`, `machine_translation: object`, `model_manager: object` (see "`model_manager` payload" below), `torch: object|null` (since v18, see "`torch` payload" below). (Warming-up form: `snapshot_state:"warming_up"` plus `ok/service/backend_version/snapshot_unix_s/is_torch_available`.) | none              |
+| `health`     | periodic (~1s) snapshot push               | `ok: bool`, `service: "mf_ai_backend"`, `backend_version: string`, `snapshot_unix_s: float`, `is_torch_available: bool`, `ocr: {easyocr, mangaocr, paddleocr, paddleocrvl, suryaocr, baberuocr}` (each that service's own `health()` object with at least `ready: bool`; `paddleocrvl` is `{ready, device, model, last_error}` where `model` is the resident variant label or `null`, and `baberuocr` is `{ready, device, last_error}` where `device` is the effective vision device, e.g. `"CUDAExecutionProvider:0"` or `"CPUExecutionProvider"`, or `null` when nothing is resident; its decoders always run on the CPU), `text_detector: {ctd, paddle, surya}`, `inpaint: {lama_v2, lama_mpe, aot, zits, zits_pp, flux_fill, flux2_klein, flux3_klein, fibo2_edit, qwen_image21}` (`flux3_klein` since v15: `Flux3KleinService.health()`; `fibo2_edit` and `qwen_image21` since v27: each service's `health()`, the key set of `.status` above; `zits` since v30: `{ready, model: "zits", device, last_error}`; `zits_pp` since v30: `{ready, model: "zits_pp", device, model_files: {model, lsm_hawp}\|null, last_error}`, `model_files` the files of the last load, `null` before one), `watermark: object`, `image_processing: {reline}`, `machine_translation: object`, `model_manager: object` (see "`model_manager` payload" below), `torch: object|null` (since v18, see "`torch` payload" below). (Warming-up form: `snapshot_state:"warming_up"` plus `ok/service/backend_version/snapshot_unix_s/is_torch_available`.) | none              |
 | `device`     | device/provider selection changed          | the full `device.get` result shape (selected/available torch + onnx fields)                                                                                                                                                    | none              |
 | `log`        | optional backend log line stream (opt-in)  | `level: string` (e.g. `"info"\|"warn"\|"error"`), `message: string`, `ts_unix_s: float` (optional)                                                                                                                             | none              |
 

@@ -3,7 +3,7 @@
 ## Purpose
 Submodules of `external_catalog.rs` (the pinned external-model catalog), one per large model
 family: FLUX.2 klein 4B / 9B, FLUX.3 klein, Fibo 2.0 Edit Turbo, Qwen Image 2.1 Turbo, FLUX.1 Fill,
-the watermark networks and MangaOCR PyTorch. The parent re-exports every public item, so
+the watermark networks, ZITS / ZITS++ and MangaOCR PyTorch. The parent re-exports every public item, so
 callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
 
 ## Files and submodules
@@ -29,6 +29,9 @@ callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
   from `modules/ai_backend/watermark/checkpoint_sizes.json`, shared with the backend's run gate),
   the code specs built from `modules/ai_backend/watermark/code_manifest.json`, the lookups and their
   tests.
+- `zits.rs`: the four ZITS checkpoint statics (Google Drive), the ZITS++ spec (a third-party HF
+  conversion), `ZitsSpecRole` + `zits_spec_role`, `zits_bundle` (download order, the FTR last), the
+  ZITS++ file names, and their tests (validation, totals, `ms_config` agreement, adoption).
 - `manga_ocr.rs`: `MANGA_OCR_BASE_TORCH`, the model of the `base_torch` OCR choice.
 
 ## Contracts and invariants
@@ -44,6 +47,10 @@ callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
   never a panic. Layout: `WatermarkRemoval/<id>/<checkpoint>` and, for the code,
   `WatermarkRemoval/<id>/src/<upstream path>` (spec dir `<id>/src`, since a remote path equals the
   catalog path; hence SLBR's doubled `src/src/`).
+- ZITS: four single-file Drive specs share `<side_models>/ZITS/` (`DirLayout::Shared`, since a
+  Drive spec carries one file); ZITS++ is one `Exclusive` HF spec in `<side_models>/ZITS_PP/`
+  (`last.safetensors` + `best_lsm_hawp.safetensors`). The backend gets the absolute file paths;
+  nothing here names a YAML or a 256 model.
 - A Drive checkpoint is one direct file (`validate_spec`); it fetches no token and goes through
   `ms_download::RejectHtml` (`external.rs`).
 - Layout: every spec is `DirLayout::Shared` under `<side_models>/<Flux2Variant::dir_name()>`:

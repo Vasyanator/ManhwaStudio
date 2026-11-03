@@ -86,7 +86,7 @@ use crate::tools::region_edit_v2::engine::region_size_refusal;
 // The debounced, atomic settings writer every hosted engine shares (save gate, quiet time,
 // retry backoff, teardown flush).
 use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsSaver, SettingsWriteError, write_settings_json};
-use ms_backend_ipc::{self as backend_ipc, CallError};
+use ms_backend_ipc as backend_ipc;
 use ms_canvas::OverlayRectPx;
 use ms_config as config;
 use crate::tools::region_edit_v2::geometry::FrameConstraints;

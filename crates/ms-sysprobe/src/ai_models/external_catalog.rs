@@ -8,8 +8,8 @@ checkpoints, the SDXL diffusers configs, the curated SDXL inpainting model, the 
 klein 4B and 9B packages (in the submodule `flux2_klein`, re-exported here), the FLUX.3
 klein package (in the submodule `flux3_klein`, re-exported here), Fibo 2.0 Edit Turbo
 (`fibo2_edit`), Qwen Image 2.1 Turbo (`qwen_image21`), FLUX.1 Fill (`flux1_fill`),
-the watermark-removal networks (`watermark`) and MangaOCR PyTorch (`manga_ocr`) (the EasyOCR
-specs live with their language rule in `easyocr.rs`). This file is the single owner of each
+the watermark-removal networks (`watermark`), ZITS and ZITS++ (`zits`) and MangaOCR PyTorch
+(`manga_ocr`) (the EasyOCR specs live with their language rule in `easyocr.rs`). This file is the single owner of each
 model's source (Hugging Face repository + pinned commit + gated flag, HTTPS base URL or Google
 Drive file id), file allowlist (exact size + sha256) and target directory under the caller's `side_models` root.
 Nothing else in the workspace may spell these values; the Python backend receives resolved
@@ -43,6 +43,8 @@ Key items:
   `watermark_weights_spec`, `watermark_code_spec`, `watermark_package_specs`,
   `watermark_spec_role` + `WatermarkSpecRole`. The code specs are built from
   `modules/ai_backend/watermark/code_manifest.json`.
+- Re-exported from `zits`: the `ZITS_*` statics, the ZITS++ file names `ZITS_PP_MODEL_FILE` /
+  `ZITS_PP_LSM_HAWP_FILE`, `zits_bundle`, `zits_spec_role` + `ZitsSpecRole`.
 - Re-exported from `manga_ocr`: `MANGA_OCR_BASE_TORCH`.
 - `SdCppComponentPaths`: the three files Stable-Diffusion.cpp loads for one image-edit model
   (diffusion, VAE, LLM text encoder), as both FLUX submodules resolve them.
@@ -75,6 +77,7 @@ mod flux3_klein;
 mod manga_ocr;
 mod qwen_image21;
 mod watermark;
+mod zits;
 
 pub use fibo2_edit::{
     FIBO2_EDIT_DIT_BF16, FIBO2_EDIT_DIT_GGUF_Q4_K_M, FIBO2_EDIT_DIT_GGUF_Q5_K_M, FIBO2_EDIT_DIT_GGUF_Q6_K, FIBO2_EDIT_DIT_GGUF_Q8_0, FIBO2_EDIT_ENCODER_BASE, FIBO2_EDIT_ENCODER_BF16,
@@ -113,6 +116,7 @@ pub use watermark::{
     WATERMARK_SLBR_WEIGHTS, WATERMARK_SPLITNET_WEIGHTS, WATERMARK_WDNET_WEIGHTS, WatermarkModel, WatermarkSpecRole, watermark_code_spec, watermark_package_specs, watermark_spec_role,
     watermark_weights_spec,
 };
+pub use zits::{ZITS_FTR_HR, ZITS_LSM_HAWP, ZITS_PP, ZITS_PP_LSM_HAWP_FILE, ZITS_PP_MODEL_FILE, ZITS_SSU, ZITS_TSR, ZitsSpecRole, zits_bundle, zits_spec_role};
 
 /// What a spec of the Fibo 2.0 Edit Turbo or Qwen Image 2.1 Turbo package is, for display: the
 /// reverse of their lookups.
@@ -538,6 +542,7 @@ pub fn all_specs() -> Vec<&'static ExternalModelSpec> {
     specs.extend(qwen_image21::QWEN_IMAGE21_SPECS);
     specs.extend(flux1_fill::FLUX1_FILL_SPECS);
     specs.extend(watermark::watermark_specs());
+    specs.extend(zits::ZITS_SPECS);
     specs.push(&MANGA_OCR_BASE_TORCH);
     specs.extend(super::easyocr::EasyOcrScript::ALL.into_iter().map(super::easyocr::easyocr_spec));
     specs

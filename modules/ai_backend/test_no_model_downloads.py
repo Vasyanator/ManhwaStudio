@@ -45,6 +45,7 @@ _SCANNED_DIRS = ("ocr", "detection", "inpaint", "watermark", "reline", "engines"
 #: Handlers of the domains whose downloads moved to Rust; `ipc/` is otherwise model-free.
 _SCANNED_FILES = (
     BACKEND_ROOT / "ipc" / "handlers" / "flux_fill.py",
+    BACKEND_ROOT / "ipc" / "handlers" / "inpaint.py",
     BACKEND_ROOT / "ipc" / "handlers" / "watermark.py",
     BACKEND_ROOT / "ipc" / "handlers" / "reline.py",
 )

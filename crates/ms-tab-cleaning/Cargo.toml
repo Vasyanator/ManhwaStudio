@@ -5,7 +5,7 @@ edition = "2024"
 
 # The «Клининг» (cleaning) tab extracted whole from `src/tabs/cleaning/`: the tab state and
 # its canvas hooks, the complete tool set (mask brush, patch, region edit v2, the AI editor
-# engines Flux.2 / LaMa / SDXL, the cloud API editor, AOT and Flux-Fill inpainting, mask generation, watermark
+# engines Flux.2 / AOT / LaMa / SDXL, the cloud API editor, Flux-Fill inpainting, mask generation, watermark
 # removal and its library), the batch autoclean driver and the GUI-free chapter-level
 # watermark decomposition engine.
 #

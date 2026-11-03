@@ -3,8 +3,8 @@ File: crates/ms-tab-cleaning/src/tools/region_png.rs
 
 Purpose:
 The cleaning tab's localized face of `ms_tools::png_wire`, the one codec of the region and
-mask PNGs exchanged with the AI backend. Every cleaning call site (AOT, Flux-Fill, the AI-editor
-engines LaMa, SDXL, FLUX.2 klein, and the watermark sources) encodes and decodes through these
+mask PNGs exchanged with the AI backend. Every cleaning call site (Flux-Fill, the AI-editor
+engines AOT, LaMa, SDXL, FLUX.2 klein, and the watermark sources) encodes and decodes through these
 functions; none owns a PNG codec of its own.
 
 Key functions:

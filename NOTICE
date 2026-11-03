@@ -10,6 +10,25 @@ Copyright (c) 2025 PaddlePaddle Authors,
 licensed under the Apache License, Version 2.0
 (see modules/ai_backend/ocr/paddle_vl_vendor/LICENSE).
 
+This product includes the LSM-HAWP wireframe detector (inference part, modified) from
+https://github.com/DQiaole/ZITS_inpainting
+(commit 6f4a47bb03bfb82a4860fc55ae0719ab0db8f6eb, src/lsm_hawp/),
+licensed under the Apache License, Version 2.0
+(modules/ai_backend/inpaint/lsm_hawp/; see the LICENSE there).
+
+This product includes the ZITS inpainting networks and single-image inference
+(inference part, modified) from https://github.com/DQiaole/ZITS_inpainting
+(commit 6f4a47bb03bfb82a4860fc55ae0719ab0db8f6eb, src/models/, src/utils.py,
+single_image_test.py), licensed under the Apache License, Version 2.0
+(modules/ai_backend/inpaint/zits/vendor/; see the LICENSE there).
+
+This product includes the ZITS++ inpainting networks and inference (inference part,
+modified) from https://github.com/stablecabal/gyre (commit
+a824b122ac64c54710761e0211d8f25e4b60bdf8, gyre/pipeline/inpainting/zitspp/,
+zitspp_nms.py, zitspp_postition_encoder.py, zitspp_pipeline.py), itself derived from
+https://github.com/ewrfcas/ZITS-PlusPlus, licensed under the Apache License, Version 2.0
+(modules/ai_backend/inpaint/zits_pp/; see the LICENSE there).
+
 This product includes a port of the Baberu OCR inference procedure
 (preprocessing and greedy decoding of onnx_infer.py) from
 https://huggingface.co/genshiai-daichi/baberu-ocr

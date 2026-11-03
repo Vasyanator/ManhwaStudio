@@ -4,7 +4,7 @@
 The «ИИ-редактор области» cleaning tool, as a DESCRIPTOR: a `HostSpec` for the generic
 region-editing host (`../region_edit_v2/host.rs`) plus the catalog of local AI engines it offers
 (`engines/` — FLUX.2 klein 9B and 4B, FLUX.3 klein, Fibo 2.0 Edit Turbo, Qwen Image 2.1 Turbo,
-Lama, SDXL Inpaint). Everything the tool DOES — the
+AOT, Lama, ZITS, ZITS++, SDXL Inpaint). Everything the tool DOES — the
 on-canvas frame, the run and mask-generation pipelines, the apply path, both panel bodies — is
 the host's and is documented in `../region_edit_v2/MODULE_README.md` ("The generic host").
 
@@ -48,7 +48,7 @@ AI_EDITOR_SPEC.postprocess = ai_editor_postprocess_settings.json, adopting once 
   `mask_layers()` reach the frame when the tool is built and when the engine is selected, NOT
   every frame; `constraints()` and `allows_empty_mask()` are re-read every frame. Every engine of
   this catalog answers all three with constants, and they DISAGREE on purpose: FLUX.2 and FLUX.3
-  klein allow an empty mask (their whole-region mode), Lama and SDXL Inpaint do not (their mask is the hole).
+  klein allow an empty mask (their whole-region mode), AOT, Lama, ZITS, ZITS++ and SDXL Inpaint do not (their mask is the hole).
 - **Size rules: only the original four.** Every engine here declares grid, minimum side and
   (FLUX.2 and FLUX.3 klein) maximum area and a symmetric aspect, as `..FrameConstraints::UNCONSTRAINED`
   updates; none uses the maximum side, area floor, size table or upscale allowance.

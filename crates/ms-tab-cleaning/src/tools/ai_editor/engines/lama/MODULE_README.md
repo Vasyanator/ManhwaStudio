@@ -49,8 +49,9 @@ status lines. Nothing here is behind a fold except the parameters, which open by
   clamping and its file IO (`save_lama_settings`: normalized, atomic through the shared
   `write_settings_json`, nothing in a test build). When it is written is the shared
   `SettingsSaver`'s decision (`../../../region_edit_v2/engine_settings_file.rs`).
-- `wire.rs`: `effective_refine`, `lama_run_header`, `run_lama`, `unload_lama`, the
-  request-blob packing and the `CallError` mapping (the PNGs come from `tools/region_png.rs`). Edit here to change what travels on the wire.
+- `wire.rs`: `effective_refine`, `lama_run_header`, `run_lama`, `unload_lama` (the PNGs come
+  from `tools/region_png.rs`; the request-blob packing, the plain call and unload, the strict
+  answer decode and the `CallError` mapping are owned by `tools/backend_call.rs`). Edit here to change what travels on the wire.
 - `engine.rs`: `LamaEngine`, its `AiEngine` impl, its channel polling and its parameter panel.
 
 ## Contracts and invariants

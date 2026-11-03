@@ -12,6 +12,8 @@ FILE HEADER (cleaning/tools/flux_fill.rs)
   caption (`resolve_flux_paths`, stat-only, on the run's worker) and the request carries the
   absolute `gguf_path` + `components_dir`. The backend downloads nothing.
 - Прогресс: кадры `progress` несут `step/total/label`.
+- Wire: the `image ++ mask` request blob, the unload call, the strict result-PNG decode and the
+  `CallError` mapping are the shared `tools::backend_call` ones; the streaming call stays here.
 - UI: the quant picker and its download block stay visible over the collapsed parameters.
 - Хранение настроек: отдельный файл `flux_fill_inpaint_settings.json`
   (см. `config::flux_fill_inpaint_settings_path`).
@@ -19,7 +21,7 @@ FILE HEADER (cleaning/tools/flux_fill.rs)
 use super::base::{CleaningTool, RegionMaskInpaintToolBase, RegionOverlayFrame, StrokePoint};
 use crate::input::CleaningLabels;
 use ms_input::{ContextId, InputFrame};
-use ms_backend_ipc::{self as backend_ipc, CallError};
+use ms_backend_ipc as backend_ipc;
 use ms_canvas::CanvasView;
 use ms_config::{self as config, Flux1FillQuant};
 use ms_model_store::controller::{OcrModelDownloadController, OcrModelDownloadState, download_label_for_statuses};
@@ -31,6 +33,7 @@ use ms_sysprobe::ai_models::external_catalog::{FLUX1_FILL_COMPONENTS, flux1_fill
 use ms_widgets::{AiRequirement, WheelComboBox, WheelSlider};
 use eframe::egui;
 use super::region_png::{encode_color_image_png_rgba, encode_mask_png_luma};
+use super::backend_call::{concat_image_mask, decode_region_answer_png, map_backend_call_error, unload_backend_call};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
@@ -338,20 +341,7 @@ impl FluxFillInpaintTool {
             guard.active = false;
         }
         let (_response_header, out_bytes) = stream_result?;
-        if out_bytes.is_empty() {
-            return Err(t!("cleaning.inpaint.no_png_result_error").to_string());
-        }
-        let out_rgba = image::load_from_memory(&out_bytes)
-            .map_err(|err| tf!("cleaning.inpaint.corrupt_png_error", err = err))?
-            .to_rgba8();
-        let (out_w, out_h) = (out_rgba.width() as usize, out_rgba.height() as usize);
-        if out_w != width || out_h != height {
-            return Err(tf!("cleaning.inpaint.unexpected_size_error", out_w = out_w, out_h = out_h, width = width, height = height));
-        }
-        Ok(egui::ColorImage::from_rgba_unmultiplied(
-            [out_w, out_h],
-            out_rgba.as_raw(),
-        ))
+        decode_region_answer_png(&out_bytes, width, height)
     }
 }
 
@@ -643,13 +633,6 @@ fn draw_flux_progress_ui(ui: &mut egui::Ui, progress: &Mutex<FluxSharedProgress>
     ui.ctx().request_repaint();
 }
 
-fn concat_image_mask(image_png: &[u8], mask_png: &[u8]) -> Vec<u8> {
-    let mut blob = Vec::with_capacity(image_png.len() + mask_png.len());
-    blob.extend_from_slice(image_png);
-    blob.extend_from_slice(mask_png);
-    blob
-}
-
 /// Streaming `inpaint.flux_fill` call. Each `progress` frame carries
 /// `step`/`total`/`label` in the header (no preview blob).
 fn flux_stream_call<F>(
@@ -684,28 +667,17 @@ where
             },
             FLUX_BACKEND_CALL_TIMEOUT,
         )
-        .map_err(map_flux_call_error)
+        .map_err(map_backend_call_error)
 }
 
+/// Asks the backend to drop the FLUX.1 Fill pipeline. Blocking, worker-thread only; the
+/// `unloaded` flag (`false` = nothing was resident) is not a failure.
+///
+/// # Errors
+/// The shared `backend_call` mapping of a failed call.
 fn unload_flux() -> Result<(), String> {
-    let client = backend_ipc::shared_client().map_err(|_| ai_backend_offline_error().to_string())?;
-    client
-        .call(
-            backend_ipc::protocol::METHOD_INPAINT_FLUX_FILL_UNLOAD,
-            json!({}),
-            &[],
-            FLUX_UNLOAD_CALL_TIMEOUT,
-        )
-        .map_err(map_flux_call_error)?;
+    let _unloaded = unload_backend_call(backend_ipc::protocol::METHOD_INPAINT_FLUX_FILL_UNLOAD, FLUX_UNLOAD_CALL_TIMEOUT)?;
     Ok(())
-}
-
-fn map_flux_call_error(err: CallError) -> String {
-    match err {
-        CallError::Error(msg) => msg,
-        CallError::Interrupted(msg) => tf!("cleaning.inpaint.request_aborted_error", msg = msg),
-        CallError::Transport(_) => ai_backend_offline_error().to_string(),
-    }
 }
 
 fn load_flux_settings() -> FluxSettings {
@@ -763,16 +735,6 @@ mod tests {
         let s: FluxSettings = serde_json::from_str("{}").expect("deserialize empty");
         assert_eq!(s.mode, "object_removal");
         assert_eq!(s.steps, 28);
-    }
-
-    #[test]
-    fn blob_concat_orders_image_then_mask() {
-        let image_png = b"IMAGE".to_vec();
-        let mask_png = b"MASK".to_vec();
-        let blob = concat_image_mask(&image_png, &mask_png);
-        assert_eq!(blob.len(), image_png.len() + mask_png.len());
-        assert_eq!(&blob[..image_png.len()], image_png.as_slice());
-        assert_eq!(&blob[image_png.len()..], mask_png.as_slice());
     }
 
     #[test]

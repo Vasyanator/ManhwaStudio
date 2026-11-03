@@ -14,7 +14,8 @@ and the FLUX.3 klein package (gated BFL base + native DiTs + bf16 Qwen3-VL encod
 GGUF DiT quants, official Qwen GGUF encoder quants), Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo
 (bf16 and GGUF DiT, Qwen3-VL encoder with its vision file), FLUX.1 Fill (GGUF quants + the diffusers
 components of `ostris/Flex.1-alpha`), the three watermark-removal networks (checkpoints on Google
-Drive, upstream code at pinned GitHub commits) and MangaOCR PyTorch. The Python backend never
+Drive, upstream code at pinned GitHub commits), ZITS (the authors' four checkpoints on Google
+Drive) and ZITS++ (a third-party HF safetensors conversion) and MangaOCR PyTorch. The Python backend never
 downloads these; it receives the resolved directory or file paths from Rust and loads offline. Plus
 `hf_url.rs`, the URLs BOTH downloaders use (the HTTP stream they share is the `ms-download`
 crate), `registry.rs`, the tree of every model of both families together with the main-repository
@@ -226,8 +227,8 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
   (see `external_catalog/MODULE_README.md`).
 - `external_catalog/fibo2_edit.rs`, `qwen_image21.rs`, `edit_package_tests.rs`: Fibo and Qwen Image
   (same readme).
-- `external_catalog/flux1_fill.rs`, `watermark.rs`, `manga_ocr.rs`: FLUX.1 Fill, the watermark
-  networks and MangaOCR PyTorch (same document).
+- `external_catalog/flux1_fill.rs`, `watermark.rs`, `zits.rs`, `manga_ocr.rs`: FLUX.1 Fill, the
+  watermark networks, ZITS / ZITS++ and MangaOCR PyTorch (same document).
 - `external_catalog/flux3_klein.rs`: the FLUX.3 klein specs, lookups and their tests (same
   readme).
 
