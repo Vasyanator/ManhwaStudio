@@ -30,6 +30,8 @@ Strict one-directional layering. A module may import from any module ABOVE it in
 ```
 params, progress, conversion            (no intra-package dependencies; params -> runtime tiers,
                                              runtime.tensor_container)
+lora                                    (no intra-package dependencies; -> runtime.tensor_container,
+                                             runtime.gguf_layers lazily)
 attention                               (-> params)
 components                              (-> params, runtime.torch_support, runtime.safetensors_stream,
                                              runtime.encoder_truncation, runtime.tensor_container,
@@ -39,7 +41,7 @@ hardware                                (-> runtime.torch_support, runtime.memor
 prompt_cache                            (-> components, params, runtime.paths, runtime.prompt_library,
                                              runtime.prompt_cache_service, runtime.safetensors_stream)
 pipeline                                (-> components)
-large_model                             (-> attention, components, conversion, params, pipeline,
+large_model                             (-> attention, components, conversion, lora, params, pipeline,
                                              runtime.large_models, runtime.qwen3_gguf,
                                              runtime.tensor_container; runtime.gguf_layers lazily)
 memory                                  (-> attention, components, hardware, large_model,
@@ -70,6 +72,7 @@ object itself.
   the weight-format fields `transformer_format` / `transformer_formats` with `derived_format`
   and the generic `_weight_formats`, and the by-name refusal of every retired field,
   `RETIRED_FIELDS`: the placement wire and the region post-processing fields),
+  `lora_fields` / `lenient_lora_path` (the LoRA wire, protocol 29),
   `_whole_region_overrides`, `validate_region_size`, `effective_steps`,
   `_lenient_paths`, `encoder_on_cpu` (the «Энкодер на CPU» flag and its default, also read
   leniently by `status`), `text_encoder_dtype_name` and the coercion helpers.
@@ -78,6 +81,11 @@ object itself.
   `LoadFrames` (the request's callback plus the manager's load-progress sink: a component read
   re-emits the CURRENT step frame with the byte level). A wire contract shared with the Rust client; imports nothing from the
   package.
+- `lora.py`: the optional transformer LoRA as a runtime side path — the per-key rule of a LoRA
+  tensor (`is_lora_key`, `lora_state_keys`, `convert_lora_tensor`: diffusers' own FLUX.2 LoRA
+  converter on one tensor; `lora_device_copies`), the header-only `lora_layout` and its refusals,
+  `attach_lora` (children + hook on the `meta` transformer), `set_lora_scale` /
+  `lora_attachment_of`, `side_path_device_bytes`.
 - `conversion.py`: the per-key BFL / diffusers layout rule of the transformer checkpoint
   (`is_bfl_key`), diffusers' own per-key converter on one tensor (`convert_bfl_tensor`), the
   `model.diffusion_model.` prefix refusal.
@@ -91,7 +99,8 @@ object itself.
   `text_encoder_rope_kwargs`), `checkpoint_is_distilled`, the disk
   sizes `status` reports, the VAE tiling threshold and the `components` map of `status`.
 - `large_model.py`: the `LargeModelSpec`s (`pipeline_spec(dtype)`, `encoder_spec(fp8)`,
-  `register_specs`), their options (`PipelineOptions`, `EncoderOptions`, `request_shape`), the
+  `register_specs`), their options (`PipelineOptions`, `EncoderOptions`, `request_shape`;
+  `pipeline_key_options`, the one builder of the pipeline key's fields), the
   transformer's weight formats (`weight_format_of`, `transformer_path_for`, `_pipeline_formats`,
   `gguf_quant_types`, the GGUF module swap in `_build_transformer_meta`), the key
   mapping and block structure (`transformer_state_keys`, `transformer_block_of`,
@@ -168,7 +177,9 @@ object itself.
   service over a REAL manager on the CPU; only the pipeline call, the tokenizer, the budget probes
   and the transport's device are faked), and the GGUF writers (`_write_tiny_gguf`,
   `_write_bfl_gguf_transformer`: the tiny real transformer as a BFL-layout GGUF plus the
-  diffusers state dict it must load as), the 9B fixture loaders and the header-only GGUF writer.
+  diffusers state dict it must load as), `_write_flux2_lora` (a synthetic fp32 FLUX.2 LoRA in
+  BFL names, targeted like the object-removal LoRA), the 9B fixture loaders and the header-only
+  GGUF writer.
 - `test_*.py`: one per module; `test_characterization.py` holds the CONTRACT tests of the wire (and
   the GOLDEN forecast and live profiles), `test_runtime_extraction.py` pins what FLUX.2 keeps seeing of names
   that live in `../../runtime/`, `test_real_gguf_header.py` is the opt-in check of real GGUF
@@ -220,6 +231,42 @@ object itself.
   `model.diffusion_model.` prefix, a block type `gguf_layers` cannot dequantize (named with a
   tensor and the supported list), or no `transformer/config.json` found next to it (a file in
   `<package>/transformer_gguf/` finds `<package>/transformer/config.json`).
+
+### Transformer LoRA (protocol 29)
+- Wire: `lora_path` (absolute, existing file; absent / `null` / `""` = none) and `lora_scale`
+  (finite, `0 < scale <= params.LORA_SCALE_MAX`, required with a path), `params.lora_fields`.
+  The LoRA is attached ONLY when the request carries `lora_path`; a request without it builds the
+  plain transformer, so a toggle re-keys the pipeline (`|lora=<path>` is appended to the key only
+  with a LoRA; every LoRA-less key is unchanged).
+- Runtime side path, never a merge and never PEFT: the LoRA file is an extra checkpoint file of
+  the `transformer` component (`_transformer_component_files`), its keys go through diffusers' own
+  `_convert_non_diffusers_flux2_lora_to_diffusers` one tensor at a time (`lora.convert_lora_tensor`,
+  reached from `transformer_state_keys` and the spec's `convert`), and `_build_transformer_meta`
+  calls `lora.attach_lora` after the GGUF swap: each targeted `nn.Linear` / `GgufLinear` gets
+  `lora_A` / `lora_B` children (`nn.Linear`, no bias, compute dtype) and a forward hook adding
+  `scale * lora_B(lora_A(x))` in place to its output. The children's weights are ordinary ledger
+  units of their blocks (a block's LoRA moves, parks and streams with it; the embedders',
+  modulations' and `proj_out`'s are non-block units), so `runtime/large_models/` knows nothing of
+  LoRA.
+- Dtype: the LoRA is stored and computed in the request's compute `dtype` (`convert` casts its
+  fp32 tensors, `_two_byte_float` sizes them at 2 bytes). A fused qkv `lora_A` becomes three
+  copies (diffusers' `torch.cat`), so `_transformer_itemsize` counts it three times and the
+  inventory is exact. Parity with diffusers' own (PEFT) application is pinned in float32 by
+  `test_lora.DiffusersParityTests`.
+- The scale is NOT an option (it changes no byte): `service._denoise` sets it on every attempt
+  (`lora.set_lora_scale`, which also refuses a transformer that does not match the request); a
+  forward with no scale set raises.
+- Memory: `_denoise_work` adds `lora.side_path_device_bytes` (joint tokens x (widest LoRA output +
+  rank) x 2 B, from the file's own shapes) to `extra_device_bytes`: the calibration tables
+  measure LoRA-less runs.
+- Refusals, all before admission (`require_loadable` builds the transformer on `meta` with the
+  LoRA attached): an unreadable or truncated file, a `.alpha` tensor (the scale is the whole
+  multiplier), a prefix other than `diffusion_model.` / `base_model.model.`, a non-LoRA tensor, a
+  half `lora_A` / `lora_B` pair, a layer the transformer lacks, a shape that differs (a 4B LoRA
+  with a 9B transformer).
+- The encoder handle, the prompt plan, the prompt-cache keys and the library never read the
+  LoRA. `.status` reports the residency of the request's `lora_path` handle (the remembered last
+  paths include it).
 
 ### Text-encoder weight formats and the GGUF encoder (protocol 21)
 - The encoder has the transformer's contract: `text_encoder_format` (its file is always
@@ -338,6 +385,9 @@ which is what makes `assertLogs(svc.log)` capture records of the submodules.
   `large_model.py`; the weight-format wire fields are `params._weight_formats`; the BFL key rule is
   `conversion.py`. The steps, the forecast, the planner, the loader and the ladder are
   `../../runtime/large_models/` (model-agnostic: never special-case FLUX.2 there).
+- To change which LoRA files are accepted, how a LoRA key maps to a layer, the side path's
+  arithmetic or its memory term, see `lora.py`; where the LoRA joins the transformer spec (files,
+  keys, itemsize, key, attach, denoise work), `large_model.py`; its wire fields, `params.lora_fields`.
 - To change the llama.cpp <-> HF names of the Qwen3 encoder or the wording of the GGUF encoder
   refusals, see `../../runtime/qwen3_gguf.py` (shared with FLUX.3 klein; FLUX.2 passes the accepted
   architecture `components.GGUF_ENCODER_ARCHITECTURE`, its owner name and its logger from

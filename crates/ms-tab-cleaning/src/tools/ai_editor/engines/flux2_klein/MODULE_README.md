@@ -127,8 +127,14 @@ sentences.
   polling that keeps its derived state current; `actions.rs` holds the `start_*`/`poll_*`
   pair of every long operation. See `engine/MODULE_README.md`.
 - `ui/`: the parameter panel. `mod.rs` is the body and its ORDER; `install.rs`,
-  `components.rs`, `advanced.rs` and `mask_hint.rs` draw the blocks it calls into. See
-  `ui/MODULE_README.md`.
+  `components.rs`, `advanced.rs`, `object_remove.rs` and `mask_hint.rs` draw the blocks it
+  calls into. See `ui/MODULE_README.md`.
+- `object_remove_lora.rs`: the 4B object-removal LoRA's facts and PURE decisions — its scale
+  (`FLUX2_OBJECT_REMOVE_LORA_SCALE`, the one value both runtimes apply), the trained prompt and
+  highlight colour, which recommended parameters the frame meets
+  (`object_remove_recommendation`), its one-spec download bundle and the run gate's LoRA half
+  (`object_remove_lora_block_reason`). Edit it to change what counts as recommended or what
+  the refusal says.
 - `decisions.rs`: the PURE decisions the panel renders — `flux2_readiness_line`,
   `flux2_encoder_caption` (the localized name of the encoder an entry was made by, which the
   shared cache line and picker show), `flux2_guidance_supported`, `flux2_run_block_reason`,
@@ -201,7 +207,8 @@ sentences.
 - `sdcpp_request.rs`: the sd.cpp request of a run (`flux2_sdcpp_prepare`, worker only): the
   SAME validation and latent mask as the PyTorch pass (`wire.rs`), init image and first
   reference = the region, second reference = the marks, guidance 1.0, the seed rule
-  (`flux2_sdcpp_seed`: pinned or `-1` random); `color_image_from_rgb` turns the answer back.
+  (`flux2_sdcpp_seed`: pinned or `-1` random), the object-removal LoRA when the run applies
+  it; `color_image_from_rgb` turns the answer back.
 - `test_support.rs`: `cfg(test)` only. The fixtures every `mod tests` here is built from
   (`runnable_settings`, `cacheable_settings`, `status_with_present`,
   `status_with_components`, `FLUX2_ALL_COMPONENTS`, `region_rect`,
@@ -209,6 +216,17 @@ sentences.
   it is never copied.
 
 ## Contracts and invariants
+- **The object-removal LoRA (4B only, both runtimes).** The persisted switch
+  `object_remove_lora` (written only while on; 9B normalizes it off) is WANTED; the
+  installed-formats probe says whether the file is INSTALLED. Wanted AND installed puts
+  `lora_path` + `lora_scale` into the run, `.status`, forecast and component-action `params`
+  (protocol 29) and a `LoraRef` into the sd.cpp request (`object_remove_lora_path`); a
+  prompt-cache call never carries it (`to_prompt_cache_params`: the encoder never sees a LoRA).
+  Wanted and NOT installed refuses the run (gate and `start`) naming the download button —
+  never a run without it. The LoRA is its own download bundle, never part of the package
+  bundle, so the readiness line ignores it. Its panel section checks the recommended
+  parameters against the host's marks facts and may ask the host (`ParametersRequest`) for
+  marks drawn on the image in pure red; it cannot draw a mark.
 - `variant_count` lives in the per-variant settings file and is drawn on both runtimes. `Flux2KleinSettings::for_variant` is the one place a pinned seed moves: inside `u64` on PyTorch, inside `FLUX2_SDCPP_SEED_MAX` on sd.cpp.
 - **The GUI thread never blocks.** Every function in `wire.rs`,
   `engine/actions.rs` (and the shared prompt-cache jobs it starts) and the IO in `settings.rs`
@@ -382,6 +400,10 @@ sentences.
   both sides.
 - To change which marks modes the engine accepts or how a marks reference is validated,
   see `marks_support` and `run_input` in `engine/mod.rs`.
+- To change the object-removal LoRA: what is recommended or refused, `object_remove_lora.rs`;
+  what travels, `object_remove_lora_path` / `params_for` in `settings.rs` and
+  `flux2_sdcpp_prepare` in `sdcpp_request.rs`; its section, `ui/object_remove.rs`; its
+  download row and gate wiring, `engine/mod.rs`.
 - To change what an sd.cpp run loads or sends, see `sdcpp_files.rs` / `sdcpp_request.rs`; its
   lifecycle (status worker, two-stage run, cancel) is `engine/sdcpp.rs`; what the panel shows
   on sd.cpp is `ui/mod.rs` (`draw` by runtime) and `ui/install.rs` (`draw_sdcpp_derived_paths`).

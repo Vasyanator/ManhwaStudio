@@ -23,6 +23,8 @@ Notes:
   change of a message's meaning bumps `WORKER_PROTOCOL`.
 - An image travels as raw bytes (RGB for init / references / the result, L8 for the mask),
   one per `Image` frame after `Generate`, each <= 32 MiB.
+- A LoRA travels as its path and multiplier inside the `Generate` header; the worker opens
+  the file itself (both processes run on the same machine).
 */
 
 use std::io::{Read, Write};
@@ -33,10 +35,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::SdCppBuild;
 use crate::error::{LoadProblem, SdCppError};
-use crate::request::{ContextOptions, GenerateRequest, GrayImage, ModelFiles, ProbeReport, RgbImage, RunStage};
+use crate::request::{ContextOptions, GenerateRequest, GrayImage, LoraRef, ModelFiles, ProbeReport, RgbImage, RunStage};
 
 /// Version of this wire protocol.
-pub const WORKER_PROTOCOL: u32 = 1;
+pub const WORKER_PROTOCOL: u32 = 2;
 
 /// Where an image frame belongs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +87,8 @@ pub struct GenerateHeader {
     pub sample_method: Option<String>,
     pub scheduler: Option<String>,
     pub vae_tiling: bool,
+    /// The `LoRAs` of this generation (paths travel in the header; no `LoRA` bytes on the wire).
+    pub loras: Vec<LoraRef>,
 }
 
 /// The payload of `Request::Generate`.
@@ -177,6 +181,7 @@ impl WireError {
             | SdCppError::NoBuildForPlatform
             | SdCppError::WorkerStillRunning
             | SdCppError::Files(_)
+            | SdCppError::Lora(_)
             | SdCppError::WorkerSpawn { .. }
             | SdCppError::WorkerCrashed { .. } => Self::Protocol { detail: format!("unexpected worker error {err:?}") },
         }
@@ -260,6 +265,7 @@ pub fn split_request(request: &GenerateRequest) -> (GenerateHeader, Vec<(ImageSl
         sample_method: request.sample_method.clone(),
         scheduler: request.scheduler.clone(),
         vae_tiling: request.vae_tiling,
+        loras: request.loras.clone(),
     };
     let mut images: Vec<(ImageSlot, &[u8])> = Vec::new();
     if let Some(init) = &request.init_image {
@@ -309,6 +315,7 @@ pub fn assemble_request(header: GenerateHeader, images: Vec<(ImageSlot, Vec<u8>)
         sample_method: header.sample_method,
         scheduler: header.scheduler,
         vae_tiling: header.vae_tiling,
+        loras: header.loras,
     })
 }
 
@@ -344,6 +351,7 @@ mod tests {
             sample_method: Some("euler".into()),
             scheduler: None,
             vae_tiling: true,
+            loras: vec![LoraRef { path: PathBuf::from("/m/remove.safetensors"), multiplier: 1.1 }, LoraRef { path: PathBuf::from("/m/style.gguf"), multiplier: -0.25 }],
         }
     }
 
@@ -392,6 +400,7 @@ mod tests {
         let original = request();
         let (header, images) = split_request(&original);
         assert_eq!(images.len(), 4);
+        assert_eq!(header.loras, original.loras);
         let received: Vec<(ImageSlot, Vec<u8>)> = images.into_iter().map(|(slot, bytes)| (slot, bytes.to_vec())).collect();
         assert_eq!(assemble_request(header.clone(), received.clone()).expect("assemble"), original);
 

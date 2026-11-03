@@ -12,7 +12,7 @@ Notes:
   same values with `x86_64-w64-mingw32-gcc` (no value differed; C `bool` is 1 byte and C enums
   4 bytes on both). Never edit a constant to make a test pass: re-measure against a new header.
 - Enum constant values (`SAMPLE_METHOD_COUNT` 21, `SCHEDULER_COUNT` 17, `SD_CANCEL_ALL` 0,
-  `SD_LOG_INFO` 2, `SD_LOG_ERROR` 4) were checked the same way.
+  `SD_LOG_INFO` 2, `SD_LOG_ERROR` 4, `LORA_APPLY_AT_RUNTIME` 2) were checked the same way.
 */
 
 use std::mem::{align_of, offset_of, size_of};
@@ -57,6 +57,7 @@ fn enum_constants_match_the_header() {
     assert_eq!(SdCancelMode::ALL.0, 0);
     assert_eq!(SdLogLevel::INFO.0, 2);
     assert_eq!(SdLogLevel::ERROR.0, 4);
+    assert_eq!(LoraApplyMode::AT_RUNTIME.0, 2);
     assert_eq!(size_of::<SdType>(), 4);
 }
 

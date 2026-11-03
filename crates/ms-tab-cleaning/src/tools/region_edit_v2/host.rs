@@ -99,7 +99,7 @@ Design and the decisions behind it: `dev-docs/region_edit_v2_plan.md` (§13).
 */
 
 use super::engine::{
-    AiEngine, EnginePoll, EngineRunRequest, MarksMode, MarksSupport, RawRegionResult, RunMarks, RunOptionsCtx, composite_marks_over,
+    AiEngine, EnginePoll, EngineRunRequest, MarksMode, MarksSupport, ParametersRequest, RawRegionResult, RunMarks, RunOptionsCtx, composite_marks_over,
 };
 use super::frame::{FrameHost, FrameLock, RegionFrame, page_source_size};
 use super::geometry::FrameConstraints;
@@ -272,7 +272,7 @@ enum CaptureError {
 /// accepting it — a different API model picked in its own panel — moves it to its preference
 /// rather than leaving a mode the run cannot honour.
 #[must_use]
-fn reconcile_marks_mode(current: MarksMode, support: MarksSupport) -> MarksMode {
+pub(super) fn reconcile_marks_mode(current: MarksMode, support: MarksSupport) -> MarksMode {
     if support.supports(current) { current } else { support.preferred() }
 }
 
@@ -2016,21 +2016,28 @@ impl CleaningTool for RegionEditHost {
     }
 
     /// The scrolled middle of the «Редактор области» dock panel: the selected engine's own
-    /// parameters (§13.1), then — LAST, it docks at the bottom of the body — the host's
-    /// «Постобработка» section while it is shown (`postprocess_section_shown`). The engine's
-    /// progress is pinned above it (`draw_main_panel_top`) and the host actions under it
-    /// (`draw_main_panel_bottom`), both outside the scroll.
+    /// parameters (§13.1) with the marks facts they may show (`parameters_ctx`), the marks
+    /// change they asked for applied right after (`apply_parameters_request`), then — LAST, it
+    /// docks at the bottom of the body — the host's «Постобработка» section while it is shown
+    /// (`postprocess_section_shown`). The engine's progress is pinned above it
+    /// (`draw_main_panel_top`) and the host actions under it (`draw_main_panel_bottom`), both
+    /// outside the scroll.
     ///
     /// It runs inside `CanvasView::draw` and therefore mutates only the tool: every action
     /// raises a flag the frame consumes at the top of the next pass, re-checked against the
     /// frame's own enablement table.
     fn draw_main_panel(&mut self, ui: &mut egui::Ui) {
-        match self.engine_mut() {
-            Some(engine) => engine.draw_parameters(ui),
+        // A clone of the `Arc`, so the binding label outlives the engine's `&mut` borrow.
+        let labels = Arc::clone(&self.labels);
+        let ctx = self.parameters_ctx(&labels);
+        let request = match self.engine_mut() {
+            Some(engine) => engine.draw_parameters(ui, ctx),
             None => {
                 ui.colored_label(ui.visuals().error_fg_color, t!("cleaning.tools.area_editor.error_no_engine"));
+                ParametersRequest::default()
             }
-        }
+        };
+        self.apply_parameters_request(request);
         if self.postprocess_section_shown() {
             self.draw_postprocess(ui);
         }
@@ -2197,7 +2204,7 @@ impl CleaningTool for RegionEditHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::engine::{EngineSection, MaskLayerSpec};
+    use super::super::engine::{EngineSection, MaskLayerSpec, ParametersCtx};
     use super::super::frame::PaintTarget;
     use super::super::geometry::SizeViolation;
     use crate::tools::mask_generation::{MaskGenerationMessage, MaskGenerationParams, WatermarkProgress};
@@ -2983,6 +2990,8 @@ mod tests {
         run_marks: Option<RunMarks>,
         /// How often each panel section of the engine was drawn.
         parameter_draws: usize,
+        /// The marks facts of the last `draw_parameters` call: drawn, mode, colour, binding.
+        parameter_marks: Option<(bool, MarksMode, Color32, String)>,
         progress_draws: usize,
         /// The context of every `draw_run_options` call, in order.
         run_options: Vec<RunOptionsCtx>,
@@ -3038,6 +3047,8 @@ mod tests {
         gate_closed: Option<String>,
         /// A refusal `start` answers with.
         start_refused: Option<String>,
+        /// What `draw_parameters` asks of the host; nothing everywhere else.
+        parameters_request: ParametersRequest,
     }
 
     /// The run-gate answers of one [`RecordingEngine`]: `requires_torch()`, whether it also
@@ -3118,8 +3129,11 @@ mod tests {
         fn allows_empty_mask(&self) -> bool {
             false
         }
-        fn draw_parameters(&mut self, _ui: &mut egui::Ui) {
-            recorded(&self.calls).parameter_draws += 1;
+        fn draw_parameters(&mut self, _ui: &mut egui::Ui, ctx: ParametersCtx<'_>) -> ParametersRequest {
+            let mut calls = recorded(&self.calls);
+            calls.parameter_draws += 1;
+            calls.parameter_marks = Some((ctx.marks_drawn, ctx.marks_mode, ctx.marks_color, ctx.marks_rect_binding.to_owned()));
+            recorded(&self.script).parameters_request
         }
         fn draw_progress(&mut self, _ui: &mut egui::Ui) {
             recorded(&self.calls).progress_draws += 1;
@@ -3327,6 +3341,49 @@ mod tests {
         draw(&mut tool);
         let reference: Vec<bool> = recorded(&calls).run_options.iter().map(|ctx| ctx.marks_reference).collect();
         assert_eq!(reference, vec![false, true, false]);
+    }
+
+    /// The parameter body is handed the frame's marks facts (drawn, the mode IN FORCE, the
+    /// colour, the marks-rectangle binding label), and what it asks for is applied after the
+    /// draw: a supported mode and a colour are; a mode the engine does not offer is refused.
+    #[test]
+    fn the_parameter_body_sees_the_marks_and_its_request_is_applied() {
+        let ctx = egui::Context::default();
+        let calls = Arc::new(Mutex::new(EngineCalls::default()));
+        let (engine, support) = RecordingEngine::with_marks(MarksSupport::new(MarksMode::SeparateReference).with(MarksMode::OverlayOnRegion), &calls);
+        let script = Arc::clone(&engine.script);
+        let mut tool = test_host();
+        tool.engines = vec![Box::new(engine)];
+        tool.selected = 0;
+        tool.marks_mode = MarksMode::SeparateReference;
+        tool.labels = Arc::new(CleaningLabels { frame_marks_rect: "Ctrl+LMB drag".to_owned(), ..CleaningLabels::default() });
+        tool.frame.place_for_test(0, rect(0, 0, 4, 4));
+        tool.frame.set_marks_color(Color32::BLUE);
+        let draw = |tool: &mut RegionEditHost| {
+            ctx.run_ui(egui::RawInput::default(), |ui| tool.draw_main_panel(ui)).drop_without_applying_deltas();
+        };
+        let facts = |drawn: bool, mode: MarksMode, color: Color32| Some((drawn, mode, color, "Ctrl+LMB drag".to_owned()));
+
+        draw(&mut tool);
+        assert_eq!(recorded(&calls).parameter_marks, facts(false, MarksMode::SeparateReference, Color32::BLUE));
+
+        tool.frame.masks_mut().paint_marks_segment((1, 1), (1, 1), 1, Color32::BLUE, false);
+        recorded(&script).parameters_request = ParametersRequest { marks_mode: Some(MarksMode::OverlayOnRegion), marks_color: Some(Color32::RED) };
+        draw(&mut tool);
+        assert_eq!(recorded(&calls).parameter_marks, facts(true, MarksMode::SeparateReference, Color32::BLUE), "the facts precede the request");
+        assert_eq!((tool.marks_mode, tool.frame.marks_color()), (MarksMode::OverlayOnRegion, Color32::RED), "the request is applied after the draw");
+
+        recorded(&script).parameters_request = ParametersRequest { marks_mode: Some(MarksMode::TransparentLayer), marks_color: None };
+        draw(&mut tool);
+        assert_eq!((tool.marks_mode, tool.frame.marks_color()), (MarksMode::OverlayOnRegion, Color32::RED), "an unoffered mode is refused, the colour untouched");
+
+        // The mode handed in is the one IN FORCE: a choice the engine stopped offering reads
+        // as its preference even before the pass moves it.
+        recorded(&script).parameters_request = ParametersRequest::default();
+        tool.marks_mode = MarksMode::SeparateReference;
+        *recorded(&support) = MarksSupport::OVERLAY_ONLY;
+        draw(&mut tool);
+        assert_eq!(recorded(&calls).parameter_marks, facts(true, MarksMode::OverlayOnRegion, Color32::RED));
     }
 
     /// A failed run releases the frame and is reported to the user; it must not leave the

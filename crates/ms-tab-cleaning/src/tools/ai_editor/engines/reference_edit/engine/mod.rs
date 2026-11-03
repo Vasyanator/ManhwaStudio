@@ -808,7 +808,7 @@ impl AiEngine for ReferenceEditEngine {
         true
     }
 
-    fn draw_parameters(&mut self, ui: &mut egui::Ui) {
+    fn draw_parameters(&mut self, ui: &mut egui::Ui, _ctx: ParametersCtx<'_>) -> ParametersRequest {
         let readiness = self.model_readiness();
         // Whether the held answer describes the current root (computed before the destructure
         // below borrows the fields apart): the presence marks read it guarded.
@@ -911,6 +911,8 @@ impl AiEngine for ReferenceEditEngine {
             ui.push_id(desc.id, |ui| panel.draw(ui));
         }
         self.fold_panel_frame(intents, selection_before);
+        // This engine asks nothing of the host's marks.
+        ParametersRequest::default()
     }
 
     /// «Вариантов за запуск». It also learns whether the next run would carry a marks

@@ -14,6 +14,8 @@ Key functions:
   the compact panel
 - `marks_mode_label()`: the caption of one marks mode
 - `draw_host_actions()`: the host's part of the main panel
+- `parameters_ctx()`, `apply_parameters_request()`: the marks facts the engine's parameter body
+  is handed, and the marks mode / colour change it asked for, applied after its draw
 - `draw_variant_switcher()`: the panel's copy of the frame's variant row
 - `constraint_lines()`: the active engine's size rules as panel sentences (pure, tested)
 - `engine_picker_shown()`: the one-engine rule of the picker (pure, tested)
@@ -27,10 +29,11 @@ Localized controls take their `id_salt` from the tool's `HostSpec`, so two hoste
 share stored widget state.
 */
 
-use super::engine::{AiEngine, EngineSection, MarksMode, violation_text};
+use super::engine::{AiEngine, EngineSection, MarksMode, ParametersCtx, ParametersRequest, violation_text};
 use super::frame::{PaintTarget, variant_combo};
 use super::geometry::{FrameConstraints, check_size};
-use super::host::RegionEditHost;
+use super::host::{RegionEditHost, reconcile_marks_mode};
+use crate::input::CleaningLabels;
 use super::variants::VariantPick;
 use crate::tools::mask_generation;
 use ms_widgets::{AiButton, AiCaps, AiRequirement, WheelSlider};
@@ -58,6 +61,40 @@ const PROCESS_BUTTON_EMPHASIS: f32 = 1.5;
 const VARIANT_PANEL_COMBO_W: f32 = 180.0;
 
 impl RegionEditHost {
+    /// The marks facts the selected engine's parameter body is handed this frame: whether a
+    /// mark is drawn, the mode IN FORCE (`reconcile_marks_mode`, what a run started now would
+    /// use), the marks colour, and the `cleaning.frame.marks_rect` binding from `labels`.
+    #[must_use]
+    pub(super) fn parameters_ctx<'a>(&self, labels: &'a CleaningLabels) -> ParametersCtx<'a> {
+        ParametersCtx {
+            marks_drawn: !self.frame.masks().marks_is_empty(),
+            marks_mode: reconcile_marks_mode(self.marks_mode, self.marks_support()),
+            marks_color: self.frame.marks_color(),
+            marks_rect_binding: &labels.frame_marks_rect,
+        }
+    }
+
+    /// Applies what the engine's parameter body asked for this frame. A marks mode the engine
+    /// does not support is refused and logged (the engine asked for something its own
+    /// `marks_support()` denies). A colour first ends a pending eyedropper sampling, which
+    /// would otherwise put its pre-sampling colour back over the requested one.
+    pub(super) fn apply_parameters_request(&mut self, request: ParametersRequest) {
+        if let Some(mode) = request.marks_mode {
+            if self.marks_support().supports(mode) {
+                self.marks_mode = mode;
+            } else {
+                ms_log::runtime_log::log_warn(format!(
+                    "{} the engine asked for the marks mode {mode:?}, which its own marks_support() does not offer; the mode stays {:?}",
+                    self.spec.log_tag, self.marks_mode
+                ));
+            }
+        }
+        if let Some(color) = request.marks_color {
+            self.cancel_marks_eyedropper();
+            self.frame.set_marks_color(color);
+        }
+    }
+
     /// Draws the engine picker: toggle buttons in one row per non-empty section (§13.1).
     ///
     /// Each button is enabled on its OWN answer of the one switch rule

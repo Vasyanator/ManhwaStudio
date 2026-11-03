@@ -58,6 +58,14 @@ poll_x()   -> try_recv, apply the outcome, clear the Receiver
 - **`poll` runs every frame, `draw_parameters` may not.** Nothing the panel does may be a
   precondition of polling; the intents the panel raises are folded back at the end of
   `draw_parameters` itself, so a click acts on the frame it happened in.
+- **The object-removal LoRA (4B) is its own download bundle and its own gate.** The engine
+  probes, shows and downloads `FLUX2_OBJECT_REMOVE_LORA_BUNDLE` through the same controller
+  only while the switch is on (`object_remove_lora_snapshot`, `apply_object_remove_lora_action`);
+  it is never part of the package bundle, so readiness ignores it. A job on it closes the engine
+  picker (`switch_block_reason`). The run gate (`run_block_reason`, both runtimes) and `start`
+  refuse a wanted LoRA the installed-formats probe has not seen (`object_remove_lora_run_block_reason`),
+  naming the row's download button; the request carries it exactly when that probe saw it.
+  `draw_parameters` returns the panel's marks request to the host (`ParametersRequest`).
 - **One progress bar, claimed by GENERATION.** Three operations share it — a run,
   `.prompt_cache.build` and `.component_action` — so `pipeline_busy` reads all three
   receivers, and the RUN gate reads `non_run_pipeline_busy` instead, which is the same rule

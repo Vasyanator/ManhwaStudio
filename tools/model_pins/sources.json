@@ -461,6 +461,17 @@
       "note": "ms_sysprobe external_catalog FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_* (one per ms_config::Flux2WeightFormat GGUF quant)"
     },
     {
+      "id": "flux2-klein-4b/fal/flux-2-klein-4B-object-remove-lora",
+      "kind": "hf_repo",
+      "repo": "fal/flux-2-klein-4B-object-remove-lora",
+      "revision": "0e3f58790356bf1319b263fc56b333c294b42ff7",
+      "sha_from_tree": true,
+      "paths": [
+        "kDEkt5q7tDLKOpQJIVMPx_pytorch_lora_weights_comfy_converted.safetensors"
+      ],
+      "note": "ms_sysprobe external_catalog FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA (the ComfyUI-converted LoRA both runtimes read; the repository's flux-object-remove-lora.safetensors is truncated upstream and never pinned)"
+    },
+    {
       "id": "flux2-klein-9b/black-forest-labs/FLUX.2-klein-9B",
       "kind": "hf_repo",
       "repo": "black-forest-labs/FLUX.2-klein-9B",

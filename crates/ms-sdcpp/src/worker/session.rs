@@ -18,9 +18,12 @@ Notes:
   encoder on the CPU, `*=cpu` is the `params_backend` spec for weights kept in RAM;
   `eager_load` and `auto_fit` are on, `max_vram` is a GiB string, `flash_attn_mode` is
   `auto` / `on` / `off`.
-- Every C string handed to the library lives as long as the call (images, prompts) or as long
-  as the context (paths, specs), and every result is freed by the library's own
-  `free_sd_image_generation_result`.
+- Every C string handed to the library lives as long as the call (images, prompts, LoRA
+  paths) or as long as the context (model paths, specs), and every result is freed by the
+  library's own `free_sd_image_generation_result`.
+- LoRAs are per generation and not part of the warm context's key: the context is created
+  with `LORA_APPLY_AT_RUNTIME`, so the library swaps LoRA side branches between runs without
+  modifying (or reloading) the base weights, for unquantized and GGUF weights alike.
 - The callbacks run inside `catch_unwind` (a panic must not unwind into C). They may run on
   library threads; their state is `Sync`.
 - The library prints only through the log callback once it is installed; anything else goes
@@ -38,9 +41,9 @@ use crate::catalog::{SdCppBuild, row_here};
 use crate::error::SdCppError;
 use crate::families::ctx_paths;
 use crate::ffi::api::SdApi;
-use crate::ffi::types::{SampleMethod, Scheduler, SdCancelMode, SdCtx, SdCtxParams, SdImage, SdImageGenerationResult, SdImgGenParams, SdLogLevel};
+use crate::ffi::types::{LoraApplyMode, SampleMethod, Scheduler, SdCancelMode, SdCtx, SdCtxParams, SdImage, SdImageGenerationResult, SdImgGenParams, SdLogLevel, SdLora};
 use crate::protocol::{Event, LogLevel};
-use crate::request::{ContextOptions, DeviceSelection, FlashAttention, GenerateRequest, ModelFiles, ProbeReport, RgbImage, RunStage};
+use crate::request::{ContextOptions, DeviceSelection, FlashAttention, GenerateRequest, LoraRef, ModelFiles, ProbeReport, RgbImage, RunStage};
 
 use super::{Canceller, EventSink, SdBackend, stdio};
 
@@ -225,6 +228,11 @@ fn c_path(path: &Path) -> Result<CString, SdCppError> {
     CString::new(bytes).map_err(|_| SdCppError::Protocol { detail: format!("path contains a NUL byte: {}", path.display()) })
 }
 
+/// The C path strings of `loras`, in order (owned by the caller for the generation call).
+fn lora_c_paths(loras: &[LoraRef]) -> Result<Vec<CString>, SdCppError> {
+    loras.iter().map(|lora| c_path(&lora.path)).collect()
+}
+
 /// The live context and the C strings it may still point at.
 struct LoadedCtx {
     key: (ModelFiles, ContextOptions),
@@ -317,6 +325,13 @@ impl RealBackend {
         params.max_vram = max_vram.unwrap_or(std::ptr::null());
         params.eager_load = true;
         params.auto_fit = true;
+        // LoRAs change per generation on this one warm context. In the pinned release
+        // `generate_image` re-applies the request's list every run (`apply_loras`); the
+        // at-runtime mode adds each LoRA as a side branch and never touches the base weights,
+        // so a run without LoRAs is the base model and a toggle costs no weight reload. The
+        // default `AUTO` would merge into resident unquantized weights (immediate mode) and
+        // re-read every merged tensor from disk on each change of the list.
+        params.lora_apply_mode = LoraApplyMode::AT_RUNTIME;
         if let Some(threads) = context.threads.and_then(|threads| c_int::try_from(threads).ok()).filter(|threads| *threads > 0) {
             params.n_threads = threads;
         }
@@ -384,11 +399,17 @@ impl SdBackend for RealBackend {
         let sampler_name = request.sample_method.as_deref().map(|name| c_string(name, "sampler")).transpose()?;
         let scheduler_name = request.scheduler.as_deref().map(|name| c_string(name, "scheduler")).transpose()?;
         let to_int = |value: u32, what: &str| c_int::try_from(value).map_err(|_| SdCppError::Protocol { detail: format!("{what} {value} is out of range") });
+        // The C strings own the paths for the whole `generate_image` call; `lora_array` points
+        // into them and is dropped together with them after the call.
+        let lora_paths = lora_c_paths(&request.loras)?;
+        let lora_array: Vec<SdLora> = request.loras.iter().zip(&lora_paths).map(|(lora, path)| SdLora { is_high_noise: false, multiplier: lora.multiplier, path: path.as_ptr() }).collect();
+        let lora_count = u32::try_from(lora_array.len()).map_err(|_| SdCppError::Protocol { detail: "too many LoRAs".to_owned() })?;
 
         // SAFETY (every library call in this block): `ctx` is the live context created by
         // `ensure_ctx`; the parameter structs are initialized by the library's own init
-        // functions; every pointer stored in them (prompts, image buffers, reference array)
-        // refers to a value that outlives the `generate_image` call.
+        // functions; every pointer stored in them (prompts, image buffers, reference array,
+        // LoRA array and its path strings) refers to a value that outlives the
+        // `generate_image` call.
         unsafe {
             let sample_method = match &sampler_name {
                 Some(name) => {
@@ -433,6 +454,12 @@ impl SdBackend for RealBackend {
                 params.ref_images = references.as_mut_ptr();
                 params.ref_images_count = c_int::try_from(references.len()).map_err(|_| SdCppError::Protocol { detail: "too many reference images".to_owned() })?;
             }
+            // An empty list leaves the init defaults (null, 0): the library then clears any
+            // LoRA of the previous run.
+            if !lora_array.is_empty() {
+                params.loras = lora_array.as_ptr();
+                params.lora_count = lora_count;
+            }
 
             state.sink.send(&Event::Stage { stage: RunStage::Generating }, &[]).map_err(|detail| SdCppError::Protocol { detail })?;
             state.take_recent_errors();
@@ -446,6 +473,8 @@ impl SdBackend for RealBackend {
             self.cancel.set_active(None);
             state.generating.store(false, Ordering::SeqCst);
             drop(references);
+            drop(lora_array);
+            drop(lora_paths);
 
             let outcome = if self.cancel.is_cancelled() {
                 Err(SdCppError::GenerationCancelled)

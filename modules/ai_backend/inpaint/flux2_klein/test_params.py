@@ -17,7 +17,11 @@ Main responsibilities:
   `transformer_formats`, and the encoder's `text_encoder_format` /
   `text_encoder_formats`): the derived id per container (an absent encoder
   derives `bf16`), the opaque-id shape, the candidate list's contract and
-  every refusal naming its field.
+  every refusal naming its field;
+- verify the transformer LoRA fields of protocol 29 (`lora_path`,
+  `lora_scale`): absent means none, an absolute existing file with a finite
+  scale in `(0, LORA_SCALE_MAX]` is kept, every other shape is refused by
+  field, and the lenient `status` view reads the path without validation.
 """
 
 from __future__ import annotations
@@ -136,6 +140,8 @@ class NormalizeParamsTests(_TempTreeCase):
                 "whole_region",
                 "max_sequence_length",
                 "text_attention_in_mask",
+                "lora_path",
+                "lora_scale",
             },
         )
 
@@ -334,6 +340,58 @@ class PromptLibraryParamsTests(_TempTreeCase):
         ):
             with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
                 svc.normalize_flux2_klein_params(self.params(**{field: value}))
+
+
+class LoraParamsTests(_TempTreeCase):
+    """The transformer LoRA of protocol 29: `lora_path` (absolute, existing file) and `lora_scale` (required with it)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.lora = self.root / "loras" / "object-remove.safetensors"
+        self.lora.parent.mkdir()
+        self.lora.write_bytes(b"x")
+
+    def test_absent_means_no_lora(self) -> None:
+        for extra in ({}, {"lora_path": None, "lora_scale": None}, {"lora_path": ""}):
+            with self.subTest(extra=extra):
+                out = svc.normalize_flux2_klein_params(self.params(**extra))
+                self.assertEqual((out["lora_path"], out["lora_scale"]), (None, None))
+
+    def test_a_valid_pair_is_kept(self) -> None:
+        for scale in (1.1, 1, svc.LORA_SCALE_MAX):
+            with self.subTest(scale=scale):
+                out = svc.normalize_flux2_klein_params(self.params(lora_path=str(self.lora), lora_scale=scale))
+                self.assertEqual(out["lora_path"], str(self.lora))
+                self.assertEqual(out["lora_scale"], float(scale))
+                self.assertIsInstance(out["lora_scale"], float)
+
+    def test_a_bad_path_is_refused_by_field(self) -> None:
+        for value in ("loras/object-remove.safetensors", str(self.root / "loras" / "absent.safetensors"), str(self.lora.parent), 5, "  "):
+            with self.subTest(value=value), self.assertRaises(ValueError) as caught:
+                svc.normalize_flux2_klein_params(self.params(lora_path=value, lora_scale=1.1))
+            self.assertIn("lora_path", str(caught.exception))
+
+    def test_the_scale_is_required_with_a_path(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            svc.normalize_flux2_klein_params(self.params(lora_path=str(self.lora)))
+        self.assertIn("lora_scale", str(caught.exception))
+
+    def test_a_bad_scale_is_refused_by_field(self) -> None:
+        for value in (0, 0.0, -1.1, float("inf"), float("nan"), svc.LORA_SCALE_MAX + 0.01, True, "1.1", [1.1]):
+            with self.subTest(value=value), self.assertRaises(ValueError) as caught:
+                svc.normalize_flux2_klein_params(self.params(lora_path=str(self.lora), lora_scale=value))
+            self.assertIn("lora_scale", str(caught.exception))
+
+    def test_a_scale_without_a_path_is_validated_and_dropped(self) -> None:
+        out = svc.normalize_flux2_klein_params(self.params(lora_scale=1.1))
+        self.assertEqual((out["lora_path"], out["lora_scale"]), (None, None))
+        with self.assertRaises(ValueError):
+            svc.normalize_flux2_klein_params(self.params(lora_scale=-1))
+
+    def test_the_lenient_view_reads_the_path_without_validation(self) -> None:
+        self.assertEqual(svc.lenient_lora_path({"lora_path": " /x/y.safetensors "}), "/x/y.safetensors")
+        self.assertEqual(svc.lenient_lora_path({"lora_path": 3}), "")
+        self.assertEqual(svc.lenient_lora_path(None), "")
 
 
 class RegionValidationTests(unittest.TestCase):

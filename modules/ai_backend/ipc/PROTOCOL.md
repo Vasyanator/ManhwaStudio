@@ -9,7 +9,7 @@ This document is the single source of truth. Both sides are implemented purely
 from it. The Python constants live in `protocol.py`; the Rust side mirrors the
 same string/number values. Any field listed here is part of the contract.
 
-- **Protocol version:** `28` (`PROTOCOL_VERSION`). This is the ONLY compatibility
+- **Protocol version:** `29` (`PROTOCOL_VERSION`). This is the ONLY compatibility
   gate between the two halves: it is compared in the `hello` handshake and lives in
   `protocol.py` mirrored by `crates/ms-backend-ipc/src/protocol.rs`. It MUST be bumped in BOTH
   files on ANY change to this contract, not only on one judged breaking — a new method,
@@ -78,7 +78,7 @@ WebSocket is only a carrier.
 
 | Field             | Type   | Required on            | Meaning                                                                 |
 |-------------------|--------|------------------------|-------------------------------------------------------------------------|
-| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 28. Optional/ignored on others.  |
+| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 29. Optional/ignored on others.  |
 | `id`              | u64    | all framed messages    | Correlation id. `0` means a server-initiated frame (events, hello).     |
 | `kind`            | string | all                    | One of `hello`,`request`,`response`,`progress`,`event`,`cancel`,`error`.|
 | `method`          | string | `request`              | Method name, e.g. `ocr.manga`. See §5.                                  |
@@ -464,7 +464,9 @@ runs on the CPU from RAM at every VRAM step; §5.10 "Encoder on the CPU"),
 only), `text_encoder_source` (v23: the selected encoder source id,
 `^[a-z0-9_]{1,32}$`, e.g. `stock` / `uncensored`; absent, `null` or `""` =
 unknown), `prompt_cache_precision_order` (v23: distinct precision ids, most
-precise first; absent = `[]`); see "prompt library" below.
+precise first; absent = `[]`); see "prompt library" below;
+`lora_path` / `lora_scale` (v29: the transformer LoRA; see "transformer LoRA"
+below).
 Retired fields are refused BY NAME (a request error naming the field, the
 protocol that retired it and what replaced it), even with a `null` value: a
 stale client gets a clear error instead of a silently ignored choice. They are
@@ -474,6 +476,35 @@ the placement wire (v14) — `placement`, `profile`, `low_cpu_mem_usage`,
 `color_match`, `color_match_local_pct`, `color_match_scale_px`. Any other
 unknown key is ignored. This holds for every `inpaint.flux2_klein*` method that
 takes `params` and normalizes it.
+
+**FLUX.2 klein: transformer LoRA** (v29). An optional LoRA of the transformer
+(the app's FLUX.2 klein 4B object-removal LoRA), applied at run time as a side
+path `y += lora_scale * B(A(x))` on every linear it targets — never merged —,
+so it works with the bf16 safetensors transformer AND a GGUF one:
+
+- `lora_path: string` — the ABSOLUTE path of a safetensors LoRA file Rust
+  downloaded; absent, `null` or `""` = no LoRA. A relative path, a missing file
+  or a non-string is a request error naming `lora_path`.
+- `lora_scale: number` — the multiplier, `0 < lora_scale <= 4` and finite;
+  REQUIRED with a `lora_path` (a request error naming `lora_scale` otherwise;
+  a bool or a string is refused). Sent without a path it is validated and
+  unused. The file must carry no `.alpha` tensors: the scale is the whole
+  multiplier.
+- Accepted file: `lora_A` / `lora_B` (or `lora_down` / `lora_up`) pairs with the
+  `diffusion_model.` (ComfyUI / BFL names) or `base_model.model.` (PEFT) prefix,
+  converted by diffusers' own FLUX.2 LoRA converter. A file with alpha keys, a
+  foreign prefix, a truncated body, a layer the transformer lacks or a shape
+  that does not match it (e.g. a 4B LoRA with a 9B transformer) is refused
+  BEFORE admission, naming the file and the layer; a run never proceeds without
+  the LoRA it asked for.
+- Memory: the LoRA's tensors are units of the pipeline handle (block by block,
+  like the transformer's own weights), and the denoise forecast adds the side
+  path's transient bytes. The pipeline's residency key gains `|lora=<path>`
+  when a LoRA is requested, so turning it on or off re-keys the transformer
+  (a different handle); the LoRA-less key is unchanged.
+- The text encoder, the prompt cache and the prompt library never see the
+  LoRA: no cache key or `.status` `prompt_cached` changes with it. `.status`
+  reports the residency of the handle of the request's `lora_path`.
 
 **FLUX.2 klein: weight formats and GGUF components** (v21). `transformer_path`
 and `text_encoder_path` may each name a `.gguf` file (the container is sniffed

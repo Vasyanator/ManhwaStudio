@@ -51,7 +51,7 @@ use super::constraints::frame_constraints;
 use super::decisions::{RunGate, run_block_reason};
 use super::settings::{API_EDIT_LOG_LABEL, ApiEditSettings, load_api_edit_settings, save_api_edit_settings};
 use super::worker::{RunJob, WorkerEvent, spawn_run};
-use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count, mask_for_run, region_size_refusal};
+use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, ParametersCtx, ParametersRequest, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count, mask_for_run, region_size_refusal};
 use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsSaver};
 use crate::tools::region_edit_v2::geometry::{FrameConstraints, upscale_factor_for};
 use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count};
@@ -528,7 +528,7 @@ impl AiEngine for CloudEditEngine {
         normalize_variant_count(self.variant_count)
     }
 
-    fn draw_parameters(&mut self, ui: &mut egui::Ui) {
+    fn draw_parameters(&mut self, ui: &mut egui::Ui, _ctx: ParametersCtx<'_>) -> ParametersRequest {
         ui.small(t!("cleaning.tools.ai_api_editor.mask_meaning_hint"));
         ui.separator();
 
@@ -555,6 +555,8 @@ impl AiEngine for CloudEditEngine {
         if changed {
             self.dirty = true;
         }
+        // This engine asks nothing of the host's marks.
+        ParametersRequest::default()
     }
 
     /// The run's spinner and stage, or the last outcome — pinned above the parameters.

@@ -214,7 +214,12 @@ use serde_json::{Map, Value, json};
 /// references switch with no reference after the region counts as off. New
 /// [`METHOD_LARGE_MODELS_PROFILES`] encoder registrations `fibo2_edit_text_encoder.{text,
 /// text_gguf}` and `qwen_image21_text_encoder.{text, text_gguf}`.
-pub const PROTOCOL_VERSION: u32 = 28;
+/// 29: FLUX.2 klein transformer LoRA: the `inpaint.flux2_klein*` `params` gain `lora_path` (an
+/// absolute path of a safetensors LoRA file; absent, `null` or `""` = none) and `lora_scale` (a
+/// number, `0 < scale <= 4`, required with a path). The LoRA rides on the pipeline handle (its
+/// residency key gains `|lora=<file>`); the encoder and the prompt library never see it; a LoRA
+/// whose keys or shapes do not match the transformer is refused before admission.
+pub const PROTOCOL_VERSION: u32 = 29;
 
 // ============================================================================
 // FRAME SIZE GUARDS

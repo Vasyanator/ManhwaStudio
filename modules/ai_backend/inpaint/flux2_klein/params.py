@@ -22,6 +22,8 @@ Main responsibilities:
 - `text_encoder_dtype_name` - the ONE place that answers what dtype the
   text encoder runs in; it is deliberately NOT the request's
   `dtype`, which governs the transformer and the VAE alone;
+- `lora_fields` / `lenient_lora_path` - the transformer LoRA of the wire
+  (protocol 29): the LoRA file's absolute path and its scale;
 - `prompt_library_fields` - the prompt-library fields of the wire (protocol
   23): the library id, the selected encoder source and the precision order,
   validated without touching any path (`.list` / `.export` / `.import` read
@@ -34,12 +36,14 @@ Key functions:
 - validate_region_size()
 - effective_steps(), _lenient_paths(), encoder_on_cpu()
 - derived_format(), derived_encoder_format(), _weight_formats()
+- lora_fields(), lenient_lora_path()
 - prompt_library_fields()
 - text_encoder_dtype_name()
 
 Notes:
 Pure Python: no torch. Filesystem access is limited to `Path.exists` in
-`_require_existing_path` and the 4-byte container sniff of `derived_format`
+`_require_existing_path`, `Path.is_file` in `lora_fields` and the 4-byte
+container sniff of `derived_format`
 (`runtime.tensor_container.container_kind`, torch-free), so importing this
 module costs nothing.
 - Weight-format ids are OPAQUE here: they come from the client (the Rust
@@ -51,6 +55,7 @@ module costs nothing.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from pathlib import Path
 from collections.abc import Callable, Mapping
@@ -128,6 +133,11 @@ GGUF_FORMAT = "gguf"
 #: are opaque to the backend (module notes).
 WEIGHT_FORMAT_ID_PATTERN = re.compile(r"^[a-z0-9_]{1,32}$")
 
+#: The accepted `lora_scale` range (protocol 29): `0 < lora_scale <= LORA_SCALE_MAX`.
+#: Zero is refused (a LoRA that does nothing must not be requested: the client
+#: omits `lora_path`); the cap only catches a broken client, the app sends 1.1.
+LORA_SCALE_MAX = 4.0
+
 
 # =====================================================================
 #  The text encoder's dtype
@@ -204,6 +214,9 @@ def normalize_flux2_klein_params(params: dict[str, Any] | None) -> dict[str, Any
     **Prompt library** (protocol 23): `prompt_library`, `text_encoder_source`
     and `prompt_cache_precision_order` (`prompt_library_fields`).
 
+    **Transformer LoRA** (protocol 29): `lora_path` / `lora_scale`
+    (`lora_fields`); both `None` when no LoRA is requested.
+
     `whole_region=True` is a MODE, not a hint, and it settles
     `text_attention_in_mask` -> False on the caller's behalf; see
     `_whole_region_overrides` for why it is not meaningful there. The mask is
@@ -217,7 +230,8 @@ def normalize_flux2_klein_params(params: dict[str, Any] | None) -> dict[str, Any
     enum value is not one of `VALID_DTYPES` / `VALID_VRAM_STEPS` /
     `VALID_RAM_STEPS`, when a weight-format field breaks its contract
     (`_weight_formats`), when a prompt-library field breaks its contract
-    (`prompt_library_fields`), or when a retired field (`RETIRED_FIELDS`) is
+    (`prompt_library_fields`), when a LoRA field breaks its contract
+    (`lora_fields`), or when a retired field (`RETIRED_FIELDS`) is
     present, naming it and its replacement.
     """
     merged: dict[str, Any] = {}
@@ -252,6 +266,7 @@ def normalize_flux2_klein_params(params: dict[str, Any] | None) -> dict[str, Any
 
     whole_region = _to_bool(merged.get("whole_region"), False)
     prompt_library, text_encoder_source, precision_order = prompt_library_fields(merged)
+    lora_path, lora_scale = lora_fields(merged)
 
     normalized: dict[str, Any] = {
         "text_encoder_path": text_encoder_path,
@@ -309,6 +324,12 @@ def normalize_flux2_klein_params(params: dict[str, Any] | None) -> dict[str, Any
         "prompt_library": prompt_library,
         "text_encoder_source": text_encoder_source,
         "prompt_cache_precision_order": precision_order,
+        # The transformer LoRA (protocol 29, `lora_fields`): the file's
+        # absolute path and the run's multiplier, `None` / `None` when absent.
+        # Only the PIPELINE handle sees them; the encoder and the prompt
+        # library never do.
+        "lora_path": lora_path,
+        "lora_scale": lora_scale,
     }
     if whole_region:
         normalized.update(_whole_region_overrides(normalized))
@@ -511,6 +532,52 @@ def _weight_formats(
             f"не совпадает с «{path_field}» ({path})"
         )
     return selected, tuple(entries)
+
+
+def lora_fields(params: Mapping[str, Any]) -> tuple[str | None, float | None]:
+    """`(lora_path, lora_scale)` of a raw params object (protocol 29).
+
+    - `lora_path`: absent, `null` or `""` = no LoRA; otherwise an ABSOLUTE
+      path (the client resolves it) of an existing file. What the file holds
+      is checked before admission (`large_model.require_loadable`).
+    - `lora_scale`: a JSON number (not a bool), finite, `0 < scale <=
+      LORA_SCALE_MAX`; REQUIRED with a `lora_path`. Sent without a path it is
+      still validated, and the answer is `None` (no LoRA, nothing to scale).
+
+    # Raises
+    `ValueError` naming the field that breaks its contract.
+    """
+    raw_scale = params.get("lora_scale")
+    scale: float | None = None
+    if raw_scale is not None:
+        if isinstance(raw_scale, bool) or not isinstance(raw_scale, (int, float)):
+            raise ValueError(f"FLUX.2 klein: поле «lora_scale» должно быть числом, получено {raw_scale!r}")
+        scale = float(raw_scale)
+        if not math.isfinite(scale) or not 0.0 < scale <= LORA_SCALE_MAX:
+            raise ValueError(f"FLUX.2 klein: поле «lora_scale» должно быть больше 0 и не больше {LORA_SCALE_MAX:g}, получено {raw_scale!r}")
+    raw_path = params.get("lora_path")
+    if raw_path is None or raw_path == "":
+        return None, None
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"FLUX.2 klein: поле «lora_path» должно быть строкой пути, получено {raw_path!r}")
+    path = raw_path.strip()
+    if not Path(path).is_absolute():
+        raise ValueError(f"FLUX.2 klein: поле «lora_path» должно быть абсолютным путём, получено {path!r}")
+    if not Path(path).is_file():
+        raise ValueError(f"Файл LoRA не найден (lora_path): {path}")
+    if scale is None:
+        raise ValueError("FLUX.2 klein: с полем «lora_path» обязательно поле «lora_scale» (множитель LoRA)")
+    return path, scale
+
+
+def lenient_lora_path(params: Mapping[str, Any] | None) -> str:
+    """The `lora_path` of a raw params object WITHOUT validation (`""` when absent), for the lenient `status` view.
+
+    `status` reports the residency of the handle the request would use, and
+    the pipeline's key names its LoRA (`large_model.pipeline_key_options`).
+    """
+    value = (params or {}).get("lora_path")
+    return value.strip() if isinstance(value, str) else ""
 
 
 def prompt_library_fields(params: Mapping[str, Any] | None) -> tuple[str | None, str, tuple[str, ...]]:

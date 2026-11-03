@@ -9,8 +9,10 @@ specs and backend paths. The parent `external_catalog.rs` re-exports every publi
 callers keep naming `external_catalog::<item>`.
 
 Key items:
-- `FLUX2_KLEIN_4B_*` (12 specs, one of them the BFL single-file bf16 transformer
-  `FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE` that only the sd.cpp bundle uses) and
+- `FLUX2_KLEIN_4B_*` (13 specs, one of them the BFL single-file bf16 transformer
+  `FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE` that only the sd.cpp bundle uses, one the optional
+  object-removal LoRA `FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA`, in no bundle and without a
+  `Flux2SpecRole`; its file path: `flux2_klein_4b_object_remove_lora_path`) and
   `FLUX2_KLEIN_9B_*` (17 specs, one of them the ADOPT-ONLY legacy diffusers transformer
   `FLUX2_KLEIN_9B_TRANSFORMER_BF16_DIFFUSERS`, one the stock encoder's two configs
   `FLUX2_KLEIN_9B_TEXT_ENCODER_CONFIG`): the statics.
@@ -506,9 +508,41 @@ pub static FLUX2_KLEIN_9B_TEXT_ENCODER_UNCENSORED_GGUF_Q4_K_M: ExternalModelSpec
     files: &FLUX2_KLEIN_9B_TEXT_ENCODER_UNCENSORED_GGUF_Q4_K_M_FILES,
 };
 
-/// Every FLUX.2 klein spec (both variants, the legacy one included), in catalog order; the
-/// parent's `all_specs()` appends it.
-pub(super) static FLUX2_KLEIN_SPECS: [&ExternalModelSpec; 29] = [
+// The object-removal LoRA of FLUX.2 klein 4B (fal). An optional add-on, not a package
+// component: no `flux2_klein_package_specs*` bundle contains it, it is downloaded as its own
+// one-spec bundle, and `flux2_klein_spec_role` reads `None` for it. It sits in its own folder of
+// the 4B package root (the 9B uncensored encoder's precedent), at its upstream file name.
+
+/// The fal object-removal LoRA repository and commit. Its second file,
+/// `flux-object-remove-lora.safetensors`, is truncated upstream and is never pinned.
+const FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA_SOURCE: ExternalSource = ExternalSource::HuggingFace { repo_id: "fal/flux-2-klein-4B-object-remove-lora", revision: "0e3f58790356bf1319b263fc56b333c294b42ff7", gated: false };
+/// Folder of the 4B object-removal LoRA, relative to `side_models`.
+const FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA_DIR: &str = "FLUX.2-klein-4B/object_remove_lora";
+
+static FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA_FILES: [ExternalFile; 1] = [ExternalFile::direct("kDEkt5q7tDLKOpQJIVMPx_pytorch_lora_weights_comfy_converted.safetensors", 76_038_936, "dc197de62e174863f83fc4052465603f4389de7c3a78e17f3d41a1f6f11488ec")];
+
+/// FLUX.2 klein 4B object-removal LoRA (`fal/flux-2-klein-4B-object-remove-lora`, apache-2.0,
+/// about 76 MB): one safetensors file in ComfyUI key layout, read by the PyTorch backend and by
+/// Stable-Diffusion.cpp. Fits the 4B transformer only (never 9B). Not part of any package bundle;
+/// the file the runtimes are sent is [`flux2_klein_4b_object_remove_lora_path`].
+pub static FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA: ExternalModelSpec = ExternalModelSpec {
+    id: "flux2_klein_4b_object_remove_lora",
+    source: FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA_SOURCE,
+    dir: FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA_DIR,
+    layout: DirLayout::Shared,
+    files: &FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA_FILES,
+};
+
+/// The LoRA file of [`FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA`] under `side_models_root`: the one path
+/// both runtimes are sent. Pure path arithmetic, no filesystem access.
+#[must_use]
+pub fn flux2_klein_4b_object_remove_lora_path(side_models_root: &Path) -> PathBuf {
+    join_relative(&FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA.local_dir(side_models_root), FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA_FILES[0].path)
+}
+
+/// Every FLUX.2 klein spec (both variants, the legacy one and the 4B LoRA included), in catalog
+/// order; the parent's `all_specs()` appends it.
+pub(super) static FLUX2_KLEIN_SPECS: [&ExternalModelSpec; 30] = [
     &FLUX2_KLEIN_4B_BASE,
     &FLUX2_KLEIN_4B_TRANSFORMER_BF16,
     &FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE,
@@ -521,6 +555,7 @@ pub(super) static FLUX2_KLEIN_SPECS: [&ExternalModelSpec; 29] = [
     &FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q6_K,
     &FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q5_K_M,
     &FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q4_K_M,
+    &FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA,
     &FLUX2_KLEIN_9B_BASE,
     &FLUX2_KLEIN_9B_TEXT_ENCODER_CONFIG,
     &FLUX2_KLEIN_9B_TRANSFORMER_BF16,
@@ -863,7 +898,9 @@ pub enum Flux2SpecRole {
 }
 
 /// The role of the FLUX.2 klein spec with this `id`; `None` for any other id (another model,
-/// or unknown). Searches the typed lookups, so it can never disagree with them.
+/// or unknown) and for [`FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA`], an add-on outside every package
+/// bundle that callers name by its constant. Searches the typed lookups, so it can never disagree
+/// with them.
 #[must_use]
 pub fn flux2_klein_spec_role(id: &str) -> Option<Flux2SpecRole> {
     for variant in Flux2Variant::all() {
@@ -926,11 +963,11 @@ mod tests {
 
     #[test]
     fn every_flux2_spec_is_in_the_catalog_list_and_all_specs() {
-        assert_eq!(FLUX2_KLEIN_SPECS.len(), 29);
+        assert_eq!(FLUX2_KLEIN_SPECS.len(), 30);
         let all = all_specs();
         let in_all: Vec<&str> = all.iter().map(|spec| spec.id).filter(|id| id.starts_with("flux2_klein_")).collect();
         assert_eq!(in_all, ids(&FLUX2_KLEIN_SPECS));
-        assert_eq!(FLUX2_KLEIN_SPECS.iter().filter(|spec| spec.id.starts_with("flux2_klein_4b_")).count(), 12);
+        assert_eq!(FLUX2_KLEIN_SPECS.iter().filter(|spec| spec.id.starts_with("flux2_klein_4b_")).count(), 13);
         assert_eq!(FLUX2_KLEIN_SPECS.iter().filter(|spec| spec.id.starts_with("flux2_klein_9b_")).count(), 17);
         for spec in FLUX2_KLEIN_SPECS {
             assert!(validate_spec(spec).is_ok(), "{}", spec.id);
@@ -977,11 +1014,13 @@ mod tests {
             }
         }
         // Every weights spec is reachable exactly once; only the bases, the 9B encoder configs,
-        // the legacy spec and the sd.cpp-only 4B single file are not download targets.
+        // the legacy spec, the sd.cpp-only 4B single file and the 4B LoRA add-on are not
+        // download targets.
+        let not_components = [FLUX2_KLEIN_9B_TRANSFORMER_BF16_DIFFUSERS.id, FLUX2_KLEIN_9B_TEXT_ENCODER_CONFIG.id, FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE.id, FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA.id];
         let mut expected: Vec<&str> = FLUX2_KLEIN_SPECS
             .iter()
             .map(|spec| spec.id)
-            .filter(|id| !id.ends_with("_base") && *id != FLUX2_KLEIN_9B_TRANSFORMER_BF16_DIFFUSERS.id && *id != FLUX2_KLEIN_9B_TEXT_ENCODER_CONFIG.id && *id != FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE.id)
+            .filter(|id| !id.ends_with("_base") && !not_components.contains(id))
             .collect();
         expected.sort_unstable();
         resolved.sort_unstable();
@@ -1004,7 +1043,8 @@ mod tests {
 
     #[test]
     fn spec_roles_round_trip_for_every_flux2_spec() {
-        for spec in FLUX2_KLEIN_SPECS {
+        // The LoRA add-on is no package component and has no role (checked below).
+        for spec in FLUX2_KLEIN_SPECS.iter().filter(|spec| spec.id != FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA.id) {
             let role = flux2_klein_spec_role(spec.id);
             let back = match role {
                 Some(Flux2SpecRole::Base { variant }) => Some(flux2_klein_base_spec(variant)),
@@ -1029,6 +1069,7 @@ mod tests {
             flux2_klein_spec_role(FLUX2_KLEIN_9B_TRANSFORMER_BF16.id),
             Some(Flux2SpecRole::Weights { variant: Flux2Variant::Klein9B, axis: Flux2WeightAxis::Transformer, source: Flux2EncoderSource::Stock, format: Flux2WeightFormat::Bf16 })
         );
+        assert_eq!(flux2_klein_spec_role(FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA.id), None);
         assert_eq!(flux2_klein_spec_role("baberu_ocr"), None);
         assert_eq!(flux2_klein_spec_role(""), None);
     }
@@ -1071,7 +1112,7 @@ mod tests {
 
     #[test]
     fn totals_match_the_pinned_tables() {
-        let expected: [(&ExternalModelSpec, u64); 29] = [
+        let expected: [(&ExternalModelSpec, u64); 30] = [
             (&FLUX2_KLEIN_4B_BASE, 184_016_738),
             (&FLUX2_KLEIN_4B_TRANSFORMER_BF16, 7_751_109_744),
             (&FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE, 7_751_105_712),
@@ -1084,6 +1125,7 @@ mod tests {
             (&FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q6_K, 3_306_261_792),
             (&FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q5_K_M, 2_889_514_272),
             (&FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q4_K_M, 2_497_281_312),
+            (&FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA, 76_038_936),
             (&FLUX2_KLEIN_9B_BASE, 184_023_563),
             (&FLUX2_KLEIN_9B_TEXT_ENCODER_CONFIG, 1_752),
             (&FLUX2_KLEIN_9B_TRANSFORMER_BF16, 18_157_185_168),
@@ -1389,5 +1431,34 @@ mod tests {
         assert!(FLUX2_KLEIN_4B_TEXT_ENCODER_BF16.files.iter().any(|file| file.path == FLUX2_KLEIN_TEXT_ENCODER_INDEX));
         assert!(FLUX2_KLEIN_9B_TEXT_ENCODER_BF16.files.iter().any(|file| file.path == FLUX2_KLEIN_TEXT_ENCODER_INDEX));
         assert!(FLUX2_KLEIN_9B_TEXT_ENCODER_UNCENSORED_BF16.files.iter().any(|file| file.path == FLUX2_KLEIN_UNCENSORED_ENCODER_WEIGHTS));
+    }
+
+    /// The object-removal LoRA: one pinned file in its own folder of the 4B package, sent by one
+    /// path, and in no package bundle of either runtime or variant.
+    #[test]
+    fn the_4b_object_remove_lora_pin_path_and_bundles() {
+        let spec = &FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA;
+        assert_eq!(spec.id, "flux2_klein_4b_object_remove_lora");
+        assert_eq!(spec.source, ExternalSource::HuggingFace { repo_id: "fal/flux-2-klein-4B-object-remove-lora", revision: "0e3f58790356bf1319b263fc56b333c294b42ff7", gated: false });
+        assert_eq!((spec.dir, spec.layout), ("FLUX.2-klein-4B/object_remove_lora", DirLayout::Shared));
+        assert_eq!(spec.files, [ExternalFile::direct("kDEkt5q7tDLKOpQJIVMPx_pytorch_lora_weights_comfy_converted.safetensors", 76_038_936, "dc197de62e174863f83fc4052465603f4389de7c3a78e17f3d41a1f6f11488ec")].as_slice());
+        assert!(spec.files.iter().all(|file| file.path != "flux-object-remove-lora.safetensors"), "the upstream file is truncated");
+        let side = Path::new("side");
+        assert_eq!(flux2_klein_4b_object_remove_lora_path(side), side.join("FLUX.2-klein-4B").join("object_remove_lora").join("kDEkt5q7tDLKOpQJIVMPx_pytorch_lora_weights_comfy_converted.safetensors"));
+        assert!(is_bundle_file(side, &[spec], &flux2_klein_4b_object_remove_lora_path(side)));
+        for runtime in ImageEditRuntime::ALL {
+            for variant in Flux2Variant::all() {
+                for source in [Flux2EncoderSource::Stock, Flux2EncoderSource::Uncensored] {
+                    for &transformer in Flux2WeightFormat::all() {
+                        for &encoder in Flux2WeightFormat::all() {
+                            for layout in [Flux2TransformerLayout::Primary, Flux2TransformerLayout::LegacyDiffusers] {
+                                let bundle = flux2_klein_package_specs_for(runtime, variant, transformer, layout, source, encoder);
+                                assert!(bundle.iter().all(|listed| listed.id != spec.id), "{runtime:?} {variant:?} {transformer:?} {encoder:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

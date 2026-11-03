@@ -22,9 +22,11 @@ status.rs         process-global SdCppStatus <- one refresh worker (reads user_c
                   is_installed + check_requirements) <- publish_probe / publish_worker_running
 error.rs          SdCppError (localized Display), PackageFailure
 request.rs        RgbImage / GrayImage, ModelFamily, ComponentRole, ModelFiles, ContextOptions,
-                  GenerateRequest, GenerateJob, RunStage / RunEvent, DeviceInfo, ProbeReport
+                  LoraRef, GenerateRequest (+ loras), GenerateJob, RunStage / RunEvent,
+                  DeviceInfo, ProbeReport
 families.rs       family -> ctx paths, required roles, text conditioning (taps x encoder hidden,
-                  encoder archs); validate_model_files (DiT <-> encoder pairing) <- model_probe.rs
+                  encoder archs); validate_model_files (DiT <-> encoder pairing) <- model_probe.rs;
+                  validate_loras (per-generation LoRA pre-flight, outside the pairing rule)
 model_probe.rs    bounded GGUF / safetensors / index / config.json header readers
 protocol.rs       app <-> worker wire over ms_backend_ipc::frame (Request / Event / WireError)
 ffi/              #[repr(C)] mirrors of vendor/stable-diffusion.h + SdApi loader (worker only)
@@ -53,7 +55,8 @@ Dependencies: `ms-native-package` + `ms-download` (package transaction, HTTP), `
 - `error.rs`: `SdCppError` and its localized texts (`sdcpp.error.*`).
 - `request.rs`: request / report data types (serde).
 - `families.rs`: the one owner of "model family -> sd.cpp context" and of the pre-flight file
-  validation (`ModelFilesError`, `sdcpp.files.*`). Add a family here (and in `request.rs`).
+  validation (`ModelFilesError`, `LoraError`, `sdcpp.files.*`). Add a family here (and in
+  `request.rs`).
 - `model_probe.rs`: header readers with hard caps (GGUF 128 MiB of metadata, safetensors header
   16 MiB, index 4 MiB, config 1 MiB) and typed, bounded JSON parsing (entry count, name length,
   dimensions); shapes normalized to PyTorch order.
@@ -89,6 +92,15 @@ Dependencies: `ms-native-package` + `ms-download` (package transaction, HTTP), `
   library (`GGML_ASSERT`), so the width rule (`taps x hidden == txt_in` width) is enforced here.
 - Worker wire: one frame per message, images one per frame (<= 32 MiB); `WireError` is the
   lossless twin of the worker-side `SdCppError` variants.
+- LoRAs (`GenerateRequest::loras`, `LoraRef { path, multiplier }`) belong to ONE generation,
+  never to the context: the worker creates every context with `LORA_APPLY_AT_RUNTIME`, so the
+  pinned library (which re-applies the request's list on each `generate_image`) adds LoRA side
+  branches without modifying the base weights, for unquantized and GGUF weights alike. A run
+  without LoRAs on a warm model that ran one is the base model's output, and changing the list
+  reloads nothing. The client refuses a missing file or a non-finite multiplier
+  (`SdCppError::Lora`) before any worker starts, because the library only warns about an
+  unloadable LoRA and generates without it. Which LoRA fits which family is the caller's
+  decision; a LoRA whose tensor names match nothing is skipped by the library unnoticed.
 - Process isolation: the library runs only in a child process (`--sdcpp-worker`); a library
   abort becomes `WorkerCrashed`, never an app crash. One generation at a time per process
   (`GenerationBusy`); the model stays loaded in the worker between runs with the same files and

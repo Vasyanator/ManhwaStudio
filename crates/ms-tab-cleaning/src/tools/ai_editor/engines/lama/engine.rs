@@ -421,7 +421,7 @@ impl AiEngine for LamaEngine {
         }
     }
 
-    fn draw_parameters(&mut self, ui: &mut egui::Ui) {
+    fn draw_parameters(&mut self, ui: &mut egui::Ui, _ctx: ParametersCtx<'_>) -> ParametersRequest {
         // The mask MEANING, stated in the engine's own body: it is the inverse of FLUX.2
         // klein's, and the two engines share one frame and one brush.
         ui.small(t!("cleaning.tools.lama.mask_meaning_hint"));
@@ -462,6 +462,8 @@ impl AiEngine for LamaEngine {
         if changed {
             self.note_settings_changed();
         }
+        // This engine asks nothing of the host's marks.
+        ParametersRequest::default()
     }
 
     /// The engine's own half of the run gate.

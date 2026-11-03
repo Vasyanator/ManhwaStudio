@@ -21,7 +21,13 @@ Main responsibilities:
     bridged by `runtime.qwen3_gguf`, kept quantized like a GGUF transformer);
 - `PipelineOptions` / `EncoderOptions` (the manager's `options`), built from a
   normalized request by `pipeline_options` / `encoder_options`, and
-  `request_shape`;
+  `request_shape`; `pipeline_key_options` is the ONE builder of the
+  key-bearing fields (the service's residency probes use it too);
+- the optional transformer LoRA (`lora` module): its file is an extra
+  checkpoint file of the `transformer` component, its keys map to the
+  `lora_A` / `lora_B` children `_build_transformer_meta` attaches, the
+  residency key gains `|lora=<file>`, and the denoise work declares the side
+  path's transient bytes;
 - the decode fallbacks of the degrade ladder (`FALLBACK_VAE_TILING`,
   `FALLBACK_VAE_TILE_LOWERED`): tiled VAE decode where tiling engages for the
   region, then the VAE's tile lowered to `pipeline.EMERGENCY_TILE_LATENT_MIN_SIZE`
@@ -75,7 +81,7 @@ from __future__ import annotations
 import functools
 import logging
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -94,8 +100,8 @@ from ...runtime.large_models.spec import (
 )
 from ...runtime import qwen3_gguf
 from ...runtime.tensor_container import container_kind, read_container_layout
-from . import attention, components, conversion
-from .params import REGION_SIZE_MULTIPLE, SAFETENSORS_FORMAT, effective_steps, text_encoder_dtype_name
+from . import attention, components, conversion, lora
+from .params import REGION_SIZE_MULTIPLE, SAFETENSORS_FORMAT, derived_format, effective_steps, text_encoder_dtype_name
 from .pipeline import EMERGENCY_TILE_LATENT_MIN_SIZE
 
 log = logging.getLogger(__name__)
@@ -184,6 +190,10 @@ class PipelineOptions:
     `transformer_format` is the selected weight format (its file is
     `transformer_path`) and `transformer_alternatives` the request's candidate
     `(id, path)` pairs, best first (`()`: the selected format alone).
+    `lora_path` is the request's transformer LoRA file (`None`: none): its
+    tensors are extra checkpoint units of the transformer (`lora` module) and
+    the residency key names it. The LoRA's scale is NOT an option: it changes
+    no byte, so `service._denoise` sets it on the module per run.
     """
 
     transformer_path: str
@@ -199,6 +209,7 @@ class PipelineOptions:
     vae_tile_lowered: bool = False
     transformer_format: str = SAFETENSORS_FORMAT
     transformer_alternatives: tuple[tuple[str, str], ...] = ()
+    lora_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -231,12 +242,41 @@ def vae_latent_scale(vae_path: str) -> int | None:
     return 2 ** (len(blocks) - 1)
 
 
-def pipeline_options(normalized: dict[str, Any], *, guidance: bool) -> PipelineOptions:
-    """`PipelineOptions` of a normalized request (`guidance` = the effective CFG decision of the service)."""
+def pipeline_key_options(source: Mapping[str, Any]) -> PipelineOptions:
+    """THE key-bearing `PipelineOptions` of a request: the fields the pipeline's residency key reads, the rest neutral.
+
+    `source` is a normalized request or the lenient status view (the three
+    paths, `dtype`, optionally `transformer_format` and `lora_path`). The key
+    names the selected format's file, which is always `transformer_path`, so
+    an absent format id is derived from the container (`params.derived_format`)
+    and never changes the key; an absent or empty `lora_path` means no LoRA.
+    `pipeline_options` starts from this, so a new key field is added here once.
+
+    # Raises
+    `ValueError` / `OSError` when the transformer file cannot be sniffed
+    (`params.derived_format`).
+    """
+    transformer_path = str(source["transformer_path"])
     return PipelineOptions(
-        transformer_path=normalized["transformer_path"],
-        vae_path=normalized["vae_path"],
-        dtype=normalized["dtype"],
+        transformer_path=transformer_path,
+        vae_path=str(source["vae_path"]),
+        dtype=source["dtype"],
+        max_sequence_length=0,
+        steps=1,
+        guidance=False,
+        text_attention_in_mask=False,
+        vae_tiling=False,
+        vae_tile_px=0,
+        vae_scale=None,
+        transformer_format=source.get("transformer_format") or derived_format(transformer_path),
+        lora_path=str(source.get("lora_path") or "").strip() or None,
+    )
+
+
+def pipeline_options(normalized: dict[str, Any], *, guidance: bool) -> PipelineOptions:
+    """`PipelineOptions` of a normalized request (`guidance` = the effective CFG decision of the service); the key fields come from `pipeline_key_options`."""
+    return replace(
+        pipeline_key_options(normalized),
         max_sequence_length=int(normalized["max_sequence_length"]),
         steps=effective_steps(int(normalized["steps"]), float(normalized["strength"])),
         guidance=bool(guidance),
@@ -244,7 +284,6 @@ def pipeline_options(normalized: dict[str, Any], *, guidance: bool) -> PipelineO
         vae_tiling=bool(normalized["vae_tiling"]),
         vae_tile_px=components.vae_tile_threshold_pixels(normalized["vae_path"]),
         vae_scale=vae_latent_scale(normalized["vae_path"]),
-        transformer_format=normalized["transformer_format"],
         transformer_alternatives=tuple(normalized["transformer_formats"]),
     )
 
@@ -359,13 +398,21 @@ def _latent_tokens(width: int, height: int) -> int:
 
 
 def _denoise_work(shape: RequestShape, options: PipelineOptions) -> PhaseWork:
-    """The joint sequence `[text L | noisy N | region clean copy N | reference R]`, every step (twice under CFG)."""
+    """The joint sequence `[text L | noisy N | region clean copy N | reference R]`, every step (twice under CFG).
+
+    `extra_device_bytes` (terms no table measures): the text-attention mask
+    when it is on, plus the LoRA side path's transient delta when a LoRA is
+    attached (`lora.side_path_device_bytes` over the joint sequence, from the
+    LoRA file's own shapes; the tables measure LoRA-less runs).
+    """
     noisy = _latent_tokens(shape.width, shape.height)
     reference = sum(attention.condition_tokens(width, height) for width, height in shape.references)
     text = options.max_sequence_length
+    tokens = text + 2 * noisy + reference
     mask_bytes = attention.text_attention_mask_bytes(text, noisy, reference, options.dtype) if options.text_attention_in_mask else 0
+    lora_bytes = lora.side_path_device_bytes(lora.lora_layout(options.lora_path), tokens, _COMPUTE_ITEMSIZE) if options.lora_path else 0
     passes = max(1, options.steps) * (2 if options.guidance else 1)
-    return PhaseWork(tokens=text + 2 * noisy + reference, passes=passes, variant="", extra_device_bytes=mask_bytes)
+    return PhaseWork(tokens=tokens, passes=passes, variant="", extra_device_bytes=mask_bytes + lora_bytes)
 
 
 def _decode_work(shape: RequestShape, options: PipelineOptions) -> PhaseWork:
@@ -428,6 +475,12 @@ def transformer_files(path: str) -> list[Path]:
     return _shards(source) if source.is_dir() else [source]
 
 
+def _transformer_component_files(options: PipelineOptions, weight_format: str) -> list[Path]:
+    """The `transformer` component's files for `weight_format`: the format's checkpoint files, then the LoRA file when one is requested."""
+    files = transformer_files(transformer_path_for(options, weight_format))
+    return [*files, Path(options.lora_path)] if options.lora_path else files
+
+
 def vae_files(path: str) -> list[Path]:
     """The VAE's safetensors files (a weights file is normalized to its folder, `components.component_dir_for_path`)."""
     return _shards(components.component_dir_for_path(Path(path)))
@@ -483,6 +536,8 @@ def require_loadable(normalized: dict[str, Any], *, encoder: bool) -> None:
             raise ValueError(components._fp8_scaled_message(source))
         conversion.require_known_layout(header, source=source)
     transformer_config_dir(normalized["transformer_path"])
+    if normalized.get("lora_path"):
+        _require_loadable_lora(normalized)
     vae_dir = components.component_dir_for_path(Path(normalized["vae_path"]))
     if not vae_dir.is_dir():
         raise ValueError(
@@ -491,6 +546,21 @@ def require_loadable(normalized: dict[str, Any], *, encoder: bool) -> None:
         )
     if encoder:
         require_loadable_encoder(normalized)
+
+
+def _require_loadable_lora(normalized: dict[str, Any]) -> None:
+    """Refuse a LoRA the transformer of `normalized` cannot take, before admission.
+
+    Builds the transformer on `meta` exactly as the loader will
+    (`_build_transformer_meta`, which attaches the LoRA and checks every key
+    and shape), so a LoRA of another FLUX.2 variant, a truncated file or an
+    alpha-carrying one is refused by name before any weight is read.
+
+    # Raises
+    `ValueError` / `FileNotFoundError` from `lora.attach_lora`.
+    """
+    options = pipeline_key_options(normalized)
+    _build_transformer_meta(options, options.transformer_format)
 
 
 def _require_dequantizable_gguf(spans: Sequence[Any], *, source: Path, component: str = "Трансформер") -> None:
@@ -587,8 +657,12 @@ def transformer_state_keys(file_key: str) -> tuple[str, ...]:
     A BFL key goes through diffusers' own per-key converter
     (`conversion.convert_bfl_tensor`), here on a `meta` placeholder: the
     produced NAMES do not depend on the tensor's values (the 6x6 shape only
-    has to survive a split into 3 or 2). Any other key is already a diffusers key.
+    has to survive a split into 3 or 2). A LoRA key (`lora.is_lora_key`) maps
+    to the `lora_A` / `lora_B` children of its layer (`lora.lora_state_keys`).
+    Any other key is already a diffusers key.
     """
+    if lora.is_lora_key(file_key):
+        return lora.lora_state_keys(file_key)
     if not conversion.is_bfl_key(file_key):
         return (file_key,)
     import torch
@@ -617,14 +691,31 @@ def _cast_floating(tensor: Any, dtype: Any) -> Any:
     return tensor.to(dtype) if tensor.is_floating_point() and tensor.dtype != dtype else tensor
 
 
+#: Bytes per element of both compute dtypes (`params.VALID_DTYPES`).
+_COMPUTE_ITEMSIZE = 2
+
+
 def _two_byte_float(file_key: str, dtype_token: str) -> int | None:
     """Device bytes per element of a float tensor cast to a 2-byte compute dtype; others keep theirs."""
-    return 2 if dtype_token in ("BF16", "F16", "F32") else None
+    return _COMPUTE_ITEMSIZE if dtype_token in ("BF16", "F16", "F32") else None
+
+
+def _transformer_itemsize(file_key: str, dtype_token: str) -> int | None:
+    """`_two_byte_float`, times the copies a LoRA tensor's conversion makes (a fused qkv `lora_A` becomes three, `lora.lora_device_copies`)."""
+    itemsize = _two_byte_float(file_key, dtype_token)
+    if itemsize is None or not lora.is_lora_key(file_key):
+        return itemsize
+    return itemsize * lora.lora_device_copies(file_key)
 
 
 def _make_transformer_convert(dtype_name: str) -> Any:
     def convert(file_key: str, tensor: Any) -> Iterator[tuple[str, Any]]:
         dtype = _torch_dtype(dtype_name)
+        if lora.is_lora_key(file_key):
+            # The LoRA is stored in the compute dtype (`lora` module notes).
+            for key, value in lora.convert_lora_tensor(file_key, tensor).items():
+                yield key, _cast_floating(value, dtype)
+            return
         if not conversion.is_bfl_key(file_key):
             yield file_key, _cast_floating(tensor, dtype)
             return
@@ -659,11 +750,16 @@ def _build_transformer_meta(options: PipelineOptions, weight_format: str) -> Any
     stores block-quantized is swapped for a `runtime.gguf_layers` module
     (`uint8` rows, dequantized per forward into `options.dtype`) BEFORE the
     loader fills it, so the stored layout derived on `meta` is the file's.
+    With `options.lora_path`, the LoRA's `lora_A` / `lora_B` children and the
+    side-path hook are attached AFTER the swap (`lora.attach_lora`), on the
+    GGUF layer or the plain linear alike, in `options.dtype`.
 
     # Raises
-    `ValueError` / `FileNotFoundError` from the config probe, and `ValueError`
+    `ValueError` / `FileNotFoundError` from the config probe, `ValueError`
     when a quantized tensor names no linear / embedding of the model
-    (`gguf_layers.swap_gguf_modules`).
+    (`gguf_layers.swap_gguf_modules`), and the LoRA refusals of
+    `lora.attach_lora` (unreadable file, alpha keys, a module the model
+    lacks, a shape mismatch).
     """
     from accelerate import init_empty_weights
     from diffusers import Flux2Transformer2DModel
@@ -678,6 +774,8 @@ def _build_transformer_meta(options: PipelineOptions, weight_format: str) -> Any
 
         swapped = swap_gguf_modules(model, gguf_quant_types(path), compute_dtype=_torch_dtype(options.dtype))
         log.info("FLUX.2 klein: трансформер %s (формат %s, конфиг %s) — %d слоёв GGUF, распаковка в %s при каждом проходе.", Path(path).name, weight_format, transformer_config_dir(path), swapped, options.dtype)
+    if options.lora_path:
+        lora.attach_lora(model, options.lora_path, compute_dtype=_torch_dtype(options.dtype))
     return model
 
 
@@ -934,8 +1032,14 @@ def _make_encoder_formats(fp8: bool) -> Any:
 
 
 def _pipeline_key(options: PipelineOptions, weight_format: str, device: str) -> str:
-    """`flux2_klein:<dtype>|<the format's transformer file>|<vae>|<device>` (the selected format's file is `transformer_path`)."""
-    return f"flux2_klein:{options.dtype}|{transformer_path_for(options, weight_format)}|{options.vae_path}|{device}"
+    """`flux2_klein:<dtype>|<the format's transformer file>|<vae>|<device>[|lora=<LoRA file>]` (the selected format's file is `transformer_path`).
+
+    The LoRA term is present only when a LoRA is requested, so every
+    LoRA-less key is unchanged; a handle with and one without the LoRA hold
+    different inventories and are two handles.
+    """
+    key = f"flux2_klein:{options.dtype}|{transformer_path_for(options, weight_format)}|{options.vae_path}|{device}"
+    return f"{key}|lora={options.lora_path}" if options.lora_path else key
 
 
 def _encoder_host_pin(options: EncoderOptions) -> tuple[str, ...]:
@@ -959,10 +1063,10 @@ def pipeline_spec(dtype: str) -> LargeModelSpec:
             ComponentSpec(
                 TRANSFORMER,
                 Role.DIT,
-                lambda options, weight_format: transformer_files(transformer_path_for(options, weight_format)),
+                _transformer_component_files,
                 transformer_block_of,
                 state_keys_of=transformer_state_keys,
-                device_itemsize=_two_byte_float,
+                device_itemsize=_transformer_itemsize,
                 block_order=transformer_block_order,
                 build_meta=_build_transformer_meta,
                 convert=_make_transformer_convert(dtype),

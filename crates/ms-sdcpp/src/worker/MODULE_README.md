@@ -23,6 +23,9 @@ stdin / stdout frames (`crate::protocol`). A library abort ends only this proces
   against the request (`OutputSize`).
 - Context options map like the official CLI (`te=cpu` prefix, `*=cpu` params backend,
   `eager_load` + `auto_fit` on); a named device must be listed by `sd_list_devices`.
+- The warm context's key is (files, context options) only. LoRAs are filled into
+  `sd_img_gen_params_t::loras` per generation (path C strings owned for the call) and the
+  context runs in `LORA_APPLY_AT_RUNTIME`, so switching LoRAs never recreates the context.
 - C callbacks run inside `catch_unwind`; their state is leaked once (the library keeps it).
 
 ## Editing map

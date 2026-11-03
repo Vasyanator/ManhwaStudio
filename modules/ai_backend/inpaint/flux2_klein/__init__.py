@@ -48,6 +48,8 @@ Module layout (this file re-exports the package's public surface):
 - `params.py`       - request normalization, region validation, coercion helpers.
 - `progress.py`     - `phase:"load"` step numbering and the progress callback type.
 - `conversion.py`   - the transformer checkpoint's BFL -> diffusers key rule.
+- `lora.py`         - the optional transformer LoRA as a runtime side path (keys, layout,
+                      the `lora_A` / `lora_B` children and their hook, the run's scale).
 - `components.py`   - the five components as files on disk (and a GGUF file's config).
 - `attention.py`    - `text_attention_in_mask`: token grid, layout, the mask and its bytes.
 - `hardware.py`     - device resolution, memory snapshot, torch cache clearing.
@@ -96,12 +98,15 @@ from .params import (  # noqa: F401  - re-exported public surface
     VALID_RAM_STEPS,
     VALID_VRAM_STEPS,
     GGUF_FORMAT,
+    LORA_SCALE_MAX,
     SAFETENSORS_FORMAT,
     WEIGHT_FORMAT_ID_PATTERN,
     derived_encoder_format,
     derived_format,
     effective_steps,
     encoder_on_cpu,
+    lenient_lora_path,
+    lora_fields,
     normalize_flux2_klein_params,
     text_encoder_dtype_name,
     validate_region_size,
@@ -203,6 +208,19 @@ from .conversion import (  # noqa: F401  - re-exported public surface
     is_bfl_key,
     require_known_layout,
 )
+from .lora import (  # noqa: F401  - re-exported public surface
+    LoraAttachment,
+    LoraLayout,
+    LoraModule,
+    attach_lora,
+    convert_lora_tensor,
+    is_lora_key,
+    lora_attachment_of,
+    lora_layout,
+    lora_state_keys,
+    set_lora_scale,
+    side_path_device_bytes,
+)
 from .prompt_cache import (  # noqa: F401  - re-exported public surface
     FLUX2_LIBRARY_IDS,
     LEGACY_LIBRARY_BY_WIDTH,
@@ -293,6 +311,7 @@ from .large_model import (  # noqa: F401  - re-exported public surface
     encoder_path_for,
     encoder_spec,
     gguf_quant_types,
+    pipeline_key_options,
     pipeline_model_name,
     pipeline_options,
     pipeline_spec,

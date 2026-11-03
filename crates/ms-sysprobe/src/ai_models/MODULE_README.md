@@ -7,7 +7,8 @@ opposed to the unpinned app-managed `Vasyanator2/ManhwaStudio_AI_Models` tree th
 `ai_models.rs` resolves. Today: Baberu OCR, the PaddleOCR-VL variants, EasyOCR (14 scripts,
 GitHub release zips), Surya detection + recognition (the Surya model host), the SDXL
 diffusers configs, the curated SDXL inpainting model and the FLUX.2 klein 4B and 9B packages
-(BFL bf16 files + unsloth GGUF transformer and Qwen3 encoder quants; for 9B also the gated
+(BFL bf16 files + unsloth GGUF transformer and Qwen3 encoder quants; for 4B also fal's
+object-removal LoRA; for 9B also the gated
 uncensored encoder with its GGUF quants, and the stock encoder's configs as their own spec)
 and the FLUX.3 klein package (gated BFL base + native DiTs + bf16 Qwen3-VL encoder, unsloth
 GGUF DiT quants, official Qwen GGUF encoder quants), Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo
@@ -31,9 +32,9 @@ that are not file lists of a catalog: `reline.rs` (a third party's live model li
   `PaddleVlVariant` selector, the Baberu layout helper `baberu_files`, the FLUX.2 klein
   lookups and `all_specs()`.
 - FLUX.2 klein (`external_catalog/flux2_klein.rs`, re-exported by `external_catalog`; detail in
-  `external_catalog/MODULE_README.md`): 12 `Shared` specs for 4B and 17 for 9B under
+  `external_catalog/MODULE_README.md`): 13 `Shared` specs for 4B and 17 for 9B under
   `<side_models>/<Flux2Variant::dir_name()>/` (base, bf16 component(s), GGUF quants per
-  `ms_config::Flux2WeightFormat`; 9B adds the gated uncensored encoder source, an ADOPT-ONLY
+  `ms_config::Flux2WeightFormat`; 4B adds the optional object-removal LoRA, in no bundle; 9B adds the gated uncensored encoder source, an ADOPT-ONLY
   legacy diffusers transformer and the stock encoder's configs, bundled for the stock source
   only). The bf16 paths are the ones the backend's former download
   wrote, so existing installs are adopted. Lookups: `flux2_klein_spec(variant, axis, source,

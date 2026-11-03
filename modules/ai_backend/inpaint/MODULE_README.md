@@ -397,6 +397,12 @@ a `FileNotFoundError` the first time a user runs LaMa V2 inpainting.
   weight FORMATS (`transformer_format(s)` / `text_encoder_format(s)`, `[{id, path}]` candidates the
   client sends) give one format row each; `large_models.profiles` answers the encoder's rows as the
   additive `encoder_formats` beside the pipeline's `formats`. Detail: `flux2_klein/MODULE_README.md`.
+- **An optional transformer LoRA** (protocol 29: `lora_path` absolute, `lora_scale` required with
+  it) is applied at run time as a side path on the targeted linears, never merged, so it works on
+  the bf16 and the GGUF transformer alike; its file is an extra checkpoint file of the pipeline
+  handle (its tensors are manager units of their blocks), the handle's key names it, and the
+  encoder and the prompt library never see it. A LoRA that does not fit the transformer is refused
+  before admission. Detail: `flux2_klein/MODULE_README.md` ("Transformer LoRA").
 - **Every text-encoder config load goes through `components.text_encoder_config_kwargs`** (the layer
   truncation plus the RoPE normalization `text_encoder_rope_kwargs`): a transformers-v5 config that
   keeps its RoPE base only in `rope_parameters` (the uncensored 9B encoder's) gets the base as a

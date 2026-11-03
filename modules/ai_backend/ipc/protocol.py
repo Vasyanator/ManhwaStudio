@@ -230,8 +230,14 @@ from __future__ import annotations
 # `large_models.profiles` encoder registrations
 # `fibo2_edit_text_encoder.{text,text_gguf}` and
 # `qwen_image21_text_encoder.{text,text_gguf}`.
+# 29: FLUX.2 klein transformer LoRA: `inpaint.flux2_klein*` `params` gain
+# `lora_path` (an absolute path of a safetensors LoRA file; absent, `null` or
+# `""` = none) and `lora_scale` (a number, `0 < scale <= 4`, required with a
+# path). The LoRA rides on the pipeline handle (its residency key gains
+# `|lora=<file>`), the encoder and the prompt library never see it; a LoRA whose
+# keys or shapes do not match the transformer is refused before admission.
 # ============================================================================
-PROTOCOL_VERSION = 28
+PROTOCOL_VERSION = 29
 
 # ============================================================================
 # FRAME SIZE GUARDS

@@ -72,7 +72,7 @@ Notes:
   cancelled backend-side — the plain `call` never exposes the request id `Client::cancel`
   needs — so `cancel` detaches the answer and the backend finishes the pass.
 */
-use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MaskLayerSpec};
+use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MaskLayerSpec, ParametersCtx, ParametersRequest};
 // The engines' shared run-path re-check of `FrameConstraints`, so this engine's refusal
 // wording is the host's own.
 use crate::tools::region_edit_v2::engine::region_size_refusal;

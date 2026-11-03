@@ -411,6 +411,8 @@ pub struct CleaningLabels {
     pub region_cancel: String,
     pub patch_cancel: String,
     pub frame_erase: String,
+    /// `cleaning.frame.marks_rect`: how a marks rectangle is drawn on the region frame.
+    pub frame_marks_rect: String,
     pub editor_paint: String,
     pub editor_erase: String,
 }
@@ -437,6 +439,7 @@ impl CleaningLabels {
             region_cancel: registry.label(REGION_CANCEL),
             patch_cancel: registry.label(PATCH_CANCEL),
             frame_erase: registry.label(FRAME_ERASE),
+            frame_marks_rect: registry.label(FRAME_MARKS_RECT),
             editor_paint: registry.label(EDITOR_PAINT),
             editor_erase: registry.label(EDITOR_ERASE),
         }

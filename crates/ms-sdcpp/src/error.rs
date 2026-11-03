@@ -20,7 +20,7 @@ use ms_native_package::PackageError;
 use ms_platform::Unavailable;
 
 use crate::catalog::SdCppBuild;
-use crate::families::ModelFilesError;
+use crate::families::{LoraError, ModelFilesError};
 use crate::platform_check::RequirementProblem;
 
 /// Why loading the sd.cpp libraries failed.
@@ -87,6 +87,9 @@ pub enum SdCppError {
     /// The model files cannot run under sd.cpp.
     #[error("{0}")]
     Files(ModelFilesError),
+    /// A `LoRA` of the generation cannot be used (missing file, bad multiplier).
+    #[error("{0}")]
+    Lora(LoraError),
     /// The sd.cpp or ggml library could not be loaded; `detail` is the loader's message.
     #[error("{}", load_message(problem, detail))]
     LibraryLoad { problem: LoadProblem, detail: String },
@@ -170,6 +173,12 @@ impl From<ModelFilesError> for SdCppError {
     }
 }
 
+impl From<LoraError> for SdCppError {
+    fn from(value: LoraError) -> Self {
+        Self::Lora(value)
+    }
+}
+
 impl From<RequirementProblem> for SdCppError {
     fn from(value: RequirementProblem) -> Self {
         Self::Requirement(value)
@@ -202,6 +211,7 @@ mod tests {
             SdCppError::NoBuildForPlatform,
             SdCppError::WorkerStillRunning,
             SdCppError::Files(ModelFilesError::EncoderMismatch { expected_width: 7680, found_width: 12288 }),
+            SdCppError::Lora(LoraError::Missing { path: PathBuf::from("/m/lora.safetensors") }),
             SdCppError::LibraryLoad { problem: LoadProblem::MissingSystemLibrary { library: "libgomp.so.1".into() }, detail: "d".into() },
             SdCppError::LibraryLoad { problem: LoadProblem::Other, detail: "d".into() },
             SdCppError::AbiMismatch { expected: "be48649".into(), found: "0000000".into() },
@@ -227,6 +237,7 @@ mod tests {
                 | SdCppError::NoBuildForPlatform
                 | SdCppError::WorkerStillRunning
                 | SdCppError::Files(_)
+                | SdCppError::Lora(_)
                 | SdCppError::LibraryLoad { .. }
                 | SdCppError::AbiMismatch { .. }
                 | SdCppError::DeviceNotFound { .. }

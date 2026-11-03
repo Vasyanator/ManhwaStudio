@@ -22,7 +22,8 @@ use super::spawn::{WorkerChild, WorkerLauncher, WorkerPipes};
 use super::*;
 use crate::model_probe::fixtures::{gguf, safetensors};
 use crate::protocol::{self, Event, Request};
-use crate::request::{ComponentRole, ContextOptions, DeviceSelection, FlashAttention, GenerateRequest, ModelFamily, ModelFiles};
+use crate::families::LoraError;
+use crate::request::{ComponentRole, ContextOptions, DeviceSelection, FlashAttention, GenerateRequest, LoraRef, ModelFamily, ModelFiles};
 use crate::worker::fake::{FakeBackend, FakeMode};
 
 /// The fake process: a thread whose return value is the exit code.
@@ -57,11 +58,12 @@ struct FakeLauncher {
     contexts: Arc<AtomicU32>,
     release: Arc<AtomicBool>,
     launches: Arc<AtomicU32>,
+    loras_seen: Arc<Mutex<Vec<Vec<LoraRef>>>>,
 }
 
 impl FakeLauncher {
     fn new(mode: FakeMode) -> Self {
-        Self { mode, crash: false, contexts: Arc::new(AtomicU32::new(0)), release: Arc::new(AtomicBool::new(false)), launches: Arc::new(AtomicU32::new(0)) }
+        Self { mode, crash: false, contexts: Arc::new(AtomicU32::new(0)), release: Arc::new(AtomicBool::new(false)), launches: Arc::new(AtomicU32::new(0)), loras_seen: Arc::new(Mutex::new(Vec::new())) }
     }
 }
 
@@ -87,7 +89,7 @@ impl WorkerLauncher for FakeLauncher {
         let (req_r, req_w) = pipe()?;
         let (ev_r, ev_w) = pipe()?;
         let (err_r, err_w) = pipe()?;
-        let (mode, crash, contexts, release) = (self.mode, self.crash, self.contexts.clone(), self.release.clone());
+        let (mode, crash, contexts, release, loras_seen) = (self.mode, self.crash, self.contexts.clone(), self.release.clone(), self.loras_seen.clone());
         let handle = std::thread::spawn(move || {
             if crash {
                 return crashing_worker(req_r, ev_w, err_w);
@@ -95,6 +97,7 @@ impl WorkerLauncher for FakeLauncher {
             let mut backend = FakeBackend::new(mode);
             backend.contexts_created = contexts;
             backend.release = release;
+            backend.loras_seen = loras_seen;
             let code = crate::worker::serve(req_r, ev_w, &mut backend);
             drop(err_w);
             code
@@ -148,6 +151,7 @@ fn job(files: ModelFiles, device: &str, threads: Option<u32>) -> GenerateJob {
             sample_method: None,
             scheduler: None,
             vae_tiling: false,
+            loras: Vec::new(),
         },
     }
 }
@@ -176,6 +180,47 @@ fn generate_forwards_events_and_reuses_the_loaded_model() {
     assert_eq!((launch_count.load(Ordering::SeqCst), context_count.load(Ordering::SeqCst)), (1, 2));
 
     service.unload();
+    assert!(!service.is_worker_running());
+}
+
+#[test]
+fn loras_reach_the_worker_per_generation_on_the_warm_model() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let launcher = FakeLauncher::new(FakeMode::Normal);
+    let (context_count, launch_count, loras_seen) = (launcher.contexts.clone(), launcher.launches.clone(), launcher.loras_seen.clone());
+    let service = service_with(launcher);
+    let files = fixture_files(dir.path());
+    let lora_path = dir.path().join("remove.safetensors");
+    std::fs::write(&lora_path, safetensors(&[])).expect("write lora");
+    let lora = LoraRef { path: lora_path, multiplier: 1.1 };
+
+    let base = job(files.clone(), "Vulkan1", None);
+    let mut with_lora = base.clone();
+    with_lora.request.loras = vec![lora.clone()];
+    for run in [&base, &with_lora, &base] {
+        service.generate(run, &AtomicBool::new(false), &mut |_| {}).expect("generate");
+    }
+    // The list travels unchanged with every request, and switching it neither restarts the
+    // worker nor recreates the model.
+    assert_eq!(*loras_seen.lock().expect("loras lock"), vec![Vec::new(), vec![lora], Vec::new()]);
+    assert_eq!((launch_count.load(Ordering::SeqCst), context_count.load(Ordering::SeqCst)), (1, 1));
+    service.unload();
+}
+
+#[test]
+fn an_unusable_lora_is_refused_before_any_worker_starts() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let launcher = FakeLauncher::new(FakeMode::Normal);
+    let launch_count = launcher.launches.clone();
+    let service = service_with(launcher);
+    let mut missing = job(fixture_files(dir.path()), "Vulkan1", None);
+    let absent = dir.path().join("absent.safetensors");
+    missing.request.loras = vec![LoraRef { path: absent.clone(), multiplier: 1.1 }];
+    assert_eq!(service.generate(&missing, &AtomicBool::new(false), &mut |_| {}), Err(SdCppError::Lora(LoraError::Missing { path: absent })));
+    let mut not_finite = missing.clone();
+    not_finite.request.loras = vec![LoraRef { path: dir.path().join("dit.gguf"), multiplier: f32::NAN }];
+    assert!(matches!(service.generate(&not_finite, &AtomicBool::new(false), &mut |_| {}), Err(SdCppError::Lora(LoraError::InvalidMultiplier { .. }))));
+    assert_eq!(launch_count.load(Ordering::SeqCst), 0);
     assert!(!service.is_worker_running());
 }
 

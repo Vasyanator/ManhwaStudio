@@ -285,6 +285,8 @@ pub(super) fn ref_edit_sdcpp_generate_request(desc: &EngineDescriptor, input: &R
         scheduler: None,
         // The run job sets it from the engine's sd.cpp options.
         vae_tiling: false,
+        // No reference-edit model takes a LoRA.
+        loras: Vec::new(),
     })
 }
 

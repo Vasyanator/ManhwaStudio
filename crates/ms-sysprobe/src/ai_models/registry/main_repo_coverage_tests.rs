@@ -217,6 +217,22 @@ fn qwen_image21_bundles_agree_with_the_leaves() {
     }
 }
 
+/// The 4B object-removal LoRA is its own titled part of the 4B row, read by both runtimes and
+/// needing the 4B base; the 9B row has no LoRA (it fits the 4B transformer only).
+#[test]
+fn the_4b_object_remove_lora_is_its_own_part_of_the_4b_row() {
+    let part = |model_id: &str| all_models().iter().find(|model| model.id == model_id).and_then(|model| model.parts.iter().find(|part| part.id == "object_remove_lora"));
+    let lora = part("flux2_klein_4b").expect("the 4B row lists the LoRA");
+    assert_eq!(lora.name_key, Some("settings.models.part.object_remove_lora"));
+    assert_eq!(lora.leaves.iter().map(|leaf| leaf.id).collect::<Vec<_>>(), ["flux2_klein_4b_object_remove_lora"]);
+    let leaf = &lora.leaves[0];
+    assert_eq!(leaf.artifact, Artifact::Pinned(&catalog::FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA));
+    assert_eq!(leaf.runtimes, [ModelRuntime::PythonBackend, ModelRuntime::SdCpp].as_slice());
+    assert_eq!(leaf.depends_on, ["flux2_klein_4b_base"].as_slice());
+    assert_eq!(leaf.show, Show::Always);
+    assert!(part("flux2_klein_9b").is_none());
+}
+
 /// A GGUF encoder is only the text half, so a delete of the vision file warns about it; the bf16
 /// shards hold their own tower.
 #[test]

@@ -13,10 +13,11 @@ Modules:
 - platform_check : glibc / VC++ runtime / Vulkan loader probes (`check_requirements`)
 - status         : the process-global `SdCppStatus` snapshot and its refresh worker
 - error          : `SdCppError` (localized `Display`), `PackageFailure`, `LoadProblem`
-- request        : images, model files, context options, generate request / job, run events,
-                   device and probe reports
+- request        : images, model files, context options, per-generation LoRAs, generate
+                   request / job, run events, device and probe reports
 - families       : family -> context paths, required roles, text conditioning, and the
-                   pre-flight `validate_model_files` (DiT <-> encoder pairing)
+                   pre-flight `validate_model_files` (DiT <-> encoder pairing) and
+                   `validate_loras`
 - model_probe    : bounded GGUF / safetensors / index / config.json header readers
 - protocol       : the app <-> worker wire (`WORKER_PROTOCOL`, requests, events, frames)
 - ffi (private)  : `#[repr(C)]` mirrors of the vendored header and the library loader
@@ -56,11 +57,11 @@ pub mod worker;
 
 pub use catalog::{PINNED, PackageRow, PinnedRelease, SdCppBuild, build_from_choice, builds_here, default_build_here, offers_a_build_here, row_here};
 pub use error::{LoadProblem, PackageFailure, SdCppError};
-pub use families::{CtxPaths, ModelFilesError, TextConditioning, ctx_paths, text_conditioning, validate_model_files};
+pub use families::{CtxPaths, LoraError, ModelFilesError, TextConditioning, ctx_paths, text_conditioning, validate_loras, validate_model_files};
 pub use install::{install, is_installed, package_dir, remove, set_before_remove_hook};
 pub use platform_check::{RequirementProblem, VC_REDIST_URL, check_requirements};
 pub use request::{
-    ComponentRole, ContextOptions, DeviceInfo, DeviceSelection, FlashAttention, GenerateJob, GenerateRequest, GrayImage, ImageError, ModelFamily, ModelFiles, ProbeReport, RgbImage, RunEvent,
+    ComponentRole, ContextOptions, DeviceInfo, DeviceSelection, FlashAttention, GenerateJob, GenerateRequest, GrayImage, ImageError, LoraRef, ModelFamily, ModelFiles, ProbeReport, RgbImage, RunEvent,
     RunStage,
 };
 pub use client::{SdCppService, service};

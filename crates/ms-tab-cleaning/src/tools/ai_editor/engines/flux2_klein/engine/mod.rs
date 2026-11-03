@@ -30,7 +30,12 @@ Main responsibilities:
   `note_weight_formats_changed`) and apply the catalog block's click (`apply_catalog_action`);
 - name the work that makes leaving this engine unsafe (`switch_block_reason`), which is
   what closes the host's engine picker while a catalog download, verify or automatic
-  adoption is in flight.
+  adoption is in flight (on the package bundle or on the 4B object-removal LoRA);
+- drive the object-removal LoRA's own one-spec bundle (`object_remove_lora_snapshot`,
+  `apply_object_remove_lora_action`) and refuse a run whose wanted LoRA is not installed
+  (`object_remove_lora_run_block_reason`, in `run_block_reason` and `start`, both runtimes);
+- hand the panel the host's marks facts and return its marks request
+  (`draw_parameters`: `ParametersCtx` in, `ParametersRequest` out).
 
 Key structures:
 - `Flux2KleinEngine`
@@ -660,6 +665,11 @@ impl Flux2KleinEngine {
             return false;
         };
         downloads.probe_unknown(&bundle);
+        // The object-removal LoRA is its own bundle, probed only while the user wants it: its
+        // row in the panel needs the state, the run gate does not (`installed_formats`).
+        if self.settings.object_remove_lora_wanted() {
+            downloads.probe_unknown(&FLUX2_OBJECT_REMOVE_LORA_BUNDLE);
+        }
         let mut repaint = downloads.poll() || downloads.is_active();
         // An empty bundle (manual mode) still sees another bundle's job as `other_download`,
         // so a download left running across a mode switch is not missed.
@@ -783,6 +793,39 @@ impl Flux2KleinEngine {
             ModelDownloadAction::Cancel => downloads.cancel(),
             ModelDownloadAction::None => {}
         }
+    }
+
+    /// The object-removal LoRA's download row ([`FLUX2_OBJECT_REMOVE_LORA_BUNDLE`]); `None`
+    /// without a controller (a test build) or while the LoRA is not wanted.
+    pub(super) fn object_remove_lora_snapshot(&self) -> Option<OcrModelPanelSnapshot> {
+        let downloads = self.downloads.as_ref()?;
+        self.settings.object_remove_lora_wanted().then(|| downloads.panel_snapshot(&FLUX2_OBJECT_REMOVE_LORA_BUNDLE))
+    }
+
+    /// Applies a click of the LoRA's download row to the LoRA's own bundle.
+    pub(super) fn apply_object_remove_lora_action(&mut self, action: ModelDownloadAction) {
+        let Some(downloads) = self.downloads.as_mut() else {
+            return;
+        };
+        match action {
+            ModelDownloadAction::Download => downloads.start_download(&FLUX2_OBJECT_REMOVE_LORA_BUNDLE),
+            ModelDownloadAction::Verify => downloads.start_verify(&FLUX2_OBJECT_REMOVE_LORA_BUNDLE),
+            ModelDownloadAction::Cancel => downloads.cancel(),
+            ModelDownloadAction::None => {}
+        }
+    }
+
+    /// The run gate's LoRA half ([`object_remove_lora_block_reason`]), on both runtimes: the
+    /// LoRA is wanted and the last probe did not see it installed. The refusal names the
+    /// download button its row offers, or — before the row has a state, or in a test build —
+    /// the plain "Download (size)" caption of the LoRA.
+    pub(super) fn object_remove_lora_run_block_reason(&self) -> Option<String> {
+        object_remove_lora_block_reason(self.settings.object_remove_lora_wanted(), self.settings.installed_formats.object_remove_lora, || {
+            self.object_remove_lora_snapshot()
+                .as_ref()
+                .and_then(offered_download_label)
+                .unwrap_or_else(|| download_button_label(FLUX2_OBJECT_REMOVE_LORA_BUNDLE.iter().fold(0_u64, |total, spec| total.saturating_add(spec.total_bytes()))))
+        })
     }
 
     /// Drains the unload channel into the status line under the parameter section.
@@ -1124,7 +1167,10 @@ impl AiEngine for Flux2KleinEngine {
         true
     }
 
-    fn draw_parameters(&mut self, ui: &mut egui::Ui) {
+    /// The panel body ([`Flux2PanelCtx::draw`]). The only thing it asks of the host is the
+    /// marks mode and colour the object-removal LoRA's «Применить» sets.
+    fn draw_parameters(&mut self, ui: &mut egui::Ui, host: ParametersCtx<'_>) -> ParametersRequest {
+        let mut host_request = ParametersRequest::default();
         let mut settings_changed = false;
         let mut want_status = false;
         let mut want_forecast = false;
@@ -1161,6 +1207,9 @@ impl AiEngine for Flux2KleinEngine {
         let catalog_snapshot = self.catalog_snapshot();
         let bundle_missing = catalog_snapshot.as_ref().is_some_and(|snapshot| catalog_bundle_missing(&snapshot.state));
         let mut catalog_action = ModelDownloadAction::None;
+        // The object-removal LoRA's own row (4B, switch on), taken before the switch may move.
+        let object_remove_lora_snapshot = self.object_remove_lora_snapshot();
+        let mut object_remove_lora_action = ModelDownloadAction::None;
         // The gated repositories the token row is drawn for: those of the bundle's specs the
         // controller has not seen installed (its last probe; nothing here touches the disk).
         let gated_repos = catalog_gated_repos_missing(&flux2_catalog_bundle(&self.settings), |spec| {
@@ -1238,6 +1287,10 @@ impl AiEngine for Flux2KleinEngine {
                 catalog_snapshot: catalog_snapshot.as_ref(),
                 bundle_missing,
                 catalog_action: &mut catalog_action,
+                host,
+                host_request: &mut host_request,
+                object_remove_lora_snapshot: object_remove_lora_snapshot.as_ref(),
+                object_remove_lora_action: &mut object_remove_lora_action,
                 sdcpp: Flux2SdcppPanel {
                     // Drawn where the platform has sd.cpp, or to switch BACK from a file that
                     // selects it where it does not.
@@ -1295,6 +1348,7 @@ impl AiEngine for Flux2KleinEngine {
         }
         self.fold_resources_and_formats(resources_actions, selection_before);
         self.apply_catalog_action(catalog_action);
+        self.apply_object_remove_lora_action(object_remove_lora_action);
         if translate_requested {
             self.start_translate();
         }
@@ -1331,6 +1385,7 @@ impl AiEngine for Flux2KleinEngine {
             self.unload_status =
                 Some(t!("cleaning.tools.flux2_klein.unload_requested_status").to_string());
         }
+        host_request
     }
 
     /// Only the engine's own half of the gate — the shared pipeline, the model paths and
@@ -1395,6 +1450,8 @@ impl AiEngine for Flux2KleinEngine {
             },
             || self.sdcpp_run_block_reason(),
         )
+        // Either runtime: a wanted LoRA that is not installed is never run without.
+        .or_else(|| self.object_remove_lora_run_block_reason())
     }
 
     /// Refuses the switch while a model job runs on THIS engine's bundle (download, verify or
@@ -1410,8 +1467,12 @@ impl AiEngine for Flux2KleinEngine {
     /// An sd.cpp run in flight or a cancelled one still ending also closes it: the sd.cpp
     /// service runs one generation at a time, so the other engine's run would be refused as
     /// busy while this one finishes unseen.
+    ///
+    /// A job on the object-removal LoRA closes it too: its progress and cancel are in this
+    /// panel's LoRA row.
     fn switch_block_reason(&self) -> Option<String> {
         catalog_switch_block_reason(self.own_catalog_job())
+            .or_else(|| catalog_switch_block_reason(self.downloads.as_ref()?.running_job_on(&FLUX2_OBJECT_REMOVE_LORA_BUNDLE)))
             .or_else(|| self.sdcpp.busy().then(|| t!("cleaning.tools.flux2_klein.sdcpp_busy_error").to_string()))
     }
 
@@ -1424,6 +1485,11 @@ impl AiEngine for Flux2KleinEngine {
     /// Returns a localized message when a run or another long operation is in flight, or
     /// whatever [`Flux2KleinEngine::run_input`] refuses the request for.
     fn start(&mut self, request: EngineRunRequest) -> Result<(), String> {
+        // Re-checked per run (the host checked it at «Обработать»): a variant of a sequence
+        // must not run without a LoRA that went missing meanwhile.
+        if let Some(reason) = self.object_remove_lora_run_block_reason() {
+            return Err(reason);
+        }
         if self.settings.runtime() == ImageEditRuntime::SdCpp {
             return self.start_sdcpp(request);
         }
@@ -2146,6 +2212,39 @@ mod tests {
             Some(t!("cleaning.tools.area_editor.marks_mode_unsupported_hint").to_string())
         );
         assert!(engine.session.run_rx.is_none(), "a refused request starts no worker");
+    }
+
+    /// A 4B engine whose object-removal LoRA is wanted, `installed` as the probe saw it.
+    fn lora_engine(installed: bool, runtime: ImageEditRuntime) -> Flux2KleinEngine {
+        let mut settings = Flux2KleinSettings { variant: Flux2Variant::Klein4B.wire().to_string(), object_remove_lora: true, ..runnable_settings() };
+        settings.installed_formats.object_remove_lora = installed;
+        settings.runtime = runtime.wire().to_string();
+        Flux2KleinEngine { variant: Flux2Variant::Klein4B, settings, ..Flux2KleinEngine::default() }
+    }
+
+    /// A wanted LoRA that is not installed refuses the run on BOTH runtimes, at the gate and
+    /// again at `start`, naming the download button; installed (or not wanted) it refuses
+    /// nothing of its own.
+    #[test]
+    fn a_wanted_lora_that_is_missing_refuses_the_run_on_both_runtimes() {
+        let _locale = ms_config::locale_store::GLOBAL_LOCALE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(err) = ms_i18n::set_locale(&ms_i18n::LocaleTag::english()) {
+            panic!("embedded English catalog must load: {err}");
+        }
+        let caption = download_button_label(FLUX2_OBJECT_REMOVE_LORA_BUNDLE[0].total_bytes());
+        for runtime in [ImageEditRuntime::PyTorch, ImageEditRuntime::SdCpp] {
+            let mut missing = lora_engine(false, runtime);
+            let refusal = missing.object_remove_lora_run_block_reason();
+            assert!(refusal.as_deref().is_some_and(|text| text.contains(&caption)), "{runtime:?}: names the button: {refusal:?}");
+            assert!(missing.run_block_reason().is_some(), "{runtime:?}: the gate refuses");
+            assert_eq!(missing.start(marks_request(RunMarks::None)).err(), refusal, "{runtime:?}: start refuses with the same text");
+            assert!(missing.session.run_rx.is_none(), "a refused run starts no worker");
+
+            assert_eq!(lora_engine(true, runtime).object_remove_lora_run_block_reason(), None, "{runtime:?}");
+            let mut off = lora_engine(false, runtime);
+            off.settings.object_remove_lora = false;
+            assert_eq!(off.object_remove_lora_run_block_reason(), None, "{runtime:?}");
+        }
     }
 
     /// The reference is what the run SENDS: it reaches the wire input untouched beside a

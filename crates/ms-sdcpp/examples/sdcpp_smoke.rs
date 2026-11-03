@@ -15,6 +15,9 @@ Environment:
   runs at 256x256, 4 steps, text encoder on the CPU
 - MS_SDCPP_SMOKE_DEVICE      : the device name for the generation (e.g. `Vulkan1`)
 - MS_SDCPP_SMOKE_OUT         : where the generated image is written as a binary PPM
+- MS_SDCPP_SMOKE_LORA        : a LoRA file; the runs become base, with the LoRA (multiplier
+  `MS_SDCPP_SMOKE_LORA_MULT`, default 1.1), base again on the same warm worker, and the report
+  says whether the two base runs are pixel-identical and whether the LoRA changed the output
 - MS_SDCPP_SMOKE_WRONG_TE    : an encoder that does NOT fit the DiT; the pair is sent to a
   worker by hand (bypassing the client's validation, which would refuse it) to show how the
   library dies and how that exit is described
@@ -31,7 +34,7 @@ use ms_sdcpp::catalog::SdCppBuild;
 use ms_sdcpp::client::SdCppService;
 use ms_sdcpp::client::spawn::{ProcessLauncher, WORKER_FLAG, WorkerLauncher};
 use ms_sdcpp::protocol::{self, Event, GenerateMessage, Request, WORKER_PROTOCOL};
-use ms_sdcpp::request::{ComponentRole, ContextOptions, DeviceSelection, FlashAttention, GenerateJob, GenerateRequest, ModelFamily, ModelFiles, RgbImage};
+use ms_sdcpp::request::{ComponentRole, ContextOptions, DeviceSelection, FlashAttention, GenerateJob, GenerateRequest, LoraRef, ModelFamily, ModelFiles, RgbImage};
 
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
@@ -104,12 +107,27 @@ fn main() {
         sample_method: None,
         scheduler: None,
         vae_tiling: false,
+        loras: Vec::new(),
     };
-    let job = GenerateJob { build, files, context: context.clone(), request: request.clone() };
-    for run in 1..=2 {
+    let base_job = GenerateJob { build, files, context: context.clone(), request: request.clone() };
+    let lora = env_path("MS_SDCPP_SMOKE_LORA").map(|path| {
+        let multiplier = std::env::var("MS_SDCPP_SMOKE_LORA_MULT").ok().and_then(|text| text.parse::<f32>().ok()).unwrap_or(1.1);
+        LoraRef { path, multiplier }
+    });
+    let jobs: Vec<GenerateJob> = match &lora {
+        Some(lora) => {
+            let mut with_lora = base_job.clone();
+            with_lora.request.loras = vec![lora.clone()];
+            vec![base_job.clone(), with_lora, base_job]
+        }
+        None => vec![base_job.clone(), base_job],
+    };
+    let mut outputs: Vec<Option<RgbImage>> = Vec::new();
+    for (index, job) in jobs.iter().enumerate() {
+        let run = index + 1;
         let started = Instant::now();
         let mut steps = 0_u32;
-        let result = service.generate(&job, &cancel, &mut |event| {
+        let result = service.generate(job, &cancel, &mut |event| {
             println!("  event {event:?} at {:.2?}", started.elapsed());
             if matches!(event, ms_sdcpp::request::RunEvent::Step { .. }) {
                 steps += 1;
@@ -121,9 +139,18 @@ fn main() {
                 if let Some(out) = env_path("MS_SDCPP_SMOKE_OUT") {
                     write_ppm(&out, &image);
                 }
+                outputs.push(Some(image));
             }
-            Err(err) => println!("generation {run} FAILED in {:.2?}: {err:?}", started.elapsed()),
+            Err(err) => {
+                println!("generation {run} FAILED in {:.2?}: {err:?}", started.elapsed());
+                outputs.push(None);
+            }
         }
+    }
+    if lora.is_some()
+        && let [Some(base), Some(with_lora), Some(base_again)] = outputs.as_slice()
+    {
+        println!("lora: base runs identical = {}, LoRA changed the output = {}", base == base_again, base != with_lora);
     }
     service.unload();
 

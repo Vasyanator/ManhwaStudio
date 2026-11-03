@@ -5,7 +5,8 @@ Purpose:
 Turns one FLUX.2 klein run into a Stable-Diffusion.cpp generation: the same validation and the
 SAME latent mask the PyTorch wire builds (`validate_flux2_run_input`, `flux2_latent_mask` in
 `wire.rs`), the region as init image and first reference, the marks reference second, the
-strength, steps and seed rule of the settings, guidance 1.0. (The answer is converted back
+strength, steps and seed rule of the settings, guidance 1.0, and the object-removal LoRA
+(`LoraRef`) when the run applies it. (The answer is converted back
 into a `ColorImage` by the shared run job, on its worker.)
 
 Key items:
@@ -20,7 +21,7 @@ without alpha — what the PyTorch wire's RGBA PNG becomes after the backend's `
 */
 
 use super::*;
-use ms_sdcpp::{GenerateRequest, GrayImage, RgbImage};
+use ms_sdcpp::{GenerateRequest, GrayImage, LoraRef, RgbImage};
 
 /// Guidance of every sd.cpp run: the klein checkpoints are guidance-distilled.
 const FLUX2_SDCPP_CFG_SCALE: f32 = 1.0;
@@ -80,8 +81,8 @@ fn rgb_of(image: &egui::ColorImage) -> Result<RgbImage, String> {
 /// validating exactly as the PyTorch pass does and building THE same latent mask
 /// (`flux2_latent_mask`): init image = the region, mask = the latent mask (255 = repaint),
 /// references = `[region, marks?]`, the settings' strength / steps / the run seed
-/// ([`flux2_sdcpp_run_seed`]), guidance 1.0, the
-/// region's size.
+/// ([`flux2_sdcpp_run_seed`]), guidance 1.0, the region's size, and the object-removal LoRA at
+/// [`FLUX2_OBJECT_REMOVE_LORA_SCALE`] when the run applies it.
 ///
 /// # Errors
 /// The localized refusals of `validate_flux2_run_input` and `flux2_latent_mask`.
@@ -117,6 +118,9 @@ pub(super) fn flux2_sdcpp_prepare(input: Flux2RunInput, settings: &Flux2KleinSet
         scheduler: None,
         // Overwritten from the engine's sd.cpp options by the shared run job.
         vae_tiling: false,
+        // The object-removal LoRA when the run applies it (`object_remove_lora_path`: wanted
+        // and installed; wanted but missing was refused before the run started).
+        loras: settings.object_remove_lora_path().map(|path| LoraRef { path, multiplier: FLUX2_OBJECT_REMOVE_LORA_SCALE }).into_iter().collect(),
     };
     Ok(Flux2SdcppPrepared { request, mask: input.mask, latent_mask, whole_region: input.whole_region })
 }
@@ -125,6 +129,7 @@ pub(super) fn flux2_sdcpp_prepare(input: Flux2RunInput, settings: &Flux2KleinSet
 mod tests {
     use super::*;
     use egui::Color32;
+    use ms_sysprobe::ai_models::external_catalog::flux2_klein_4b_object_remove_lora_path;
 
     /// A 128x128 region with a painted square and an optional marks reference.
     fn input(reference: bool, painted: bool) -> Flux2RunInput {
@@ -189,6 +194,25 @@ mod tests {
         assert_eq!(request.steps, settings.steps);
         let without = flux2_sdcpp_prepare(input(false, true), &settings).expect("prepared");
         assert_eq!(without.request.references.len(), 1);
+    }
+
+    /// The object-removal LoRA rides along exactly when the run applies it (4B, switch on,
+    /// probed installed), at the one scale; otherwise the request carries no LoRA.
+    #[test]
+    fn the_lora_is_sent_only_when_the_run_applies_it() {
+        let mut on = Flux2KleinSettings { variant: Flux2Variant::Klein4B.wire().to_string(), object_remove_lora: true, ..Flux2KleinSettings::default() };
+        on.installed_formats.object_remove_lora = true;
+        let prepared = flux2_sdcpp_prepare(input(false, true), &on.normalized()).expect("prepared");
+        let path = flux2_klein_4b_object_remove_lora_path(&config::side_models_dir());
+        assert_eq!(prepared.request.loras, vec![LoraRef { path, multiplier: FLUX2_OBJECT_REMOVE_LORA_SCALE }]);
+
+        let mut missing = on.clone();
+        missing.installed_formats.object_remove_lora = false;
+        let nine_b = Flux2KleinSettings { variant: Flux2Variant::Klein9B.wire().to_string(), ..on.clone() };
+        for settings in [missing, nine_b, Flux2KleinSettings::default()] {
+            let prepared = flux2_sdcpp_prepare(input(false, true), &settings.normalized()).expect("prepared");
+            assert!(prepared.request.loras.is_empty(), "{:?}", settings.variant);
+        }
     }
 
     /// The PyTorch pass's refusals apply unchanged.

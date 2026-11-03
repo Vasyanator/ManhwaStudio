@@ -54,7 +54,11 @@ c_enum!(
 );
 c_enum!(
     /// `enum lora_apply_mode_t`.
-    LoraApplyMode {}
+    LoraApplyMode {
+        /// `LORA_APPLY_AT_RUNTIME`: `LoRAs` run as a side branch of each layer, base weights
+        /// are never modified.
+        AT_RUNTIME = 2,
+    }
 );
 c_enum!(
     /// `enum sd_vae_format_t`.

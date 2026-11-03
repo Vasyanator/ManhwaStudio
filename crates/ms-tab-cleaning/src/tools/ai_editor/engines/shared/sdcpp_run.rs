@@ -403,6 +403,7 @@ mod tests {
                 sample_method: None,
                 scheduler: None,
                 vae_tiling: false,
+                loras: Vec::new(),
             },
             options: SdCppRunOptions { vae_tiling: true, vram_budget_gib: Some(0.5), flash_attention: FlashAttentionChoice::Off, ..SdCppRunOptions::default() },
         }

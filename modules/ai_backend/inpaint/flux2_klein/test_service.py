@@ -29,7 +29,11 @@ Main responsibilities:
 - a GGUF transformer format (`GgufRunTests`): the run admits, keys and loads
   the selected format's file, `status` finds that handle, and
   `large_model_profiles` plans the request's format by default with one row
-  per candidate.
+  per candidate;
+- the transformer LoRA (`LoraRunTests`, protocol 29): the run keys, loads and
+  scales it, `status` and the remembered paths find that handle, a toggle
+  re-keys the transformer without re-encoding, a LoRA of another variant is
+  refused before anything loads, the load action builds the LoRA handle.
 
 Notes:
 Module attributes are patched on the module that defines them (`hardware`,
@@ -54,7 +58,7 @@ from modules.ai_backend.inpaint import region_imaging
 from modules.ai_backend.inpaint.flux2_klein import components, hardware, large_model
 from modules.ai_backend.runtime.model_manager import SmallModelManager
 
-from ._test_fixtures import _ManagedRunFixture, _TempTreeCase, _png_bytes, _write_bfl_gguf_transformer, seed_memory
+from ._test_fixtures import TINY_TRANSFORMER_CONFIG, _ManagedRunFixture, _TempTreeCase, _png_bytes, _write_bfl_gguf_transformer, _write_flux2_lora, seed_memory
 
 try:
     import torch
@@ -943,6 +947,66 @@ class GgufRunTests(_RunCase):
         self.assertEqual((rows["bf16"]["quality_rank"], rows["q8_0"]["quality_rank"]), (2, 1))
         other = self.service.large_model_profiles(self.params(prompt="a cat", **self.gguf_params), shape, format="bf16", steps=AUTO_STEPS)
         self.assertEqual(other["format"], "bf16", "an explicit format is planned as asked")
+
+
+class LoraRunTests(_RunCase):
+    """A run, `status`, an action and the prompt cache with the transformer LoRA (protocol 29)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.lora = self.root / "loras" / "object-remove.safetensors"
+        _write_flux2_lora(self.lora)
+        self.lora_params = {"lora_path": str(self.lora), "lora_scale": 1.1}
+
+    def _transformer_of(self, key_suffix: str) -> Any:
+        handle = next(handle for handle in self.large._handles.values() if handle.key.endswith(key_suffix))
+        return handle.components[large_model.TRANSFORMER].module
+
+    def test_a_run_keys_loads_and_scales_the_lora(self) -> None:
+        self._run(vram_step="max", ram_step="keep", **self.lora_params)
+        keys = [key for key in self.held() if key.startswith("flux2_klein:")]
+        self.assertEqual(keys, [f"flux2_klein:bfloat16|{self.paths['transformer_path']}|{self.paths['vae_path']}|cuda:0|lora={self.lora}"])
+        attachment = svc.lora_attachment_of(self._transformer_of(f"|lora={self.lora}"))
+        self.assertIsNotNone(attachment)
+        self.assertEqual(attachment.scale, 1.1)  # type: ignore[union-attr]
+
+    def test_status_finds_the_lora_handle_and_the_plain_one_is_another(self) -> None:
+        self._run(vram_step="max", ram_step="keep", **self.lora_params)
+        with_lora = self.service.status(self.params(vram_step="max", ram_step="keep", **self.lora_params))["components"]
+        self.assertEqual(with_lora["transformer"]["residency"], "gpu")
+        plain = self.service.status(self.params(vram_step="max", ram_step="keep"))["components"]
+        self.assertEqual(plain["transformer"]["residency"], "not_loaded", "the LoRA-less transformer is another handle")
+        remembered = self.service.status(None)["components"]
+        self.assertEqual(remembered["transformer"]["residency"], "gpu", "the last paths remember the LoRA")
+
+    def test_toggling_the_lora_rekeys_the_transformer_and_never_reencodes(self) -> None:
+        self._run(vram_step="max", ram_step="keep")
+        encodes = len(self.pipeline_cls.encode_calls)
+        self._run(vram_step="max", ram_step="keep", **self.lora_params)
+        self.assertEqual(len(self.pipeline_cls.encode_calls), encodes, "the prompt cache ignores the LoRA")
+        plain_key = f"flux2_klein:bfloat16|{self.paths['transformer_path']}|{self.paths['vae_path']}|cuda:0"
+        self.assertIn(f"{plain_key}|lora={self.lora}", self.held())
+        self.assertIn(plain_key, self.held(), "the LoRA-less handle is a separate one")
+        self.assertIsNone(svc.lora_attachment_of(self._transformer_of("|cuda:0")))
+
+    def test_prompt_cached_ignores_the_lora_even_when_its_file_is_missing(self) -> None:
+        self._run(vram_step="max", ram_step="keep")
+        params = self.params(prompt="a cat")
+        self.assertTrue(self.service.status(params)["prompt_cached"])
+        self.assertTrue(self.service.status({**params, **self.lora_params})["prompt_cached"])
+        missing = {"lora_path": str(self.root / "loras" / "not-downloaded.safetensors"), "lora_scale": 1.1}
+        self.assertTrue(self.service.status({**params, **missing})["prompt_cached"])
+
+    def test_a_lora_of_another_variant_is_refused_before_anything_loads(self) -> None:
+        foreign = self.root / "loras" / "other.safetensors"
+        _write_flux2_lora(foreign, config={**TINY_TRANSFORMER_CONFIG, "num_attention_heads": 4})
+        with self.assertRaisesRegex(ValueError, "размеры слоя"):
+            self._run(lora_path=str(foreign), lora_scale=1.1)
+        self.assertEqual(self.large.status(), [])
+
+    def test_the_load_action_builds_the_lora_handle(self) -> None:
+        self.service.component_action(self.params(**self.lora_params), component="transformer", action="load", progress_callback=self._progress)
+        self.assertTrue(any(key.endswith(f"|lora={self.lora}") for key in self.held()))
 
 
 class LargeModelInputsTests(_TempTreeCase):

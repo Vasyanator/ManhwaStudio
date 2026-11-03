@@ -83,7 +83,7 @@ that owns the context, the canvas and the project at once:
   colour and the Ctrl+drag marks rectangle.
 - `engine.rs`: the `AiEngine` trait (`EngineSection`, `EngineRunRequest`, `EnginePoll`,
   `MaskLayerSpec` re-exported from `layers`, `MarksMode` / `MarksSupport` / `RunMarks`,
-  `RunOptionsCtx` and the pure `composite_marks_over`), plus `violation_text` — the ONE mapping from a
+  `RunOptionsCtx`, `ParametersCtx` / `ParametersRequest` and the pure `composite_marks_over`), plus `violation_text` — the ONE mapping from a
   `SizeViolation` to its sentence — and `region_size_refusal`, the engines' run-path size
   re-check built on it, and `mask_for_run` — the ONE working-mode rule of an engine whose mask
   means "you MAY change what is under it" (painted -> verbatim; empty -> a solid mask and
@@ -368,7 +368,10 @@ that owns the context, the canvas and the project at once:
   (`sense_mask_painting`, `commit_marks_rect`, `paint_brush_cursor`, `set_paint_target`); the
   rectangle geometry is `hollow_rect_boxes` in `layers.rs`.
 - To change how marks reach an engine: `prepare_run_marks` / `reconcile_marks_mode` in `host.rs`,
-  the types in `engine.rs`; the compact-panel controls are in `host_panels.rs`.
+  the types in `engine.rs`; the compact-panel controls are in `host_panels.rs`. To change what
+  an engine's parameter body learns of the marks or may ask of them: `ParametersCtx` /
+  `ParametersRequest` in `engine.rs`, `parameters_ctx` / `apply_parameters_request` in
+  `host_panels.rs`.
 - To change how a mask arrives from somewhere other than the brush: `set_active_from_alpha` in
   `layers.rs`. To change «Заполнить обведённое»: `fill_enclosed_in_active` in `layers.rs`
   (the stack side), `fill_enclosed_block_reason` / `fill_enclosed_in_frame` in `host.rs` (the
@@ -419,7 +422,8 @@ The host also decides WHERE the engine's parts are drawn (§13.3 pinned-panel am
 CleaningTool::draw_ui           compact panel: engine picker, mask/marks switch, brush and marks
                                 colour, mask layer, mask generation, mask actions, marks mode
 CleaningTool::draw_main_panel_top     «Редактор области», pinned top: engine.draw_progress
-CleaningTool::draw_main_panel         «Редактор области», scrolled: engine.draw_parameters, then
+CleaningTool::draw_main_panel         «Редактор области», scrolled: engine.draw_parameters(ParametersCtx)
+                                      -> ParametersRequest applied, then
                                       (LAST, bottom-docked) the host's «Постобработка» while shown
 CleaningTool::draw_main_panel_bottom  «Редактор области», pinned bottom: host actions
                                       (draw_host_actions), then engine.draw_run_options(RunOptionsCtx)
@@ -488,6 +492,14 @@ Host contracts:
   the marks never count; `RunOptionsCtx::marks_reference` is "marks drawn AND the mode in force
   is «Отдельный референс»", i.e. exactly when `prepare_run_marks` would build a
   `RunMarks::Reference` (an engine whose forecast counts references uses it).
+- **The parameter body sees the marks and may ask for a marks mode or colour.**
+  `draw_parameters` is handed a `ParametersCtx` (`parameters_ctx`, `host_panels.rs`): marks
+  drawn (`!MaskStack::marks_is_empty()`), the mode IN FORCE (`reconcile_marks_mode`), the marks
+  colour and the `cleaning.frame.marks_rect` binding label (`CleaningLabels::frame_marks_rect`,
+  kept by `set_input_labels`). The `ParametersRequest` it returns is applied right after the
+  draw (`apply_parameters_request`): a mode the engine's `marks_support()` does not offer is
+  refused and logged; a colour first cancels a pending eyedropper sampling. Neither is persisted
+  any more than the compact panel's own controls are.
 - **Only the spec differs between hosted tools.** `tool_id`, `title`, `log_tag`, both id salts,
   `catalog` and `postprocess` (the «Постобработка» file, its legacy files and its section salt)
   come from the `HostSpec`; a salt (and a post-process file) must be unique per tool (two tools sharing one share

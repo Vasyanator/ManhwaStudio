@@ -18,7 +18,8 @@ maps a dead worker to `WorkerCrashed`, and unloads.
 ## Contracts and invariants
 - Blocking API: worker threads only. One generation at a time (`GenerationBusy`); a cancelled
   generation is `GenerationCancelled` (`Cancelled` / `Busy` are the package job's).
-- Model files are validated before a worker is involved; a worker sees only valid pairs.
+- Model files and the request's LoRAs are validated before a worker is involved; a worker
+  sees only valid pairs and existing LoRA files. A changed LoRA list keeps the warm worker.
 - Cancel: `Cancel` first, kill after `CANCEL_GRACE`; a killed or crashed worker is never reused.
   A worker that answered with a typed error stays warm.
 - A write failure or EOF on the worker's pipes is a crash: `WorkerCrashed { exit, stderr_tail }`.

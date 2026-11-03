@@ -15,13 +15,15 @@ is unavailable, `Flux2SdcppPanel::pytorch_unavailable`) ->
 the PROMPT block (English field, preset name + «Кэшировать» / «Переименовать», the one
 cache line, the translator and library toggles; the library fold = the shared preset picker,
 «Экспорт», «Импорт» and the outcome / migration lines)
--> «Сила изменения» -> the READINESS line -> three SIBLING collapsible sections
+-> «LoRA быстрого удаления объектов» (4B only, `object_remove.rs`) -> «Сила изменения» ->
+the READINESS line -> three SIBLING collapsible sections
 («Установка модели» / «Память и скорость» / «Для экспертов») -> the mask note
 ```
 The host draws its «Постобработка» section under this body (`region_edit_v2`).
 
 On Stable-Diffusion.cpp the same order holds with the PyTorch-only parts left out: the prompt
-block without the cache row, line and library; «Сила изменения»; the sd.cpp readiness line
+block without the cache row, line and library; the object-removal LoRA section (4B, the same on
+both runtimes); «Сила изменения»; the sd.cpp readiness line
 (`draw_sdcpp_readiness_line`: the shared `draw_sdcpp_readiness`, the files' state, refresh);
 «Установка модели» without the residency hint, the component list and «Выгрузить» (download
 mode shows the three files sd.cpp loads, `draw_sdcpp_derived_paths`, and for 4B bf16 the
@@ -66,6 +68,14 @@ never work started from inside a widget closure.
   second list — drawn only while its snapshot matches the current bundle. `gated_button`, the
   gated-action button with its mandatory disabled tooltip that the component list and the
   prompt-cache controls use, is the shared `ms_model_store::hf_token_row`.
+- `object_remove.rs`: «LoRA быстрого удаления объектов» (4B only): the persisted switch; while
+  on, the LoRA's own download row unless installed (the shared `draw_ocr_model_download` over
+  `Flux2PanelCtx::object_remove_lora_snapshot`, its click folded by the engine), the
+  «Рекомендуемые параметры:» ✓ / ✗ line (green / yellow, from `object_remove_recommendation`
+  over the prompt and the host's `ParametersCtx`), «Применить» beside a ✗ (writes the trained
+  prompt and puts the overlay mode and pure red into `Flux2PanelCtx::host_request`), and, while
+  no mark is drawn, the hint that names `cleaning.frame.marks_rect` through the host's binding
+  label (`{binding}`), never a spelled binding.
 - `components.rs`: the merged
   component list — one row per component carrying presence, size, residency and the
   backend's own action buttons.

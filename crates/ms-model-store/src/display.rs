@@ -35,7 +35,7 @@ use ms_sysprobe::ai_models::reline::RelineError;
 use ms_sysprobe::ai_models::waifu2x::Waifu2xInstallError;
 use ms_sysprobe::ai_models::registry::{Artifact, MainRepoEntry, ModelEntry, all_models};
 use ms_sysprobe::ai_models::external_catalog::{
-    BABERU_OCR, EditSpecRole, Flux1FillSpecRole, Flux2SpecRole, Flux3SpecRole, MANGA_OCR_BASE_TORCH, PaddleVlVariant, SDXL_CONFIG_BASE, SDXL_CONFIG_INPAINT, SDXL_INPAINT_FP16,
+    BABERU_OCR, EditSpecRole, FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA, Flux1FillSpecRole, Flux2SpecRole, Flux3SpecRole, MANGA_OCR_BASE_TORCH, PaddleVlVariant, SDXL_CONFIG_BASE, SDXL_CONFIG_INPAINT, SDXL_INPAINT_FP16,
     SURYA_DETECTION_2025_05_07, SURYA_RECOGNITION_2025_09_23, WatermarkSpecRole, fibo2_edit_spec_role, flux1_fill_spec_role, flux2_klein_spec_role, flux3_klein_spec_role, qwen_image21_spec_role,
     watermark_spec_role,
 };
@@ -205,6 +205,8 @@ pub fn external_model_short_name(spec: &ExternalModelSpec) -> String {
         id if id == SDXL_CONFIG_INPAINT.id => "inpainting",
         id if id == SDXL_INPAINT_FP16.id => "inpainting, fp16",
         id if id == MANGA_OCR_BASE_TORCH.id => "base (PyTorch)",
+        // The LoRA is the only leaf of its part: the part's own title is all that is left to say.
+        id if id == FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA.id => t!("settings.models.part.object_remove_lora"),
         _ => return external_model_display_name(spec),
     };
     short.to_owned()
@@ -309,7 +311,8 @@ fn paddle_entry_name(id: &str) -> Option<&'static str> {
 /// for Baberu OCR, the localized variant label for a PaddleOCR-VL variant, "EasyOCR" with the
 /// recognizer file of its script, localized names for the Surya checkpoints, the SDXL
 /// downloads, the FLUX.2 klein package parts (each names its variant; a GGUF part its quant
-/// token, an unquantized encoder its dtype, the uncensored encoder says so) and the FLUX.3
+/// token, an unquantized encoder its dtype, the uncensored encoder says so; the 4B
+/// object-removal LoRA, which has no package role, by its constant) and the FLUX.3
 /// klein package parts (base, the DiT and the text encoder, each with its format); the
 /// spec id for a spec this table does not know (logged once per call site would be noise: the
 /// id is the diagnostic itself). FLUX.1 Fill and the watermark networks follow the same scheme.
@@ -351,6 +354,7 @@ pub fn external_model_display_name(spec: &ExternalModelSpec) -> String {
         id if id == SDXL_CONFIG_INPAINT.id => "translation.ocr_model.sdxl_config_inpaint_name",
         id if id == SDXL_INPAINT_FP16.id => "translation.ocr_model.sdxl_inpaint_fp16_name",
         id if id == MANGA_OCR_BASE_TORCH.id => "translation.ocr_model.manga_ocr_torch_name",
+        id if id == FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA.id => "translation.ocr_model.flux2_klein_4b_object_remove_lora_name",
         other => return other.to_owned(),
     };
     // The key is chosen at runtime from the table above, so `resolve_key` replaces `t!`.

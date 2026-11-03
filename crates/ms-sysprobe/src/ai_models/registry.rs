@@ -514,6 +514,8 @@ static MODELS: [ModelEntry; 18] = [
                     pinned(&catalog::FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q4_K_M, BACKEND_AND_SDCPP, NEEDS_4B_BASE),
                 ],
             ),
+            // An optional add-on, downloaded as its own one-spec bundle, never with the package.
+            titled("object_remove_lora", "settings.models.part.object_remove_lora", &[pinned(&catalog::FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA, BACKEND_AND_SDCPP, NEEDS_4B_BASE)]),
         ],
     ),
     model(

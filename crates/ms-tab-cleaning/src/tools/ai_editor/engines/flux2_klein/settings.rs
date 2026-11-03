@@ -32,7 +32,11 @@ Main responsibilities:
   (`load_flux2_settings_from`, over the shared `read_settings_file`), and write it back
   (`save_flux2_settings`, over the shared `write_settings_json`);
 - persist the runtime switch (`runtime`: PyTorch / Stable-Diffusion.cpp, absent = PyTorch) and
-  the engine's sd.cpp options (`sdcpp`: the shared `SdCppRunOptions`, never sent to the backend).
+  the engine's sd.cpp options (`sdcpp`: the shared `SdCppRunOptions`, never sent to the backend);
+- persist the 4B object-removal LoRA switch (`object_remove_lora`, written only while on), probe
+  whether its file is installed (`installed_formats.object_remove_lora`) and name the file a run
+  applies (`object_remove_lora_path`), which puts `lora_path` / `lora_scale` into every `params`
+  but a prompt-cache call's (`to_prompt_cache_params`).
 
 There is ONE FILE PER VARIANT and the document records which one it is: 9B keeps
 `flux2_klein_settings.json` byte-for-byte, 4B gets its own name, `load_flux2_settings`
@@ -61,7 +65,8 @@ submodules' re-exported items. `normalized()` is the ONLY value ever put on the 
 use super::*;
 use ms_config::{Flux2EncoderSource, Flux2WeightAxis, Flux2WeightFormat, flux2_prompt_cache_precision_order};
 use ms_sysprobe::ai_models::external::{ExternalModelStatus, external_model_status};
-use ms_sysprobe::ai_models::external_catalog::{Flux2SpecRole, flux2_klein_spec_role, flux2_klein_transformer_layout, flux2_klein_weights_path};
+use ms_sysprobe::ai_models::external_catalog::{FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA, Flux2SpecRole, flux2_klein_4b_object_remove_lora_path, flux2_klein_spec_role, flux2_klein_transformer_layout, flux2_klein_weights_path};
+use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------------------
 // Wire enums
@@ -251,6 +256,11 @@ pub(super) struct Flux2InstalledFormats {
     /// (`external_catalog::flux2_klein_transformer_layout`): `LegacyDiffusers` keeps a 9B
     /// install made by the backend's former download in use instead of refetching 18 GB.
     pub(super) transformer_layout: Flux2TransformerLayout,
+    /// The 4B object-removal LoRA (`FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA`) is installed. Always
+    /// `false` for 9B, which the LoRA does not fit. It decides whether a run carries the LoRA
+    /// ([`Flux2KleinSettings::object_remove_lora_path`]) and whether the run gate refuses
+    /// (`object_remove_lora_block_reason`), so the two always agree.
+    pub(super) object_remove_lora: bool,
 }
 
 impl Flux2InstalledFormats {
@@ -329,6 +339,7 @@ pub(super) fn probe_flux2_installed_formats(side_models_root: &Path, variant: Fl
             }
         }
     }
+    installed.object_remove_lora = variant == Flux2Variant::Klein4B && external_model_status(side_models_root, &FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA) == ExternalModelStatus::Installed;
     installed
 }
 
@@ -468,6 +479,14 @@ pub(super) struct Flux2KleinSettings {
     /// «Вариантов за запуск»: how many variants one «Обработать» runs, one after another. A
     /// file written before the field existed reads as one (the struct-level `#[serde(default)]`).
     pub(super) variant_count: u32,
+    /// «LoRA быстрого удаления объектов»: every run applies the 4B object-removal LoRA at
+    /// [`FLUX2_OBJECT_REMOVE_LORA_SCALE`], on either runtime. Default off, also for a file written
+    /// before the field existed. Meaningful for 4B only: the 9B panel never draws it and
+    /// `normalized()` forces it off there. While on and the LoRA is not installed the run is
+    /// refused ([`object_remove_lora_block_reason`]), never run without it. Written only while
+    /// on, so the 9B file (and a 4B file that never turned it on) keeps its historic shape.
+    #[serde(skip_serializing_if = "is_false")]
+    pub(super) object_remove_lora: bool,
     /// The local runtime a run uses: `ImageEditRuntime::wire()` (`pytorch` / `sdcpp`), the
     /// switch at the top of the panel. A file without the field (every file written before
     /// Stable-Diffusion.cpp existed) and an unknown id read as PyTorch ([`Self::runtime`]).
@@ -531,6 +550,8 @@ impl Default for Flux2KleinSettings {
             // the user never selected, and painting a mask says "only here".
             text_attention_in_mask: true,
             variant_count: DEFAULT_VARIANT_COUNT,
+            // Off: the LoRA changes what every run does and needs its own download.
+            object_remove_lora: false,
             // PyTorch: the only runtime that existed before, so nothing changes for a user who
             // never touches the switch.
             runtime: ImageEditRuntime::PyTorch.wire().to_string(),
@@ -615,9 +636,27 @@ impl Flux2KleinSettings {
             mask_dilate_px: self.mask_dilate_px.min(FLUX2_DILATE_MAX),
             text_attention_in_mask: self.text_attention_in_mask,
             variant_count: normalize_variant_count(self.variant_count),
+            // Forced off for 9B: the LoRA fits the 4B transformer only and its panel never
+            // draws the switch, so only a hand-edited file could carry it there.
+            object_remove_lora: self.object_remove_lora_wanted(),
             runtime: self.runtime().wire().to_string(),
             sdcpp: self.sdcpp.normalized(),
         }
+    }
+
+    /// Whether the user asked for the object-removal LoRA on a variant it fits (4B).
+    #[must_use]
+    pub(super) fn object_remove_lora_wanted(&self) -> bool {
+        self.object_remove_lora && self.variant() == Flux2Variant::Klein4B
+    }
+
+    /// The LoRA file a run applies, `None` when it applies none: the LoRA is wanted
+    /// ([`Self::object_remove_lora_wanted`]) AND the last probe saw it installed
+    /// (`installed_formats.object_remove_lora`). Wanted but not installed is the run gate's
+    /// refusal, never a run without it. Pure path arithmetic, no disk access.
+    #[must_use]
+    pub(super) fn object_remove_lora_path(&self) -> Option<PathBuf> {
+        (self.object_remove_lora_wanted() && self.installed_formats.object_remove_lora).then(|| flux2_klein_4b_object_remove_lora_path(&config::side_models_dir()))
     }
 
     /// The runtime a run uses; an absent or unknown persisted id reads as PyTorch.
@@ -823,7 +862,15 @@ impl Flux2KleinSettings {
     /// instead.
     #[must_use]
     pub(super) fn to_params(&self, whole_region: bool) -> Value {
-        self.params_for(whole_region, self.text_attention_in_mask && !whole_region)
+        self.params_for(whole_region, self.text_attention_in_mask && !whole_region, true)
+    }
+
+    /// The `params` of a prompt-cache call: `to_params(false)` without the transformer LoRA.
+    /// The encoder never sees a LoRA, so a cache entry is the same with or without it, and the
+    /// backend would otherwise validate a LoRA file the call never uses.
+    #[must_use]
+    pub(super) fn to_prompt_cache_params(&self) -> Value {
+        self.params_for(false, self.text_attention_in_mask, false)
     }
 
     /// The `params` of a `large_models.profiles` forecast. Like `to_params(false)` — a
@@ -833,16 +880,21 @@ impl Flux2KleinSettings {
     /// empty mask will not have it.
     #[must_use]
     pub(super) fn to_profiles_params(&self, mask_painted: bool) -> Value {
-        self.params_for(false, self.text_attention_in_mask && mask_painted)
+        self.params_for(false, self.text_attention_in_mask && mask_painted, true)
     }
 
-    /// The one builder behind [`Flux2KleinSettings::to_params`] and
-    /// [`Flux2KleinSettings::to_profiles_params`]; `text_attention_in_mask` is the
+    /// The one builder behind [`Flux2KleinSettings::to_params`],
+    /// [`Flux2KleinSettings::to_profiles_params`] and
+    /// [`Flux2KleinSettings::to_prompt_cache_params`]; `text_attention_in_mask` is the
     /// already-effective wire value.
     ///
     /// The memory steps always travel (`vram_step` / `ram_step`, the v13 two-axis fields that
     /// win over everything legacy), and none of the retired placement fields does.
-    fn params_for(&self, whole_region: bool, text_attention_in_mask: bool) -> Value {
+    ///
+    /// `lora`: whether the transformer LoRA may travel. When it may and a run applies one
+    /// ([`Self::object_remove_lora_path`]), `lora_path` (absolute) and `lora_scale` are added;
+    /// otherwise neither key is present (the backend's "no LoRA").
+    fn params_for(&self, whole_region: bool, text_attention_in_mask: bool, lora: bool) -> Value {
         // The EFFECTIVE paths, never the raw fields: in download mode the fields hold the
         // user's own configuration and must not reach the backend.
         let paths = self.effective_paths();
@@ -900,8 +952,24 @@ impl Flux2KleinSettings {
                 map.insert(list_key.to_string(), Value::Array(candidates));
             }
         }
+        // Protocol 29: the run, `.status`, the forecast and a component action describe the
+        // pipeline WITH its LoRA (the backend keys the pipeline and its memory on it).
+        if lora
+            && let Some(path) = self.object_remove_lora_path()
+            && let Some(map) = params.as_object_mut()
+        {
+            map.insert("lora_path".to_string(), json!(path.to_string_lossy()));
+            // The f32 both runtimes use, widened exactly: sd.cpp takes the same value.
+            map.insert("lora_scale".to_string(), json!(f64::from(FLUX2_OBJECT_REMOVE_LORA_SCALE)));
+        }
         params
     }
+}
+
+/// `serde` helper of the switches written only while on (`skip_serializing_if`, which hands
+/// the field by reference).
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Maps a persisted language code onto the shared MT source-language list, falling
@@ -2238,5 +2306,56 @@ mod tests {
         assert_eq!(loaded_settings(&document).uncached_prompt, "  spaced text \n", "kept verbatim");
         let old = loaded_settings(&json!({ "prompt": "a prompt" }));
         assert!(old.uncached_prompt.is_empty());
+    }
+
+    /// 4B settings with the object-removal LoRA switched on, `installed` as the probe saw it.
+    fn lora_settings(installed: bool) -> Flux2KleinSettings {
+        let mut settings = Flux2KleinSettings { variant: Flux2Variant::Klein4B.wire().to_string(), object_remove_lora: true, ..runnable_settings() };
+        settings.installed_formats.object_remove_lora = installed;
+        settings
+    }
+
+    /// The LoRA travels — path from the catalog, the one scale — in the run, `.status`, the
+    /// forecast and a component action exactly when it is wanted (4B, switch on) AND probed
+    /// installed; never in a prompt-cache call, which is about the encoder alone.
+    #[test]
+    fn the_lora_travels_only_when_wanted_and_installed() {
+        let on = lora_settings(true).normalized();
+        let path = flux2_klein_4b_object_remove_lora_path(&config::side_models_dir());
+        assert_eq!(on.object_remove_lora_path(), Some(path.clone()));
+        for params in [on.to_params(false), on.to_params(true), on.to_profiles_params(true), on.to_profiles_params(false)] {
+            assert_eq!(params["lora_path"], json!(path.to_string_lossy()));
+            assert_eq!(params["lora_scale"], json!(f64::from(FLUX2_OBJECT_REMOVE_LORA_SCALE)));
+        }
+        let cache = on.to_prompt_cache_params();
+        assert!(cache.get("lora_path").is_none() && cache.get("lora_scale").is_none(), "the encoder never sees the LoRA");
+        assert_eq!(cache["prompt"], on.to_params(false)["prompt"], "otherwise the same params");
+
+        let missing = lora_settings(false).normalized();
+        let switched_off = Flux2KleinSettings { object_remove_lora: false, ..lora_settings(true) }.normalized();
+        let nine_b = Flux2KleinSettings { variant: Flux2Variant::Klein9B.wire().to_string(), ..lora_settings(true) }.normalized();
+        for (settings, case) in [(missing, "not installed"), (switched_off, "switched off"), (nine_b, "9B")] {
+            assert_eq!(settings.object_remove_lora_path(), None, "{case}");
+            for params in [settings.to_params(false), settings.to_profiles_params(true)] {
+                assert!(params.get("lora_path").is_none() && params.get("lora_scale").is_none(), "{case}");
+            }
+        }
+    }
+
+    /// The switch persists, a file written before it existed reads as off, and 9B normalizes
+    /// it off (its panel never draws it).
+    #[test]
+    fn the_lora_switch_defaults_off_and_is_4b_only() {
+        assert!(!Flux2KleinSettings::default().object_remove_lora);
+        assert!(!loaded_settings(&json!({ "prompt": "a prompt" })).object_remove_lora, "an older file reads as off");
+        let on = lora_settings(false);
+        let written = serde_json::to_value(&on).expect("serialize");
+        assert_eq!(written.get("object_remove_lora"), Some(&json!(true)), "written while on");
+        assert!(loaded_settings(&written).object_remove_lora, "round-trips");
+        let off = serde_json::to_value(Flux2KleinSettings::default()).expect("serialize");
+        assert!(off.get("object_remove_lora").is_none(), "never written while off: the 9B file keeps its shape");
+        assert!(on.normalized().object_remove_lora && on.object_remove_lora_wanted());
+        let nine_b = Flux2KleinSettings { variant: Flux2Variant::Klein9B.wire().to_string(), ..on };
+        assert!(!nine_b.object_remove_lora_wanted() && !nine_b.normalized().object_remove_lora);
     }
 }

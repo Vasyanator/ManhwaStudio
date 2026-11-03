@@ -72,12 +72,12 @@ fn current_encoder_provenance(settings: &Flux2KleinSettings) -> Option<(String, 
 
 /// Builds the request header of a prompt-cache call from `settings` (which must already be
 /// `normalized()`): their `params` (encoder paths, library id, encoder source, precision
-/// order) plus the operation's own fields beside them ([`prompt_cache_header`]).
+/// order; never the transformer LoRA, `to_prompt_cache_params`) plus the operation's own
+/// fields beside them ([`prompt_cache_header`]).
 #[must_use]
 pub(super) fn flux2_prompt_cache_header(settings: &Flux2KleinSettings, extra: &[(&str, Value)]) -> Value {
-    // The mode is `false` here as on every other query path: a prompt-cache call carries no
-    // mask.
-    prompt_cache_header(settings.to_params(false), extra)
+    // No mask and no LoRA: a prompt-cache call is about the encoder alone.
+    prompt_cache_header(settings.to_prompt_cache_params(), extra)
 }
 
 #[cfg(test)]

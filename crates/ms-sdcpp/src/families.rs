@@ -12,6 +12,8 @@ Key items:
 - ModelFamily::required_roles / text_conditioning() / TextConditioning
 - ctx_paths() / CtxPaths
 - validate_model_files() / ModelFilesError (localized `Display`, `sdcpp.files.*`)
+- validate_loras() / LoraError : the per-generation LoRA pre-flight (file exists, finite
+  multiplier); separate from the pairing rule
 - ComponentRole::label_key
 
 Notes:
@@ -33,7 +35,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use crate::model_probe::{self, ModelHeader};
-use crate::request::{ComponentRole, ModelFamily, ModelFiles};
+use crate::request::{ComponentRole, LoraRef, ModelFamily, ModelFiles};
 
 /// File name of a sharded Hugging Face checkpoint's index.
 pub const SAFETENSORS_INDEX: &str = "model.safetensors.index.json";
@@ -283,6 +285,45 @@ fn encoder_facts(path: &Path) -> Result<(String, u64), ModelFilesError> {
     Ok((model_type.replace('_', ""), hidden))
 }
 
+/// Why a `LoRA` of a generation cannot be used.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum LoraError {
+    /// `path` does not exist (or cannot be inspected).
+    #[error("{}", tf!("sdcpp.files.lora_missing_error", path = path.display()))]
+    Missing { path: PathBuf },
+    /// `path` is a directory or another non-file.
+    #[error("{}", tf!("sdcpp.files.lora_not_a_file_error", path = path.display()))]
+    NotAFile { path: PathBuf },
+    /// The multiplier of the `LoRA` at `path` is NaN or infinite.
+    #[error("{}", tf!("sdcpp.files.lora_multiplier_error", path = path.display(), multiplier = multiplier))]
+    InvalidMultiplier { path: PathBuf, multiplier: f32 },
+}
+
+/// Checks the `LoRAs` of one generation before a worker sees them: every multiplier is finite
+/// and every path is an existing regular file. Kept apart from [`validate_model_files`]: a
+/// `LoRA` is no part of the diffusion model <-> encoder pairing, and whether it fits the family is the
+/// caller's decision. This check matters because sd.cpp treats an unloadable `LoRA` as a
+/// warning and generates with the base model; a `LoRA` whose tensor names match nothing is
+/// likewise skipped by the library and cannot be detected here.
+///
+/// # Errors
+/// The first [`LoraError`] found, in list order.
+///
+/// # Threading
+/// Blocking file I/O (`metadata`): worker thread only.
+pub fn validate_loras(loras: &[LoraRef]) -> Result<(), LoraError> {
+    for lora in loras {
+        if !lora.multiplier.is_finite() {
+            return Err(LoraError::InvalidMultiplier { path: lora.path.clone(), multiplier: lora.multiplier });
+        }
+        let metadata = std::fs::metadata(&lora.path).map_err(|_| LoraError::Missing { path: lora.path.clone() })?;
+        if !metadata.is_file() {
+            return Err(LoraError::NotAFile { path: lora.path.clone() });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,6 +463,32 @@ mod tests {
         ];
         for err in errors {
             assert_ne!(err.to_string().trim(), "", "{err:?}");
+        }
+        let lora_errors = [
+            LoraError::Missing { path: PathBuf::from("/m/l") },
+            LoraError::NotAFile { path: PathBuf::from("/m/l") },
+            LoraError::InvalidMultiplier { path: PathBuf::from("/m/l"), multiplier: f32::NAN },
+        ];
+        for err in lora_errors {
+            assert_ne!(err.to_string().trim(), "", "{err:?}");
+        }
+    }
+
+    #[test]
+    fn loras_are_checked_for_file_and_finite_multiplier() {
+        let scratch = Scratch::new();
+        let lora = scratch.write("remove.safetensors", &safetensors(&[]));
+        let ok = LoraRef { path: lora.clone(), multiplier: 1.1 };
+        assert_eq!(validate_loras(&[]), Ok(()));
+        assert_eq!(validate_loras(std::slice::from_ref(&ok)), Ok(()));
+        // A negative strength is a legitimate LoRA use; only NaN / infinity are refused.
+        assert_eq!(validate_loras(&[LoraRef { path: lora.clone(), multiplier: -0.5 }]), Ok(()));
+        let absent = scratch.0.path().join("absent.safetensors");
+        assert_eq!(validate_loras(&[ok.clone(), LoraRef { path: absent.clone(), multiplier: 1.0 }]), Err(LoraError::Missing { path: absent }));
+        let dir = scratch.0.path().to_path_buf();
+        assert_eq!(validate_loras(&[LoraRef { path: dir.clone(), multiplier: 1.0 }]), Err(LoraError::NotAFile { path: dir }));
+        for multiplier in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(validate_loras(&[LoraRef { path: lora.clone(), multiplier }]), Err(LoraError::InvalidMultiplier { .. })), "{multiplier}");
         }
     }
 }

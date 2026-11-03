@@ -16,7 +16,7 @@ mod.rs::all_engines()      -> one instance of every engine, in picker order
 AiEngine::constraints()    -> the frame's size rules
 AiEngine::mask_layers()    -> the frame's mask stack (tint + name key per layer)
 AiEngine::draw_progress    -> the pinned top of «Редактор области» (FLUX.2 / SDXL bar; LaMa / SDXL model download)
-AiEngine::draw_parameters  -> the scrolled body of «Редактор области»
+AiEngine::draw_parameters  -> the scrolled body of «Редактор области» (host marks facts in, a marks mode / colour request out: FLUX.2 klein 4B's object-removal LoRA)
 AiEngine::draw_run_options -> per-run options pinned under «Обработать» (the shared variant count, FLUX.2 klein's attention option)
 AiEngine::variant_count    -> how many runs one «Обработать» makes (LaMa: the default one); `start` reads `variant_index` only for a pinned seed
 AiEngine::start(request)   -> region + masks in, worker thread out

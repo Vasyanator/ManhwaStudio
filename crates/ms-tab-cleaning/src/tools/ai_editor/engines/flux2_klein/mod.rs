@@ -71,7 +71,8 @@ offered; on sd.cpp the PyTorch-only blocks below are hidden and «Stable-Diffusi
 «Память и скорость», see `ui/MODULE_README.md`) -> the PROMPT block (the English field, the preset name with
 «Кэшировать» / «Переименовать», the one compact line about its cache state, and two toggles
 that unfold the translator and the prompt library: the shared preset picker, «Экспорт»,
-«Импорт») -> «Сила изменения» -> the READINESS line -> three sibling collapsible sections,
+«Импорт») -> «LoRA быстрого удаления объектов» (4B only) -> «Сила изменения» -> the READINESS
+line -> three sibling collapsible sections,
 «Установка модели» / «Память и скорость» / «Для экспертов» -> the mask note. The host draws
 its own «Постобработка» section under this body (`region_edit_v2/postprocess_section.rs`).
 Everything a user touches per edit is above the folds; everything set once per machine is
@@ -90,6 +91,9 @@ Submodules (each re-exported into this root with `use <name>::*;`):
   the pickers and the prompt-cache jobs); the catalog download is the engine's controller.
 - `ui/`: the parameter panel. `mod.rs` is the body and its ORDER; `install.rs`,
   `components.rs`, `advanced.rs` and `mask_hint.rs` draw the blocks it calls into.
+- `object_remove_lora.rs`: the 4B object-removal LoRA — its scale, the recommended parameters
+  and which of them the frame meets, its one-spec download bundle and the run gate's LoRA half
+  (pure).
 - `decisions.rs`: the PURE decisions the panel renders — `flux2_readiness_line`,
   `flux2_encoder_caption` (the caption the shared cache line and picker show),
   `flux2_run_block_reason`,
@@ -181,6 +185,11 @@ IPC (`backend_ipc::protocol`):
   ONLY `vae_tiling` (tolerant of the five-flag v13 and the one-flag v14 object) and writes
   it back; the user's steps are never rewritten — the backend learns a floor. A degraded
   run names the effective steps in the engine's status line.
+- The object-removal LoRA (protocol 29, 4B only): `params.lora_path` (absolute) and
+  `params.lora_scale` travel in the run, `.status`, the forecast and a component action exactly
+  when the switch is on AND the file is installed (`Flux2KleinSettings::object_remove_lora_path`),
+  never in a prompt-cache call; on and missing refuses the run. sd.cpp gets the same file and
+  scale as a `LoraRef`.
 - `.status`, `.unload` — one-shot; `large_models.profiles` (the forecast) likewise. All
   carry the normalized `params`: they are questions ABOUT the paths in the request, and a
   backend that receives none answers about the paths of its last successful
@@ -296,7 +305,7 @@ Contracts:
   SUPPORTED — the shipped klein checkpoints are distilled, but the paths are the user's and
   may point at one that is not.
 */
-use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count};
+use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, ParametersCtx, ParametersRequest, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count};
 use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count, pinned_variant_seed};
 // The latent-mask dilation the run worker applies before the mask goes on the wire (the one
 // owner of the cv2-exact ellipse; the post-process itself is the host's).
@@ -310,7 +319,7 @@ use ms_config::{Flux2EncoderSource, Flux2Variant, Flux2WeightAxis, Flux2WeightFo
 // SDXL engine is the other cleaning consumer).
 use ms_sysprobe::ai_models::external::ExternalModelSpec;
 use ms_sysprobe::ai_models::external_catalog::{Flux2TransformerLayout, flux2_klein_package_specs, flux2_klein_package_specs_for, flux2_klein_sdcpp_paths, flux2_klein_spec};
-use ms_tab_translation::ocr_model_download::{JobKind, OcrModelDownloadController, OcrModelDownloadState, OcrModelPanelSnapshot, bundle_key};
+use ms_tab_translation::ocr_model_download::{JobKind, OcrModelDownloadController, OcrModelDownloadState, OcrModelPanelSnapshot, bundle_key, download_button_label, offered_download_label};
 use ms_tab_translation::panels::ocr_model_download::{ModelDownloadAction, draw_ocr_model_download};
 use crate::tools::base::RegionEditToolBase;
 use crate::tools::region_edit_v2::geometry::{AspectLimit, FrameConstraints};
@@ -374,6 +383,9 @@ use ui::*;
 // The pure line/verdict decisions the panel renders, and their tests.
 mod decisions;
 use decisions::*;
+// The 4B object-removal LoRA: its scale, its recommended parameters and its run gate (pure).
+mod object_remove_lora;
+use object_remove_lora::*;
 // The fixtures every `mod tests` in this directory is built from.
 #[cfg(test)]
 mod test_support;

@@ -16,7 +16,8 @@ Main responsibilities:
 - draw the body in its designed ORDER: the prompt block (field, preset name with
   «Кэшировать» / «Переименовать», the cache line, the two unfolding toggles; the library fold
   holds the shared preset picker, «Экспорт» and «Импорт» — all of it the shared prompt-cache
-  block of `../../shared/prompt_cache_ui.rs`, fed with FLUX.2's context and notes), «Сила изменения», the readiness line, the three sibling
+  block of `../../shared/prompt_cache_ui.rs`, fed with FLUX.2's context and notes), the
+  object-removal LoRA section (4B only, `object_remove.rs`), «Сила изменения», the readiness line, the three sibling
   collapsible sections and, last, the mask hint (the host draws its «Постобработка» section
   under the body);
 - draw the two PINNED parts the host places outside the panel's scroll: the progress with
@@ -41,6 +42,8 @@ Submodules:
   `ai_editor::large_model_resources` widget, drawn by `draw_memory_section`).
 - `advanced.rs`: «Для экспертов».
 - `mask_hint.rs`: the mask hint (the progress bar is the shared `draw_stream_progress`).
+- `object_remove.rs`: «LoRA быстрого удаления объектов» (4B only), between the prompt and
+  «Сила изменения».
 
 Notes:
 No file under `ui/` decides anything a test would want to assert on its own: the verdicts
@@ -63,6 +66,8 @@ use advanced::*;
 // The mask hint the body closes with.
 mod mask_hint;
 use mask_hint::*;
+// «LoRA быстрого удаления объектов» under the prompt (4B only).
+mod object_remove;
 
 // ---------------------------------------------------------------------------------------
 // Pinned parts
@@ -204,6 +209,15 @@ pub(super) struct Flux2PanelCtx<'a> {
     pub(super) bundle_missing: bool,
     /// The catalog download block's click this frame (download / verify / cancel).
     pub(super) catalog_action: &'a mut ModelDownloadAction,
+    /// The host's marks facts this frame (the object-removal LoRA's recommended parameters).
+    pub(super) host: ParametersCtx<'a>,
+    /// What the panel asks the host to change (the LoRA's «Применить»: marks mode and colour).
+    pub(super) host_request: &'a mut ParametersRequest,
+    /// The object-removal LoRA's download row ([`Flux2KleinEngine::object_remove_lora_snapshot`]);
+    /// `None` while the LoRA is not wanted or without a controller (a test build).
+    pub(super) object_remove_lora_snapshot: Option<&'a OcrModelPanelSnapshot>,
+    /// The click of that row this frame (download / verify / cancel).
+    pub(super) object_remove_lora_action: &'a mut ModelDownloadAction,
     /// The runtime switch and the Stable-Diffusion.cpp blocks.
     pub(super) sdcpp: Flux2SdcppPanel<'a>,
 }
@@ -257,6 +271,8 @@ impl Flux2PanelCtx<'_> {
         // At the TOP, above the prompt: the runtime decides which of the blocks below exist.
         self.draw_runtime_switch(ui);
         self.draw_prompt(ui);
+        // Right under the prompt it checks against: 4B only, on both runtimes.
+        self.draw_object_remove_lora(ui);
         self.draw_strength(ui);
         match self.settings.runtime() {
             ImageEditRuntime::PyTorch => {
@@ -1146,6 +1162,34 @@ mod tests {
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| panic!("locale `{tag}` lacks the key `{key}`"));
                 assert!(!value.trim().is_empty(), "locale `{tag}`: `{key}` is empty");
+            }
+        }
+    }
+
+    /// The object-removal LoRA section (`object_remove.rs`) and its run refusal: both reference
+    /// catalogs carry every key, the marks hint substitutes the binding label (never a spelled
+    /// one) and the refusal names the download button.
+    #[test]
+    fn the_reference_catalogs_carry_the_object_remove_lora_keys() {
+        const KEYS: [(&str, Option<&str>); 5] = [
+            ("cleaning.tools.flux2_klein.object_remove_lora_label", None),
+            ("cleaning.tools.flux2_klein.object_remove_recommended_label", None),
+            ("cleaning.tools.flux2_klein.object_remove_apply_button", None),
+            ("cleaning.tools.flux2_klein.object_remove_marks_hint", Some("{binding}")),
+            ("cleaning.tools.flux2_klein.object_remove_lora_missing_error", Some("{button}")),
+        ];
+        for (tag, source) in ms_i18n::embedded_locales().iter().filter(|(tag, _)| matches!(*tag, "en" | "ru")) {
+            let catalog: Value = serde_json::from_str(source)
+                .unwrap_or_else(|error| panic!("locale `{tag}` is not valid JSON: {error}"));
+            for (key, placeholder) in KEYS {
+                let value = catalog
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("locale `{tag}` lacks the key `{key}`"));
+                assert!(!value.trim().is_empty(), "locale `{tag}`: `{key}` is empty");
+                if let Some(placeholder) = placeholder {
+                    assert!(value.contains(placeholder), "locale `{tag}`: `{key}` drops `{placeholder}`");
+                }
             }
         }
     }

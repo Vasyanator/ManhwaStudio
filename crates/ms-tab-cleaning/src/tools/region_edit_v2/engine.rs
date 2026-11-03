@@ -20,6 +20,8 @@ Key structures:
 - `EnginePoll`: what one `poll` says about the run in flight
 - `RawRegionResult`: a RAW model answer plus the run facts the host post-processes it with
 - `RunOptionsCtx`: the host facts an engine's pinned run options may depend on
+- `ParametersCtx`, `ParametersRequest`: the host facts an engine's parameter body may depend on,
+  and the marks mode / colour change that body may ask the host for
 
 Key functions:
 - `draw_variant_count()`: the one «Вариантов за запуск» row engines put under «Обработать»
@@ -321,6 +323,43 @@ pub struct RunOptionsCtx {
     pub marks_reference: bool,
 }
 
+/// Host facts the engine's parameter body ([`AiEngine::draw_parameters`]) may depend on,
+/// handed in per frame because the engine never sees the frame or the compact panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParametersCtx<'a> {
+    /// At least one marks pixel is drawn in the current frame (`MaskStack::marks_is_empty` is
+    /// `false`).
+    pub marks_drawn: bool,
+    /// The marks mode IN FORCE for the selected engine: the user's choice reconciled with the
+    /// engine's `marks_support()`, i.e. what a run started now would use.
+    pub marks_mode: MarksMode,
+    /// The colour the marks brush and rectangle paint with now.
+    pub marks_color: egui::Color32,
+    /// The binding label of `cleaning.frame.marks_rect` (`InputRegistry::label`): a hint that
+    /// tells the user how to draw a marks rectangle substitutes it, never a spelled binding.
+    pub marks_rect_binding: &'a str,
+}
+
+#[cfg(test)]
+impl ParametersCtx<'static> {
+    /// A frame with no marks drawn, overlay mode and red marks: what the engine tests that only
+    /// need SOME host facts hand to `draw_parameters`.
+    pub(crate) const NO_MARKS: Self = Self { marks_drawn: false, marks_mode: MarksMode::OverlayOnRegion, marks_color: egui::Color32::from_rgb(255, 0, 0), marks_rect_binding: "" };
+}
+
+/// What an engine's parameter body asks the host to change, applied by the host right after
+/// the draw. Both fields are host state the engine cannot reach itself; `None` leaves the
+/// value as it is. A mode the engine's `marks_support()` does not offer is refused (logged),
+/// never forced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[must_use]
+pub struct ParametersRequest {
+    /// Switch the marks mode to this one.
+    pub marks_mode: Option<MarksMode>,
+    /// Paint the marks with this colour from now on.
+    pub marks_color: Option<egui::Color32>,
+}
+
 /// One AI engine a region-editing host can run.
 ///
 /// Ownership boundary: the engine owns its parameters, its persistence, its wire protocol,
@@ -391,9 +430,12 @@ pub trait AiEngine: Send {
     /// must not be drawn here as well.
     ///
     /// A plain `&mut Ui`: an engine never touches `CanvasView`, `ProjectData` or the frame.
-    /// The panel may not be visible on a given frame, so nothing this method does may be a
-    /// precondition of `poll`.
-    fn draw_parameters(&mut self, ui: &mut egui::Ui);
+    /// `ctx` carries the host facts the body may show or depend on (the marks); the returned
+    /// [`ParametersRequest`] is how the body asks the host to change its marks mode or colour,
+    /// applied after the draw (`ParametersRequest::default()` asks nothing). The panel may
+    /// not be visible on a given frame, so nothing this method does may be a precondition of
+    /// `poll`.
+    fn draw_parameters(&mut self, ui: &mut egui::Ui, ctx: ParametersCtx<'_>) -> ParametersRequest;
 
     /// Draws the engine's own progress — pinned at the TOP of the «Редактор области» panel,
     /// outside its scroll, so it stays visible however far the parameters are scrolled.

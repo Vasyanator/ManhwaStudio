@@ -43,7 +43,11 @@ Main responsibilities:
 - `set_phase_observer` - the calibration tool's hook (every manager step of
   both handles, plus the FLUX.2 `warmup`);
 - `_effective_guidance_scale` - the ONE place a run learns whether
-  classifier-free guidance can happen at all.
+  classifier-free guidance can happen at all;
+- the transformer LoRA (protocol 29): it rides on the pipeline handle (its
+  key names the file, `large_model.pipeline_key_options`), `_denoise` sets the
+  request's scale on the module every attempt (`lora.set_lora_scale`); the
+  encoder, the prompt plan and the library never see it.
 
 Notes:
 - Sessions are acquired UNDER the service lock, always pipeline before encoder
@@ -103,7 +107,7 @@ from ...runtime.prompt_cache_service import (  # noqa: F401  - test seams reache
 from ...runtime.residency.footprint import normalize_device
 from ...runtime.residency.holdings import Pool
 from ..region_imaging import decode_image_rgb, decode_mask, encode_png_rgb, require_solid_mask
-from . import attention, hardware, large_model, memory, pipeline
+from . import attention, hardware, large_model, lora, memory, pipeline
 from .components import (
     _SCHEDULER_MARKER,
     _SCHEDULER_SUBDIR,
@@ -124,9 +128,9 @@ from .params import (
     _lenient_paths,
     _PATH_KEYS,
     _to_bool,
-    derived_format,
     effective_steps,
     encoder_on_cpu,
+    lenient_lora_path,
     MIN_REGION_SIDE,
     normalize_flux2_klein_params,
     prompt_library_fields,
@@ -202,6 +206,11 @@ def _load_frames(callback: ProgressCb | None, normalized: Mapping[str, Any]) -> 
         large_model.TEXT_ENCODER: (FILE_COMPONENT_TEXT_ENCODER, _encoder_file_label(normalized)),
     }
     return LoadFrames(callback, files)
+
+
+def _remembered_paths(normalized: Mapping[str, Any]) -> dict[str, str]:
+    """The paths `status` falls back to: the three component paths of `normalized` plus its `lora_path` (`""` when none)."""
+    return {**{key: normalized[key] for key in _PATH_KEYS}, "lora_path": normalized["lora_path"] or ""}
 
 
 def _encoder_file_label(normalized: Mapping[str, Any]) -> str:
@@ -285,31 +294,16 @@ class Flux2KleinInpaintService:
             return None
 
     def _pipeline_key(self, normalized: Mapping[str, Any], device: str) -> str:
-        """The pipeline's residency key for the transformer / VAE paths and `dtype` of `normalized` (a normalized request or the lenient status paths) on `device`.
+        """The pipeline's residency key for the transformer / VAE / LoRA paths and `dtype` of `normalized` (a normalized request or the lenient status paths) on `device`.
 
-        Only the key-bearing fields are filled: the key names the selected
-        format's file, which is always `transformer_path`, so the format id
-        (`transformer_format`, else derived from the container) never changes it.
+        The key-bearing options are `large_model.pipeline_key_options`'s (the
+        one builder a run's options start from too).
 
         # Raises
         `ValueError` / `OSError` when the transformer file cannot be sniffed
         (`params.derived_format`); `_handle_key` turns that into "no key".
         """
-        transformer_path = str(normalized["transformer_path"])
-        transformer_format = normalized.get("transformer_format") or derived_format(transformer_path)
-        options = large_model.PipelineOptions(
-            transformer_path=transformer_path,
-            vae_path=str(normalized["vae_path"]),
-            dtype=normalized["dtype"],
-            max_sequence_length=0,
-            steps=1,
-            guidance=False,
-            text_attention_in_mask=False,
-            vae_tiling=False,
-            vae_tile_px=0,
-            vae_scale=None,
-            transformer_format=transformer_format,
-        )
+        options = large_model.pipeline_key_options(normalized)
         return large_model.pipeline_spec(normalized["dtype"]).key(options, large_model.weight_format_of(options), normalize_device(device) or str(device))
 
     def _encoder_key(self, paths: Mapping[str, Any], fp8: bool, device: str, *, on_cpu: bool) -> str:
@@ -469,7 +463,8 @@ class Flux2KleinInpaintService:
         """Component availability and residency for the given (or last) paths.
 
         `params` is read leniently: an absent or empty path is reported as "not
-        configured". `prompt_cached` answers whether EVERY text the run needs
+        configured"; the residency is the handle's of the request's
+        `lora_path` (with or without a LoRA, two handles). `prompt_cached` answers whether EVERY text the run needs
         is served by memory or the library (`_status_prompt_plan`), and
         `prompt_cache_entry` is the `EntryInfo` of the embedding that would
         serve the prompt (`null` when none); `text_encoder_available` whether an
@@ -484,7 +479,9 @@ class Flux2KleinInpaintService:
         **This call never blocks.** Free memory and forecasts are
         `large_models.profiles`' answer, never this one's.
         """
-        paths = _lenient_paths(params) or dict(self._last_paths)
+        lenient = _lenient_paths(params)
+        # The LoRA rides along (`lora_path`): the pipeline's key names it.
+        paths = {**lenient, "lora_path": lenient_lora_path(params)} if lenient else dict(self._last_paths)
         components = _component_states(paths)
         prompt_cached, prompt_entry = self._status_prompt_cache(params)
         reason = _first_unavailable_reason(components, prompt_cached=prompt_cached)
@@ -520,9 +517,10 @@ class Flux2KleinInpaintService:
     def _components_locked(self, paths: Mapping[str, Any], params: dict[str, Any] | None, device: str | None = None) -> dict[str, dict[str, Any]]:
         """Residency and available actions of the three weight-bearing components (caller holds `self._lock`).
 
-        The pipeline's parts are the handle of `paths` with the request's dtype
-        on `device` (default `_device_label`); the encoder's are the handle of
-        its path in the request's precision.
+        The pipeline's parts are the handle of `paths` (its `lora_path`
+        included) with the request's dtype on `device` (default
+        `_device_label`); the encoder's are the handle of its path in the
+        request's precision.
         """
         device = device or self._device_label()
         dtype = str((params or {}).get("dtype") or "bfloat16")
@@ -662,7 +660,7 @@ class Flux2KleinInpaintService:
                     f"Референс меток {reference_rgb.shape[1]}x{reference_rgb.shape[0]} не совпадает "
                     f"по размеру с областью {width}x{height}"
                 )
-        self._last_paths = {key: normalized[key] for key in _PATH_KEYS}
+        self._last_paths = _remembered_paths(normalized)
         frames = _load_frames(progress_callback, normalized)
         report = _progress_reporter(frames, "load", LOAD_PHASE_STEPS)
         steps = memory.requested_steps(normalized)
@@ -866,8 +864,10 @@ class Flux2KleinInpaintService:
     ) -> tuple[Any, Any]:
         """The denoise phase (restartable): returns `(latents on the host, the pipeline's image processor)`.
 
-        The LATENT mask (`latent_mask`, the wire mask, dilated by the client)
-        goes to the pipeline; with
+        The request's LoRA scale is set on the transformer first
+        (`lora.set_lora_scale`, which also refuses a module that does not
+        match the request). The LATENT mask (`latent_mask`, the wire mask,
+        dilated by the client) goes to the pipeline; with
         `text_attention_in_mask` the call carries `attention_kwargs` confining
         the prompt to that mask's tokens, dropped from the pipeline again on
         every exit (diffusers keeps `_attention_kwargs`). Latents come back
@@ -915,6 +915,8 @@ class Flux2KleinInpaintService:
         }
         if reference_rgb is not None:
             call_kwargs["image_reference"] = Image.fromarray(reference_rgb, "RGB")
+        # Every attempt: a degrade retry may have rebuilt the transformer.
+        lora.set_lora_scale(ctx.module(large_model.TRANSFORMER), normalized["lora_scale"])
         if normalized["text_attention_in_mask"]:
             call_kwargs["attention_kwargs"] = {"attention_mask": self._text_attention_mask_locked(latent_mask, normalized, embeds, reference_rgb, device)}
         _require_execution_device(pipe, device)
@@ -1099,7 +1101,7 @@ class Flux2KleinInpaintService:
         normalized = normalize_flux2_klein_params(params)
         require_prompt_to_cache(normalized["prompt"])
         library = self._prompts.require_library(normalized)
-        self._last_paths = {key: normalized[key] for key in _PATH_KEYS}
+        self._last_paths = _remembered_paths(normalized)
         frames = _load_frames(progress_callback, normalized)
         report = _progress_reporter(frames, "load", LOAD_PHASE_STEPS)
 
@@ -1178,7 +1180,7 @@ class Flux2KleinInpaintService:
         component = _require_component_name(component)
         action = _require_action_name(action)
         normalized = normalize_flux2_klein_params(params)
-        self._last_paths = {key: normalized[key] for key in _PATH_KEYS}
+        self._last_paths = _remembered_paths(normalized)
         frames = _load_frames(progress_callback, normalized)
         report = _progress_reporter(frames, "load", LOAD_PHASE_STEPS)
         if not self._lock.acquire(blocking=False):
@@ -1414,12 +1416,13 @@ class Flux2KleinInpaintService:
         `(False, None)` instead of raising: the UI polls this while the user is
         still typing. `whole_region` is cleared before normalizing (it cannot
         change the plan, and clearing it keeps `_whole_region_overrides`'s log
-        line out of a polling path). Never takes the service lock and never
-        migrates.
+        line out of a polling path), and the LoRA fields are dropped (the plan
+        never reads them, so a LoRA not downloaded yet must not hide a cached
+        prompt). Never takes the service lock and never migrates.
         """
         if not isinstance(params, dict) or not str(params.get("prompt", "") or "").strip():
             return False, None
-        probe = dict(params)
+        probe = {key: value for key, value in params.items() if key not in ("lora_path", "lora_scale")}
         probe["whole_region"] = False
         try:
             normalized = normalize_flux2_klein_params(probe)

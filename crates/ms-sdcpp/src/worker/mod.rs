@@ -235,7 +235,7 @@ pub(crate) mod fake {
     use std::time::Duration;
 
     use super::*;
-    use crate::request::RunStage;
+    use crate::request::{LoraRef, RunStage};
 
     /// How the fake generation behaves.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,18 +268,20 @@ pub(crate) mod fake {
         }
     }
 
-    /// The fake backend; counts context (re)creations.
+    /// The fake backend; counts context (re)creations and records each generation's `LoRAs`.
     pub(crate) struct FakeBackend {
         pub(crate) mode: FakeMode,
         pub(crate) cancel: Arc<FlagCanceller>,
         pub(crate) release: Arc<AtomicBool>,
         pub(crate) contexts_created: Arc<AtomicU32>,
+        /// The `loras` of every generation that reached the backend, in order.
+        pub(crate) loras_seen: Arc<Mutex<Vec<Vec<LoraRef>>>>,
         key: Option<(ModelFiles, ContextOptions)>,
     }
 
     impl FakeBackend {
         pub(crate) fn new(mode: FakeMode) -> Self {
-            Self { mode, cancel: Arc::new(FlagCanceller::default()), release: Arc::new(AtomicBool::new(false)), contexts_created: Arc::new(AtomicU32::new(0)), key: None }
+            Self { mode, cancel: Arc::new(FlagCanceller::default()), release: Arc::new(AtomicBool::new(false)), contexts_created: Arc::new(AtomicU32::new(0)), loras_seen: Arc::new(Mutex::new(Vec::new())), key: None }
         }
     }
 
@@ -301,6 +303,8 @@ pub(crate) mod fake {
             {
                 return Err(SdCppError::DeviceNotFound { name: name.clone() });
             }
+            self.loras_seen.lock().unwrap_or_else(PoisonError::into_inner).push(request.loras.clone());
+            // Like the real backend, LoRAs are not part of the warm context's key.
             let key = (files.clone(), context.clone());
             if self.key.as_ref() != Some(&key) {
                 sink.send(&Event::Stage { stage: RunStage::LoadingModel }, &[]).map_err(|detail| SdCppError::Protocol { detail })?;
@@ -369,6 +373,7 @@ mod tests {
             sample_method: None,
             scheduler: None,
             vae_tiling: false,
+            loras: Vec::new(),
         };
         (files, context, request)
     }

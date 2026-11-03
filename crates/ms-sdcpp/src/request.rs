@@ -10,6 +10,7 @@ Key items:
 - RgbImage / GrayImage / ImageError : length-checked 8-bit buffers (serde validates too)
 - ModelFamily / ComponentRole / ModelFiles : what to load (FLUX.2 klein, FLUX.3 klein)
 - DeviceSelection / FlashAttention / ContextOptions : context creation options
+- LoraRef : one LoRA applied to a single generation
 - GenerateRequest / GenerateJob : one generation and everything needed to run it
 - RunStage / RunEvent : progress reported while a job runs
 - DeviceInfo / ProbeReport : what a probe of an installed build found
@@ -221,6 +222,21 @@ pub struct ContextOptions {
     pub threads: Option<u32>,
 }
 
+/// One `LoRA` applied to a single generation (sd.cpp `sd_lora_t`).
+///
+/// `LoRAs` are per generation, not per context: the warm model stays loaded when the list
+/// changes, and a run with an empty list gives the base model's output (the worker creates the
+/// context in sd.cpp's at-runtime apply mode, so base weights are never merged). Whether a `LoRA`
+/// fits the model family is the caller's decision; `families::validate_loras` checks only that
+/// the file exists and the multiplier is finite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoraRef {
+    /// Absolute path of the `LoRA` file (safetensors or GGUF).
+    pub path: PathBuf,
+    /// Strength the `LoRA` delta is scaled by (1.0 = as trained); must be finite.
+    pub multiplier: f32,
+}
+
 /// One image generation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerateRequest {
@@ -252,6 +268,8 @@ pub struct GenerateRequest {
     pub scheduler: Option<String>,
     /// Decode the VAE in tiles (less memory).
     pub vae_tiling: bool,
+    /// `LoRAs` applied to this generation only, in order (empty = the base model).
+    pub loras: Vec<LoraRef>,
 }
 
 /// Everything one run needs: which build, which files, how to create the context, what to
@@ -368,6 +386,7 @@ mod tests {
                 sample_method: None,
                 scheduler: None,
                 vae_tiling: false,
+                loras: vec![LoraRef { path: PathBuf::from("/m/remove.safetensors"), multiplier: 1.1 }],
             },
         };
         let text = serde_json::to_string(&job).expect("serialize job");

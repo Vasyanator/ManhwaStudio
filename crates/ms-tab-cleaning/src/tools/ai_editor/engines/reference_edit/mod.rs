@@ -81,7 +81,7 @@ the engine's `OcrModelDownloadController` (resumable, access preflight of a gate
 adoption of an existing tree by hash, verify), drawn by the shared `draw_ocr_model_download`. The
 backend downloads nothing.
 */
-use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count, region_size_refusal};
+use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, ParametersCtx, ParametersRequest, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count, region_size_refusal};
 use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count, pinned_variant_seed};
 use ms_backend_ipc as backend_ipc;
 use ms_canvas::OverlayRectPx;

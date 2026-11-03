@@ -220,7 +220,7 @@ fn the_panel_and_the_poll_run_without_any_capability() {
     let _locale = english();
     let mut engine = ReferenceEditEngine::at_rest(&MINIMAL);
     let ctx = egui::Context::default();
-    ctx.run_ui(egui::RawInput::default(), |ui| engine.draw_parameters(ui)).drop_without_applying_deltas();
+    ctx.run_ui(egui::RawInput::default(), |ui| assert_eq!(engine.draw_parameters(ui, ParametersCtx::NO_MARKS), ParametersRequest::default(), "the engine asks nothing of the host's marks")).drop_without_applying_deltas();
     assert!(matches!(engine.poll(&ctx), EnginePoll::Idle));
     assert!(!engine.pipeline_busy());
     assert!(engine.status_rx.is_none(), "the backend is down: nothing asked");
@@ -232,6 +232,6 @@ fn the_panel_runs_with_every_capability() {
     let _locale = english();
     let mut engine = ReferenceEditEngine::at_rest(&FLUX3);
     let ctx = egui::Context::default();
-    ctx.run_ui(egui::RawInput::default(), |ui| engine.draw_parameters(ui)).drop_without_applying_deltas();
+    ctx.run_ui(egui::RawInput::default(), |ui| assert_eq!(engine.draw_parameters(ui, ParametersCtx::NO_MARKS), ParametersRequest::default(), "the engine asks nothing of the host's marks")).drop_without_applying_deltas();
     assert_eq!(engine.mask_layers()[0].label_key, FLUX3.mask_label_key);
 }

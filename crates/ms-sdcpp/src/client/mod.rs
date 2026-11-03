@@ -18,7 +18,9 @@ Notes:
 - Every entry point blocks: worker threads only, never the GUI thread.
 - One generation at a time: a second concurrent `generate` gets `GenerationBusy`.
 - The model files are validated (`families::validate_model_files`) before any worker sees
-  them: a mis-paired encoder would abort the library.
+  them: a mis-paired encoder would abort the library. The request's LoRAs are checked too
+  (`families::validate_loras`), since the library would silently skip an unloadable one.
+- LoRAs are per generation: a changed LoRA list reuses the warm worker and model.
 - Unload = cancel, kill after the grace period, reap. `unload_build` (the before-remove hook)
   returns only once no process of that build is left, or fails with `WorkerStillRunning`, so a
   package is never removed under a live worker.
@@ -38,7 +40,7 @@ use ms_platform::PlatformFeature;
 
 use crate::catalog::{SdCppBuild, builds_here, row_here};
 use crate::error::SdCppError;
-use crate::families::validate_model_files;
+use crate::families::{validate_loras, validate_model_files};
 use crate::protocol::{Event, GenerateMessage, LogLevel, Request, WORKER_PROTOCOL, split_request};
 use crate::request::{GenerateJob, ProbeReport, RgbImage, RunEvent, RunStage};
 
@@ -156,6 +158,7 @@ const fn worker_survives(err: &SdCppError) -> bool {
         | SdCppError::NoBuildForPlatform
         | SdCppError::WorkerStillRunning
         | SdCppError::Files(_)
+        | SdCppError::Lora(_)
         | SdCppError::LibraryLoad { .. }
         | SdCppError::AbiMismatch { .. }
         | SdCppError::Protocol { .. }
@@ -200,7 +203,8 @@ impl SdCppService {
     ///
     /// # Errors
     /// `GenerationBusy` (another generation runs), `Unavailable` / `NoBuildForPlatform` /
-    /// `NoBuildHere` / `NotInstalled`, `Files` (validation), `WorkerSpawn`, `LibraryLoad`,
+    /// `NoBuildHere` / `NotInstalled`, `Files` (validation), `Lora` (a `LoRA` file is missing or
+    /// its multiplier is not finite; checked before any worker starts), `WorkerSpawn`, `LibraryLoad`,
     /// `AbiMismatch`, `DeviceNotFound`, `ContextCreate`, `Generation`, `OutputSize`,
     /// `GenerationCancelled`, `WorkerCrashed` (with the worker's stderr tail), `Protocol`.
     ///
@@ -231,6 +235,13 @@ impl SdCppService {
         let stopped = || cancel.load(Ordering::SeqCst) || run.stop.load(Ordering::SeqCst);
         let package_dir = (self.packages)(job.build)?;
         let files = validate_model_files(&job.files)?;
+        if let Err(err) = validate_loras(&job.request.loras) {
+            runtime_log::log_warn(format!("[sdcpp] LoRA refused before the run: {err:?}"));
+            return Err(err.into());
+        }
+        for lora in &job.request.loras {
+            runtime_log::log_info(format!("[sdcpp] generation applies LoRA {} x{}", lora.path.display(), lora.multiplier));
+        }
         if stopped() {
             return Err(SdCppError::GenerationCancelled);
         }

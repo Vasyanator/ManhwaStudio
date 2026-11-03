@@ -381,7 +381,7 @@ fn painted_texts(engine: &mut ReferenceEditEngine, ctx: &egui::Context) -> Vec<S
             _ => {}
         }
     }
-    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| engine.draw_parameters(ui));
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| assert_eq!(engine.draw_parameters(ui, ParametersCtx::NO_MARKS), ParametersRequest::default()));
     let mut texts = Vec::new();
     for clipped in &output.shapes {
         collect(&clipped.shape, &mut texts);
@@ -503,7 +503,7 @@ fn fake_status(desc: &EngineDescriptor, params: Value) -> Result<RefEditStatus, 
 fn host_frame(engine: &mut ReferenceEditEngine, ctx: &egui::Context) -> Duration {
     let output = ctx.run_ui(egui::RawInput::default(), |ui| {
         assert!(matches!(engine.poll(ui.ctx()), EnginePoll::Idle));
-        engine.draw_parameters(ui);
+        assert_eq!(engine.draw_parameters(ui, ParametersCtx::NO_MARKS), ParametersRequest::default());
     });
     let delay = output.viewport_output.get(&egui::ViewportId::ROOT).expect("the root viewport").repaint_delay;
     output.drop_without_applying_deltas();

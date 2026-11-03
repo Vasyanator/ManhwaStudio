@@ -7,7 +7,7 @@ the watermark networks and MangaOCR PyTorch. The parent re-exports every public 
 callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
 
 ## Files and submodules
-- `flux2_klein.rs`: the FLUX.2 klein statics (12 specs for 4B, 17 for 9B), the lookups from a
+- `flux2_klein.rs`: the FLUX.2 klein statics (13 specs for 4B, 17 for 9B), the lookups from a
   typed engine selection (`ms_config::Flux2Variant` + `Flux2WeightAxis` + `Flux2EncoderSource` +
   `Flux2WeightFormat`) to specs and backend paths, the per-runtime bundle and sd.cpp file map,
   the bf16 transformer layout rule, the spec role reverse lookup, and their tests (validation, totals, path tables, a sparse-file temp
@@ -79,6 +79,13 @@ callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
   (test); the backend's package fallback relies on it.
 - `flux2_klein_spec_role` searches the typed lookups (never a second table), so it cannot
   disagree with them; a transformer role always carries `source: Stock`.
+- 4B object-removal LoRA (`FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA`, `fal/flux-2-klein-4B-object-remove-lora`):
+  an optional add-on, not a package component: one `Shared` file in
+  `FLUX.2-klein-4B/object_remove_lora/` at its upstream name, in no `flux2_klein_package_specs*`
+  bundle (downloaded as its own one-spec bundle), no `Flux2SpecRole` (`flux2_klein_spec_role` is
+  `None`; callers name the constant). Both runtimes are sent
+  `flux2_klein_4b_object_remove_lora_path`. 4B only; the repository's
+  `flux-object-remove-lora.safetensors` is truncated upstream and never pinned.
 
 - FLUX.3 layout: every spec is `DirLayout::Shared` under `<side_models>/FLUX.3-image-klein`
   (= `ms_config::flux3_klein_dir`), at exactly the repository paths the backend's former

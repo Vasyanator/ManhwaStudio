@@ -24,8 +24,9 @@ Key items:
   FLUX.2 klein lookups (`flux2_klein_spec`, `flux2_klein_package_specs`,
   `flux2_klein_weights_path`, `flux2_klein_legacy_transformer_spec`,
   `flux2_klein_transformer_layout` + `Flux2TransformerLayout`, `flux2_klein_spec_role` +
-  `Flux2SpecRole`, the per-runtime bundle `flux2_klein_package_specs_for` and the sd.cpp file
-  map `flux2_klein_sdcpp_paths`).
+  `Flux2SpecRole`, the per-runtime bundle `flux2_klein_package_specs_for`, the sd.cpp file
+  map `flux2_klein_sdcpp_paths` and the 4B object-removal LoRA file
+  `flux2_klein_4b_object_remove_lora_path`).
 - Re-exported from `flux3_klein`: the `FLUX3_KLEIN_*` statics, the gated repository id
   `FLUX3_KLEIN_BFL_REPO` and the FLUX.3 klein lookups
   (`flux3_klein_dit_spec`, `flux3_klein_encoder_spec`, `flux3_klein_package_specs`,
@@ -85,14 +86,14 @@ pub use flux1_fill::{
     FLUX1_FILL_GGUF_Q6_K, FLUX1_FILL_GGUF_Q8_0, Flux1FillSpecRole, flux1_fill_gguf_spec, flux1_fill_package_specs, flux1_fill_spec_role,
 };
 pub use flux2_klein::{
-    FLUX2_KLEIN_4B_BASE, FLUX2_KLEIN_4B_TEXT_ENCODER_BF16, FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE, FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q4_K_M, FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q5_K_M,
+    FLUX2_KLEIN_4B_BASE, FLUX2_KLEIN_4B_OBJECT_REMOVE_LORA, FLUX2_KLEIN_4B_TEXT_ENCODER_BF16, FLUX2_KLEIN_4B_TRANSFORMER_BF16_SINGLE, FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q4_K_M, FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q5_K_M,
     FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q6_K, FLUX2_KLEIN_4B_TEXT_ENCODER_GGUF_Q8_0, FLUX2_KLEIN_4B_TRANSFORMER_BF16, FLUX2_KLEIN_4B_TRANSFORMER_GGUF_Q4_K_M,
     FLUX2_KLEIN_4B_TRANSFORMER_GGUF_Q5_K_M, FLUX2_KLEIN_4B_TRANSFORMER_GGUF_Q6_K, FLUX2_KLEIN_4B_TRANSFORMER_GGUF_Q8_0, FLUX2_KLEIN_9B_BASE,
     FLUX2_KLEIN_9B_TEXT_ENCODER_BF16, FLUX2_KLEIN_9B_TEXT_ENCODER_CONFIG, FLUX2_KLEIN_9B_TEXT_ENCODER_GGUF_Q4_K_M, FLUX2_KLEIN_9B_TEXT_ENCODER_GGUF_Q5_K_M, FLUX2_KLEIN_9B_TEXT_ENCODER_GGUF_Q6_K,
     FLUX2_KLEIN_9B_TEXT_ENCODER_GGUF_Q8_0, FLUX2_KLEIN_9B_TEXT_ENCODER_UNCENSORED_BF16, FLUX2_KLEIN_9B_TEXT_ENCODER_UNCENSORED_GGUF_Q4_K_M,
     FLUX2_KLEIN_9B_TEXT_ENCODER_UNCENSORED_GGUF_Q6_K, FLUX2_KLEIN_9B_TEXT_ENCODER_UNCENSORED_GGUF_Q8_0, FLUX2_KLEIN_9B_TRANSFORMER_BF16,
     FLUX2_KLEIN_9B_TRANSFORMER_BF16_DIFFUSERS, FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q4_K_M, FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q5_K_M, FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q6_K,
-    FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q8_0, Flux2SpecRole, Flux2TransformerLayout, flux2_klein_legacy_transformer_spec, flux2_klein_package_specs,
+    FLUX2_KLEIN_9B_TRANSFORMER_GGUF_Q8_0, Flux2SpecRole, Flux2TransformerLayout, flux2_klein_4b_object_remove_lora_path, flux2_klein_legacy_transformer_spec, flux2_klein_package_specs,
     flux2_klein_package_specs_for, flux2_klein_sdcpp_paths, flux2_klein_spec, flux2_klein_spec_role, flux2_klein_transformer_layout, flux2_klein_weights_path,
 };
 pub use flux3_klein::{

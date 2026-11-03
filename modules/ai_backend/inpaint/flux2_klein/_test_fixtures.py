@@ -25,7 +25,10 @@ Key declarations:
   state;
   `_write_bfl_gguf_transformer` - the tiny REAL transformer re-written as a
   GGUF in the BFL layout (fused qkv, swapped final adaLN, block-quantized
-  linears) plus the diffusers state dict it must load as.
+  linears) plus the diffusers state dict it must load as;
+  `_write_flux2_lora` - a synthetic fp32 LoRA (no alpha, BFL names with the
+  `diffusion_model.` prefix) for any transformer config, targeting the
+  layers the object-removal LoRA targets.
 - `DEFAULT_MODEL_INDEX` - the `model_index.json` the tree carries by default, kept
   faithful to the shipped klein 4B one (`is_distilled: true`). Pass another dict,
   or `None` for no manifest at all, to build an undeclared checkpoint.
@@ -382,6 +385,42 @@ def _write_bfl_gguf_transformer(root: Path, path: Path, *, quant: str = "Q8_0") 
     path.parent.mkdir(parents=True, exist_ok=True)
     write_gguf(path, fixtures)
     return reference
+
+
+#: BFL linears the supported object-removal LoRA leaves alone (the double-block
+#: MLPs and the final adaLN); every other 2-D BFL weight is targeted, as in it.
+_LORA_UNTARGETED = ("img_mlp.", "txt_mlp.", "final_layer.adaLN_modulation.")
+
+
+def _write_flux2_lora(path: Path, *, config: dict[str, object] | None = None, rank: int = 4, prefix: str = "diffusion_model.", seed: int = 11, extra: dict[str, object] | None = None) -> dict[str, object]:
+    """Write a synthetic FLUX.2 LoRA (fp32, no alpha, BFL names with `prefix`) for the transformer of `config` (default the tiny one); return its tensors.
+
+    Shaped like fal's object-removal LoRA: `lora_A` `[rank, in]` / `lora_B`
+    `[out, rank]` on every BFL linear except `_LORA_UNTARGETED` (fused qkv,
+    attention projections, `linear1` / `linear2`, embedders, time embedder,
+    modulations, `final_layer.linear`). Values are seeded and non-zero, so a
+    dropped delta shows. `extra` adds raw tensors (alpha keys, strangers).
+    """
+    import torch
+    from diffusers import Flux2Transformer2DModel
+    from safetensors.torch import save_file
+
+    config = config or TINY_TRANSFORMER_CONFIG
+    with torch.device("meta"):
+        model = Flux2Transformer2DModel.from_config({key: value for key, value in config.items() if key != "_class_name"})
+    generator = torch.Generator().manual_seed(seed)
+    tensors: dict[str, object] = {}
+    for name, value in sorted(_bfl_tensors_of(model.state_dict()).items()):
+        if value.dim() != 2 or any(part in name for part in _LORA_UNTARGETED):  # type: ignore[attr-defined]
+            continue
+        out_features, in_features = value.shape  # type: ignore[attr-defined]
+        stem = name[: -len(".weight")]
+        tensors[f"{prefix}{stem}.lora_A.weight"] = torch.randn(rank, in_features, generator=generator) * 0.2
+        tensors[f"{prefix}{stem}.lora_B.weight"] = torch.randn(out_features, rank, generator=generator) * 0.2
+    tensors.update(extra or {})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_file({key: value.contiguous() for key, value in tensors.items()}, str(path))  # type: ignore[attr-defined]
+    return tensors
 
 
 #: A tiny real Qwen3 encoder that a GGUF can hold block-quantized: every row is
