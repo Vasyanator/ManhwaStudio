@@ -24,4 +24,31 @@ https://github.com/black-forest-labs/flux-3-image-klein
 (commit e53f4ea697fe45db8f38fca91a90f5623f7f8f37),
 Copyright 2026 Black Forest Labs, Inc.,
 licensed under the Apache License, Version 2.0
-(modules/ai_backend/inpaint/flux3_klein/, see its LICENSE).
+(modules/ai_backend/inpaint/flux3_klein/ and, for the autoencoder, the timestep and
+rope math and the image conversion, modules/ai_backend/inpaint/edit_engine/; see the
+LICENSE in each).
+
+This product includes a port of the Bria Fibo 2 transformer and of its pipeline's prompt and
+image handling from https://github.com/huggingface/diffusers
+(release 0.42.1, models/transformers/transformer_bria_fibo2.py and pipelines/bria_fibo2/),
+Copyright 2026 Bria AI and The HuggingFace Team,
+licensed under the Apache License, Version 2.0,
+with the module tree and checkpoint key layout of
+https://github.com/comfyanonymous/ComfyUI
+(release 0.43.0, comfy/ldm/fibo2/model.py and comfy/ldm/lumina/model.py),
+licensed under the GNU General Public License, version 3
+(modules/ai_backend/inpaint/fibo2_edit/; Apache license text in
+modules/ai_backend/inpaint/edit_engine/LICENSE, GPL text in the repository LICENSE).
+
+This product includes a port of the Qwen Image 2.1 transformer, autoencoder and prompt handling
+from https://github.com/huggingface/diffusers
+(release 0.42.1, models/transformers/transformer_qwenimage21.py,
+models/autoencoders/autoencoder_kl_qwenimage21.py and pipelines/qwenimage21/),
+Copyright 2026 Qwen-Image Team, The Qwen Team and The HuggingFace Team,
+licensed under the Apache License, Version 2.0,
+with the prefix / target split and the checkpoint key layout of
+https://github.com/comfyanonymous/ComfyUI
+(comfy/ldm/qwen_image21/model.py),
+licensed under the GNU General Public License, version 3
+(modules/ai_backend/inpaint/qwen_image21/; Apache license text in
+modules/ai_backend/inpaint/edit_engine/LICENSE, GPL text in the repository LICENSE).

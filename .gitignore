@@ -221,6 +221,10 @@ tools/egui_docs/*.py[cod]
 # them so the fixtures stay reproducible.
 !tools/make_region_postprocess_fixtures.py
 
+# The recorder of the Fibo 2.0 Edit and Qwen-Image 2.1 conformance fixtures (under
+# modules/ai_backend/**/fixtures/, whitelisted below), published with them so they stay reproducible.
+!tools/make_edit_model_fixtures.py
+
 # Baberu OCR parity fixtures of ms-onnx (Pillow resize goldens, reference non-content ids, small
 # sample crops + reference decodes) and their generator; the parity tests read them.
 !crates/ms-onnx/fixtures/

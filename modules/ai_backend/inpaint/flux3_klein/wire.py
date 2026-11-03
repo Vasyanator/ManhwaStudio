@@ -32,8 +32,11 @@ default `fp8r`), `text_encoder_format` (`bf16` = the package's
 `text_encoder/` shards, default; else one of `text_encoder_formats`),
 `text_encoder_formats` (the GGUF encoder candidates `[{id, path}]`, `path`
 absolute, `bf16` reserved; absent = none; with `bf16` first they are
-`Flux3Options.encoder_formats`, the encoder handle's format rows), `encoder_mode` (`text` / `vl_refs`, default `text`;
-`vl_refs` needs the `bf16` encoder),
+`Flux3Options.encoder_formats`, the encoder handle's format rows),
+`region_to_encoder` / `references_to_encoder` (bools, default `false` both: the
+region / the user references and the marks shown to the encoder's vision tower
+beside the caption, `Flux3Options.encoder_images`; any of them on needs the
+`bf16` encoder),
 `ae_dtype` (`float32` / `bfloat16`, default `float32`), `fp8_compute` (`auto` /
 `scaled_mm` / `dequant`, default `auto`), `reference_max_pixels` (`null` or an
 int >= `MIN_REFERENCE_PIXELS`), `prompt` (required non-empty for a run),
@@ -53,7 +56,9 @@ Notes:
 - Strict on types: a bool field must be a JSON bool, an int field a JSON
   integer (never a bool), an enum one of its values; a value out of range is a
   refusal, never a clamp — the client's settings validate the same ranges.
-- Format ids are the client's (`config.FORMAT_ID_PATTERN`); this module knows
+- The field readers and the frame rule's checks are `edit_engine.wire_fields`'s,
+  bound here to the owner string; this module holds the field table and defaults.
+- Format ids are the client's (`edit_engine.formats.FORMAT_ID_PATTERN`); this module knows
   only the three native DiT ids and `bf16` for the encoder. It never derives a
   GGUF path and never checks a file: presence is `.status`'s, the header the
   service's (before the admission).
@@ -63,15 +68,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from ...runtime.large_models.tiers import RamStep, VramStep
 from ...runtime.prompt_cache_service import read_library_fields
-from .config import ENCODER_BF16, ENCODER_BF16_SOURCE, FORMAT_ID_PATTERN, MAX_REFERENCES, NATIVE_DIT_FORMATS, DitSource, EncoderSource, GgufDit, WeightFormat
-from .params import MAX_SEED, MAX_STEPS, MIN_REFERENCE_PIXELS, MIN_STEPS, SIDE_MULTIPLE, AeDtype, EncoderMode, Flux3Options, Fp8Compute
+from ..edit_engine.run_options import ENCODER_IMAGES_NONE
+from ..edit_engine.wire_fields import ENCODER_IMAGE_FIELDS, REFERENCES_TO_ENCODER, REGION_TO_ENCODER, RegionRule, absolute, bool_field, candidates, encoder_images_field, enum_field, int_field, selected
+from .config import ENCODER_BF16, ENCODER_BF16_SOURCE, MAX_REFERENCES, NATIVE_DIT_FORMATS, DitSource, EncoderSource, GgufDit, WeightFormat
+from .params import MAX_SEED, MAX_STEPS, MIN_REFERENCE_PIXELS, MIN_STEPS, SIDE_MULTIPLE, AeDtype, Flux3Options, Fp8Compute
 from .prompt_cache import LIBRARY_ID, Flux3PromptCacheRequest
+
+#: Owner of every refusal of this module.
+_OWNER = "FLUX.3 klein"
 
 #: User references a request may carry beside the region (the region is #0).
 MAX_EXTRA_REFERENCES = MAX_REFERENCES - 1
@@ -84,6 +93,7 @@ REGION_SIDE_MULTIPLE = SIDE_MULTIPLE
 REGION_MIN_SIDE = 128
 REGION_MAX_PIXELS = 4 * 1024 * 1024
 REGION_MAX_ASPECT = 4
+REGION_RULE = RegionRule(REGION_SIDE_MULTIPLE, REGION_MIN_SIDE, REGION_MAX_PIXELS, REGION_MAX_ASPECT)
 
 #: The weight format a request without `format` runs.
 DEFAULT_FORMAT = WeightFormat.FP8R
@@ -98,7 +108,7 @@ FIELDS = frozenset({
     "format",
     "text_encoder_format",
     "text_encoder_formats",
-    "encoder_mode",
+    *ENCODER_IMAGE_FIELDS,
     "ae_dtype",
     "fp8_compute",
     "reference_max_pixels",
@@ -112,8 +122,6 @@ FIELDS = frozenset({
     "prompt_library",
     "prompt_cache_precision_order",
 })
-
-_EnumT = TypeVar("_EnumT", bound=Enum)
 
 
 @dataclass(frozen=True)
@@ -140,119 +148,34 @@ class Flux3WireParams:
     prompt_cache: Flux3PromptCacheRequest = Flux3PromptCacheRequest()
 
 
-def _enum(params: Mapping[str, Any], field: str, kind: type[_EnumT], default: _EnumT) -> _EnumT:
-    value = params.get(field)
-    if value is None:
-        return default
-    if isinstance(value, str):
-        for member in kind:
-            if member.value == value:
-                return member
-    raise ValueError(f"FLUX.3 klein: поле «{field}» должно быть одним из {[member.value for member in kind]}, получено {value!r}")
-
-
-def _bool(params: Mapping[str, Any], field: str, default: bool) -> bool:
-    value = params.get(field)
-    if value is None:
-        return default
-    if not isinstance(value, bool):
-        raise ValueError(f"FLUX.3 klein: поле «{field}» должно быть логическим значением, получено {value!r}")
-    return value
-
-
-def _int(params: Mapping[str, Any], field: str, *, low: int, high: int) -> int | None:
-    value = params.get(field)
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
-        raise ValueError(f"FLUX.3 klein: поле «{field}» должно быть целым числом в пределах {low}..{high}, получено {value!r}")
-    return value
-
-
 _NATIVE_IDS = {fmt.value: fmt for fmt in WeightFormat}
-
-#: Keys of one `dit_formats` / `text_encoder_formats` entry.
-_CANDIDATE_KEYS = frozenset({"id", "path"})
-
-
-def _candidates(params: Mapping[str, Any], field: str) -> list[tuple[str, str | None]] | None:
-    """`field` as `[(id, path or None)]` in the sent order, `None` when absent.
-
-    Refuses (naming `field[i]` and the key) anything but a non-empty list of
-    objects with a string `id` and an optional string-or-null `path`,
-    unknown keys, and duplicate ids (named at the SECOND occurrence,
-    `field[i].id`). Id and path meaning: the callers.
-    """
-    raw = params.get(field)
-    if raw is None:
-        return None
-    if not isinstance(raw, list) or not raw:
-        raise ValueError(f"FLUX.3 klein: поле «{field}» должно быть непустым списком объектов {{id, path}}, получено {raw!r}")
-    found: list[tuple[str, str | None]] = []
-    for index, entry in enumerate(raw):
-        where = f"{field}[{index}]"
-        if not isinstance(entry, Mapping):
-            raise ValueError(f"FLUX.3 klein: элемент «{where}» должен быть объектом {{id, path}}, получено {entry!r}")
-        unknown = sorted(set(entry) - _CANDIDATE_KEYS)
-        if unknown:
-            raise ValueError(f"FLUX.3 klein: неизвестные поля {unknown} в «{where}»; допустимы {sorted(_CANDIDATE_KEYS)}")
-        format_id, path = entry.get("id"), entry.get("path")
-        if not isinstance(format_id, str) or FORMAT_ID_PATTERN.match(format_id) is None:
-            raise ValueError(f"FLUX.3 klein: поле «{where}.id» должно соответствовать {FORMAT_ID_PATTERN.pattern}, получено {format_id!r}")
-        if path is not None and not isinstance(path, str):
-            raise ValueError(f"FLUX.3 klein: поле «{where}.path» должно быть строкой, получено {path!r}")
-        if any(format_id == seen for seen, _ in found):
-            raise ValueError(f"FLUX.3 klein: поле «{where}.id»: идентификатор «{format_id}» повторяется в «{field}»")
-        found.append((format_id, path))
-    return found
-
-
-def _absolute(path: str | None, where: str) -> Path:
-    """`path` as an absolute `Path`, or a refusal naming `where` (missing, empty, relative)."""
-    if path is None or not path.strip() or not Path(path.strip()).is_absolute():
-        raise ValueError(f"FLUX.3 klein: поле «{where}» должно быть абсолютным путём к файлу GGUF, получено {path!r}")
-    return Path(path.strip())
-
 
 def _dit_formats(params: Mapping[str, Any]) -> tuple[DitSource, ...]:
     """The offered DiT formats (`dit_formats`, absent = `NATIVE_DIT_FORMATS`): natives without a path, GGUF ids with an absolute one."""
-    raw = _candidates(params, "dit_formats")
+    raw = candidates(params, "dit_formats", owner=_OWNER)
     if raw is None:
         return NATIVE_DIT_FORMATS
     sources: list[DitSource] = []
-    for index, (format_id, path) in enumerate(raw):
-        native = _NATIVE_IDS.get(format_id)
+    for index, candidate in enumerate(raw):
+        native = _NATIVE_IDS.get(candidate.id)
         if native is not None:
-            if path is not None:
-                raise ValueError(f"FLUX.3 klein: формат «{format_id}» (dit_formats[{index}].path) — собственный формат пакета, путь для него не передаётся")
+            if candidate.path is not None:
+                raise ValueError(f"FLUX.3 klein: формат «{candidate.id}» (dit_formats[{index}].path) — собственный формат пакета, путь для него не передаётся")
             sources.append(native)
         else:
-            sources.append(GgufDit(format_id, _absolute(path, f"dit_formats[{index}].path")))
+            sources.append(GgufDit(candidate.id, absolute(candidate.path, f"dit_formats[{index}].path", owner=_OWNER)))
     return tuple(sources)
 
 
 def _encoder_formats(params: Mapping[str, Any]) -> tuple[EncoderSource, ...]:
     """`bf16` plus the GGUF encoder candidates (`text_encoder_formats`: absolute paths, `bf16` reserved)."""
-    raw = _candidates(params, "text_encoder_formats") or []
+    raw = candidates(params, "text_encoder_formats", owner=_OWNER) or []
     sources = [ENCODER_BF16_SOURCE]
-    for index, (format_id, path) in enumerate(raw):
-        if format_id == ENCODER_BF16:
+    for index, candidate in enumerate(raw):
+        if candidate.id == ENCODER_BF16:
             raise ValueError(f"FLUX.3 klein: «{ENCODER_BF16}» (text_encoder_formats[{index}].id) — энкодер из папки text_encoder пакета, в списке GGUF-кандидатов его нет")
-        sources.append(EncoderSource(format_id, _absolute(path, f"text_encoder_formats[{index}].path")))
+        sources.append(EncoderSource(candidate.id, absolute(candidate.path, f"text_encoder_formats[{index}].path", owner=_OWNER)))
     return tuple(sources)
-
-
-_SourceT = TypeVar("_SourceT")
-
-
-def _selected(params: Mapping[str, Any], field: str, offered: Mapping[str, _SourceT], default: str) -> _SourceT:
-    """The source of `offered` (by id, in offer order) named by `params[field]` (absent: `default`), or a refusal naming `field`."""
-    value = params.get(field)
-    if value is None:
-        value = default
-    if isinstance(value, str) and value in offered:
-        return offered[value]
-    raise ValueError(f"FLUX.3 klein: поле «{field}» должно быть одним из предложенных форматов {list(offered)}, получено {value!r}")
 
 
 def normalize_flux3_params(params: Mapping[str, Any] | None, *, require_prompt: bool) -> Flux3WireParams:
@@ -267,8 +190,8 @@ def normalize_flux3_params(params: Mapping[str, Any] | None, *, require_prompt: 
     value, a `format` / `text_encoder_format` that is not offered, a malformed
     candidate list (`dit_formats` / `text_encoder_formats`: a bad id, a native
     id with a path, a GGUF id without an absolute one, a duplicate, `bf16`
-    among the encoder candidates), `encoder_mode` `vl_refs` with a non-`bf16`
-    encoder, a `prompt_library` other than `prompt_cache.LIBRARY_ID`, a
+    among the encoder candidates), `region_to_encoder` / `references_to_encoder`
+    on with a non-`bf16` encoder, a `prompt_library` other than `prompt_cache.LIBRARY_ID`, a
     malformed `prompt_cache_precision_order`, or (with `require_prompt`) an
     empty prompt.
     """
@@ -345,27 +268,28 @@ def _normalize(params: Mapping[str, Any] | None, *, require_prompt: bool) -> tup
     prompt = prompt_raw.strip()
     if require_prompt and not prompt:
         raise ValueError("Пустой запрос: опишите, что нужно сделать с областью")
-    reference_max_pixels = _int(params, "reference_max_pixels", low=MIN_REFERENCE_PIXELS, high=REGION_MAX_PIXELS)
-    whole_region = _bool(params, "whole_region", False)
+    reference_max_pixels = int_field(params, "reference_max_pixels", low=MIN_REFERENCE_PIXELS, high=REGION_MAX_PIXELS, owner=_OWNER)
+    whole_region = bool_field(params, "whole_region", False, owner=_OWNER)
     dit_formats = _dit_formats(params)
     encoder_formats = _encoder_formats(params)
-    encoder = _selected(params, "text_encoder_format", {source.id: source for source in encoder_formats}, ENCODER_BF16)
-    encoder_mode = _enum(params, "encoder_mode", EncoderMode, EncoderMode.TEXT)
-    if encoder.is_gguf and encoder_mode is EncoderMode.VL_REFS:
-        # D6: a GGUF encoder is Qwen3-VL's text half only; the client sends
-        # `text` while a GGUF encoder is selected, so this is a client bug.
+    encoder = selected(params, "text_encoder_format", {source.id: source for source in encoder_formats}, ENCODER_BF16, owner=_OWNER)
+    encoder_images = encoder_images_field(params, default=ENCODER_IMAGES_NONE, references=True, owner=_OWNER)
+    if encoder.is_gguf and encoder_images.any:
+        # D6: a GGUF encoder is Qwen3-VL's text half only (FLUX.3 has no mmproj);
+        # the client turns both switches off while a GGUF encoder is selected, so
+        # this is a client bug. Checked as sent, before the presence rule.
         raise ValueError(
-            f"FLUX.3 klein: поле «encoder_mode» = «{EncoderMode.VL_REFS.value}» требует энкодер «{ENCODER_BF16}», "
-            f"а «text_encoder_format» = «{encoder.id}» (GGUF: только текстовый режим)"
+            f"FLUX.3 klein: поля «{REGION_TO_ENCODER}» / «{REFERENCES_TO_ENCODER}» (изображения в энкодер: {encoder_images.tag}) "
+            f"требуют энкодер «{ENCODER_BF16}», а «text_encoder_format» = «{encoder.id}» (GGUF: только текст, без изображений)"
         )
-    variant = _selected(params, "format", {source.value: source for source in dit_formats}, DEFAULT_FORMAT.value)
-    fp8_compute = _enum(params, "fp8_compute", Fp8Compute, Fp8Compute.AUTO)
-    ae_dtype = _enum(params, "ae_dtype", AeDtype, AeDtype.FLOAT32)
-    vram_step = _enum(params, "vram_step", VramStep, VramStep.AUTO)
-    ram_step = _enum(params, "ram_step", RamStep, RamStep.AUTO)
-    encoder_on_cpu = _bool(params, "encoder_on_cpu", True)
-    steps = _int(params, "steps", low=MIN_STEPS, high=MAX_STEPS)
-    seed = _int(params, "seed", low=0, high=MAX_SEED)
+    variant = selected(params, "format", {source.value: source for source in dit_formats}, DEFAULT_FORMAT.value, owner=_OWNER)
+    fp8_compute = enum_field(params, "fp8_compute", Fp8Compute, Fp8Compute.AUTO, owner=_OWNER)
+    ae_dtype = enum_field(params, "ae_dtype", AeDtype, AeDtype.FLOAT32, owner=_OWNER)
+    vram_step = enum_field(params, "vram_step", VramStep, VramStep.AUTO, owner=_OWNER)
+    ram_step = enum_field(params, "ram_step", RamStep, RamStep.AUTO, owner=_OWNER)
+    encoder_on_cpu = bool_field(params, "encoder_on_cpu", True, owner=_OWNER)
+    steps = int_field(params, "steps", low=MIN_STEPS, high=MAX_STEPS, owner=_OWNER)
+    seed = int_field(params, "seed", low=0, high=MAX_SEED, owner=_OWNER)
     prompt_cache = _prompt_cache_fields(params)
     if root is None or not root.strip():
         return prompt_cache, None
@@ -375,7 +299,7 @@ def _normalize(params: Mapping[str, Any] | None, *, require_prompt: bool) -> tup
         dit_formats=dit_formats,
         encoder=encoder,
         encoder_formats=encoder_formats,
-        encoder_mode=encoder_mode,
+        encoder_images=encoder_images,
         fp8_compute=fp8_compute,
         ae_dtype=ae_dtype,
         reference_max_pixels=reference_max_pixels,
@@ -401,11 +325,4 @@ def validate_region_size(width: int, height: int) -> None:
     `ValueError` with the numbers when a side is not a multiple of 16 or below
     128, the area exceeds 4 MP (4 194 304 pixels), or the aspect exceeds 4:1.
     """
-    if width % REGION_SIDE_MULTIPLE or height % REGION_SIDE_MULTIPLE:
-        raise ValueError(f"FLUX.3 klein: стороны области {width}x{height} должны быть кратны {REGION_SIDE_MULTIPLE}")
-    if min(width, height) < REGION_MIN_SIDE:
-        raise ValueError(f"FLUX.3 klein: область {width}x{height} меньше минимальной стороны {REGION_MIN_SIDE}")
-    if width * height > REGION_MAX_PIXELS:
-        raise ValueError(f"FLUX.3 klein: область {width}x{height} больше {REGION_MAX_PIXELS} пикселей (4 Мп)")
-    if max(width, height) > REGION_MAX_ASPECT * min(width, height):
-        raise ValueError(f"FLUX.3 klein: соотношение сторон области {width}x{height} больше {REGION_MAX_ASPECT}:1")
+    REGION_RULE.validate(width, height, owner=_OWNER)

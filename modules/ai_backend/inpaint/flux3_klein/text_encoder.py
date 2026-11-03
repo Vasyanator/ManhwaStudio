@@ -8,13 +8,13 @@ ways a caption becomes DiT text tokens — text only (the reference) and the
 experimental VL mode that also shows the reference images to the encoder.
 
 Main responsibilities:
-- building (`build_text_encoder_meta`, `encoder_key_map`): config truncation to
-  `ENCODER_KEEP_LAYERS` and the model on `meta` — what the large-model spec
+- building (`build_text_encoder_meta`, `encoder_key_map`): the bindings of
+  `runtime.qwen3vl_encoder` (the owner of the Qwen3-VL build) to this model's
+  modes, owner strings and `ENCODER_KEEP_LAYERS` — what the large-model spec
   (`large_model.py`) loads through the manager;
-- the GGUF encoder (TEXT mode only, Qwen's llama.cpp export of the text half):
-  `require_gguf_text_encoder` (the header against `<dir>/config.json`, before
-  the admission) and `build_gguf_text_encoder_meta` (`Qwen3VLTextModel` on
-  `meta` with `runtime.gguf_layers` modules for every block-quantized weight);
+- the GGUF encoder (TEXT mode only, Qwen's llama.cpp export of the text half),
+  the same bindings: `require_gguf_text_encoder` (the header against
+  `<dir>/config.json`, before the admission) and `build_gguf_text_encoder_meta`;
 - the standalone loader (`load_text_encoder`, `load_text_encoder_model`,
   `load_text_processor`): the same model filled from the shards of
   `model.safetensors.index.json` (the parity script, tests);
@@ -27,7 +27,9 @@ Main responsibilities:
 
 Key declarations:
 - `TextEncoderHandle`, `TokenBatch`, `EncodedText`
-- `ENCODER_KEEP_LAYERS`, `VL_PIXELS_PER_TOKEN`, `VL_MIN_TOKENS_PER_REFERENCE`
+- `VL_MIN_TOKENS_PER_REFERENCE`
+  (`ENCODER_KEEP_LAYERS`, `VL_PIXELS_PER_TOKEN` and
+  `VL_WRAPPER_TOKENS_PER_REFERENCE` are `config.py`'s)
 - `padded_length()`, `reference_position_ids()`
 
 Notes:
@@ -50,6 +52,9 @@ Notes:
   VL encode with one reference.
 - Why 33 layers and not 32: `runtime.encoder_truncation` (transformers replaces
   the LAST collected hidden state with the normed output).
+- Every public name stays here as a thin binding: tests patch this module
+  (`MODULE_README.md` "Import cost and patch points"), and the code looks these
+  names up here at call time.
 - Why the VL mode does not reuse the reference ids: image tokens need Qwen3-VL's
   own 3-axis mRoPE ids, which `Qwen3VLModel.forward` computes through
   `get_rope_index` only when `position_ids is None`.
@@ -58,36 +63,33 @@ Notes:
   `size={"shortest_edge": min, "longest_edge": max}` with BOTH keys; a lone
   `max_pixels` is silently ignored, and the processor pops the kwargs dicts it
   is given, so every call builds a fresh one (`test_real_processor.py` pins it).
-- The shard list and the checkpoint key maps live in the torch-free
-  `config.py` (the spec sizes the encoder from them without torch).
+- The shard list and the checkpoint key maps are reached through the torch-free
+  `config.py` (the spec sizes the encoder from them without torch), itself a
+  binding of `runtime.qwen3vl_encoder`.
 - torch is imported at module level; transformers, accelerate and PIL are
   imported inside the functions that need them.
-- GGUF encoder: the tensor names are bridged by `runtime.qwen3_gguf` (the
-  `Qwen3VLTextModel` key set equals `Qwen3Model`'s; no Q/K permutation for
-  `qwen3vl`); the config, tokenizer and processor stay those of
-  `<root>/text_encoder` (the GGUF metadata is only checked against them). The
-  file holds no vision tower, so VL_REFS is refused upstream (`params`).
+- GGUF encoder: the config, tokenizer and processor stay those of
+  `<root>/text_encoder`; the file holds no vision tower, so VL_REFS is refused
+  upstream (`params`).
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, assert_never
 
 import torch
 
-from ...runtime import qwen3_gguf
-from ...runtime.encoder_truncation import keep_layers_for_hidden_states
+from ...runtime import qwen3vl_encoder
+from ...runtime.qwen3vl_encoder import EncoderBuild
 from ...runtime.rocm_mmap_transfer import move_module_to
-from ...runtime.safetensors_stream import FillReport, TensorSpan, fill_module_from_safetensors
-from ...runtime.tensor_container import read_container_layout
-from .config import TEXT_MAX_TOKENS, TEXT_OUTPUT_LAYERS, TEXT_PAD_MULTIPLE, text_encoder_shards, text_mode_key_map, vl_mode_key_map
+from ...runtime.safetensors_stream import FillReport, fill_module_from_safetensors
+from .config import ENCODER_KEEP_LAYERS, TEXT_MAX_TOKENS, TEXT_OUTPUT_LAYERS, TEXT_PAD_MULTIPLE, VL_PIXELS_PER_TOKEN, VL_WRAPPER_TOKENS_PER_REFERENCE, text_encoder_shards, text_mode_key_map, vl_mode_key_map
 from .params import EncoderMode
 
 if TYPE_CHECKING:
@@ -95,22 +97,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-#: Decoder layers the encoder keeps: `max(TEXT_OUTPUT_LAYERS) + 1` = 33. The
-#: `+ 1` keeps `hidden_states[32]` raw (rule and measurement:
-#: `runtime.encoder_truncation.keep_layers_for_hidden_states`).
-ENCODER_KEEP_LAYERS = keep_layers_for_hidden_states(TEXT_OUTPUT_LAYERS)
-
-#: Pixels per LLM token of one image in the VL mode: one token per
-#: (patch 16 x merge 2)^2 = 32 x 32 px of the resized image.
-VL_PIXELS_PER_TOKEN = 32 * 32
-
 #: Smallest per-reference token budget the VL mode accepts; below it a
 #: reference would be shown to the encoder as a 64 x 64 px thumbnail at best.
 VL_MIN_TOKENS_PER_REFERENCE = 4
-
-#: Tokens the chat template adds around every image: `<|vision_start|>` and
-#: `<|vision_end|>`.
-VL_WRAPPER_TOKENS_PER_REFERENCE = 2
 
 #: Owner prefix of the loader's log records and refusal texts.
 _OWNER = "FLUX.3 klein (текстовый энкодер)"
@@ -119,7 +108,10 @@ _OWNER = "FLUX.3 klein (текстовый энкодер)"
 _SERVICE = "FLUX.3 klein"
 
 #: `general.architecture` of Qwen's llama.cpp export of the Qwen3-VL text half.
-GGUF_ENCODER_ARCHITECTURE = "qwen3vl"
+GGUF_ENCODER_ARCHITECTURE = qwen3vl_encoder.GGUF_ARCHITECTURE
+
+#: Why a `qwen3vl` GGUF header does not fit `text_encoder/config.json` (`[]` = it fits).
+gguf_encoder_mismatches = qwen3vl_encoder.gguf_text_mismatches
 
 #: The wire field a GGUF encoder refusal names.
 _GGUF_FIELD = "text_encoder_format"
@@ -172,28 +164,15 @@ class EncodedText:
 # =====================================================================
 #  Loading
 # =====================================================================
-def _truncated_config(directory: Path, keep_layers: int) -> Any:
-    """`Qwen3VLConfig` of `directory` with SDPA attention and the language model cut to `keep_layers`.
-
-    # Raises
-    `ValueError` when the checkpoint has fewer decoder layers than `keep_layers`
-    (the DiT would read states the encoder cannot produce).
-    """
-    from transformers import Qwen3VLConfig
-
-    config = Qwen3VLConfig.from_pretrained(directory, attn_implementation="sdpa")
-    text_config = config.text_config
-    available = int(text_config.num_hidden_layers)
-    if available < keep_layers:
-        raise ValueError(
-            f"{_OWNER}: в модели {available} слоёв декодера, а нужно не меньше {keep_layers}. "
-            "Похоже, в папке text_encoder лежит другая модель."
-        )
-    text_config.num_hidden_layers = keep_layers
-    layer_types = getattr(text_config, "layer_types", None)
-    if layer_types is not None:
-        text_config.layer_types = list(layer_types)[:keep_layers]
-    return config
+def _encoder_build(mode: EncoderMode) -> EncoderBuild:
+    """The shared build of `mode`: TEXT is the text half alone, VL_REFS the whole model."""
+    match mode:
+        case EncoderMode.TEXT:
+            return EncoderBuild.TEXT
+        case EncoderMode.VL_REFS:
+            return EncoderBuild.VL
+        case _:
+            assert_never(mode)
 
 
 def build_text_encoder_meta(directory: Path, *, mode: EncoderMode, keep_layers: int = ENCODER_KEEP_LAYERS) -> Any:
@@ -204,24 +183,10 @@ def build_text_encoder_meta(directory: Path, *, mode: EncoderMode, keep_layers: 
     are real (on the CPU), as every filler requires.
 
     # Raises
-    `ValueError` from `_truncated_config`; whatever transformers raises for a
-    broken `config.json`.
+    `ValueError` from `qwen3vl_encoder.truncated_config`; whatever transformers
+    raises for a broken `config.json`.
     """
-    from accelerate import init_empty_weights
-    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel, Qwen3VLTextModel
-
-    config = _truncated_config(directory, keep_layers)
-    # `include_buffers=False` explicitly: accelerate's default follows the
-    # ACCELERATE_INIT_INCLUDE_BUFFERS env var, and the fill requires the
-    # non-persistent rotary `inv_freq` buffers to be real already.
-    with init_empty_weights(include_buffers=False):
-        match mode:
-            case EncoderMode.TEXT:
-                return Qwen3VLTextModel(config.text_config)
-            case EncoderMode.VL_REFS:
-                return Qwen3VLModel(config)
-            case _:
-                assert_never(mode)
+    return qwen3vl_encoder.build_meta(directory, build=_encoder_build(mode), keep_layers=keep_layers, owner=_OWNER)
 
 
 def encoder_key_map(mode: EncoderMode, keep_layers: int = ENCODER_KEEP_LAYERS) -> Any:
@@ -253,7 +218,7 @@ def load_text_encoder_model(
 
     # Raises
     `FileNotFoundError` / `ValueError` from the index (`config.text_encoder_shards`),
-    the config (`_truncated_config`) or the fill (wrong key set, shapes,
+    the config (`qwen3vl_encoder.truncated_config`) or the fill (wrong key set, shapes,
     leftover meta tensors) — see `fill_module_from_safetensors`.
     """
     started = time.monotonic()
@@ -331,143 +296,31 @@ def load_text_encoder(
 # =====================================================================
 #  GGUF encoder (TEXT mode)
 # =====================================================================
-def _metadata_int(metadata: Mapping[str, Any], key: str) -> int | None:
-    """A positive integer GGUF metadata value, or `None` when absent / not a positive int."""
-    value = metadata.get(key)
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        return None
-    return value
-
-
-def gguf_encoder_mismatches(metadata: Mapping[str, Any], spans: Sequence[TensorSpan], text_config: Mapping[str, Any], *, keep_layers: int) -> list[str]:
-    """Why a `qwen3vl` GGUF header does not fit the Qwen3-VL `text_config` (the `text_config` object of `text_encoder/config.json`); empty = it fits.
-
-    Compared (a GGUF value that is absent is a mismatch for the REQUIRED
-    ones): `block_count` >= `keep_layers` (the DiT reads hidden state 32);
-    `embedding_length` = `hidden_size`, `attention.head_count` /
-    `head_count_kv` = the head counts (required); `feed_forward_length` =
-    `intermediate_size`, `attention.key_length` = `head_dim`, the embedding
-    rows = `vocab_size` (when the file states them). The architecture itself is
-    `qwen3_gguf.require_architecture`'s.
-    """
-    arch = GGUF_ENCODER_ARCHITECTURE
-
-    def gguf(key: str) -> int | None:
-        return _metadata_int(metadata, f"{arch}.{key}")
-
-    def config(key: str) -> int | None:
-        value = text_config.get(key)
-        return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-    found: list[str] = []
-    blocks = gguf("block_count")
-    if blocks is None or blocks < keep_layers:
-        found.append(f"слоёв {blocks}, а нужно не меньше {keep_layers}")
-    embedding = next((span for span in spans if span.name == "token_embd.weight"), None)
-    pairs = (
-        ("ширина", gguf("embedding_length"), config("hidden_size"), True),
-        ("голов внимания", gguf("attention.head_count"), config("num_attention_heads"), True),
-        ("голов ключей", gguf("attention.head_count_kv"), config("num_key_value_heads"), True),
-        ("ширина MLP", gguf("feed_forward_length"), config("intermediate_size"), False),
-        ("размер головы", gguf("attention.key_length"), config("head_dim"), False),
-        ("размер словаря", embedding.shape[0] if embedding is not None else None, config("vocab_size"), False),
-    )
-    for label, declared, expected, required in pairs:
-        if declared is None and not required:
-            continue
-        if declared != expected:
-            found.append(f"{label}: в файле {declared}, в config.json {expected}")
-    return found
-
-
-def _text_config_json(directory: Path) -> Mapping[str, Any]:
-    """The `text_config` object of `<directory>/config.json`.
-
-    # Raises
-    `FileNotFoundError` when the file is missing; `ValueError` when it is not
-    JSON or has no `text_config` object.
-    """
-    path = directory / "config.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        # Kept as is (not folded into the OSError branch): a missing config is a missing file.
-        raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"{_OWNER}: не удалось прочитать {path}: {exc}") from exc
-    text_config = data.get("text_config") if isinstance(data, dict) else None
-    if not isinstance(text_config, dict):
-        raise ValueError(f"{_OWNER}: в {path} нет объекта text_config (нужен config.json Qwen3-VL)")
-    return text_config
-
-
 def require_gguf_text_encoder(gguf_file: Path, directory: Path, *, format_id: str, keep_layers: int = ENCODER_KEEP_LAYERS) -> None:
-    """Refuse a GGUF encoder file the FLUX.3 encoder cannot be built from (header + config reads only).
+    """Refuse a GGUF encoder file the FLUX.3 encoder cannot be built from (`qwen3vl_encoder.require_gguf_text_half`
+    with this model's owner strings and the wire field `text_encoder_format`).
 
-    `directory` is the package's `text_encoder/` (its `config.json`
-    describes the model the GGUF must be). Checks: a GGUF container;
-    `general.architecture` `qwen3vl` (`qwen3_gguf.require_architecture`);
-    `gguf_encoder_mismatches`; every block-quantized type dequantizable by
-    `runtime.gguf_layers`; every tensor name a Qwen3 weight and every kept
-    weight present (`qwen3_gguf.require_known_encoder_names`). Each refusal
-    names the format id and the wire field `text_encoder_format`, and is
-    logged.
+    `directory` is the package's `text_encoder/` (its `config.json` describes
+    the model the GGUF must be).
 
     # Raises
-    `ValueError` as above; `FileNotFoundError` for a missing file or config.
+    `ValueError` for every refusal; `FileNotFoundError` for a missing file or config.
     """
-    from ...runtime.gguf_layers import dequantizable_types, quant_type_name
-
-    def refuse(reason: str, *, logged: bool = False) -> ValueError:
-        # `logged`: the shared check already wrote the error record (`qwen3_gguf`).
-        if not logged:
-            log.error("%s: GGUF %s (формат «%s») отклонён: %s", _OWNER, gguf_file, format_id, reason)
-        return ValueError(f"{_OWNER}: формат «{format_id}» (поле «{_GGUF_FIELD}», {gguf_file.name}): {reason}")
-
-    if not gguf_file.is_file():
-        raise FileNotFoundError(f"{_OWNER}: формат «{format_id}» (поле «{_GGUF_FIELD}»): не найден файл {gguf_file}")
-    try:
-        layout = read_container_layout(gguf_file)
-    except (ValueError, RuntimeError) as exc:
-        raise refuse(f"заголовок не прочитан: {exc}") from exc
-    if layout.kind != "gguf" or layout.gguf is None:
-        raise refuse("это не файл GGUF")
-    metadata = layout.gguf.metadata
-    try:
-        qwen3_gguf.require_architecture(metadata, frozenset({GGUF_ENCODER_ARCHITECTURE}), source=gguf_file, owner=_SERVICE)
-    except ValueError as exc:
-        raise refuse(str(exc)) from exc
-    mismatches = gguf_encoder_mismatches(metadata, layout.spans, _text_config_json(directory), keep_layers=keep_layers)
-    if mismatches:
-        raise refuse(f"файл не совпадает с text_encoder/config.json пакета: {'; '.join(mismatches)}")
-    unsupported = sorted({quant_type_name(int(span.quant_type)) for span in layout.spans if span.quant_type is not None and int(span.quant_type) not in dequantizable_types()})
-    if unsupported:
-        raise refuse(f"типы квантования GGUF {', '.join(unsupported)} не поддерживаются")
-    try:
-        qwen3_gguf.require_known_encoder_names([span.name for span in layout.spans], keep_layers, source=gguf_file, owner=_SERVICE, logger=log)
-    except ValueError as exc:
-        raise refuse(str(exc), logged=True) from exc
+    qwen3vl_encoder.require_gguf_text_half(gguf_file, directory, format_id=format_id, keep_layers=keep_layers, owner=_OWNER, service=_SERVICE, field=_GGUF_FIELD, logger=log)
 
 
 def build_gguf_text_encoder_meta(directory: Path, gguf_file: Path, *, format_id: str, keep_layers: int = ENCODER_KEEP_LAYERS) -> Any:
-    """The TEXT-mode encoder (`Qwen3VLTextModel` of `directory`'s config, truncated to `keep_layers`) on `meta`,
-    with a `runtime.gguf_layers` module (compute bf16) for every weight `gguf_file` stores block-quantized
-    (the linears and `embed_tokens`); the F32 norms stay ordinary parameters (bf16 after the spec's cast).
-    `format_id` is the client's id of the file (refusal texts only).
+    """The TEXT-mode encoder (`build_text_encoder_meta`) on `meta`, checked first (`require_gguf_text_encoder`),
+    with the GGUF layers of `gguf_file` (`qwen3vl_encoder.swap_gguf_text_layers`). `format_id` is the client's id
+    of the file (refusal texts only).
 
     # Raises
-    `ValueError` / `FileNotFoundError` from `require_gguf_text_encoder` and
-    `_truncated_config`; `ValueError` when a quantized tensor names no linear
-    / embedding (`gguf_layers.swap_gguf_modules`).
+    `ValueError` / `FileNotFoundError` from `require_gguf_text_encoder` and `build_text_encoder_meta`;
+    `ValueError` from `qwen3vl_encoder.swap_gguf_text_layers`.
     """
-    from ...runtime.gguf_layers import swap_gguf_modules
-
     require_gguf_text_encoder(gguf_file, directory, format_id=format_id, keep_layers=keep_layers)
     model = build_text_encoder_meta(directory, mode=EncoderMode.TEXT, keep_layers=keep_layers)
-    quant_types = qwen3_gguf.gguf_encoder_quant_types(read_container_layout(gguf_file).spans, keep_layers)
-    swapped = swap_gguf_modules(model, quant_types, compute_dtype=torch.bfloat16)
-    log.info("%s: GGUF %s — %d слоёв GGUF, распаковка в bfloat16 при каждом проходе", _OWNER, gguf_file.name, swapped)
-    return model
+    return qwen3vl_encoder.swap_gguf_text_layers(model, gguf_file, keep_layers=keep_layers, owner=_OWNER, logger=log)
 
 
 # =====================================================================
@@ -670,8 +523,9 @@ def run_text_encoder(handle: TextEncoderHandle, batch: TokenBatch) -> EncodedTex
     returned, padding included.
 
     # Raises
-    `ValueError` for a VL batch on a TEXT handle, or a sequence length that is
-    not a positive multiple of `TEXT_PAD_MULTIPLE` within `TEXT_MAX_TOKENS`.
+    `ValueError` for a VL batch on a TEXT handle, a sequence length that is not
+    a positive multiple of `TEXT_PAD_MULTIPLE` within `TEXT_MAX_TOKENS`, or a
+    hidden-state count off the handle's `keep_layers`.
     """
     length = int(batch.input_ids.shape[1])
     if length < 1 or length % TEXT_PAD_MULTIPLE or length > TEXT_MAX_TOKENS:
@@ -682,32 +536,27 @@ def run_text_encoder(handle: TextEncoderHandle, batch: TokenBatch) -> EncodedTex
     input_ids = batch.input_ids.to(device)
     mask = batch.attention_mask.to(device)
     if batch.pixel_values is None:
-        output = handle.model(
+        hidden_states = qwen3vl_encoder.forward_hidden_states(
+            handle.model,
             input_ids=input_ids,
             attention_mask=mask,
             position_ids=reference_position_ids(mask),
-            output_hidden_states=True,
-            use_cache=False,
+            expected_layers=handle.keep_layers,
+            owner=_OWNER,
         )
     else:
         if handle.mode is not EncoderMode.VL_REFS:
             raise ValueError(f"{_OWNER}: изображения переданы энкодеру, загруженному без зрительной части")
         if batch.image_grid_thw is None:
             raise ValueError(f"{_OWNER}: у пакета с изображениями нет image_grid_thw")
-        output = handle.model(
+        hidden_states = qwen3vl_encoder.forward_hidden_states(
+            handle.model,
             input_ids=input_ids,
             attention_mask=mask,
             pixel_values=batch.pixel_values.to(device),
             image_grid_thw=batch.image_grid_thw.to(device),
-            output_hidden_states=True,
-            use_cache=False,
-        )
-    hidden_states = output.hidden_states
-    # embedding output + one state per kept layer; anything else means the
-    # recording contract of transformers changed under us.
-    if len(hidden_states) != handle.keep_layers + 1:
-        raise ValueError(
-            f"{_OWNER}: энкодер вернул {len(hidden_states)} скрытых состояний, ожидалось {handle.keep_layers + 1}"
+            expected_layers=handle.keep_layers,
+            owner=_OWNER,
         )
     stacked = torch.stack([hidden_states[k] for k in TEXT_OUTPUT_LAYERS], dim=1)  # (1, 8, L, hidden)
     tokens = stacked.permute(0, 2, 1, 3).reshape(length, -1).to(torch.bfloat16)

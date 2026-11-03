@@ -10,7 +10,8 @@ diffusers configs, the curated SDXL inpainting model and the FLUX.2 klein 4B and
 (BFL bf16 files + unsloth GGUF transformer and Qwen3 encoder quants; for 9B also the gated
 uncensored encoder with its GGUF quants, and the stock encoder's configs as their own spec)
 and the FLUX.3 klein package (gated BFL base + native DiTs + bf16 Qwen3-VL encoder, unsloth
-GGUF DiT quants, official Qwen GGUF encoder quants), FLUX.1 Fill (GGUF quants + the diffusers
+GGUF DiT quants, official Qwen GGUF encoder quants), Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo
+(bf16 and GGUF DiT, Qwen3-VL encoder with its vision file), FLUX.1 Fill (GGUF quants + the diffusers
 components of `ostris/Flex.1-alpha`), the three watermark-removal networks (checkpoints on Google
 Drive, upstream code at pinned GitHub commits) and MangaOCR PyTorch. The Python backend never
 downloads these; it receives the resolved directory or file paths from Rust and loads offline. Plus
@@ -48,6 +49,12 @@ that are not file lists of a catalog: `reline.rs` (a third party's live model li
   `flux3_klein_encoder_relative_path` (package-root-relative component paths, valid for a
   manual root too), `flux3_klein_spec_role`. The format lists are `ms_config`'s
   (`Flux3DitFormat`, `Flux3EncoderFormat`).
+- Fibo 2.0 Edit Turbo, Qwen Image 2.1 Turbo (`external_catalog/fibo2_edit.rs`, `qwen_image21.rs`,
+  re-exported likewise): 11 `Shared` specs each under `ms_config::fibo2_edit_dir` / `qwen_image21_dir`
+  at the layout of the test install, so it is adopted by hash. Lookups: `*_dit_spec`,
+  `*_encoder_spec`, `*_package_specs` (a GGUF encoder brings the vision file),
+  `*_dit_relative_path`, `*_encoder_relative_path`, `*_VISION_PATH`, `*_spec_role`. The format list
+  is `ms_config`'s (`EditDitFormat`, `EditEncoderFormat`).
 - FLUX.1 Fill, watermark, MangaOCR PyTorch (`external_catalog/flux1_fill.rs`, `watermark.rs`,
   `manga_ocr.rs`, detail in `external_catalog/MODULE_README.md`): the first two keep the layouts
   the backend's former downloads wrote, so existing files are adopted by hash. The quant list is
@@ -89,7 +96,8 @@ that are not file lists of a catalog: `reline.rs` (a third party's live model li
   (`ensure_main_repo_entry`, wrapped by every `ensure_*`). `MainRepoEntry::requires` names the
   entries a run also needs: an ensure fetches them first, in one call, so the shared Paddle
   detector and the LaMa config are listed once. `lama_v2_config` is reachable only that way, it
-  has no leaf. `ModelRuntime` is the registry's own runtime enum: `ms-local-ai` sits above this
+  has no leaf. A model row may carry localized notes (Fibo and Qwen Image: their licence, Fibo also
+  the files it shares with FLUX.3). `ModelRuntime` is the registry's own runtime enum: `ms-local-ai` sits above this
   crate and owns the mapping (`model_runtime_platform_feature`,
   `model_runtime_availability`). Pure data; the tree holds no filesystem or network access. Its
   one runtime-built row is `watermark_removal` (the code specs come from a parsed manifest, so a
@@ -132,8 +140,8 @@ Download flow for one spec (`<side_models>/<spec.dir>`; marker and staging per `
 `Exclusive` = `.ms_model_complete.json` + `.download/`, `Shared` =
 `.ms_model_complete.<id>.json` + `.download/<id>/`):
 1. validate the spec; take the process-wide per-spec busy guard (`Busy` for a second call);
-   for a `gated` Hugging Face spec (`ExternalModelSpec::gated_repo`) with any file not at its
-   exact size (stat only), run the access probe once with the download's cancel flag — a
+   for a `gated` Hugging Face spec (`ExternalModelSpec::gated_repo`) with any file neither at
+   its exact size nor reusable (`seed::nothing_to_fetch`, stat only), run the access probe once with the download's cancel flag — a
    definite refusal (`HfAccess::refuses_download`) ends here with `AccessDenied`, nothing on
    disk touched; `Unreachable` proceeds (the transfer retries and maps a real 401 / 403);
 2. move the completion marker into `<staging>/previous_marker.json` (no reader sees
@@ -141,8 +149,9 @@ Download flow for one spec (`<side_models>/<spec.dir>`; marker and staging per `
 3. discard staged parts that belong to a different spec identity (its file paths are merged
    into `abandoned_files.json` first, because that interrupted download may already have
    published some files), write `in_progress.json`;
-4. per `Direct` file: `fetch_verified` with the pin — keep an existing file of exact size
-   whose sha256 matches; otherwise resume `<staging>/<path>.part` (prefix rehashed, bound to
+4. per `Direct` file: when it is absent at its target and a catalog twin is on disk, seed it
+   (`seed.rs`: hard link, or a cancellable copy; a failure is logged and changes nothing);
+   then `fetch_verified` with the pin — keep an existing file of exact size whose sha256 matches; otherwise resume `<staging>/<path>.part` (prefix rehashed, bound to
    the server's object identity), retrying transient failures; verify size, then sha256;
    fsync; replace-rename into place. Per `ZipMember` file, under the waiting busy id
    `external-member:<final path>` (specs sharing the file serialize): keep a published file
@@ -197,11 +206,14 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
 - `waifu2x.rs` + `waifu2x/install.rs` + `waifu2x/tests.rs`: the package. Edit `PLATFORM_PACKAGE` to
   move a pin; a new pin is a new generation folder. `legacy_install_present` tells the unversioned
   layout of older builds, which `probe` rightly calls unavailable, from an unfinished install.
-- `disk_usage.rs`: `scan` over the roots (each physical file once, `PhysicalFileId`; links
+- `disk_usage.rs`: `scan` over the roots (each physical file once, `PhysicalFileId`: device + inode
+  on unix, volume serial + file index on Windows, so a hard link counts once there too; links
   followed to measure, after the real trees, so `linked_outside_bytes` is what lies outside every
   root), `LEGACY_LEFTOVER_GLOBS` (the one list of what the former Python downloader leaves),
   `remove_leftovers`. Edit when a leftover name changes. A leftover is never reported through a
   link, and no delete goes through one.
+- `seed.rs` + `seed/tests.rs`: seed by pin, the stat-only `reusable_bytes` and `nothing_to_fetch`.
+  Edit for what may stand in for a file. Its tests prove the twin's bytes and inode survive.
 - `store_revision.rs`: the revision counter. Edit never for a new caller: call `bump` after a
   change of the files.
 - `external/tests.rs`: downloader tests over an in-memory fetcher in a self-removing temp
@@ -211,6 +223,8 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
   model or move a pin.
 - `external_catalog/flux2_klein.rs`: the FLUX.2 klein 4B / 9B specs, lookups and their tests
   (see `external_catalog/MODULE_README.md`).
+- `external_catalog/fibo2_edit.rs`, `qwen_image21.rs`, `edit_package_tests.rs`: Fibo and Qwen Image
+  (same readme).
 - `external_catalog/flux1_fill.rs`, `watermark.rs`, `manga_ocr.rs`: FLUX.1 Fill, the watermark
   networks and MangaOCR PyTorch (same document).
 - `external_catalog/flux3_klein.rs`: the FLUX.3 klein specs, lookups and their tests (same
@@ -325,6 +339,18 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
   library is unloaded before the marker goes. A library that a run loaded after that, on Windows,
   comes back as `InUse`; the marker is already gone then, so the package reads missing and the same
   call finishes the job.
+- Seed by pin (`seed.rs`; `ms-model-store`'s controller and the Models panel read `reusable_bytes`
+  for the price they show): model directories stay separate; two models holding one pin are two
+  names of one inode, or two copies across filesystems. A twin is any catalog file with the same
+  `(size, sha256)` at its exact size, whatever its model's state, so a seed is only a candidate:
+  keep-by-hash decides. A wrong twin costs one hash and a download that publishes by replace-rename,
+  and nothing ever opens a twin for writing. The source is canonicalized before `hard_link`. Delete,
+  tombstone and refcount see names only, so a delete leaves the other model `Installed`. Disk totals
+  count the inode once (`PhysicalFileId`). A seed runs only on an explicit download, never on a
+  status probe: adoption stays the one thing that happens without a click. A file that is present
+  with the wrong size is the download's business, never replaced by a seed. A marker never follows
+  an unsynced seeded name: a failed directory fsync takes the name back (never the source) and the
+  file goes to the normal download, and a name that cannot be removed either ends the job as `Io`.
 - Gated access: `gated` is catalog data (never part of the marker identity). The preflight
   runs only inside `download_external_model` / `download_with`; adoption and
   `verify_external_model` never touch the network, and a complete install of a gated spec
@@ -393,6 +419,8 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
 - New FLUX.3 klein format: extend `ms_config::Flux3DitFormat` / `Flux3EncoderFormat`, then
   `external_catalog/flux3_klein.rs` (its exhaustive matches force a spec and a relative path)
   plus the row in `tools/model_pins/sources.json`.
+- New Fibo or Qwen Image format: `ms_config::EditDitFormat` / `EditEncoderFormat`, then both
+  catalog files (the exhaustive matches force it) plus the rows in `tools/model_pins/sources.json`.
 - Moving a pin: change revision and the changed file rows together; installs of the old pin
   then read `Missing` and a re-download keeps unchanged files.
 - Delete behaviour, tombstone, refcount: `external.rs` + `external/tests.rs`; main-repository

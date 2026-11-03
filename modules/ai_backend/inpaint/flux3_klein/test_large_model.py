@@ -43,7 +43,9 @@ from ...runtime.large_models.planner import Planned
 from ...runtime.large_models.spec import ExecDevice, RequestShape
 from ...runtime.large_models.tiers import RamStep, Steps, Tier, VramStep
 from ...runtime.residency.arbiter import ResidencyArbiter
-from . import autoencoder, large_model, loading, packing, quant
+from ..edit_engine import flux2_autoencoder as autoencoder
+from ..edit_engine.run_options import ENCODER_IMAGES_ALL, ENCODER_IMAGES_NONE, EncoderImages
+from . import large_model, loading, packing, quant
 from . import text_encoder as te
 from ._service_test_fixtures import FakeProbes
 from .config import ENCODER_BF16_SOURCE, EncoderSource, WeightFormat, read_package_config, resolve_model_files
@@ -54,6 +56,10 @@ from .test_loading import _config_json, _fp8r_checkpoint, _nvfp4_checkpoint, _so
 from .test_text_encoder import _full_model, _tiny_config, _write_checkpoint
 
 _TINY_AE = autoencoder.AeConfig(embed_dim=4, ch=32, ch_mult=(1, 1), num_res_blocks=1)
+
+
+#: The switches that ask for each encoder build (the build is derived from them).
+_IMAGES_OF = {EncoderMode.TEXT: ENCODER_IMAGES_NONE, EncoderMode.VL_REFS: ENCODER_IMAGES_ALL}
 
 
 def _options(root: Path, **overrides: Any) -> Flux3Options:
@@ -131,7 +137,7 @@ class RuleTests(unittest.TestCase):
             _options(root, reference_max_pixels=128 * 128),
             _options(root, vram_step=VramStep.MIN, ram_step=RamStep.RUN),
             _options(root, device="cuda:1"),
-            _options(root, encoder_mode=EncoderMode.VL_REFS),
+            _options(root, encoder_images=ENCODER_IMAGES_ALL),
             _options(root, encoder_on_cpu=True),
         )
         for options in same:
@@ -150,7 +156,7 @@ class RuleTests(unittest.TestCase):
         # The encoder key ignores the pipeline's choices; the host pin is the manager's suffix.
         for options in (_options(root, ae_dtype=AeDtype.BFLOAT16), _options(root, variant=WeightFormat.FP8R), _options(root, fp8_compute=Fp8Compute.DEQUANT)):
             self.assertEqual(large_model.encoder_key(options, "bf16", "cuda:0"), encoder)
-        self.assertEqual(large_model.encoder_key(_options(root, encoder_mode=EncoderMode.VL_REFS), "bf16", "cuda:0"), "flux3_klein_text_encoder:bf16|cuda:0|vl_refs|/fictional/flux3")
+        self.assertEqual(large_model.encoder_key(_options(root, encoder_images=ENCODER_IMAGES_ALL), "bf16", "cuda:0"), "flux3_klein_text_encoder:bf16|cuda:0|vl_refs|/fictional/flux3")
         pinned = _model_options(root, encoder_on_cpu=True)
         self.assertEqual(large_model.encoder_spec(EncoderMode.TEXT).key(pinned, "bf16", "cuda:0"), f"{encoder}|host_pin=encoder")
         self.assertEqual(large_model.pipeline_spec(AeDtype.FLOAT32).key(pinned, "nvfp4", "cuda:0"), key)
@@ -219,13 +225,39 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual((work["ref_encode"].pixels, work["ref_encode"].variant), (512 * 512, "float32"))
         self.assertEqual((work["denoise"].tokens, work["denoise"].passes), (64 * 48 + 32 * 32 + text, 8))
         self.assertEqual((work["decode"].pixels, work["decode"].variant), (1024 * 768, "float32"))
-        options = _model_options(root, encoder_mode=EncoderMode.VL_REFS, ae_dtype=AeDtype.BFLOAT16, vl_ref_max_pixels=64 * 64)
+        options = _model_options(root, encoder_images=ENCODER_IMAGES_ALL, ae_dtype=AeDtype.BFLOAT16, vl_ref_max_pixels=64 * 64)
         work = works(EncoderMode.VL_REFS, AeDtype.BFLOAT16, options)
         # 37 caption tokens + 4096 / 1024 image tokens + 2 wrappers = 43 -> 80.
         self.assertEqual((work["encode"].tokens, work["encode"].variant), (80, "vl"))
         self.assertEqual(work["decode"].variant, "bfloat16")
         unknown = RequestShape(width=64, height=64)
         self.assertEqual(large_model.encoder_spec(EncoderMode.TEXT).phases[0].work(unknown, _model_options(root)).tokens, 560)  # 512 -> padded
+
+    def test_the_encode_counts_only_the_images_the_encoder_sees(self) -> None:
+        """The encode's tokens count the subset the switches pick (region = #0); the AE work still counts every reference."""
+        root = Path("/fictional/flux3")
+        # A long caption keeps every count below the 4096 cap: 700 + 32 template tokens.
+        shape = large_model.request_shape(512, 512, [(512, 512), (256, 256), (128, 128)], caption="x" * 700, steps=4)
+        encode = large_model.encoder_spec(EncoderMode.VL_REFS).phases[0]
+        denoise = large_model.pipeline_spec(AeDtype.FLOAT32).phases[1]
+        per_image = {0: 512 * 512, 1: 256 * 256, 2: 128 * 128}  # all three under the 1 MP multi-reference cap
+
+        def image_tokens(indices: tuple[int, ...], cap: int) -> int:
+            return sum(min(cap, per_image[index]) // 1024 + 2 for index in indices)
+
+        cap = 512 * 512
+        cases = {
+            ENCODER_IMAGES_ALL: (0, 1, 2),
+            EncoderImages(region=True, references=False): (0,),
+            EncoderImages(region=False, references=True): (1, 2),
+        }
+        refs_tokens = sum(pixels // 256 for pixels in per_image.values())
+        for images, indices in cases.items():
+            with self.subTest(images=images.tag):
+                options = _model_options(root, encoder_images=images, vl_ref_max_pixels=cap)
+                expected = large_model._padded(732 + image_tokens(indices, cap))
+                self.assertEqual(encode.work(shape, options).tokens, expected)
+                self.assertEqual(denoise.work(shape, options).tokens, 32 * 32 + refs_tokens + expected)
 
 
 def _write_package(root: Path) -> None:
@@ -376,7 +408,7 @@ class ManagerEncoderTests(_Package):
         for mode in EncoderMode:
             with self.subTest(mode=mode):
                 reference, _report = te.load_text_encoder_model(self.root / "text_encoder", mode=mode, device="cpu", dtype=torch.bfloat16)
-                session = self._acquire_encoder(_RESIDENT, encoder_mode=mode)
+                session = self._acquire_encoder(_RESIDENT, encoder_images=_IMAGES_OF[mode])
                 with session:
                     state = session.run_phase("encode", lambda ctx: {key: value.clone() for key, value in ctx.module("encoder").state_dict().items()})
                 self.manager.unload()
@@ -405,7 +437,7 @@ class ManagerEncoderTests(_Package):
         self.assertGreater(rows["bf16"].dit_bytes, 0)
         self.assertIn("absent.gguf", rows["q4_k_m"].reason)
         # VL_REFS: a GGUF holds no vision tower, so its row is unavailable with the D6 reason.
-        vl = large_model.encoder_formats(_model_options(self.root, encoder_mode=EncoderMode.VL_REFS, encoder_formats=offered))
+        vl = large_model.encoder_formats(_model_options(self.root, encoder_images=ENCODER_IMAGES_ALL, encoder_formats=offered))
         self.assertTrue(vl["bf16"].available)
         self.assertFalse(vl["q8_0"].available)
         self.assertIn("GGUF", vl["q8_0"].reason)

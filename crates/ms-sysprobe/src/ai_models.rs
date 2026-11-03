@@ -81,6 +81,8 @@ pub mod registry;
 /// Process-wide revision of the on-disk model store.
 pub mod store_revision;
 pub mod disk_usage;
+/// Seed by pin: a missing file reuses a catalog twin already on disk.
+pub mod seed;
 /// Reline upscaling models: the live catalog, the installed files, download and delete.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reline;

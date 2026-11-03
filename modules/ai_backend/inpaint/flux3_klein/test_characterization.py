@@ -50,13 +50,14 @@ from typing import Any
 from PIL import Image
 
 from ...runtime.large_models.tiers import RamStep, Steps, VramStep
+from ..edit_engine.phases import Phase
+from ..edit_engine.run_options import ENCODER_IMAGES_ALL
 from . import service
 from ._service_test_fixtures import TEXT_LEN as _TEXT_LEN
 from ._service_test_fixtures import TEXT_REAL as _TEXT_REAL
 from ._service_test_fixtures import Recorder, ServiceRig
 from .config import WeightFormat
 from .params import MIN_REFERENCE_PIXELS, AeDtype, EncoderMode, Flux3Options, Flux3Request, Fp8Compute, default_seed
-from .phases import Phase
 
 #: The observer `info` keys every phase carries that do NOT depend on the
 #: options B5 removes. CONTRACT. `text_encoder_format` (the encoder's format id,
@@ -187,7 +188,7 @@ class ObserverSequenceContract(_ServiceCase):
         "text_one_ref": ({}, Flux3Request(caption="edit", references=(_reference(),)), (64, 64, 1)),
         "text_two_refs": ({}, Flux3Request(caption="mix", references=(_reference(), _reference(32))), (64, 64, 2)),
         "vl_refs_one_ref": (
-            {"encoder_mode": EncoderMode.VL_REFS},
+            {"encoder_images": ENCODER_IMAGES_ALL},
             Flux3Request(caption="edit", references=(_reference(),)),
             (64, 64, 1),
         ),
@@ -363,7 +364,7 @@ class LeaseContract(_ServiceCase):
 
     def test_a_refusal_before_the_lease_touches_nothing(self) -> None:
         with self.assertRaises(ValueError):
-            self._run(self._options(encoder_mode=EncoderMode.VL_REFS))
+            self._run(self._options(encoder_images=ENCODER_IMAGES_ALL))
         self.assertEqual(self.events, [])
         self._assert_resolved(0)
 

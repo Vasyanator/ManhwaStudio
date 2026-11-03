@@ -319,6 +319,18 @@ const NEEDS_9B_STOCK_ENCODER: &[&str] = &["flux2_klein_9b_base", "flux2_klein_9b
 const NEEDS_FLUX3_BASE: &[&str] = &["flux3_klein_base"];
 /// A DiT that reads the package-root config also needs it.
 const NEEDS_FLUX3_DIT_CONFIG: &[&str] = &["flux3_klein_base", "flux3_klein_dit_config"];
+/// A Fibo DiT needs the VAE.
+const NEEDS_FIBO2_EDIT_VAE: &[&str] = &["fibo2_edit_vae"];
+/// A Fibo bf16 encoder needs the base files.
+const NEEDS_FIBO2_EDIT_BASE: &[&str] = &["fibo2_edit_encoder_base"];
+/// A Fibo GGUF encoder is the text half: it needs the base files and the vision file too.
+const NEEDS_FIBO2_EDIT_BASE_AND_VISION: &[&str] = &["fibo2_edit_encoder_base", "fibo2_edit_vision"];
+/// A Qwen Image DiT needs the VAE.
+const NEEDS_QWEN_IMAGE21_VAE: &[&str] = &["qwen_image21_vae"];
+/// A Qwen Image bf16 encoder needs the base files.
+const NEEDS_QWEN_IMAGE21_BASE: &[&str] = &["qwen_image21_encoder_base"];
+/// A Qwen Image GGUF encoder is the text half: it needs the base files and the vision file too.
+const NEEDS_QWEN_IMAGE21_BASE_AND_VISION: &[&str] = &["qwen_image21_encoder_base", "qwen_image21_vision"];
 
 /// A pinned leaf that is always listed.
 const fn pinned(spec: &'static ExternalModelSpec, runtimes: &'static [ModelRuntime], depends_on: &'static [&'static str]) -> LeafEntry {
@@ -361,7 +373,7 @@ const fn model_with_notes(id: &'static str, kind: ModelType, name: &'static str,
 }
 
 /// The whole tree, in display order.
-static MODELS: [ModelEntry; 16] = [
+static MODELS: [ModelEntry; 18] = [
     model("manga_ocr", ModelType::TextRecognition, "MangaOCR", &[untitled(&[main_repo(&MANGA_OCR_BASE_ONNX, NATIVE_AND_BACKEND, &["manga_2025_onnx"]), main_repo(&MANGA_OCR_2025_ONNX, NATIVE_AND_BACKEND, &[]), pinned(&catalog::MANGA_OCR_BASE_TORCH, BACKEND, &[])])]),
     model(
         "paddle_ocr",
@@ -577,6 +589,66 @@ static MODELS: [ModelEntry; 16] = [
                 ],
             ),
         ],
+    ),
+    model_with_notes(
+        "fibo2_edit",
+        ModelType::Inpaint,
+        "Fibo 2.0 Edit Turbo",
+        &[
+            titled("base", "settings.models.part.base", &[pinned(&catalog::FIBO2_EDIT_VAE, BACKEND, &[]), pinned(&catalog::FIBO2_EDIT_ENCODER_BASE, BACKEND, &[])]),
+            titled(
+                "dit",
+                "settings.models.part.dit",
+                &[
+                    pinned(&catalog::FIBO2_EDIT_DIT_BF16, BACKEND, NEEDS_FIBO2_EDIT_VAE),
+                    pinned(&catalog::FIBO2_EDIT_DIT_GGUF_Q8_0, BACKEND, NEEDS_FIBO2_EDIT_VAE),
+                    pinned(&catalog::FIBO2_EDIT_DIT_GGUF_Q6_K, BACKEND, NEEDS_FIBO2_EDIT_VAE),
+                    pinned(&catalog::FIBO2_EDIT_DIT_GGUF_Q5_K_M, BACKEND, NEEDS_FIBO2_EDIT_VAE),
+                    pinned(&catalog::FIBO2_EDIT_DIT_GGUF_Q4_K_M, BACKEND, NEEDS_FIBO2_EDIT_VAE),
+                ],
+            ),
+            titled(
+                "text_encoder",
+                "settings.models.part.text_encoder",
+                &[
+                    pinned(&catalog::FIBO2_EDIT_ENCODER_BF16, BACKEND, NEEDS_FIBO2_EDIT_BASE),
+                    pinned(&catalog::FIBO2_EDIT_ENCODER_GGUF_Q8_0, BACKEND, NEEDS_FIBO2_EDIT_BASE_AND_VISION),
+                    pinned(&catalog::FIBO2_EDIT_ENCODER_GGUF_Q4_K_M, BACKEND, NEEDS_FIBO2_EDIT_BASE_AND_VISION),
+                    pinned(&catalog::FIBO2_EDIT_VISION, BACKEND, &[]),
+                ],
+            ),
+        ],
+        &["settings.models.note.fibo_licence", "settings.models.note.fibo_shares_files"],
+    ),
+    model_with_notes(
+        "qwen_image21",
+        ModelType::Inpaint,
+        "Qwen Image 2.1 Turbo",
+        &[
+            titled("base", "settings.models.part.base", &[pinned(&catalog::QWEN_IMAGE21_VAE, BACKEND, &[]), pinned(&catalog::QWEN_IMAGE21_ENCODER_BASE, BACKEND, &[])]),
+            titled(
+                "dit",
+                "settings.models.part.dit",
+                &[
+                    pinned(&catalog::QWEN_IMAGE21_DIT_BF16, BACKEND, NEEDS_QWEN_IMAGE21_VAE),
+                    pinned(&catalog::QWEN_IMAGE21_DIT_GGUF_Q8_0, BACKEND, NEEDS_QWEN_IMAGE21_VAE),
+                    pinned(&catalog::QWEN_IMAGE21_DIT_GGUF_Q6_K, BACKEND, NEEDS_QWEN_IMAGE21_VAE),
+                    pinned(&catalog::QWEN_IMAGE21_DIT_GGUF_Q5_K_M, BACKEND, NEEDS_QWEN_IMAGE21_VAE),
+                    pinned(&catalog::QWEN_IMAGE21_DIT_GGUF_Q4_K_M, BACKEND, NEEDS_QWEN_IMAGE21_VAE),
+                ],
+            ),
+            titled(
+                "text_encoder",
+                "settings.models.part.text_encoder",
+                &[
+                    pinned(&catalog::QWEN_IMAGE21_ENCODER_BF16, BACKEND, NEEDS_QWEN_IMAGE21_BASE),
+                    pinned(&catalog::QWEN_IMAGE21_ENCODER_GGUF_Q8_0, BACKEND, NEEDS_QWEN_IMAGE21_BASE_AND_VISION),
+                    pinned(&catalog::QWEN_IMAGE21_ENCODER_GGUF_Q4_K_M, BACKEND, NEEDS_QWEN_IMAGE21_BASE_AND_VISION),
+                    pinned(&catalog::QWEN_IMAGE21_VISION, BACKEND, &[]),
+                ],
+            ),
+        ],
+        &["settings.models.note.qwen_licence"],
     ),
     model("comic_text_detector", ModelType::Other, "ComicTextDetector", &[untitled(&[main_repo(&COMIC_TEXT_DETECTOR, BACKEND, &[])])]),
     model("reline", ModelType::Other, "Reline", &[untitled(&[store("reline", Artifact::Reline, BACKEND)])]),

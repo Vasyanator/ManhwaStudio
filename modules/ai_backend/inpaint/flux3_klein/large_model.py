@@ -16,7 +16,8 @@ Main responsibilities:
 - `pipeline_model_name` / `pipeline_spec` - one registered pipeline model per
   AE dtype (`flux3_klein.ae_<dtype>`); `encoder_model_name` / `encoder_spec` -
   one registered encoder model per encoder mode
-  (`flux3_klein_text_encoder.<text|vl_refs>`); `model_specs` - all four, every
+  (`flux3_klein_text_encoder.<text|vl_refs>`, the build
+  `Flux3Options.encoder_images` asks for); `model_specs` - all four, every
   one of family `FAMILY`;
 - `pipeline_key` / `encoder_key` - one manager handle per loaded byte set of
   each handle (the manager adds the encoder's host pin, `LargeModelSpec.key`);
@@ -75,7 +76,7 @@ Notes:
   callables see no format), so another encoder format's `formats` row is
   planned with the selected one's activation cost (display only).
 - Torch-free at import: the loader callables import `loading` /
-  `autoencoder` / `text_encoder` on call and look them up as
+  `edit_engine.flux2_autoencoder` / `text_encoder` on call and look them up as
   `<module>.<name>` (the tests patch them there); `runtime.qwen3_gguf` builds
   its name tables (transformers) only when a GGUF name is seen.
 """
@@ -91,13 +92,26 @@ from pathlib import Path
 from typing import Any, assert_never
 
 from ...runtime import qwen3_gguf
-from ...runtime.encoder_truncation import keep_layers_for_hidden_states
 from ...runtime.large_models.paired import PairPhases
-from ...runtime.large_models.spec import ComponentSpec, ExecDevice, FormatInfo, LargeModelSpec, PhaseSpec, PhaseWork, RequestShape, Role
+from ...runtime.large_models.spec import ComponentSpec, FormatInfo, LargeModelSpec, PhaseSpec, PhaseWork, RequestShape, Role
+from ..edit_engine.spec_parts import (
+    COMPONENT_AE,
+    COMPONENT_DIT,
+    COMPONENT_ENCODER,
+    FLOAT_TOKENS,
+    PHASE_DECODE,
+    PHASE_DENOISE,
+    PHASE_ENCODE,
+    PHASE_REF_ENCODE,
+    encoder_component,
+    encoder_format_rows,
+)
 from .config import (
+    ENCODER_KEEP_LAYERS,
     TEXT_MAX_TOKENS,
-    TEXT_OUTPUT_LAYERS,
     TEXT_PAD_MULTIPLE,
+    VL_PIXELS_PER_TOKEN,
+    VL_WRAPPER_TOKENS_PER_REFERENCE,
     DitSource,
     EncoderSource,
     GgufDit,
@@ -123,15 +137,6 @@ FAMILY = "flux3_klein"
 #: Model-name / residency-key prefix of the text-encoder handle.
 ENCODER_MODEL = "flux3_klein_text_encoder"
 
-COMPONENT_DIT = "dit"
-COMPONENT_ENCODER = "encoder"
-COMPONENT_AE = "ae"
-
-PHASE_ENCODE = "encode"
-PHASE_REF_ENCODE = "ref_encode"
-PHASE_DENOISE = "denoise"
-PHASE_DECODE = "decode"
-
 #: The two-handle rule's phase names (`runtime.large_models.paired`): the
 #: pipeline's phases bound the run; the encoder runs beside the pipeline's
 #: `ref_encode`-state weights (a run enters `ref_encode` placement before it
@@ -150,20 +155,12 @@ ENCODE_VARIANT_TEXT = "text"
 ENCODE_VARIANT_VL = "vl"
 ENCODE_VARIANT_GGUF = "text_gguf"
 
-#: Decoder layers the encoder keeps (the rule: `runtime.encoder_truncation`).
-ENCODER_KEEP_LAYERS = keep_layers_for_hidden_states(TEXT_OUTPUT_LAYERS)
-
 #: Chat-template tokens around a caption, upper bound (`<|im_start|>user\n` ...
 #: `<|im_end|>\n<|im_start|>assistant\n` is about ten).
 _TEMPLATE_TOKEN_BOUND = 32
 
 #: Prompt length the forecast assumes when the caller does not know the caption.
 DEFAULT_PROMPT_TOKENS = 512
-
-#: VL mode: pixels per LLM token of a reference and the wrapper tokens per image
-#: (`text_encoder.VL_PIXELS_PER_TOKEN`, `VL_WRAPPER_TOKENS_PER_REFERENCE`).
-_VL_PIXELS_PER_TOKEN = 32 * 32
-_VL_WRAPPER_TOKENS = 2
 
 #: Single-reference canvas cap and per-reference cap of a multi-reference edit
 #: (`packing.MATCH_MAX_PIXELS`, `packing.MULTI_REFERENCE_MAX_PIXELS`).
@@ -174,9 +171,8 @@ _MULTI_REFERENCE_MAX_PIXELS = 1024 * 1024
 #: quantized layers (`quant.QUANT_SUFFIXES`): both stay as stored on the device.
 _EIGHT_BIT_TOKENS = frozenset({"F8_E4M3", "F8_E5M2", "U8"})
 _QUANT_LEAVES = frozenset({"weight_scale", "weight_scale_2", "input_scale"})
-_FLOAT_TOKENS = frozenset({"F16", "BF16", "F32", "F64"})
 
-#: State keys of the AE's BatchNorm statistics: never cast (`autoencoder._BN_PREFIX`).
+#: State keys of the AE's BatchNorm statistics: never cast (`flux2_autoencoder._BN_PREFIX`).
 _AE_BN_PREFIX = "bn."
 
 _DIT_CONTENT_MODES = ("image", "image_cond")
@@ -343,10 +339,17 @@ def _reference_pixels(shape: RequestShape, options: Flux3Options) -> list[int]:
 
 
 def _text_tokens(shape: RequestShape, options: Flux3Options) -> int:
-    """Padded encoder sequence length (= the DiT's text tokens) of the request, upper bound."""
+    """Padded encoder sequence length (= the DiT's text tokens) of the request, upper bound.
+
+    In `VL_REFS` only the references the encoder sees (`options.encoder_images`,
+    region = `shape.references[0]`) add image tokens; the preparation cap still
+    counts every reference (the encoder sees the prepared images).
+    """
     prompt = DEFAULT_PROMPT_TOKENS if shape.prompt_tokens is None else shape.prompt_tokens
     if options.encoder_mode is EncoderMode.VL_REFS:
-        images = sum(min(options.vl_ref_max_pixels, pixels) // _VL_PIXELS_PER_TOKEN + _VL_WRAPPER_TOKENS for pixels in _reference_pixels(shape, options))
+        pixels = _reference_pixels(shape, options)
+        seen = options.encoder_images.indices(len(pixels)) if pixels else ()
+        images = sum(min(options.vl_ref_max_pixels, pixels[index]) // VL_PIXELS_PER_TOKEN + VL_WRAPPER_TOKENS_PER_REFERENCE for index in seen)
         prompt += images
     return _padded(prompt)
 
@@ -409,7 +412,7 @@ def dit_device_itemsize(file_key: str, dtype_token: str) -> int | None:
     """Device bytes per element of a DiT tensor: quantized payloads as stored, other floats bf16 (2)."""
     if file_key.rpartition(".")[2] in _QUANT_LEAVES or dtype_token in _EIGHT_BIT_TOKENS:
         return None
-    return 2 if dtype_token in _FLOAT_TOKENS else None
+    return 2 if dtype_token in FLOAT_TOKENS else None
 
 
 def _dit_files(model_options: Flux3ModelOptions, weight_format: str) -> list[Path]:
@@ -466,16 +469,9 @@ def _encoder_component(mode: EncoderMode) -> ComponentSpec:
         options = model_options.options
         return text_encoder_files(options.model_root, encoder_source(options, weight_format))
 
-    def state_keys_of(file_key: str) -> tuple[str, ...]:
-        found = state_key(file_key)
-        return () if found is None else (found,)
-
     def block_of(state_key: str) -> str | None:
         match = layer.match(state_key)
         return match.group(1) if match else None
-
-    def device_itemsize(file_key: str, dtype_token: str) -> int | None:
-        return 2 if dtype_token in _FLOAT_TOKENS else None
 
     def build_meta(model_options: Flux3ModelOptions, weight_format: str) -> Any:
         from . import text_encoder
@@ -487,26 +483,7 @@ def _encoder_component(mode: EncoderMode) -> ComponentSpec:
             return text_encoder.build_gguf_text_encoder_meta(directory, source.path, format_id=source.id, keep_layers=ENCODER_KEEP_LAYERS)
         return text_encoder.build_text_encoder_meta(directory, mode=mode, keep_layers=ENCODER_KEEP_LAYERS)
 
-    def convert(file_key: str, tensor: Any) -> Iterator[tuple[str, Any]]:
-        import torch
-
-        # Floats (the shards' bf16, a GGUF's F32 norms) become bf16; a GGUF's
-        # block-quantized `uint8` rows stay as stored for `gguf_layers`.
-        found = state_key(file_key)
-        if found is not None:
-            yield found, tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
-
-    return ComponentSpec(
-        COMPONENT_ENCODER,
-        Role.ENCODER,
-        files,
-        block_of,
-        state_keys_of=state_keys_of,
-        device_itemsize=device_itemsize,
-        exec_devices_allowed=frozenset({ExecDevice.RUN_DEVICE, ExecDevice.CPU}),
-        build_meta=build_meta,
-        convert=convert,
-    )
+    return encoder_component(state_key=state_key, files=files, block_of=block_of, build_meta=build_meta)
 
 
 def _ae_itemsize(ae_dtype: AeDtype) -> int:
@@ -526,19 +503,19 @@ def _ae_component(ae_dtype: AeDtype) -> ComponentSpec:
         return [package_ae_file(model_options.options.model_root)]
 
     def device_itemsize(file_key: str, dtype_token: str) -> int | None:
-        if file_key.startswith(_AE_BN_PREFIX) or dtype_token not in _FLOAT_TOKENS:
+        if file_key.startswith(_AE_BN_PREFIX) or dtype_token not in FLOAT_TOKENS:
             return None
         return itemsize
 
     def build_meta(model_options: Flux3ModelOptions, weight_format: str) -> Any:
-        from . import autoencoder
+        from ..edit_engine import flux2_autoencoder as autoencoder
 
         return autoencoder.build_autoencoder_meta()
 
     def convert(file_key: str, tensor: Any) -> Iterator[tuple[str, Any]]:
         import torch
 
-        from . import autoencoder
+        from ..edit_engine import flux2_autoencoder as autoencoder
 
         dtype = torch.float32 if ae_dtype is AeDtype.FLOAT32 else torch.bfloat16
         yield file_key, autoencoder.ae_tensor_cast(dtype)(file_key, tensor)
@@ -589,15 +566,14 @@ def encoder_formats(model_options: Flux3ModelOptions) -> dict[str, FormatInfo]:
     count - index (the client offers bf16 first).
     """
     options = model_options.options
-    count = len(options.encoder_formats)
-    result: dict[str, FormatInfo] = {}
-    for index, source in enumerate(options.encoder_formats):
+
+    def availability(source: EncoderSource) -> tuple[str | None, int]:
         reason, size = text_encoder_availability(options.model_root, source)
         if reason is None and source.is_gguf and options.encoder_mode is EncoderMode.VL_REFS:
-            reason = f"FLUX.3 klein: текстовый энкодер «{source.id}» (GGUF) работает только в текстовом режиме: режим «{EncoderMode.VL_REFS.value}» показывает референсы зрительной части Qwen3-VL, которой в GGUF нет"
-            size = 0
-        result[source.id] = FormatInfo(available=reason is None, reason=reason, dit_bytes=size, compute_path=PATH_GGUF if source.is_gguf else PATH_NATIVE, quality_rank=count - index)
-    return result
+            return f"FLUX.3 klein: текстовый энкодер «{source.id}» (GGUF) работает только в текстовом режиме: режим «{EncoderMode.VL_REFS.value}» показывает референсы зрительной части Qwen3-VL, которой в GGUF нет", 0
+        return reason, size
+
+    return encoder_format_rows(options.encoder_formats, availability=availability, compute_path=lambda source: PATH_GGUF if source.is_gguf else PATH_NATIVE)
 
 
 def _host_pin(model_options: Flux3ModelOptions) -> tuple[str, ...]:

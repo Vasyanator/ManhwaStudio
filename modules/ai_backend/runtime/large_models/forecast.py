@@ -20,7 +20,9 @@ Arithmetic (all bytes):
   compute component (`prefetch_depth + 1` largest remaining blocks) + margin
   (`margin_fraction` of that sum, at most `margin_cap_bytes`) + runtime overhead;
 - phase host peak = baseline RSS + host-resident weights + CPU activation +
-  host staging when blocks stream from disk;
+  the phase's extra host bytes (`PhaseWork.extra_host_bytes`: per-run tensors
+  that are not weights, wherever the phase executes) + host staging when
+  blocks stream from disk;
 - transition peak = max(before, after) of the weights + ONE unit in flight
   (largest moving block or tensor; on the DEVICE side only among the
   components whose device bytes change: a CPU-executed component read into or
@@ -53,6 +55,8 @@ overhead, no device margin):
 - a state's weights are (0, device + host weights);
 - a phase's host peak = baseline + all its weights + its activation (the
   DEVICE cost entry's bytes x reserved factor: the same tensors, now in RAM)
+  + its extra device bytes + its extra host bytes (each counted once: only
+  device-side bytes fold, the extra host bytes already are host bytes)
   + any staging; its seconds come from the CPU cost entry, and the phase is
   never `calibrated` (no table measures a host-executed device phase);
 - a transition's host peak = baseline + max(before, after) of all weights +
@@ -95,7 +99,8 @@ class PhaseForecast:
 
     `calibrated` is whether this entry's activation and seconds come from a
     measured cost entry of a calibrated table; transitions and the idle state
-    carry no activation and are always `True`.
+    carry no activation and are always `True`. `host_activation` also holds
+    the phase's `PhaseWork.extra_host_bytes`.
     """
 
     device_peak: int
@@ -255,7 +260,9 @@ class _Calc:
         activation = cost.fixed_bytes + cost.bytes_per_token * work.tokens + cost.bytes_per_pixel * work.pixels
         reserved = int(activation * cost.reserved_factor)
         on_device = exec_kind == EXEC_DEVICE and not self.host_device
-        device_act, host_act = (reserved + work.extra_device_bytes, 0) if on_device else (0, reserved + work.extra_device_bytes)
+        # `extra_host_bytes` lives in RAM wherever the phase executes; it is
+        # never a device-side byte, so the host-run-device fold cannot count it twice.
+        device_act, host_act = (reserved + work.extra_device_bytes, work.extra_host_bytes) if on_device else (0, reserved + work.extra_device_bytes + work.extra_host_bytes)
 
         device_w, host_w = self.weights(state)
         constants = self.tables.device

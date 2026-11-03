@@ -20,6 +20,7 @@ Notes:
   catalog, and the status it decides is read every frame.
 - `adoptable` is the stat-only `unmarked_files_present`: nothing here hashes. Only a click on the
   row does, through a job.
+- `reusable_bytes` is read here too, for what a row offers: it is stat-only, like the rest.
 */
 
 use std::collections::HashMap;
@@ -35,6 +36,7 @@ use ms_sysprobe::ai_models::disk_usage::{self, DiskUsage, PhysicalFileId};
 use ms_sysprobe::ai_models::external::{ExternalDiskFacts, ExternalModelSpec, ExternalModelStatus, delete_leftovers, external_model_disk_facts, external_model_status, unmarked_files_present};
 use ms_sysprobe::ai_models::external_catalog::all_specs;
 use ms_sysprobe::ai_models::registry::{Artifact, MainRepoEntry, all_leaves, leaf};
+use ms_sysprobe::ai_models::seed;
 use ms_sysprobe::ai_models::{MainRepoStatus, main_repo_own_paths, main_repo_status};
 use ms_thread as thread;
 
@@ -86,6 +88,9 @@ pub(super) enum LeafFacts {
         adoptable: bool,
         /// Files a failed delete left behind.
         delete_leftovers: usize,
+        /// What a download would not transfer because a catalog twin is on disk
+        /// (`seed::reusable_bytes`); zero for an installed spec.
+        reusable_bytes: u64,
     },
     /// A main-repository entry.
     MainRepo {
@@ -167,8 +172,10 @@ pub(super) fn probe_store(roots: &ScanRoots, cancel: &AtomicBool) -> Option<Stor
         let facts = match entry.artifact {
             Artifact::Pinned(spec) => {
                 let disk = external_model_disk_facts(side_models_root, spec);
+                let status = external_model_status(side_models_root, spec);
                 LeafFacts::Pinned {
-                    status: external_model_status(side_models_root, spec),
+                    reusable_bytes: if status == ExternalModelStatus::Installed { 0 } else { seed::reusable_bytes(side_models_root, spec, &catalog) },
+                    status,
                     files: pinned_files(side_models_root, spec, &disk),
                     own_bytes: pinned_own_bytes(spec, &disk, &catalog),
                     adoptable: unmarked_files_present(side_models_root, spec),
@@ -506,6 +513,34 @@ mod tests {
     fn a_set_cancel_ends_the_probe() {
         let root = temp_root();
         assert!(probe_store(&roots_in(root.path()), &AtomicBool::new(true)).is_none());
+    }
+
+    /// A file of the real catalog that a spec in another directory lists with the same pin.
+    fn catalog_twin() -> (&'static ExternalModelSpec, &'static ExternalModelSpec, u64, &'static str) {
+        let catalog = all_specs();
+        catalog
+            .iter()
+            .flat_map(|spec| spec.files.iter().map(move |file| (*spec, file)))
+            .find_map(|(spec, file)| catalog.iter().find(|other| other.dir != spec.dir && other.files.iter().any(|twin| twin.size == file.size && twin.sha256 == file.sha256)).map(|other| (spec, *other, file.size, file.sha256)))
+            .unwrap_or_else(|| panic!("the catalog holds no two files with one pin"))
+    }
+
+    #[test]
+    fn the_probe_reports_what_a_twin_on_disk_saves() {
+        let root = temp_root();
+        let (spec, twin, size, sha256) = catalog_twin();
+        let reusable = |root: &Path| {
+            let snapshot = probe_store(&roots_in(root), &AtomicBool::new(false)).unwrap_or_else(|| panic!("not cancelled"));
+            let Some(LeafFacts::Pinned { reusable_bytes, .. }) = snapshot.leaves.get(spec.id) else { panic!("no facts for {}", spec.id) };
+            *reusable_bytes
+        };
+        assert_eq!(reusable(root.path()), 0, "nothing on disk");
+        let file = twin.files.iter().find(|file| file.size == size && file.sha256 == sha256).unwrap_or_else(|| panic!("the twin lists it"));
+        let path = twin.local_dir(root.path()).join(file.path);
+        std::fs::create_dir_all(path.parent().unwrap_or(root.path())).unwrap_or_else(|err| panic!("{err}"));
+        // Sparse: only the length is read.
+        std::fs::File::create(&path).and_then(|created| created.set_len(size)).unwrap_or_else(|err| panic!("{err}"));
+        assert!(reusable(root.path()) >= size);
     }
 
     /// The detector on disk is no byte of any script's own, whatever the status says.

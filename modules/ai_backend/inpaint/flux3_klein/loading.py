@@ -26,7 +26,8 @@ Key declarations:
 - `load_dit()` -> `LoadedDit` (the standalone loader of the safetensors
   exports: parity script, tests)
 - `require_flow_map()`, `dit_tensor_cast()`, `convert_dit_tensor()`
-- `require_gguf_dit()`, `gguf_dit_quant_types()` (GGUF header checks)
+- `gguf_dit_layout()`, `require_gguf_dit()` (GGUF header checks over
+  `edit_engine.gguf_dit`, bound to this model)
 
 Notes:
 - The cast rule follows black-forest-labs/flux-3-image-klein
@@ -69,7 +70,8 @@ from ...runtime.safetensors_stream import (
     read_safetensors_header,
 )
 from ...runtime.safetensors_stream import TensorSpan
-from ...runtime.tensor_container import ContainerLayout, read_container_layout
+from ...runtime.tensor_container import ContainerLayout
+from ..edit_engine import gguf_dit
 from .config import (
     FLOW_MAP_KEY,
     DitSource,
@@ -230,108 +232,42 @@ def build_dit_meta(files: ModelFiles, config: PackageConfig, *, variant: DitSour
     return dit
 
 
-#: Owner of the GGUF DiT refusals: the wire field that names the format.
-_GGUF_FIELD = "format"
-
 #: Plain (unquantized) GGUF tensor types a DiT may carry; each becomes bf16.
 _GGUF_PLAIN_TOKENS = frozenset({"F32", "F16", "BF16"})
 
-#: How many names a refusal lists.
-_NAMES_IN_MESSAGE = 5
-
-
-def _listed(names: Sequence[str]) -> str:
-    shown = ", ".join(names[:_NAMES_IN_MESSAGE])
-    return f"{shown} и ещё {len(names) - _NAMES_IN_MESSAGE}" if len(names) > _NAMES_IN_MESSAGE else shown
-
 
 def gguf_dit_layout(path: Path, *, format_id: str) -> ContainerLayout:
-    """The header layout of the GGUF DiT `path` (no tensor byte is read); `format_id` names it in a refusal.
+    """`edit_engine.gguf_dit.gguf_dit_layout` of this model (the name the tests patch).
 
     # Raises
     `ValueError` naming the format id and the wire field `format` for a file
     that is not GGUF, or a malformed / unreadable one.
     """
-    try:
-        layout = read_container_layout(path)
-    except (ValueError, RuntimeError) as exc:
-        log.error("%s: заголовок GGUF %s (формат «%s») не прочитан: %s", _OWNER, path, format_id, exc)
-        raise ValueError(f"{_OWNER}: формат «{format_id}» (поле «{_GGUF_FIELD}», {path.name}): заголовок не прочитан: {exc}") from exc
-    if layout.kind != "gguf":
-        log.error("%s: %s (формат «%s») — не файл GGUF", _OWNER, path, format_id)
-        raise ValueError(f"{_OWNER}: формат «{format_id}» (поле «{_GGUF_FIELD}», {path.name}): это не файл GGUF")
-    return layout
-
-
-def gguf_dit_quant_types(spans: Sequence[TensorSpan]) -> dict[str, int]:
-    """`{state key: ggml type}` of every block-quantized tensor of a GGUF DiT (the names ARE the state keys)."""
-    return {span.name: int(span.quant_type) for span in spans if span.quant_type is not None}
+    return gguf_dit.gguf_dit_layout(path, format_id=format_id, owner=_OWNER)
 
 
 def require_gguf_dit(spans: Sequence[TensorSpan], config: PackageConfig, *, source: Path, format_id: str) -> dict[str, int]:
     """Refuse a GGUF DiT whose header does not describe the `Flux3Dit` of `config` (header facts only).
 
-    Checks, in order: the flow-map key (`require_flow_map`: the CFG base model
-    is out of scope); the key set equals the meta model's state keys (missing
-    and foreign tensors named); every plain tensor is F32 / F16 / BF16 with the
-    model's exact shape; every block-quantized one is a 2-D weight of an
-    `nn.Linear` with the model's row count and `bytes_per_row(type,
-    in_features)` bytes per row, in a type `runtime.gguf_layers` can
-    dequantize. Returns the quantized types (`gguf_dit_quant_types`). Each
+    The flow-map key first (`require_flow_map`: the CFG base model is out of
+    scope), then `edit_engine.gguf_dit.require_dit_keys` against the meta
+    model: the names ARE the state keys, and F32 / F16 / BF16 are the accepted
+    plain types. Returns the quantized types (`gguf_dit_quant_types`). Each
     refusal names `source`, the format id and the wire field `format`, and is
     logged.
 
     # Raises
     `ValueError` as above.
     """
-    from ...runtime.gguf_layers import bytes_per_row, dequantizable_types, quant_type_name
-
-    def refuse(reason: str) -> ValueError:
-        log.error("%s: GGUF %s (формат «%s») отклонён: %s", _OWNER, source, format_id, reason)
-        return ValueError(f"{_OWNER}: формат «{format_id}» (поле «{_GGUF_FIELD}», {source.name}): {reason}")
-
-    by_name = {span.name: span for span in spans}
     try:
-        require_flow_map(frozenset(by_name))
+        require_flow_map(frozenset(span.name for span in spans))
     except ValueError as exc:
-        raise refuse(str(exc)) from exc
+        raise gguf_dit.dit_refusal(str(exc), source=source, format_id=format_id, owner=_OWNER) from exc
     with torch.device("meta"):
         dit = Flux3Dit(config.dit)
-    expected = dit.state_dict()
-    missing = sorted(set(expected) - set(by_name))
-    if missing:
-        raise refuse(f"в файле нет весов модели {_listed(missing)} — файл неполный или это не FLUX.3 klein")
-    foreign = sorted(set(by_name) - set(expected))
-    if foreign:
-        raise refuse(f"тензоры {_listed(foreign)} не относятся к DiT FLUX.3 klein")
-    wrong: list[str] = []
-    undequantizable: set[int] = set()
-    for name, value in expected.items():
-        span = by_name[name]
-        if span.quant_type is None:
-            if span.dtype_token not in _GGUF_PLAIN_TOKENS or span.shape != tuple(value.shape):
-                wrong.append(f"{name}: {span.dtype_token}{list(span.shape)}, модель {list(value.shape)}")
-            continue
-        module = dit.get_submodule(name.rpartition(".")[0]) if name.endswith(".weight") else None
-        if not isinstance(module, nn.Linear):
-            wrong.append(f"{name}: квантованный тензор не является весом линейного слоя")
-            continue
-        if int(span.quant_type) not in dequantizable_types():
-            undequantizable.add(int(span.quant_type))
-            continue
-        try:
-            row_bytes = bytes_per_row(int(span.quant_type), module.in_features)
-        except ValueError as exc:
-            wrong.append(f"{name}: {exc}")
-            continue
-        if span.shape != (module.out_features, row_bytes):
-            wrong.append(f"{name}: {quant_type_name(int(span.quant_type))}{list(span.shape)}, модель {list(value.shape)}")
-    if undequantizable:
-        named = ", ".join(sorted(quant_type_name(qt) for qt in undequantizable))
-        raise refuse(f"типы квантования GGUF {named} не поддерживаются")
-    if wrong:
-        raise refuse(f"тензоры не совпадают с моделью config.json: {_listed(wrong)}")
-    return gguf_dit_quant_types(spans)
+    expected = {name: tuple(value.shape) for name, value in dit.state_dict().items()}
+    linear_weights = {f"{name}.weight" for name, module in dit.named_modules() if isinstance(module, nn.Linear)}
+    return gguf_dit.require_dit_keys(spans, expected, linear_weights=linear_weights, source=source, format_id=format_id, owner=_OWNER, model="FLUX.3 klein", plain_tokens=_GGUF_PLAIN_TOKENS)
 
 
 def _build_gguf_dit_meta(path: Path, config: PackageConfig, variant: GgufDit) -> Flux3Dit:

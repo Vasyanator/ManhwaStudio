@@ -26,7 +26,10 @@ Fit rules (the forecast's arithmetic, `runtime/large_models/forecast.py`):
   at the step end - the phase's `extra_device_bytes` - for a juggled compute
   component the staging the forecast charges separately (`prefetch_depth + 1`
   largest non-resident blocks; the block sizes come with the phase's `work`);
-  CPU activation `y` = the in-step RSS peak - RSS at the step begin.
+  CPU activation `y` = the in-step RSS peak - RSS at the step begin - the
+  phase's `extra_host_bytes` (the forecast adds them on top of the entry, so
+  an entry that held them would count them twice; a device phase's host side
+  is not fitted, so nothing else needs them).
 - `fixed_bytes + bytes_per_<x> * x` is the UPPER ENVELOPE of the allocated
   activations (`x` = tokens, or pixels when the phase has no tokens): the
   non-negative line through the points with the smallest total excess.
@@ -34,6 +37,11 @@ Fit rules (the forecast's arithmetic, `runtime/large_models/forecast.py`):
   over the points (>= 1), so every measured point is covered in reserved
   bytes as well. With one distinct `x`, the base entry's shape is scaled up
   to cover it (or a line through the origin without a base entry).
+- A VL encode (`vl`, `vl_gguf`) has both `tokens` and `pixels`; it is fitted
+  per token like every phase with tokens, and its `bytes_per_pixel` stays 0.
+  Its tokens are the text plus one per image slot, so at the runs' one prompt
+  the token line IS the pixel line, and only the token line also charges a
+  long prompt: a pixel line would forecast that run low.
 - Seconds: the minimum wall time per distinct `x` (steady state; the first
   run of a process pays kernel set-up), fitted by non-negative least squares
   to `seconds_fixed + passes * (s_k * kt + s_k2 * kt^2) + s_mp * mp`
@@ -225,7 +233,7 @@ def collect_points(reports: list[tuple[Path, dict[str, Any]]], prefetch_depth: i
                     begin, peak = step.get("rss_begin"), step.get("rss_peak")
                     if begin is None or peak is None:
                         continue
-                    alloc = reserved = max(0, int(peak) - int(begin))
+                    alloc = reserved = max(0, int(peak) - int(begin) - int(work.get("extra_host_bytes", 0)))
                     resident = sized = True
                 else:
                     resident = placement.get("tier") == "device"

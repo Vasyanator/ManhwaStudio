@@ -6,7 +6,8 @@ The pinned catalog of EXTERNAL (third-party) models the application downloads it
 Baberu OCR, the three PaddleOCR-VL variants, the Surya detection and recognition
 checkpoints, the SDXL diffusers configs, the curated SDXL inpainting model, the FLUX.2
 klein 4B and 9B packages (in the submodule `flux2_klein`, re-exported here), the FLUX.3
-klein package (in the submodule `flux3_klein`, re-exported here), FLUX.1 Fill (`flux1_fill`),
+klein package (in the submodule `flux3_klein`, re-exported here), Fibo 2.0 Edit Turbo
+(`fibo2_edit`), Qwen Image 2.1 Turbo (`qwen_image21`), FLUX.1 Fill (`flux1_fill`),
 the watermark-removal networks (`watermark`) and MangaOCR PyTorch (`manga_ocr`) (the EasyOCR
 specs live with their language rule in `easyocr.rs`). This file is the single owner of each
 model's source (Hugging Face repository + pinned commit + gated flag, HTTPS base URL or Google
@@ -31,6 +32,10 @@ Key items:
   `flux3_klein_dit_reads_root_config`, `flux3_klein_dit_relative_path`, `flux3_klein_encoder_relative_path`,
   `flux3_klein_spec_role` + `Flux3SpecRole`, `flux3_klein_package_specs_for`,
   `flux3_klein_sdcpp_paths`).
+- Re-exported from `fibo2_edit` and `qwen_image21`: the `FIBO2_EDIT_*` / `QWEN_IMAGE21_*` statics
+  and lookups (`*_dit_spec`, `*_encoder_spec`, `*_package_specs`, `*_dit_relative_path`,
+  `*_encoder_relative_path`, `*_spec_role`). `EditSpecRole` is their one role type; `EditPackage`
+  owns the bundle and role rule they share.
 - Re-exported from `flux1_fill`: the `FLUX1_FILL_*` statics, `flux1_fill_gguf_spec`,
   `flux1_fill_package_specs`, `flux1_fill_spec_role` + `Flux1FillSpecRole`.
 - Re-exported from `watermark`: `WatermarkModel`, the `WATERMARK_*_WEIGHTS` statics,
@@ -56,14 +61,25 @@ Notes:
 
 use std::path::{Path, PathBuf};
 
+use ms_config::{EditDitFormat, EditEncoderFormat};
+
 use super::external::{DirLayout, ExternalFile, ExternalModelSpec, ExternalSource};
 
+#[cfg(test)]
+mod edit_package_tests;
+mod fibo2_edit;
 mod flux1_fill;
 mod flux2_klein;
 mod flux3_klein;
 mod manga_ocr;
+mod qwen_image21;
 mod watermark;
 
+pub use fibo2_edit::{
+    FIBO2_EDIT_DIT_BF16, FIBO2_EDIT_DIT_GGUF_Q4_K_M, FIBO2_EDIT_DIT_GGUF_Q5_K_M, FIBO2_EDIT_DIT_GGUF_Q6_K, FIBO2_EDIT_DIT_GGUF_Q8_0, FIBO2_EDIT_ENCODER_BASE, FIBO2_EDIT_ENCODER_BF16,
+    FIBO2_EDIT_ENCODER_GGUF_Q4_K_M, FIBO2_EDIT_ENCODER_GGUF_Q8_0, FIBO2_EDIT_VAE, FIBO2_EDIT_VISION, FIBO2_EDIT_VISION_PATH, fibo2_edit_dit_relative_path, fibo2_edit_dit_spec,
+    fibo2_edit_encoder_relative_path, fibo2_edit_encoder_spec, fibo2_edit_package_specs, fibo2_edit_spec_role,
+};
 pub use flux1_fill::{
     FLUX1_FILL_COMPONENTS, FLUX1_FILL_GGUF_Q3_K_S, FLUX1_FILL_GGUF_Q4_0, FLUX1_FILL_GGUF_Q4_1, FLUX1_FILL_GGUF_Q4_K_S, FLUX1_FILL_GGUF_Q5_0, FLUX1_FILL_GGUF_Q5_1, FLUX1_FILL_GGUF_Q5_K_S,
     FLUX1_FILL_GGUF_Q6_K, FLUX1_FILL_GGUF_Q8_0, Flux1FillSpecRole, flux1_fill_gguf_spec, flux1_fill_package_specs, flux1_fill_spec_role,
@@ -87,10 +103,76 @@ pub use flux3_klein::{
 };
 
 pub use manga_ocr::MANGA_OCR_BASE_TORCH;
+pub use qwen_image21::{
+    QWEN_IMAGE21_DIT_BF16, QWEN_IMAGE21_DIT_GGUF_Q4_K_M, QWEN_IMAGE21_DIT_GGUF_Q5_K_M, QWEN_IMAGE21_DIT_GGUF_Q6_K, QWEN_IMAGE21_DIT_GGUF_Q8_0, QWEN_IMAGE21_ENCODER_BASE, QWEN_IMAGE21_ENCODER_BF16,
+    QWEN_IMAGE21_ENCODER_GGUF_Q4_K_M, QWEN_IMAGE21_ENCODER_GGUF_Q8_0, QWEN_IMAGE21_VAE, QWEN_IMAGE21_VISION, QWEN_IMAGE21_VISION_PATH, qwen_image21_dit_relative_path, qwen_image21_dit_spec,
+    qwen_image21_encoder_relative_path, qwen_image21_encoder_spec, qwen_image21_package_specs, qwen_image21_spec_role,
+};
 pub use watermark::{
     WATERMARK_SLBR_WEIGHTS, WATERMARK_SPLITNET_WEIGHTS, WATERMARK_WDNET_WEIGHTS, WatermarkModel, WatermarkSpecRole, watermark_code_spec, watermark_package_specs, watermark_spec_role,
     watermark_weights_spec,
 };
+
+/// What a spec of the Fibo 2.0 Edit Turbo or Qwen Image 2.1 Turbo package is, for display: the
+/// reverse of their lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditSpecRole {
+    /// The VAE.
+    Vae,
+    /// The encoder's configs, tokenizer and processor files.
+    EncoderBase,
+    /// The DiT weights of one format.
+    Dit(EditDitFormat),
+    /// The encoder weights of one format.
+    Encoder(EditEncoderFormat),
+    /// The vision file a GGUF encoder needs.
+    Vision,
+}
+
+/// The rule the two reference-edit packages share: what a selection installs, and the role of a
+/// spec. Each model's file fills it with its statics and lookups, so the rule has one owner and
+/// the model files hold data.
+struct EditPackage {
+    /// The VAE spec.
+    vae: &'static ExternalModelSpec,
+    /// The encoder base spec.
+    encoder_base: &'static ExternalModelSpec,
+    /// The vision file spec.
+    vision: &'static ExternalModelSpec,
+    /// The spec of one DiT format.
+    dit: fn(EditDitFormat) -> &'static ExternalModelSpec,
+    /// The spec of one encoder format.
+    encoder: fn(EditEncoderFormat) -> &'static ExternalModelSpec,
+}
+
+impl EditPackage {
+    /// VAE, encoder base, DiT, encoder, then the vision file for a GGUF encoder: a text half
+    /// cannot run an edit alone.
+    fn bundle(&self, dit: EditDitFormat, encoder: EditEncoderFormat) -> Vec<&'static ExternalModelSpec> {
+        let mut specs = vec![self.vae, self.encoder_base, (self.dit)(dit), (self.encoder)(encoder)];
+        if encoder.is_gguf() {
+            specs.push(self.vision);
+        }
+        specs
+    }
+
+    /// The role of the spec with this `id`; `None` for a spec of another package.
+    fn role(&self, id: &str) -> Option<EditSpecRole> {
+        if self.vae.id == id {
+            return Some(EditSpecRole::Vae);
+        }
+        if self.encoder_base.id == id {
+            return Some(EditSpecRole::EncoderBase);
+        }
+        if self.vision.id == id {
+            return Some(EditSpecRole::Vision);
+        }
+        if let Some(&format) = EditDitFormat::all().iter().find(|format| (self.dit)(**format).id == id) {
+            return Some(EditSpecRole::Dit(format));
+        }
+        EditEncoderFormat::all().iter().find(|format| (self.encoder)(**format).id == id).map(|&format| EditSpecRole::Encoder(format))
+    }
+}
 
 /// The three model files Stable-Diffusion.cpp is given for one image-edit selection (its
 /// `diffusion_model_path`, `vae_path` and `llm_path`), as the catalog resolves them
@@ -451,6 +533,8 @@ pub fn all_specs() -> Vec<&'static ExternalModelSpec> {
     ];
     specs.extend(flux2_klein::FLUX2_KLEIN_SPECS);
     specs.extend(flux3_klein::FLUX3_KLEIN_SPECS);
+    specs.extend(fibo2_edit::FIBO2_EDIT_SPECS);
+    specs.extend(qwen_image21::QWEN_IMAGE21_SPECS);
     specs.extend(flux1_fill::FLUX1_FILL_SPECS);
     specs.extend(watermark::watermark_specs());
     specs.push(&MANGA_OCR_BASE_TORCH);

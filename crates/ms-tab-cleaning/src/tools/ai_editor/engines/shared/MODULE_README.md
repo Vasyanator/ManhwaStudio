@@ -9,7 +9,7 @@ request headers, its settings document and migrations, its staleness rules, its 
 
 ## Architecture
 ```
-engine (flux2_klein/, flux3_klein/)
+engine (flux2_klein/, reference_edit/)
   -> stream_progress     EngineProgress + generation guard, rate window, frame parser,
                          stream_call (id-exposing streaming call), spawn_backend_cancel
   -> stream_progress_ui  draw_stream_progress[_staged] (one bar, a second while a download names

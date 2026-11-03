@@ -71,6 +71,11 @@ sources.json -> load_sources -> process_source (per kind handler) -> rows + chec
 - `sources.json` values are copied from the code that owns them (see each `note`); when that
   code changes a URL, a library version (easyocr 1.7.2, surya-ocr 0.17.1, diffusers 0.39.0) or a
   repo, update `sources.json` in the same change and re-run.
+- **Rows that pin the same bytes move together.** Fibo's VAE, encoder base, shards and encoder quants
+  are FLUX.3's bytes: the `fibo2-edit/*` rows name them at their own repositories, and the row
+  `flux3-klein/Qwen/Qwen3-VL-4B-Instruct-GGUF` serves both catalogs. `ai_models::seed` matches on size
+  and sha256 alone, and the `ms-sysprobe` test `fibo_shares_its_vae_and_encoder_with_flux3` fails when a
+  moved pin breaks the twin. No row selects an `int8_convrot` file (the backend cannot read it).
 
 ## Editing map
 - To add a source of an existing kind, append it to `sources.json`.

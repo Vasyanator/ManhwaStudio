@@ -26,6 +26,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from ..edit_engine import image_tensors
 from . import packing as pk
 
 CHANNELS = {"image": 16, "image_cond": 16, "text": 48}
@@ -245,11 +246,11 @@ class SelectionTests(unittest.TestCase):
 class ConversionTests(unittest.TestCase):
     def test_tensor_round_trip(self) -> None:
         source = _image(16, 8)
-        tensor = pk.to_tensor(source)
+        tensor = image_tensors.to_tensor(source)
         self.assertEqual(tuple(tensor.shape), (3, 8, 16))
         self.assertGreaterEqual(float(tensor.min()), -1.0)
         self.assertLessEqual(float(tensor.max()), 1.0)
-        back = np.asarray(pk.to_pil(tensor))
+        back = np.asarray(image_tensors.to_pil(tensor))
         # to_pil rounds, so the float32 round trip is exact.
         self.assertTrue(np.array_equal(back, np.asarray(source)))
 
@@ -258,13 +259,13 @@ class ConversionTests(unittest.TestCase):
         # 10.6 levels -> 11 (truncation: 10); out-of-range values clamp to 0 / 255.
         values = torch.tensor([0.0, 10.6 / 127.5 - 1.0, -3.0, 3.0], dtype=torch.float32)
         tensor = values.view(1, 1, 4).expand(3, 1, 4)
-        out = np.asarray(pk.to_pil(tensor))
+        out = np.asarray(image_tensors.to_pil(tensor))
         self.assertEqual(out.dtype, np.uint8)
         self.assertEqual(out[0, :, 0].tolist(), [128, 11, 0, 255])
 
     def test_to_tensor_refuses_non_rgb(self) -> None:
         with self.assertRaises(ValueError):
-            pk.to_tensor(_image(8, 8).convert("L"))
+            image_tensors.to_tensor(_image(8, 8).convert("L"))
 
 
 class NoiseTests(unittest.TestCase):

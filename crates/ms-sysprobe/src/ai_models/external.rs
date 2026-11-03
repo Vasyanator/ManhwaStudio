@@ -40,7 +40,8 @@ Key items:
   (injected backoff sleep) and `RemoteSource` (file URLs, token presence, access probe).
   One file is fetched and published by `ms_download::fetch_verified`, an archive member extracted by
   `ms_download::unpack::zip_member_atomic`; this file adds the pins, the staging layout and
-  the markers.
+  the markers. Before a missing `Direct` file is fetched, `seed.rs` may put a catalog twin in its
+  place; the fetch then keeps it by hash like any other file on disk.
 - `ExternalModelError`: typed errors; `Display` is English diagnostic text for logs, the UI
   maps variants to localized messages.
 
@@ -73,8 +74,9 @@ Notes:
   file is gone; `download_with` wraps the fetcher in `ms_download::RejectHtml` for such a spec, so
   that page is a permanent failure and is never staged. `confirm=t` in `google_drive_url` skips
   the virus-scan interstitial of a large file, so no cookie or form step exists.
-- Gated-access preflight: only for a `gated` Hugging Face spec, only when some file is not
-  already at its exact size (a complete install, adoption and re-verify stay offline), under
+- Gated-access preflight: only for a `gated` Hugging Face spec, only when some file is neither
+  at its exact size nor reusable (a complete install, a bundle of catalog twins, adoption and
+  re-verify stay offline), under
   the spec's busy guard and BEFORE the staging directory is touched, with the download's
   cancel flag; a definite refusal (`HfAccess::refuses_download`) ends the download with
   `AccessDenied`. `Unreachable` proceeds: the transfer has the full retry policy and maps a
@@ -106,6 +108,8 @@ use super::registry::MainRepoEntry;
 use super::hf_access::{access_from_status, hf_repo_access};
 #[cfg(not(target_arch = "wasm32"))]
 use super::hf_url::{hf_resolve_url, url_source_file_url};
+#[cfg(not(target_arch = "wasm32"))]
+use super::seed::{SeedFs, SeedOutcome, nothing_to_fetch, seed_missing_file};
 #[cfg(not(target_arch = "wasm32"))]
 use ms_download::busy::BusyGuard;
 #[cfg(not(target_arch = "wasm32"))]
@@ -300,7 +304,7 @@ impl ExternalModelSpec {
     }
 
     /// The completion marker of this spec (see [`DirLayout`]).
-    fn marker_path(&self, side_models_root: &Path) -> PathBuf {
+    pub(super) fn marker_path(&self, side_models_root: &Path) -> PathBuf {
         let dir = self.local_dir(side_models_root);
         match self.layout {
             DirLayout::Exclusive => dir.join(COMPLETE_MARKER),
@@ -324,7 +328,7 @@ impl ExternalModelSpec {
     }
 
     /// The staging directory of this spec (see [`DirLayout`]).
-    fn staging_dir(&self, side_models_root: &Path) -> PathBuf {
+    pub(super) fn staging_dir(&self, side_models_root: &Path) -> PathBuf {
         let staging = self.local_dir(side_models_root).join(STAGING_DIR);
         match self.layout {
             DirLayout::Exclusive => staging,
@@ -755,7 +759,8 @@ pub fn download_external_model(
         ExternalSource::HuggingFace { .. } => Some(crate::hf_token::hf_token()).filter(|token| !token.is_empty()),
         ExternalSource::Url { .. } | ExternalSource::GoogleDrive { .. } => None,
     };
-    let remote = RemoteSource { url: &remote_url, token_sent: token.is_some(), probe: &hf_repo_access };
+    let catalog = super::external_catalog::all_specs();
+    let remote = RemoteSource { url: &remote_url, token_sent: token.is_some(), probe: &hf_repo_access, reuse: &catalog, seed_fs: &SeedFs::REAL };
     let fetcher = UreqFetcher::new(token);
     download_with(&fetcher, &remote, side_models_root, spec, cancel, &RetryPolicy::standard(), progress)
 }
@@ -771,8 +776,13 @@ pub(crate) struct RemoteSource<'a> {
     pub token_sent: bool,
     /// Asks the Hub about one repository with the download's cancel flag (production:
     /// [`hf_repo_access`]); called at most once per download, only for a `gated` spec that is
-    /// not completely present.
+    /// not completely present or reusable.
     pub probe: &'a dyn Fn(&str, &AtomicBool) -> HfAccess,
+    /// Where a missing `Direct` file may be seeded from (production: the whole catalog; empty:
+    /// no seeding), see `seed.rs`.
+    pub reuse: &'a [&'static ExternalModelSpec],
+    /// The filesystem steps of a seed ([`SeedFs::REAL`] in production).
+    pub seed_fs: &'a SeedFs<'a>,
 }
 
 /// Web build: there is no blocking HTTP stack, so downloading is rejected explicitly.
@@ -926,8 +936,10 @@ pub(crate) fn download_with(
 }
 
 /// The gated-access preflight of [`download_with`]: for a `gated` Hugging Face spec with at
-/// least one file not at its exact size (stat only), asks `remote.probe` once with `cancel`.
-/// Touches nothing on disk; every other spec passes without a request. An `Unreachable`
+/// least one file neither at its exact size nor reusable from `remote.reuse` (stat only), asks
+/// `remote.probe` once with `cancel`. A twin that fails its hash later still meets the server:
+/// the transfer maps a 401 / 403 itself. Touches nothing on disk; every other spec passes
+/// without a request. An `Unreachable`
 /// answer passes too (logged): the transfer retries transient failures under the full policy
 /// and maps a real 401 / 403 to `AccessDenied` itself.
 ///
@@ -937,8 +949,7 @@ pub(crate) fn download_with(
 #[cfg(not(target_arch = "wasm32"))]
 fn preflight_access(side_models_root: &Path, spec: &'static ExternalModelSpec, remote: &RemoteSource<'_>, cancel: &AtomicBool) -> Result<(), ExternalModelError> {
     let Some(repo_id) = spec.gated_repo() else { return Ok(()) };
-    let dir = spec.local_dir(side_models_root);
-    if spec.files.iter().all(|file| file_len(&join_relative(&dir, file.path)) == Some(file.size)) {
+    if nothing_to_fetch(side_models_root, spec, remote.reuse) {
         return Ok(());
     }
     let access = (remote.probe)(repo_id, cancel);
@@ -989,6 +1000,17 @@ fn run_download(
 
     let mut job = FileJob { fetcher, cancel, retry, progress, spec, token_sent: remote.token_sent, dir: &dir, staging: &staging, done_before: 0 };
     for (index, file) in spec.files.iter().enumerate() {
+        // Whatever a seed leaves goes through the fetch below: a linked or copied file is kept by
+        // hash, a failed seed is downloaded, and a corrupt twin is replaced by rename, its inode
+        // untouched. The copy shows as verifying: it reads local bytes and transfers nothing.
+        let seeded = seed_missing_file(side_models_root, spec, file, remote.reuse, remote.seed_fs, cancel, &mut |copied| job.report(index, file, ExternalDownloadPhase::Verifying, copied));
+        match seeded {
+            Some(SeedOutcome::Cancelled) => return Err(ExternalModelError::Cancelled),
+            // Ends like a publish that cannot fsync: the fetch below would keep this name by hash
+            // and the marker would then claim it.
+            Some(SeedOutcome::Stuck { path, reason }) => return Err(io_error(&path, std::io::Error::other(reason))),
+            Some(SeedOutcome::Linked | SeedOutcome::Copied | SeedOutcome::Failed(_)) | None => {}
+        }
         job.fetch_file(index, file, &(remote.url)(file))?;
         job.done_before = job.done_before.saturating_add(file.download_size());
     }
@@ -2149,12 +2171,12 @@ pub(super) fn file_len(path: &Path) -> Option<u64> {
 
 /// Staging path of `file`'s partial download: `<staging>/<remote path>.part` (the archive's
 /// path for a zip member).
-fn part_path(staging: &Path, file: &ExternalFile) -> PathBuf {
+pub(super) fn part_path(staging: &Path, file: &ExternalFile) -> PathBuf {
     join_relative(staging, &format!("{}.part", file.remote_path()))
 }
 
 /// Joins a `/`-separated relative path component by component (platform separators).
-fn join_relative(base: &Path, relative: &str) -> PathBuf {
+pub(super) fn join_relative(base: &Path, relative: &str) -> PathBuf {
     relative.split('/').fold(base.to_path_buf(), |path, part| path.join(part))
 }
 

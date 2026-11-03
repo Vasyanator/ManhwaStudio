@@ -107,6 +107,10 @@ that defines the type.
   Stable-Diffusion.cpp: bf16 + GGUF, no BFL fp8r / nvfp4); the encoder list is runtime-independent
   and `Flux2WeightFormat` needs no runtime split (same set). The files of each
   format are pinned in `ms_sysprobe::ai_models::external_catalog` (`flux3_klein.rs`).
+- `edit_weight_format.rs`: `EditDitFormat` (`bf16` + GGUF `q8_0` / `q6_k` / `q5_k_m` / `q4_k_m`) and
+  `EditEncoderFormat` (`bf16` shards + GGUF `q8_0` / `q4_k_m`): the ONE list of Fibo 2.0 Edit Turbo
+  and Qwen Image 2.1 Turbo weight formats, with frozen wire ids. No `Default` (an engine descriptor
+  chooses). The files are pinned in `external_catalog` (`fibo2_edit.rs`, `qwen_image21.rs`).
 - `sdcpp_choice.rs`: the Stable-Diffusion.cpp runtime choice in `General` — `sdcpp_build`
   (opaque build slug, NOT in the default tree: absent = the `ms-sdcpp` catalog default),
   `sdcpp_device` (`"auto"` or `{name, description}`), `sdcpp_threads` (`0` = auto) — read by
@@ -320,5 +324,7 @@ binary that installs a UI locale). Those crates enable `test-support` from their
 - A new FLUX.3 klein DiT or encoder format: `flux3_weight_format.rs`, then its pinned spec in
   `ms_sysprobe::ai_models::external_catalog` (`flux3_klein.rs`; its exhaustive matches force it).
   Which runtime may run it: `Flux3DitFormat::offered_on`.
+- A new Fibo or Qwen Image weight format: `edit_weight_format.rs`, then a pinned spec per model in
+  `ms_sysprobe::ai_models::external_catalog` (their exhaustive matches force it).
 - A new Stable-Diffusion.cpp setting or image-edit runtime: `sdcpp_choice.rs` (and the
   `General` default tree in `lib.rs` when the key has a default).

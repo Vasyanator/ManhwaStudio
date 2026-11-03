@@ -191,7 +191,30 @@ use serde_json::{Map, Value, json};
 /// removed), `ocr.manga` requires [`HEADER_MANGA_TORCH_DIR`] for `manga_model == "base_torch"`. None of
 /// them streams `phase:"download"` frames. Removed methods: `inpaint.flux_fill.status`,
 /// `watermark.status`, `reline.models`.
-pub const PROTOCOL_VERSION: u32 = 26;
+/// 27: Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo region editing: new methods
+/// [`METHOD_INPAINT_FIBO2_EDIT`] and [`METHOD_INPAINT_QWEN_IMAGE21`] (streaming, blob region + mask +
+/// references, at most 0 / 9), each with `.status` and `.unload`. Their `params` are `source_root`,
+/// `dit_formats`, `format`, `text_encoder_format`, `text_encoder_formats`, `prompt`, `seed`,
+/// `vram_step`, `ram_step`, `encoder_on_cpu`, `whole_region`: every `dit_formats` id carries an
+/// absolute `path`, `bf16` included; `text_encoder_formats` are GGUF ids with `path` + `vision_path`,
+/// and `bf16` is implicit. The answer, `.status` and the progress frames have FLUX.3's key sets, with
+/// `applied.encoder_mode: "vl"`, `applied.fp8_compute: null`, `prompt_cached: false` and
+/// `prompt_cache_entry: null`. The `health` payload gains `inpaint.fibo2_edit` and
+/// `inpaint.qwen_image21`; [`METHOD_LARGE_MODELS_PROFILES`] serves both `model` names.
+/// 28: which images go to the encoder's vision tower is two switches, `region_to_encoder` and
+/// `references_to_encoder` (bools; absent or `null` = the model's default). FLUX.3 klein: the
+/// `encoder_mode` param is removed (an unknown key now) and replaced by both switches, default
+/// `false`; any of them on with a GGUF `text_encoder_format` is refused naming both fields and
+/// `text_encoder_format`; `.prompt_cache.build` is refused while one is on, and `.status`
+/// `prompt_cached` is `false` while one is on as sent; `applied.encoder_mode` stays `text` /
+/// `vl_refs` (the build that ran). Fibo 2.0 Edit Turbo gains `region_to_encoder` and Qwen Image
+/// 2.1 Turbo both switches, default `true`; with every image off the prompt is encoded by a text
+/// build without the vision tower and `applied.encoder_mode` is `text` (else `vl`); a GGUF
+/// candidate's `vision_path` is required only while a switch is on as sent. For every model a
+/// references switch with no reference after the region counts as off. New
+/// [`METHOD_LARGE_MODELS_PROFILES`] encoder registrations `fibo2_edit_text_encoder.{text,
+/// text_gguf}` and `qwen_image21_text_encoder.{text, text_gguf}`.
+pub const PROTOCOL_VERSION: u32 = 28;
 
 // ============================================================================
 // FRAME SIZE GUARDS
@@ -334,10 +357,10 @@ pub const METHOD_INPAINT_FLUX3_KLEIN: &str = "inpaint.flux3_klein";
 pub const METHOD_INPAINT_FLUX3_KLEIN_STATUS: &str = "inpaint.flux3_klein.status";
 /// Releases every idle FLUX.3 klein handle.
 pub const METHOD_INPAINT_FLUX3_KLEIN_UNLOAD: &str = "inpaint.flux3_klein.unload";
-/// FLUX.3 klein prompt library, TEXT encoder mode only (the FLUX.2 klein shape of
+/// FLUX.3 klein prompt library, text-only encodes only (the FLUX.2 klein shape of
 /// [`METHOD_INPAINT_FLUX2_KLEIN_PROMPT_CACHE_BUILD`]): makes the entry of the CURRENT encoder for
 /// `params.prompt` under the optional top-level `name`, streaming with `stage` frames; refused by
-/// field name with `encoder_mode: "vl_refs"` and without the encoder.
+/// field name while `region_to_encoder` / `references_to_encoder` is on and without the encoder.
 pub const METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_BUILD: &str =
     "inpaint.flux3_klein.prompt_cache.build";
 /// Lists the FLUX.3 klein library (`params.prompt_library` = `flux3_klein`), same answer as
@@ -351,6 +374,29 @@ pub const METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_EXPORT: &str =
 /// `already_present` as FLUX.2's; a v1 file is refused). One-shot.
 pub const METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_IMPORT: &str =
     "inpaint.flux3_klein.prompt_cache.import";
+/// Fibo 2.0 Edit Turbo region edit (streaming, mid-run cancel). Request header and blob as
+/// [`METHOD_INPAINT_FLUX3_KLEIN`] with `reference_lens` empty: the blob is `region.png ++ mask.png`,
+/// and the mask is a model input. The answer, its `applied` keys and the progress frames are
+/// FLUX.3's, with `encoder_mode` `vl` (or `text` with `region_to_encoder` off) and `fp8_compute`
+/// `null`. Wire: `PROTOCOL.md` "Fibo 2.0 Edit Turbo".
+pub const METHOD_INPAINT_FIBO2_EDIT: &str = "inpaint.fibo2_edit";
+/// Reports the Fibo package files per DiT and encoder format, and the service health, in the key
+/// set of [`METHOD_INPAINT_FLUX3_KLEIN_STATUS`] (`prompt_cached` always `false`).
+pub const METHOD_INPAINT_FIBO2_EDIT_STATUS: &str = "inpaint.fibo2_edit.status";
+/// Releases every idle Fibo handle.
+pub const METHOD_INPAINT_FIBO2_EDIT_UNLOAD: &str = "inpaint.fibo2_edit.unload";
+/// Qwen Image 2.1 Turbo region edit (streaming, mid-run cancel). Request header and blob as
+/// [`METHOD_INPAINT_FLUX3_KLEIN`], with 0..9 `reference_lens`; the region is the first reference
+/// and the mask is validated only. The answer, its `applied` keys and the progress frames are
+/// FLUX.3's, with `encoder_mode` `vl` (or `text` when no image goes to the encoder) and
+/// `fp8_compute` `null`. Wire: `PROTOCOL.md` "Qwen Image 2.1
+/// Turbo".
+pub const METHOD_INPAINT_QWEN_IMAGE21: &str = "inpaint.qwen_image21";
+/// Reports the Qwen package files per DiT and encoder format, and the service health, in the key
+/// set of [`METHOD_INPAINT_FLUX3_KLEIN_STATUS`] (`prompt_cached` always `false`).
+pub const METHOD_INPAINT_QWEN_IMAGE21_STATUS: &str = "inpaint.qwen_image21.status";
+/// Releases every idle Qwen handle.
+pub const METHOD_INPAINT_QWEN_IMAGE21_UNLOAD: &str = "inpaint.qwen_image21.unload";
 
 // --- Visible watermark removal ---
 /// Predicts a watermark mask for the request blob; responds with an L8 mask PNG

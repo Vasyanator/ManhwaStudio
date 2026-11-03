@@ -14,10 +14,10 @@ Notes:
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ms_config::{Flux1FillQuant, Flux2EncoderSource, Flux2Variant, Flux2WeightAxis, Flux2WeightFormat, Flux3DitFormat, Flux3EncoderFormat, ImageEditRuntime};
+use ms_config::{EditDitFormat, EditEncoderFormat, Flux1FillQuant, Flux2EncoderSource, Flux2Variant, Flux2WeightAxis, Flux2WeightFormat, Flux3DitFormat, Flux3EncoderFormat, ImageEditRuntime};
 
 use super::*;
-use crate::ai_models::external_catalog::{Flux2TransformerLayout, all_specs, flux1_fill_gguf_spec, flux2_klein_package_specs_for, flux3_klein_package_specs_for};
+use crate::ai_models::external_catalog::{Flux2TransformerLayout, all_specs, fibo2_edit_package_specs, flux1_fill_gguf_spec, flux2_klein_package_specs_for, flux3_klein_package_specs_for, qwen_image21_package_specs};
 use crate::ai_models::{MAIN_REPO_MANIFEST, parse_main_repo_manifest};
 
 /// Every pinned spec the tree references, one per leaf.
@@ -197,6 +197,44 @@ fn flux3_bundles_agree_with_the_leaves() {
             }
         }
     }
+}
+
+#[test]
+fn fibo2_edit_bundles_agree_with_the_leaves() {
+    for &dit in EditDitFormat::all() {
+        for &encoder in EditEncoderFormat::all() {
+            assert_bundle_agrees(ImageEditRuntime::PyTorch, &fibo2_edit_package_specs(dit, encoder));
+        }
+    }
+}
+
+#[test]
+fn qwen_image21_bundles_agree_with_the_leaves() {
+    for &dit in EditDitFormat::all() {
+        for &encoder in EditEncoderFormat::all() {
+            assert_bundle_agrees(ImageEditRuntime::PyTorch, &qwen_image21_package_specs(dit, encoder));
+        }
+    }
+}
+
+/// A GGUF encoder is only the text half, so a delete of the vision file warns about it; the bf16
+/// shards hold their own tower.
+#[test]
+fn only_a_gguf_encoder_depends_on_the_vision_file() {
+    for (encoder, vision) in [("fibo2_edit_encoder", "fibo2_edit_vision"), ("qwen_image21_encoder", "qwen_image21_vision")] {
+        assert!(leaf(&format!("{encoder}_bf16")).is_some_and(|found| !found.depends_on.contains(&vision)));
+        for quant in ["q8_0", "q4_k_m"] {
+            assert!(leaf(&format!("{encoder}_gguf_{quant}")).is_some_and(|found| found.depends_on.contains(&vision)), "{encoder} {quant}");
+        }
+    }
+}
+
+/// The licence of a non-commercial model is on its row, and the note of the files Fibo shares.
+#[test]
+fn the_edit_models_carry_their_licence_notes() {
+    let notes = |id: &str| all_models().iter().find(|model| model.id == id).map(|model| model.model_deps);
+    assert_eq!(notes("fibo2_edit"), Some(["settings.models.note.fibo_licence", "settings.models.note.fibo_shares_files"].as_slice()));
+    assert_eq!(notes("qwen_image21"), Some(["settings.models.note.qwen_licence"].as_slice()));
 }
 
 #[test]

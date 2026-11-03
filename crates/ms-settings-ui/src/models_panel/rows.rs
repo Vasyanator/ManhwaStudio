@@ -378,15 +378,16 @@ fn unmet_dependencies(leaf_entry: &LeafEntry, store: &StoreSnapshot) -> Vec<&'st
 }
 
 /// The bytes a download of `spec` still has to transfer. `Missing` counts what is on disk too: a
-/// download keeps every file that hashes to its pin.
+/// download keeps every file that hashes to its pin. What a catalog twin on disk will provide does
+/// not travel either, floor 0.
 fn missing_bytes(spec: &ExternalModelSpec, leaf_id: &str, store: &StoreSnapshot) -> u64 {
-    let present = match store.leaves.get(leaf_id) {
-        Some(LeafFacts::Pinned { status: ExternalModelStatus::Installed, .. }) => spec.total_bytes(),
-        Some(LeafFacts::Pinned { status: ExternalModelStatus::Partial { bytes_present }, .. }) => *bytes_present,
-        Some(LeafFacts::Pinned { status: ExternalModelStatus::Missing, disk, .. }) => disk.total_bytes(),
-        Some(LeafFacts::MainRepo { .. } | LeafFacts::Waifu2x { .. }) | None => 0,
+    let (present, reusable) = match store.leaves.get(leaf_id) {
+        Some(LeafFacts::Pinned { status: ExternalModelStatus::Installed, .. }) => (spec.total_bytes(), 0),
+        Some(LeafFacts::Pinned { status: ExternalModelStatus::Partial { bytes_present }, reusable_bytes, .. }) => (*bytes_present, *reusable_bytes),
+        Some(LeafFacts::Pinned { status: ExternalModelStatus::Missing, disk, reusable_bytes, .. }) => (disk.total_bytes(), *reusable_bytes),
+        Some(LeafFacts::MainRepo { .. } | LeafFacts::Waifu2x { .. }) | None => (0, 0),
     };
-    spec.total_bytes().saturating_sub(present)
+    spec.total_bytes().saturating_sub(present).saturating_sub(reusable)
 }
 
 /// Names joined for a sentence.

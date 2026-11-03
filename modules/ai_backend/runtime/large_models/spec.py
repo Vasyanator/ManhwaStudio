@@ -93,7 +93,12 @@ class PhaseWork:
     a calibration entry when one phase has several cost profiles (e.g.
     `"float32"` vs `"bfloat16"` autoencoder, `"text"` vs `"vl"` encoder);
     `extra_device_bytes` is a model-specific device term the tables cannot
-    express (e.g. an attention mask), added after the reserved factor.
+    express (e.g. an attention mask), added after the reserved factor;
+    `extra_host_bytes` the phase's per-run tensors held in RAM that are not
+    weights and no table measures (e.g. a prefix KV cache kept on the host),
+    bytes the forecast adds to the phase's host side wherever the phase
+    executes, so admission and the guard budget them. It is a per-phase peak
+    term: a tensor held across phases is declared by each phase that holds it.
     """
 
     tokens: int = 0
@@ -101,9 +106,10 @@ class PhaseWork:
     passes: int = 1
     variant: str = ""
     extra_device_bytes: int = 0
+    extra_host_bytes: int = 0
 
     def __post_init__(self) -> None:
-        if self.tokens < 0 or self.pixels < 0 or self.extra_device_bytes < 0:
+        if self.tokens < 0 or self.pixels < 0 or self.extra_device_bytes < 0 or self.extra_host_bytes < 0:
             raise ValueError(f"PhaseWork: отрицательный объём работы {self!r}")
         if self.passes < 1:
             raise ValueError(f"PhaseWork: passes должно быть >= 1 ({self.passes})")
@@ -219,12 +225,15 @@ class Fallback:
     returns the options with the fallback switched on (it must not mutate its
     argument, and its result must change the phase's `work` or behaviour,
     otherwise the rung cannot help). The manager re-plans with the new
-    options and hands them to the phase function.
+    options and hands them to the phase function. `on_host_failure` declares
+    that the rung also frees RAM: a host failure then tries it after the RAM
+    steps; `False` keeps it a device-failure rung.
     """
 
     name: str
     phases: frozenset[str]
     apply: Callable[[Any], Any]
+    on_host_failure: bool = False
 
     def __post_init__(self) -> None:
         if not self.name:

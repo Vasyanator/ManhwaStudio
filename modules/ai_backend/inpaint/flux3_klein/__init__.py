@@ -20,11 +20,9 @@ Module layout (dependency direction strictly downwards; see `MODULE_README.md`):
 
 - `config.py`       - package constants, `config.json`, weight-format detection, DiT / encoder sources, files.
 - `params.py`       - option enums, `Flux3Options`, `Flux3Request`, `normalize_request`.
-- `phases.py`       - `Phase`, `PhaseObserver`, `observed`.
 - `quant.py`        - fp8r / nvfp4 linears, the `_scaled_mm` probe.
-- `packing.py`      - references, image <-> tensor, `Packed`, `pack`, noise.
+- `packing.py`      - references, `Packed`, `pack`, noise.
 - `dit.py`          - `Flux3Dit`.
-- `autoencoder.py`  - the AE and its streaming loader.
 - `sampling.py`     - the flow-map schedule and Euler loop.
 - `loading.py`      - `load_dit` (header checks, quantized swap, streaming fill).
 - `text_encoder.py` - the truncated Qwen3-VL encoder, TEXT and VL_REFS encodes.
@@ -34,8 +32,10 @@ Module layout (dependency direction strictly downwards; see `MODULE_README.md`):
 - `service.py`      - `Flux3KleinService` (runs, status, the prompt cache), `Flux3Canceled`.
 - `region.py`       - the region editor (raw answer, mask validation, seed, progress stages, cancel) and the prompt-cache build's frames.
 
+The AE, the timestep / rope math, image <-> tensor and `Phase` live in `../edit_engine/`.
+
 Notes:
-- Importing the package does NOT import torch: `config`, `params`, `phases`, `large_model` and
+- Importing the package does NOT import torch: `config`, `params`, `edit_engine.phases`, `large_model` and
   `service` are torch-free at import time and re-exported eagerly; the names of
   the torch-side modules are resolved on first access (PEP 562 `__getattr__`,
   the same mechanism `modules/ai_backend/__init__.py` uses for `run_server`).
@@ -51,6 +51,7 @@ import importlib
 import logging
 from typing import Any
 
+from ..edit_engine.phases import Phase, PhaseObserver  # noqa: F401  - re-exported public surface
 from .config import (  # noqa: F401  - re-exported public surface
     MAX_REFERENCES,
     DitSource,
@@ -70,18 +71,18 @@ from .params import (  # noqa: F401  - re-exported public surface
     Flux3Request,
     Fp8Compute,
 )
-from .phases import Phase, PhaseObserver  # noqa: F401  - re-exported public surface
 from .service import Flux3Applied, Flux3KleinService, Flux3Result  # noqa: F401  - re-exported public surface
 
 #: Package-level logger: the common parent of every submodule's logger.
 log = logging.getLogger(__name__)
 
-#: Re-exported names of the torch-side modules -> their defining submodule,
-#: imported on first access so that importing the package stays torch-free.
+#: Re-exported names of the torch-side modules -> their defining module,
+#: relative to this package (`.x` = the sibling package `inpaint/x`), imported
+#: on first access so that importing the package stays torch-free.
 _LAZY_EXPORTS: dict[str, str] = {
     "load_dit": "loading",
     "LoadedDit": "loading",
-    "load_autoencoder": "autoencoder",
+    "load_autoencoder": ".edit_engine.flux2_autoencoder",
     "load_text_encoder": "text_encoder",
     "encode_text": "text_encoder",
     "encode_with_references": "text_encoder",

@@ -2,8 +2,8 @@
 
 ## Purpose
 Submodules of `external_catalog.rs` (the pinned external-model catalog), one per large model
-family: FLUX.2 klein 4B / 9B, FLUX.3 klein, FLUX.1 Fill, the watermark networks and MangaOCR
-PyTorch. The parent re-exports every public item, so
+family: FLUX.2 klein 4B / 9B, FLUX.3 klein, Fibo 2.0 Edit Turbo, Qwen Image 2.1 Turbo, FLUX.1 Fill,
+the watermark networks and MangaOCR PyTorch. The parent re-exports every public item, so
 callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
 
 ## Files and submodules
@@ -19,6 +19,10 @@ callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
   agreement with `ms_config::flux3_klein_dir`, a sparse-file temp root for the adoption
   contract). `FLUX3_KLEIN_SPECS` is appended by the parent's `all_specs()`.
 
+- `fibo2_edit.rs`, `qwen_image21.rs`: the 11 statics of each model, the lookups from
+  `ms_config::EditDitFormat` + `EditEncoderFormat` to specs and package-relative paths. The bundle
+  and role rule they share is `EditPackage` in the parent, with `EditSpecRole`. Their tests are one
+  table in `edit_package_tests.rs`, plus the seed proof of Fibo's files.
 - `flux1_fill.rs`: the FLUX.1 Fill statics (components + 9 GGUF quants), the lookups from
   `ms_config::Flux1FillQuant` to specs, the bundle, the role reverse lookup and their tests.
 - `watermark.rs`: `WatermarkModel`, the three checkpoint statics (Google Drive; their sizes come
@@ -97,7 +101,24 @@ callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
 - FLUX.3 gated: only the BFL repository (base, native DiTs, bf16 encoder); both GGUF
   repositories are public.
 
-- Runtimes (`ms_config::ImageEditRuntime`): `*_package_specs_for(PyTorch, ..)` is exactly the
+- Fibo and Qwen layout: every spec is `DirLayout::Shared`, ungated, a local path equals the remote
+  path under `spec.dir`, and the tree is exactly what `dev-docs/fibo_qwen_image/download_test_files.sh`
+  writes under `<side_models>/{Fibo-2.0-Edit-Turbo,Qwen-Image-2.1-Turbo}` (`ms_config::fibo2_edit_dir`,
+  `qwen_image21_dir`), so that test install is adopted by hash: root: `vae/`, `diffusion_models/`;
+  `text_encoder/`: the base and the bf16 shards + index; `transformer_gguf/` (Fibo keeps the
+  repository's `turbo/` there); `text_encoder_gguf/`: the encoder quants and `mmproj-BF16.gguf`.
+- Fibo and Qwen bundles (`*_package_specs`): VAE, encoder base, DiT, encoder, plus the vision file
+  for a GGUF encoder: both models take every reference through the vision tower, so a text half
+  cannot run an edit alone and a missing vision file is never a text-only encode.
+- Fibo's VAE, encoder base, shards and encoder quants are FLUX.3's bytes (test
+  `fibo_shares_its_vae_and_encoder_with_flux3`), taken from public repositories, so `ai_models::seed`
+  links them from a FLUX.3 install and no Hugging Face token is needed. Directories, markers and
+  leaves stay separate. No `int8_convrot` file anywhere: the backend cannot read that format.
+- Qwen Image's encoder is the official Qwen3-VL-8B (4.57-form config, a processor that loads on the
+  pinned stack), not Turbo's single file. It shares no weights with FLUX.2 klein 9B's Qwen3-8B: equal
+  names and shapes, different bytes. Nothing of it seeds, and only the Turbo DiT is pinned.
+
+- Runtimes (`ms_config::ImageEditRuntime`, FLUX only): `*_package_specs_for(PyTorch, ..)` is exactly the
   PyTorch bundle above. `*_package_specs_for(SdCpp, ..)` is base (it holds the VAE) + DiT +
   encoder, never a JSON-config-only spec (sd.cpp reads tensors only). `*_sdcpp_paths` returns
   `SdCppComponentPaths { diffusion, vae, llm }`, each a FILE pinned by that bundle (test), or
@@ -114,6 +135,9 @@ callers name `ms_sysprobe::ai_models::external_catalog::<item>`.
   here (the sd.cpp layer's job: a mismatch aborts the sd.cpp process).
 
 ## Editing map
+- New Fibo or Qwen format: `ms_config::edit_weight_format` first, then the statics, the exhaustive
+  `*_dit_spec` / `*_encoder_spec` / `*_relative_path` matches, `*_SPECS` in both files, the totals in
+  `edit_package_tests.rs` and `tools/model_pins/sources.json`.
 - New weight format / encoder source / variant: `ms_config::flux2_weight_format` first, then
   the statics and the exhaustive `flux2_klein_4b_weights_spec` / `flux2_klein_9b_weights_spec`
   matches, `FLUX2_KLEIN_SPECS`, the per-spec totals test and `tools/model_pins/sources.json`.

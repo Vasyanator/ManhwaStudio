@@ -9,7 +9,7 @@ This document is the single source of truth. Both sides are implemented purely
 from it. The Python constants live in `protocol.py`; the Rust side mirrors the
 same string/number values. Any field listed here is part of the contract.
 
-- **Protocol version:** `26` (`PROTOCOL_VERSION`). This is the ONLY compatibility
+- **Protocol version:** `28` (`PROTOCOL_VERSION`). This is the ONLY compatibility
   gate between the two halves: it is compared in the `hello` handshake and lives in
   `protocol.py` mirrored by `crates/ms-backend-ipc/src/protocol.rs`. It MUST be bumped in BOTH
   files on ANY change to this contract, not only on one judged breaking — a new method,
@@ -78,7 +78,7 @@ WebSocket is only a carrier.
 
 | Field             | Type   | Required on            | Meaning                                                                 |
 |-------------------|--------|------------------------|-------------------------------------------------------------------------|
-| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 26. Optional/ignored on others.  |
+| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 28. Optional/ignored on others.  |
 | `id`              | u64    | all framed messages    | Correlation id. `0` means a server-initiated frame (events, hello).     |
 | `kind`            | string | all                    | One of `hello`,`request`,`response`,`progress`,`event`,`cancel`,`error`.|
 | `method`          | string | `request`              | Method name, e.g. `ocr.manga`. See §5.                                  |
@@ -229,7 +229,7 @@ Legend:
   method replaced; it is not an address the backend serves. Methods added after
   the HTTP backend was retired have no such column entry.
 
-Total methods mapped: **53** — the full contents of `ALL_METHODS` in
+Total methods mapped: **56** — the full contents of `ALL_METHODS` in
 `protocol.py`, which is the machine-readable source of the same list. A method
 present in `protocol.py` but absent here is a documentation defect.
 
@@ -840,10 +840,10 @@ it: the application's model catalog does (v24; the former
 
 | method                               | request fields (inline)                                                                 | blob(req)                         | response fields (status=ok)                                                                 | blob(resp) | stream  | cancel |
 |--------------------------------------|------------------------------------------------------------------------------------------|-----------------------------------|----------------------------------------------------------------------------------------------|------------|---------|--------|
-| `inpaint.flux3_klein`                | `image_len: int`, `mask_len: int`, `reference_lens: int[]` (0..9 entries, each > 0; absent = `[]`), `params: object` (below) | region PNG ++ mask PNG ++ reference PNGs | `image_len`, `seed: int`, `steps: int`, `width`, `height`, `text_tokens: int`, `applied: {format, fp8_compute: string\|null, compute_path, encoder_mode, ae_dtype}` (`format` the DiT id that ran, a GGUF id since v24; `compute_path` `native` / `scaled_mm` / `dequant` / `gguf`), `vram_step`, `ram_step`, `vram_step_effective`, `ram_step_effective`, `degraded: bool`, `degrade_reason: string\|null` (§5.10) | result PNG | **yes** | **mid-run** |
-| `inpaint.flux3_klein.status`         | `params: object={}` (may be partial; without `source_root` nothing is available)        | none                              | `available: bool`, `reason: string\|null` (the selected format), `formats: {<dit id>: {available: bool, reason: string\|null, dit_bytes: int}}` (v24: keyed by every OFFERED `dit_formats` id, natives and GGUF; `dit_bytes` the DiT file's size, 0 when absent), `ae_present: bool`, `text_encoder_formats: {<id>: {available: bool, reason: string\|null, bytes: int}}` (v24; `bf16` plus one row per `text_encoder_formats` candidate; available = the weights AND `<source_root>/text_encoder/` exist, `bytes` the weight files' total, 0 when unavailable), `text_encoder_present: bool` (v24: the SELECTED `text_encoder_format`'s row is available; before v24 it meant the bf16 shards), `prompt_cached: bool` and `prompt_cache_entry: EntryInfo\|null` (v24, prompt library below: `params.prompt` served by memory or the library; always `false` / `null` for an empty prompt, in `vl_refs` mode and without `source_root`), plus the `health()` fields (`loaded`, `ready`, `device`, `model_key`, `variant` (a GGUF id when a GGUF DiT ran, v24), `fp8_compute`, `compute_path` (`gguf` for a GGUF DiT), `vram_step`, `ram_step`, `degraded`, `last_error`, `dit_device`, `encoder_resident`). Without `source_root` the answer is unavailable with rows for the three native ids and `bf16` only; every OTHER supplied field is validated first, and any other invalid `params` is a request error naming the field, with or without `source_root` | none | no | no |
+| `inpaint.flux3_klein`                | `image_len: int`, `mask_len: int`, `reference_lens: int[]` (0..9 entries, each > 0; absent = `[]`), `params: object` (below) | region PNG ++ mask PNG ++ reference PNGs | `image_len`, `seed: int`, `steps: int`, `width`, `height`, `text_tokens: int`, `applied: {format, fp8_compute: string\|null, compute_path, encoder_mode, ae_dtype}` (`format` the DiT id that ran, a GGUF id since v24; `compute_path` `native` / `scaled_mm` / `dequant` / `gguf`; `encoder_mode` the encoder build that ran, `text` or `vl_refs`, since v28 derived from the image switches after the presence rule), `vram_step`, `ram_step`, `vram_step_effective`, `ram_step_effective`, `degraded: bool`, `degrade_reason: string\|null` (§5.10) | result PNG | **yes** | **mid-run** |
+| `inpaint.flux3_klein.status`         | `params: object={}` (may be partial; without `source_root` nothing is available)        | none                              | `available: bool`, `reason: string\|null` (the selected format), `formats: {<dit id>: {available: bool, reason: string\|null, dit_bytes: int}}` (v24: keyed by every OFFERED `dit_formats` id, natives and GGUF; `dit_bytes` the DiT file's size, 0 when absent), `ae_present: bool`, `text_encoder_formats: {<id>: {available: bool, reason: string\|null, bytes: int}}` (v24; `bf16` plus one row per `text_encoder_formats` candidate; available = the weights AND `<source_root>/text_encoder/` exist, `bytes` the weight files' total, 0 when unavailable), `text_encoder_present: bool` (v24: the SELECTED `text_encoder_format`'s row is available; before v24 it meant the bf16 shards), `prompt_cached: bool` and `prompt_cache_entry: EntryInfo\|null` (v24, prompt library below: `params.prompt` served by memory or the library; always `false` / `null` for an empty prompt, while `region_to_encoder` / `references_to_encoder` is on as sent (v28; before: in `vl_refs` mode) and without `source_root`), plus the `health()` fields (`loaded`, `ready`, `device`, `model_key`, `variant` (a GGUF id when a GGUF DiT ran, v24), `fp8_compute`, `compute_path` (`gguf` for a GGUF DiT), `vram_step`, `ram_step`, `degraded`, `last_error`, `dit_device`, `encoder_resident`). Without `source_root` the answer is unavailable with rows for the three native ids and `bf16` only; every OTHER supplied field is validated first, and any other invalid `params` is a request error naming the field, with or without `source_root` | none | no | no |
 | `inpaint.flux3_klein.unload`         | (none)                                                                                   | none                              | `unloaded: bool`                                                                              | none       | no      | no     |
-| `inpaint.flux3_klein.prompt_cache.build`  | `params: object` (`prompt_library` required, `encoder_mode` `text`), `name: string?` | none                   | `prompt: string`, `name: string`, `encoded: bool`, `written: [EntryInfo]`, `renamed: bool`, `prompt_cached: true`, `device: string` | none | **yes** | yes |
+| `inpaint.flux3_klein.prompt_cache.build`  | `params: object` (`prompt_library` required, both image switches off), `name: string?` | none                   | `prompt: string`, `name: string`, `encoded: bool`, `written: [EntryInfo]`, `renamed: bool`, `prompt_cached: true`, `device: string` | none | **yes** | yes |
 | `inpaint.flux3_klein.prompt_cache.list`   | `params: object` (`prompt_library` required; `source_root` optional)     | none                   | `library: string`, `directory: string`, `texts: [{prompt, name, selected: EntryInfo, entries: [EntryInfo]}]`, `skipped: [{file, reason}]`, `text_encoder_available: bool`, `legacy: null` | none | no | no |
 | `inpaint.flux3_klein.prompt_cache.export` | `params: object` (`prompt_library` required), `file: string`, `path: string` (`*.msprompt`) | none   | `library`, `file`, `path`, `size_bytes`                                   | none       | no      | no     |
 | `inpaint.flux3_klein.prompt_cache.import` | `params: object`, `path: string` (`*.msprompt`)                          | none                   | `library`, `file`, `prompt`, `name`, `library_matches: bool`, `already_present: bool`, `origin` | none | no | no |
@@ -879,9 +879,15 @@ value is a request error naming the field — never clamped:
   candidates only, each with an absolute `path`; absent = none; same id rule and
   refusals as `dit_formats`; `bf16` is reserved for the package shards and is a
   request error here, naming `text_encoder_formats[<i>].id`);
-- `encoder_mode`: `text` | `vl_refs` (default `text`; `vl_refs` shows the references to the encoder;
-  v24: refused, naming `encoder_mode`, with a non-`bf16` `text_encoder_format` — the GGUF encoder is
-  the text half only, so the client sends `text` while one is selected);
+- `region_to_encoder: bool` / `references_to_encoder: bool` (v28; absent or `null` = `false` each):
+  the region (reference #0), resp. the user references after it, go to the encoder's vision
+  tower beside the caption; every reference goes to the AE either way. Any of them on runs the
+  `vl_refs` encoder build, both off the `text` one. A references switch with no reference after
+  the region counts as off (the presence rule), so such a run is a `text` run that the prompt
+  library may serve. Any of them on (as sent) with a non-`bf16` `text_encoder_format` is a
+  request error naming both fields and `text_encoder_format` — the GGUF encoder is the text half
+  only, so the client turns both off while one is selected. The v15-v27 `encoder_mode`
+  (`text` / `vl_refs`) is an unknown key since v28 and refused like any other;
 - `ae_dtype`: `float32` | `bfloat16` (default `float32`);
 - `fp8_compute`: `auto` | `scaled_mm` | `dequant` (default `auto`; fp8r only);
 - `reference_max_pixels: int|null` (`null` = the model's caps; else 4096..4194304);
@@ -912,10 +918,12 @@ region's size).
 
 **FLUX.3 klein prompt library** (v24; `inpaint/flux3_klein/prompt_cache.py`,
 the FLUX.2 library rules above, one library `flux3_klein` for every encoder
-format). TEXT encoder mode only: in `vl_refs` mode the encoder sees the
-references, so nothing is read from or written to the library or the memory,
-`.status` answers `prompt_cached: false` and `.prompt_cache.build` is refused
-naming `encoder_mode`.
+format). Text-only encodes only: while an image goes to the encoder (v28:
+`region_to_encoder` / `references_to_encoder`; before: `vl_refs` mode) the
+caption is encoded with the pixels, so nothing is read from or written to the
+library or the prompt memory, `.status` answers `prompt_cached: false` and
+`.prompt_cache.build` is refused naming both fields. Such a run is served by
+the in-memory encode cache instead (v28, below).
 - An entry is the caption's DiT text tokens: tensor `text_tokens`, `[L, 20480]`
   bf16 (`L` the padded token count, a multiple of 80, at most 4096), keyed by
   the exact stripped `prompt`, `max_sequence_length` 4096 and the encoder
@@ -945,6 +953,17 @@ naming `encoder_mode`.
   (a FLUX.2 library's file or a v1 file is refused); `.list` answers
   `legacy: null`.
 
+**FLUX.3 klein encode cache** (v28; `inpaint/edit_engine/encode_cache.py`). A run
+with images for the encoder keeps its encoded caption in the backend's memory
+(a few entries, byte-capped, never on disk), keyed by the pixel digests of
+exactly the images the encoder saw (as it receives them), the caption, which
+switches were on and the encoder files' identity (names, sizes, mtimes). The
+next run with the same key (the variants of one frame, an unchanged re-run)
+admits only the pipeline handle; the `encoder_load` / `encode` /
+`encoder_release` stages still stream. A hit still requires the selected
+encoder's files on disk. `large_models.profiles` cannot see pixels, so it
+always counts the encoder of such a run.
+
 **FLUX.3 klein streaming detail.** Frames carry `phase`, `step`, `total`, `label`
 (Russian log text) and a stable `stage` id the client localizes:
 - `phase:"load"` — `stage` one of `prepare`, `dit_load`, `ae_load`,
@@ -970,6 +989,169 @@ naming `encoder_mode`.
 `stage` begin and after every denoise step and answers `Interrupted`; the weights
 stay wherever the manager's run end leaves them (nothing is unloaded for a cancel)
 and the next run starts normally. A cancel is not a memory failure (no degrade).
+
+**Fibo 2.0 Edit Turbo region editing** (v27; `ipc/handlers/fibo2_edit.py`, service
+`inpaint/fibo2_edit/`). The mask IS a model input here: the region's pixels with
+mask >= 128 are replaced by grey (128,128,128) before the AE and the vision tower
+(never with `whole_region`), and the prompt describes the final state of the masked area. The
+output is exactly the region's size. The response blob is the RAW generated region
+as an RGB PNG (no colour match, no composite); the client finishes it as for FLUX.3
+(v17). There is no reference image. The sampling is a fixed 4 steps. The package is
+a directory the client names (`source_root`) and the application's model catalog
+fills; the backend downloads none of it.
+
+| method                     | request fields (inline)                                                                 | blob(req)                         | response fields (status=ok)                                                                 | blob(resp) | stream  | cancel |
+|----------------------------|------------------------------------------------------------------------------------------|-----------------------------------|----------------------------------------------------------------------------------------------|------------|---------|--------|
+| `inpaint.fibo2_edit`        | `image_len: int`, `mask_len: int`, `reference_lens: int[]` (must be empty; absent = `[]`; a reference is a request error naming `reference_lens`), `params: object` (below) | region PNG ++ mask PNG | `image_len`, `seed: int`, `steps: int` (4), `width`, `height`, `text_tokens: int`, `applied: {format, fp8_compute: null, compute_path, encoder_mode: "vl", ae_dtype}` (`format` the DiT id that ran; `compute_path` `native` for `bf16`, `gguf` for a GGUF id; `fp8_compute` always present and `null`; `encoder_mode` `vl` when the region went to the encoder, `text` with `region_to_encoder` off (v28), whatever the weight format; `ae_dtype` `float32`), `vram_step`, `ram_step`, `vram_step_effective`, `ram_step_effective`, `degraded: bool`, `degrade_reason: string\|null` (§5.10) | result PNG | **yes** | **mid-run** |
+| `inpaint.fibo2_edit.status` | `params: object={}` (may be partial; without `source_root` nothing is available)         | none                              | `available: bool`, `reason: string\|null` (the selected format), `formats: {<dit id>: {available: bool, reason: string\|null, dit_bytes: int}}` (keyed by every offered `dit_formats` id), `ae_present: bool`, `text_encoder_formats: {<id>: {available: bool, reason: string\|null, bytes: int}}` (`bf16` plus one row per `text_encoder_formats` candidate; available = the weights AND `<source_root>/text_encoder/` exist, and for a GGUF id, while an image switch is on as sent, also its `vision_path`: a missing mmproj is then `available: false`, the `reason` naming the file (v28: with every switch off the mmproj is no input); `bytes` the weight files' total, 0 when unavailable), `text_encoder_present: bool` (the SELECTED `text_encoder_format`'s row is available), `prompt_cached: false`, `prompt_cache_entry: null` (both constant: the model has no prompt library), plus the `health()` fields (`loaded`, `ready`, `device`, `model_key`, `variant`, `fp8_compute` (always `null`), `compute_path`, `vram_step`, `ram_step`, `degraded`, `last_error`, `dit_device`, `encoder_resident`). Without `source_root` the answer is unavailable with rows for the supplied `dit_formats` ids (none when absent), `bf16` and the supplied encoder candidates; every OTHER supplied field is validated first, and any other invalid `params` is a request error naming the field, with or without `source_root` | none | no | no |
+| `inpaint.fibo2_edit.unload` | (none)                                                                                   | none                              | `unloaded: bool`                                                                              | none       | no      | no     |
+
+`params` (one mapping, `inpaint/fibo2_edit/wire.py`; read by the run, `.status` and
+`large_models.profiles`). The accepted keys are exactly `source_root, dit_formats,
+format, text_encoder_format, text_encoder_formats, prompt, seed, vram_step, ram_step,
+encoder_on_cpu, whole_region, region_to_encoder` (the last since v28); an UNKNOWN key (`steps`, `encoder_mode`, `ae_dtype`,
+`fp8_compute`, `reference_max_pixels`, `prompt_library`, `references_to_encoder` among them), a wrong type or
+an out-of-range value is a request error naming the field, never clamped:
+- `source_root: string` (REQUIRED, the package root);
+- `dit_formats: [{id: string, path: string}]` (REQUIRED for a run, non-empty; the DiT
+  formats the client offers, best first). EVERY id, `bf16` included, carries an
+  absolute `path` (`bf16` is one file in `diffusion_models/`); there are no native ids
+  found by layout. An id matches `^[a-z0-9_]{1,32}$`. A missing, relative or empty
+  path, an id outside the pattern, an unknown entry key, an empty list or a duplicate
+  id is a request error naming the entry (`dit_formats[<i>].path`,
+  `dit_formats[<i>].id`). The client sends every offered candidate, installed or not;
+- `format: string` (REQUIRED for a run): the selected DiT id, one of the offered
+  `dit_formats` ids, else a request error naming `format`; never changed by the
+  backend. A file whose header does not fit is refused before the admission, naming
+  `format`;
+- `text_encoder_format: string` (default `bf16`): `bf16` is implicit, the shards in
+  `<source_root>/text_encoder/`, and is never listed; any other value must be a
+  `text_encoder_formats` id, else a request error naming `text_encoder_format`;
+- `text_encoder_formats: [{id: string, path: string, vision_path?: string}]` (GGUF
+  encoder candidates only; absent = none). `path` is the Qwen3-VL text half, and
+  `vision_path` its mmproj, both absolute. `vision_path` is required on every
+  candidate while `region_to_encoder` is on as sent (the vision tower reads it); with
+  the switch off it is optional, validated when sent and never read (v28; before: always
+  required). The tokenizer and configs still come from `<source_root>/text_encoder/`.
+  Same id rule and refusals as `dit_formats`; `bf16` here is a request error naming
+  `text_encoder_formats[<i>].id`. A selected GGUF encoder whose `vision_path` is
+  unreadable while the region goes to the encoder is refused at admission, naming the
+  field and the file;
+- `region_to_encoder: bool` (v28; absent or `null` = `true`): the (greyed) region goes
+  to the encoder's vision tower as well as to the AE, the layout the model was trained
+  with. `false` encodes the prompt alone (the encoder's prompt is then
+  `{"edit_instruction": …}` without the image) with a text build of the encoder that has
+  no vision tower and reads no mmproj; the region still reaches the DiT through the AE.
+  The model takes no reference, so it has no `references_to_encoder`;
+- `prompt: string` (required non-empty for a run; stripped);
+- `seed: int|null` (`null` = a random 32-bit seed, echoed in the answer; else 0..2^64-1);
+- `vram_step` / `ram_step` (§5.10; absent or `null` = `auto`);
+- `encoder_on_cpu: bool` (default `false`: «Энкодер на CPU», §5.10);
+- `whole_region: bool` (default `false`: the mask must be solid and the whole region
+  is regenerated, with no grey-out).
+
+Region constraints (mirrored by the client's frame rule, re-checked here, never
+resized): both sides a multiple of **16** and at least **128 px**, area at most
+**2097152 px²**, aspect ratio at most **4:1**. The mask is an L8 PNG of exactly the
+region's size and must not be empty (unless `whole_region`, where it must be solid).
+
+**Streaming and cancellation** are FLUX.3's exactly: the frame keys (`phase`, `step`,
+`total`, `label`, `stage`, and `file_step` / `file_total` / `file_label` /
+`file_component` on a checkpoint read), the `stage` ids and their order, `total` 11
+for `phase:"load"`, `phase:"generate"` with `stage:"denoise"` (`total` 4), the mid-run
+cancel. The encode stages are also reported when the backend's in-memory encode cache
+serves the encode and no encoder session runs; its key is the prompt, the pixels of the
+image the encoder saw (none with `region_to_encoder` off), the switch and the encoder
+files' identity.
+
+**Qwen Image 2.1 Turbo region editing** (v27; `ipc/handlers/qwen_image21.py`, service
+`inpaint/qwen_image21/`). The region is the first reference (`<image1>`) and the
+output is exactly the region's size. The painted mask is a permission to change that
+the CLIENT enforces. The model has no mask input: unless `whole_region` is set, the
+backend draws a red ring (255,0,0) around the mask's bounding box on reference #0, on
+top of any marks already in the PNG, for the VAE and (with `region_to_encoder` on) the
+vision tower alike. The ring
+lies wholly outside the box and a side that does not fit the frame is not drawn; when
+no side fits, the run behaves as a whole-region one. The mask also travels for
+validation. The response blob is the RAW generated region as an RGB PNG (no colour
+match, no composite), so it may still show the ring; the client's composite, which
+takes only pixels inside the mask, keeps it off the page. The answer's `ring_box`
+says where the ring lies, so the client can keep it out of the colour match. Up to 9
+user references follow the region. The sampling is a fixed 8
+steps. The package is a directory the client names (`source_root`) and the
+application's model catalog fills; the backend downloads none of it.
+
+| method                       | request fields (inline)                                                                 | blob(req)                         | response fields (status=ok)                                                                 | blob(resp) | stream  | cancel |
+|------------------------------|------------------------------------------------------------------------------------------|-----------------------------------|----------------------------------------------------------------------------------------------|------------|---------|--------|
+| `inpaint.qwen_image21`        | `image_len: int`, `mask_len: int`, `reference_lens: int[]` (0..9 entries, each > 0; absent = `[]`), `params: object` (below) | region PNG ++ mask PNG ++ reference PNGs | `image_len`, `seed: int`, `steps: int` (8), `width`, `height`, `text_tokens: int`, `applied: {format, fp8_compute: null, compute_path, encoder_mode: "vl", ae_dtype}` (`format` the DiT id that ran; `compute_path` `native` for `bf16`, `gguf` for a GGUF id; `fp8_compute` always present and `null`; `encoder_mode` `vl` when any image went to the encoder, `text` when none did (v28), whatever the weight format; `ae_dtype` the dtype the AE ran in, `float32` or `bfloat16`, a model fact no param selects), `vram_step`, `ram_step`, `vram_step_effective`, `ram_step_effective`, `degraded: bool`, `degrade_reason: string\|null` (§5.10), `ring_box: [x0, y0, x1, y1]\|null` (the ring's outer box in region pixels, clamped to the frame, ends exclusive; `null` for a whole-region run or when no side fit) | result PNG | **yes** | **mid-run** |
+| `inpaint.qwen_image21.status` | `params: object={}` (may be partial; without `source_root` nothing is available)         | none                              | `available: bool`, `reason: string\|null` (the selected format), `formats: {<dit id>: {available: bool, reason: string\|null, dit_bytes: int}}` (keyed by every offered `dit_formats` id), `ae_present: bool`, `text_encoder_formats: {<id>: {available: bool, reason: string\|null, bytes: int}}` (`bf16` plus one row per `text_encoder_formats` candidate; available = the weights AND `<source_root>/text_encoder/` exist, and for a GGUF id, while an image switch is on as sent, also its `vision_path`: a missing mmproj is then `available: false`, the `reason` naming the file (v28: with every switch off the mmproj is no input); `bytes` the weight files' total, 0 when unavailable), `text_encoder_present: bool` (the SELECTED `text_encoder_format`'s row is available), `prompt_cached: false`, `prompt_cache_entry: null` (both constant: the model has no prompt library), plus the `health()` fields (`loaded`, `ready`, `device`, `model_key`, `variant`, `fp8_compute` (always `null`), `compute_path`, `vram_step`, `ram_step`, `degraded`, `last_error`, `dit_device`, `encoder_resident`). Without `source_root` the answer is unavailable with rows for the supplied `dit_formats` ids (none when absent), `bf16` and the supplied encoder candidates; every OTHER supplied field is validated first, and any other invalid `params` is a request error naming the field, with or without `source_root` | none | no | no |
+| `inpaint.qwen_image21.unload` | (none)                                                                                   | none                              | `unloaded: bool`                                                                              | none       | no      | no     |
+
+`params` (one mapping, `inpaint/qwen_image21/wire.py`; read by the run, `.status` and
+`large_models.profiles`). The accepted keys are exactly `source_root, dit_formats,
+format, text_encoder_format, text_encoder_formats, prompt, seed, vram_step, ram_step,
+encoder_on_cpu, whole_region, region_to_encoder, references_to_encoder` (the last two since
+v28); an UNKNOWN key (`steps`, `encoder_mode`, `ae_dtype`,
+`fp8_compute`, `reference_max_pixels`, `prompt_library` among them), a wrong type or
+an out-of-range value is a request error naming the field, never clamped:
+- `source_root: string` (REQUIRED, the package root);
+- `dit_formats: [{id: string, path: string}]` (REQUIRED for a run, non-empty; the DiT
+  formats the client offers, best first). EVERY id, `bf16` included, carries an
+  absolute `path` (`bf16` is one file in `diffusion_models/`); there are no native ids
+  found by layout. An id matches `^[a-z0-9_]{1,32}$`. A missing, relative or empty
+  path, an id outside the pattern, an unknown entry key, an empty list or a duplicate
+  id is a request error naming the entry (`dit_formats[<i>].path`,
+  `dit_formats[<i>].id`). The client sends every offered candidate, installed or not;
+- `format: string` (REQUIRED for a run): the selected DiT id, one of the offered
+  `dit_formats` ids, else a request error naming `format`; never changed by the
+  backend. A file whose header does not fit is refused before the admission, naming
+  `format`;
+- `text_encoder_format: string` (default `bf16`): `bf16` is implicit, the shards in
+  `<source_root>/text_encoder/`, and is never listed; any other value must be a
+  `text_encoder_formats` id, else a request error naming `text_encoder_format`;
+- `text_encoder_formats: [{id: string, path: string, vision_path?: string}]` (GGUF
+  encoder candidates only; absent = none). `path` is the Qwen3-VL text half, and
+  `vision_path` its mmproj, both absolute. `vision_path` is required on every
+  candidate while either image switch below is on as sent (the vision tower reads it);
+  with both off it is optional, validated when sent and never read (v28; before: always
+  required). The tokenizer and configs still come from `<source_root>/text_encoder/`.
+  Same id rule and refusals as `dit_formats`; `bf16` here is a request error naming
+  `text_encoder_formats[<i>].id`. A selected GGUF encoder whose `vision_path` is
+  unreadable while an image goes to the encoder is refused at admission, naming the
+  field and the file;
+- `prompt: string` (required non-empty for a run; stripped);
+- `seed: int|null` (`null` = a random 32-bit seed, echoed in the answer; else 0..2^64-1);
+- `vram_step` / `ram_step` (§5.10; absent or `null` = `auto`);
+- `encoder_on_cpu: bool` (default `false`: «Энкодер на CPU», §5.10);
+- `whole_region: bool` (default `false`: the mask must be solid and the whole region
+  is regenerated);
+- `region_to_encoder: bool` / `references_to_encoder: bool` (v28; absent or `null` =
+  `true` each, the layout the model was trained with): the region (with its ring),
+  resp. every user reference after it, goes to the encoder's vision tower as well as
+  to the AE. Every image reaches the DiT through the AE either way. An image the encoder
+  does not see keeps no vision slot in the encoder's prompt; its AE tokens sit inside
+  the user's turn of the joint sequence (before the seen images, or at the end of the
+  instruction), never after the whole turn. A references switch with no reference after the region
+  counts as off (the presence rule). With no image for the encoder the prompt is
+  encoded by a text build of the encoder that has no vision tower and reads no mmproj.
+  The red ring is drawn whatever the switches say.
+
+Region constraints (mirrored by the client's frame rule, re-checked here, never
+resized): both sides a multiple of **32** and at least **128 px**, area at most
+**2097152 px²** (the VAE has no tiling), aspect ratio at most **4:1**. The mask is an L8 PNG of exactly the
+region's size and must not be empty (unless `whole_region`, where it must be solid).
+Each extra reference (an RGB(A) PNG of any size) is scaled by the backend to at most
+min(region pixels, 1048576) px², keeping its aspect, rounded down to the 32 grid and
+never upscaled; the output stays the region's size.
+
+**Streaming and cancellation** are FLUX.3's exactly: the frame keys (`phase`, `step`,
+`total`, `label`, `stage`, and `file_step` / `file_total` / `file_label` /
+`file_component` on a checkpoint read), the `stage` ids and their order, `total` 11
+for `phase:"load"`, `phase:"generate"` with `stage:"denoise"` (`total` 8), the mid-run
+cancel. The encode stages are also reported when the backend's in-memory encode cache
+serves the encode and no encoder session runs; its key is the prompt, the pixels of
+exactly the images the encoder saw, which switches were on (after the presence rule) and
+the encoder files' identity.
 
 All inpaint engines require Torch.
 
@@ -1114,7 +1296,7 @@ Notes:
   through `AppState.large_model_adapters` (the model's service turns `params` —
   its paths and options, same object as its own inpaint method — into the
   manager's options and the torch device; `flux2_klein` and, since v15,
-  `flux3_klein`); any other name is a request error. An unknown step id is a request error; the retired
+  `flux3_klein`, since v27 `fibo2_edit` and `qwen_image21`); any other name is a request error. An unknown step id is a request error; the retired
   `profile` field is refused by name.
 - `shape`: `region_width`, `region_height` (required, > 0, pixels of the generated
   region), `references: [{w, h}]` (optional, pixels before any model-side
@@ -1214,13 +1396,17 @@ Notes:
   `flux3_klein.ae_<ae_dtype>` the params select (DiT + AE; the answer's
   `model`) with the text encoder's admission claimed, exactly as FLUX.2 below:
   the encoder (`flux3_klein_text_encoder.<encoder_mode>`, in the selected
-  `text_encoder_format`) is planned on what the pipeline leaves, under the same
+  `text_encoder_format`; v28: `vl_refs` when `region_to_encoder` /
+  `references_to_encoder` leaves an image for the encoder after the presence rule over
+  `shape.references`, else `text`) is planned on what the pipeline leaves, under the same
   device ceiling a run gives it; `selected` stays the pipeline's plan, so the
   run's total is `selected` + `encoder`, summed by the client, and both
   forecasts carry `host_baseline`. `encoder` is the encoder's `selected`, `null`
   exactly when the encoder is neither needed nor resident (a `text` caption
   served by the prompt library or memory, or no installed encoder; the
-  params' `prompt` and prompt-library fields decide, so the client sends them); `encoder_formats` are its
+  params' `prompt` and prompt-library fields decide, so the client sends them;
+  a run with images for the encoder always counts it, since the encode cache
+  depends on pixels a forecast does not see); `encoder_formats` are its
   `formats[]` rows, one per offered encoder (`bf16` plus every
   `text_encoder_formats` candidate; in `vl_refs` a GGUF row is unavailable,
   the GGUF holds no vision tower); an encoder that does not fit makes
@@ -1238,6 +1424,27 @@ Notes:
   earlier builds (`flux3_klein.<mode>.ae_<dtype>`) stay in the floors cache
   unused until a `learned.reset`. The `.status` `model_key` is the pipeline
   handle's key, and `encoder_resident` reads the encoder handle.
+- **`large_models.profiles` with `model: "fibo2_edit"` or `"qwen_image21"`** (v27:
+  FLUX.3's two-handle answer shape). `model` in the answer is the pipeline
+  registration `fibo2_edit.pipeline` / `qwen_image21.pipeline` (DiT + AE); the
+  encoder registrations are `fibo2_edit_text_encoder.vl`, `.vl_gguf`, `.text`,
+  `.text_gguf` and `qwen_image21_text_encoder.vl`, `.vl_gguf`, `.text`, `.text_gguf`
+  (the `text*` two since v28), picked by `text_encoder_format` (bf16 or GGUF) and by
+  the image switches after the presence rule over `shape.references` (`vl*` while an
+  image goes to the encoder, `text*` the build without the vision tower, whose
+  residency key ends `|text`).
+  `params` is the model's own run mapping (§5.4; `source_root` required, `prompt` not
+  needed) and `shape.references` lists the region itself plus the user references.
+  `formats[]` are the request's `dit_formats` in order, `encoder_formats` one row per
+  offered encoder (`bf16` plus every candidate; a GGUF row without its `vision_path`
+  is unavailable in a `vl*` build). `encoder` is `null` only when no encoder is installed: the encode
+  cache depends on the pixels, which a forecast does not see, so a cache hit is not
+  predicted. Both take `params.vram_step` / `params.ram_step` and answer the step keys
+  like the FLUX klein methods, and `encoder_on_cpu` (default `false` here) pins the
+  encoder handle the same way. Qwen's denoise holds a host KV cache in its forecast;
+  when admission is refused on host memory the run retries once with that cache off,
+  on the same wire (`degraded` / `degrade_reason` report it like any degrade), and
+  `large_models.profiles` models that retry: its answer is what a run would do.
 - **A host run device** (`cpu` / `mps`): FLUX.2 runs and `large_models.profiles`
   are planned on the host alone (`vram.applicable: false`).
 - **`large_models.profiles` with `model: "flux2_klein"`** plans the registration
@@ -1328,7 +1535,7 @@ Events are `kind:"event"`, `id:0`, with a `topic`. Payload fields are inline in
 
 | topic        | trigger                                    | payload (inline header fields)                                                                                                                                                                                                  | blob              |
 |--------------|--------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------|
-| `health`     | periodic (~1s) snapshot push               | `ok: bool`, `service: "mf_ai_backend"`, `backend_version: string`, `snapshot_unix_s: float`, `is_torch_available: bool`, `ocr: {easyocr, mangaocr, paddleocr, paddleocrvl, suryaocr, baberuocr}` (each that service's own `health()` object with at least `ready: bool`; `paddleocrvl` is `{ready, device, model, last_error}` where `model` is the resident variant label or `null`, and `baberuocr` is `{ready, device, last_error}` where `device` is the effective vision device, e.g. `"CUDAExecutionProvider:0"` or `"CPUExecutionProvider"`, or `null` when nothing is resident; its decoders always run on the CPU), `text_detector: {ctd, paddle, surya}`, `inpaint: {lama_v2, lama_mpe, aot, flux_fill, flux2_klein, flux3_klein}` (`flux3_klein` since v15: `Flux3KleinService.health()`), `watermark: object`, `image_processing: {reline}`, `machine_translation: object`, `model_manager: object` (see "`model_manager` payload" below), `torch: object|null` (since v18, see "`torch` payload" below). (Warming-up form: `snapshot_state:"warming_up"` plus `ok/service/backend_version/snapshot_unix_s/is_torch_available`.) | none              |
+| `health`     | periodic (~1s) snapshot push               | `ok: bool`, `service: "mf_ai_backend"`, `backend_version: string`, `snapshot_unix_s: float`, `is_torch_available: bool`, `ocr: {easyocr, mangaocr, paddleocr, paddleocrvl, suryaocr, baberuocr}` (each that service's own `health()` object with at least `ready: bool`; `paddleocrvl` is `{ready, device, model, last_error}` where `model` is the resident variant label or `null`, and `baberuocr` is `{ready, device, last_error}` where `device` is the effective vision device, e.g. `"CUDAExecutionProvider:0"` or `"CPUExecutionProvider"`, or `null` when nothing is resident; its decoders always run on the CPU), `text_detector: {ctd, paddle, surya}`, `inpaint: {lama_v2, lama_mpe, aot, flux_fill, flux2_klein, flux3_klein, fibo2_edit, qwen_image21}` (`flux3_klein` since v15: `Flux3KleinService.health()`; `fibo2_edit` and `qwen_image21` since v27: each service's `health()`, the key set of `.status` above), `watermark: object`, `image_processing: {reline}`, `machine_translation: object`, `model_manager: object` (see "`model_manager` payload" below), `torch: object|null` (since v18, see "`torch` payload" below). (Warming-up form: `snapshot_state:"warming_up"` plus `ok/service/backend_version/snapshot_unix_s/is_torch_available`.) | none              |
 | `device`     | device/provider selection changed          | the full `device.get` result shape (selected/available torch + onnx fields)                                                                                                                                                    | none              |
 | `log`        | optional backend log line stream (opt-in)  | `level: string` (e.g. `"info"\|"warn"\|"error"`), `message: string`, `ts_unix_s: float` (optional)                                                                                                                             | none              |
 

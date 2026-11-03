@@ -21,8 +21,10 @@ head of the list.
 Every engine is constructed eagerly, which is why an engine's constructor must not do I/O on
 the GUI thread — every engine here reads its settings file on a worker.
 
-FLUX.3 klein (`flux3_klein`) is one entry right after the two FLUX.2 ones; its weight formats
-are a parameter inside its panel, not separate entries.
+FLUX.3 klein (`flux3_klein`) is one entry right after the two FLUX.2 ones, then Fibo 2.0 Edit
+Turbo (`fibo2_edit`) and Qwen Image 2.1 Turbo (`qwen_image21`); their weight formats are a parameter
+inside each panel, not separate entries. Each is one descriptor of the `reference_edit` module: one
+`push` per descriptor, the one engine implementation.
 
 One MODULE may contribute several entries when the difference between them is a parameter
 rather than an implementation: FLUX.2 klein contributes one per `config::Flux2Variant` (9B
@@ -42,8 +44,9 @@ this subtree, and it is one-directional.
 */
 
 mod flux2_klein;
-// FLUX.3 klein: the region as reference #0, up to nine extra references, three weight formats.
-mod flux3_klein;
+// The models that take the region as a reference, one `EngineDescriptor` each (FLUX.3 klein, Fibo
+// 2.0 Edit Turbo, Qwen Image 2.1 Turbo).
+mod reference_edit;
 // Private, like every other engine: the LaMa model catalog it exports reaches only its
 // sibling `sdxl`, whose 4-channel prefill sends a checkpoint file name to the backend.
 mod lama;
@@ -59,7 +62,7 @@ mod shared;
 use crate::tools::region_edit_v2::engine::AiEngine;
 use ms_config::Flux2Variant;
 use flux2_klein::Flux2KleinEngine;
-use flux3_klein::Flux3KleinEngine;
+use reference_edit::{FIBO2_EDIT, FLUX3, QWEN_IMAGE21, ReferenceEditEngine};
 use lama::LamaEngine;
 use sdxl::SdxlEngine;
 
@@ -77,6 +80,8 @@ use sdxl::SdxlEngine;
 /// FLUX.3 klein appears ONCE, after FLUX.2: its three weight formats are a parameter of one
 /// engine (one package, one settings file), chosen inside its own panel.
 ///
+/// Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo follow, one entry each, the same way.
+///
 /// «Lama» appears ONCE and offers its four checkpoints inside its own panel; the two backend
 /// methods behind them are its business, not the picker's. «SDXL Inpaint» likewise appears
 /// ONCE and offers its two channel modes inside its own panel — the mode is a parameter of
@@ -88,7 +93,9 @@ pub(super) fn all_engines() -> Vec<Box<dyn AiEngine>> {
         .map(|variant| Box::new(Flux2KleinEngine::new(variant)) as Box<dyn AiEngine>)
         .collect();
     // After FLUX.2 klein, so index 0 (the engine selected on creation) is unchanged.
-    engines.push(Box::new(Flux3KleinEngine::new()));
+    engines.push(Box::new(ReferenceEditEngine::new(&FLUX3)));
+    engines.push(Box::new(ReferenceEditEngine::new(&FIBO2_EDIT)));
+    engines.push(Box::new(ReferenceEditEngine::new(&QWEN_IMAGE21)));
     engines.push(Box::new(LamaEngine::new()));
     engines.push(Box::new(SdxlEngine::new()));
     engines
@@ -106,13 +113,13 @@ mod tests {
     #[test]
     fn the_catalog_offers_every_engine_exactly_once() {
         let engines = all_engines();
-        assert_eq!(engines.len(), Flux2Variant::all().len() + 3);
+        assert_eq!(engines.len(), Flux2Variant::all().len() + 5);
         // Pinned literals rather than a call back into the engine modules: these ids are
         // the catalog's own contract, the 9B one is frozen at its historic value, and a
         // test that asked the engine what its id is could never catch it changing.
         assert_eq!(
             engines.iter().map(|engine| engine.id()).collect::<Vec<_>>(),
-            ["flux2_klein", "flux2_klein_4b", "flux3_klein", "lama", "sdxl"],
+            ["flux2_klein", "flux2_klein_4b", "flux3_klein", "fibo2_edit", "qwen_image21", "lama", "sdxl"],
             "FLUX.2 klein 9B stays at index 0 — it is the engine selected on creation"
         );
         for engine in &engines {

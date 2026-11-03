@@ -83,7 +83,24 @@ Every service follows the same shape and is safe to copy from when adding anothe
   `flux3_klein`); the region editor `region.py` and its wire `wire.py`. Also driven by the
   measurement tool `tools/large_model_calibration/`. See the FLUX.3 klein section below and
   `flux3_klein/MODULE_README.md`.
-- `region_imaging.py`: the region editors' wire codecs (FLUX.2 klein, FLUX.3 klein): strict L8 mask
+- `fibo2_edit/`: `Fibo2EditService` — Fibo 2.0 Edit Turbo, one region plus an instruction in, one
+  edited region out, from a bf16 or GGUF DiT file, the FLUX.2-family AE and a bf16 or GGUF + mmproj
+  Qwen3-VL-4B; `AppState.fibo2_edit` (`inpaint.fibo2_edit*`, the `large_models.profiles` adapter
+  `fibo2_edit`); the region editor `region.py` (the mask greys out the input) and its wire
+  `wire.py`. See the Fibo section below and `fibo2_edit/MODULE_README.md`.
+- `qwen_image21/`: `Qwen21EditService` — Qwen Image 2.1 Turbo, one region and up to nine references plus an
+  instruction in, one edited region out, from a bf16 or GGUF DiT file, its own 64-channel VAE and a bf16 or
+  GGUF + mmproj Qwen3-VL-8B; `AppState.qwen_image21` (`inpaint.qwen_image21*`, the `large_models.profiles`
+  adapter `qwen_image21`); the region editor `region.py` (the mask is no input) and its wire `wire.py`. See
+  the Qwen section below and `qwen_image21/MODULE_README.md`.
+- `edit_engine/`: model-neutral parts of the two-handle edit models, imported by `flux3_klein/`, `fibo2_edit/` and
+  `qwen_image21/`: the FLUX.2-family autoencoder, DiT timestep and rope math, image <-> tensor conversion,
+  `Phase` and its observer, the weight sources, the wire readers, the encoder component, the GGUF DiT
+  header checks, the progress frames, `EditServiceCore`, and over it the whole shape of a stock Qwen3-VL model
+  (`VlEditModel`, `VlEditService`). A new model is glue plus DiT plus pipeline over it. Imports no model
+  package; ported code keeps its attribution. See `edit_engine/MODULE_README.md`.
+- `test_vl_gguf_route.py`: the GGUF + mmproj encoder of both VL models through the real manager (tiny real files).
+- `region_imaging.py`: the region editors' wire codecs (FLUX.2 klein, FLUX.3 klein, Fibo, Qwen): strict L8 mask
   and RGB decode, the solid-mask check, the RGB PNG answer. Tests: `test_region_imaging.py`.
 - `test_lease_hints.py`: the owner and the file-size hint each small-pool service hands
   `begin_model_use` (reuses `test_lease_protocol.py`'s case builders, temp checkpoint files).
@@ -91,7 +108,7 @@ Every service follows the same shape and is safe to copy from when adding anothe
   reflects loading -> ready and a load error (stubbed load and inference, no torch).
 - `test_lama_decode.py`: LaMa's cv2 decode failure is logged and falls back to PIL (stub cv2).
 - `test_sdxl.py`, `test_flux_fill.py`, `test_lease_protocol.py`
-  (`flux2_klein/`'s and `flux3_klein/`'s tests run real torch on the CPU, see their readmes):
+  (`flux2_klein/`'s, `flux3_klein/`'s, `fibo2_edit/`'s, `qwen_image21/`'s and `edit_engine/`'s tests run real torch on the CPU, see their readmes):
   pure-Python
   unit tests (no torch, no diffusers, no weights, no GPU — fake `torch`/`diffusers`/`transformers`
   modules are injected into `sys.modules`, and `test_lease_protocol.py` stubs each service's load and
@@ -685,7 +702,8 @@ client-facing half. What this module owns:
   the pipeline (DiT + AE) and the text encoder (only when the run encodes), both admitted by
   `LargeModelManager.acquire(steps=...)` UNDER the service lock, pipeline before encoder (the
   stated exception of the manager's "acquire before the service lock" rule: FLUX.3 registers no
-  reclaim callback that takes its lock; `flux3_klein/test_service.py::LockOrderTests`); the
+  reclaim callback that takes its lock; `edit_engine/service_core.py`,
+  `flux3_klein/test_service.py::LockOrderTests`); the
   encoder is admitted beside the pipeline under the shared two-handle rule
   (`runtime/large_models/paired.py`). Every load and move is a manager `Session` step under the
   lock, driven by the user's two resource steps (`Flux3Options.vram_step` x `ram_step`). `health()` reads the
@@ -697,6 +715,25 @@ client-facing half. What this module owns:
   `options.device` names one explicitly).
 - Every contract of the port (reference parity, deviations, fp8 probe, the step pair -> placement
   mapping, observer phases and their `info` keys): `flux3_klein/MODULE_README.md`.
+
+### Fibo 2.0 Edit (`fibo2_edit/`)
+- Wired since protocol v27: `AppState.fibo2_edit`, `inpaint.fibo2_edit` (region editing:
+  `fibo2_edit/region.py`; mid-run cancel, `Fibo2Canceled`), `.status`, `.unload` and
+  `large_models.profiles` with `model: "fibo2_edit"`. Wire: `ipc/PROTOCOL.md` "Fibo 2.0 Edit Turbo".
+- The mask is an input here: `region.grey_out` before both encoders, never under `whole_region`. The
+  answer is still raw, and the client's composite is the only guarantee of an untouched outside.
+- Every other contract of the FLUX.3 section holds through `edit_engine/` (two handles admitted under
+  the lock, manager steps only, no small-pool lease, no weight downloaded here). Differences: no
+  prompt library, and an in-memory encode cache across the variants of one frame; `encoder_on_cpu`
+  defaults to `false`.
+
+### Qwen Image 2.1 (`qwen_image21/`)
+- Wired since protocol v27: `AppState.qwen_image21`, `inpaint.qwen_image21` (region editing:
+  `qwen_image21/region.py`; mid-run cancel, `Qwen21Canceled`), `.status`, `.unload` and
+  `large_models.profiles` with `model: "qwen_image21"`. Wire: `ipc/PROTOCOL.md` "Qwen Image 2.1 Turbo".
+- The mask is not an input: the region is `<image1>`, the answer raw, the composite the client's.
+- Fibo's section holds (`edit_engine.vl_service`), with up to nine references and a host KV cache in the
+  denoise, which a memory path may turn off (`qwen_image21/MODULE_README.md` "KV cache").
 
 ### ROCm staging obligation
 On a ROCm Torch build, a host→device copy out of a safetensors file mapping stalls in amdkfd (~1-2 s
@@ -814,6 +851,10 @@ no network wait, no inference. Everything is a strict no-op off ROCm.
 - To change FLUX.3 klein (run order, its model spec, observer phases, loaders, the region editor
   and its wire), see `flux3_klein/MODULE_README.md`; which files make up its package: the Rust
   catalog (`ms_sysprobe::ai_models::external_catalog::flux3_klein`).
+- To change Fibo 2.0 Edit, see `fibo2_edit/MODULE_README.md`; its package files: the Rust catalog
+  (`ms_sysprobe::ai_models::external_catalog::fibo2_edit`).
+- To change Qwen Image 2.1, see `qwen_image21/MODULE_README.md`; its package files: the Rust catalog
+  (`ms_sysprobe::ai_models::external_catalog::qwen_image21`).
 - To add a new inpaint backend, copy the service shape above, wire it in `server.py` + `AppState`,
   add an `ipc/handlers/` method and a `METHOD_INPAINT_*` constant in `ipc/protocol.py`, and route any
   GPU weight move through `runtime/rocm_mmap_transfer.py`.

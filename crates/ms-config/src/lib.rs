@@ -32,6 +32,11 @@ Main items:
   FLUX.3 klein weight formats (native bf16 / fp8r / nvfp4 + GGUF DiT quants; bf16 + GGUF
   encoder quants), the prompt-library id `FLUX3_PROMPT_LIBRARY_ID` and the prompt cache's
   precision order (`flux3_prompt_cache_precision_order` / `_rank`).
+- `fibo2_edit_dir` / `fibo2_edit_settings_path`, `qwen_image21_dir` /
+  `qwen_image21_settings_path`: the Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo package roots
+  (mirroring the model catalog's dirs) and those engines' settings files.
+- `edit_weight_format` (module): `EditDitFormat` / `EditEncoderFormat`, the ONE list of those two
+  models' weight formats.
 - `sdcpp_choice` (module): the Stable-Diffusion.cpp runtime choice (`General.sdcpp_build` /
   `sdcpp_device` / `sdcpp_threads`: `SdCppChoice`, its logging reader and one saver per key) and
   `ImageEditRuntime` (PyTorch / sd.cpp, frozen wire ids) that keys `Flux3DitFormat::offered_on`.
@@ -192,6 +197,10 @@ pub use flux2_weight_format::{Flux2EncoderSource, Flux2WeightAxis, Flux2WeightFo
 // FLUX.2 list: the engine settings and the pinned catalog in `ms-sysprobe` need the one list.
 pub mod flux3_weight_format;
 pub use flux3_weight_format::{FLUX3_PROMPT_LIBRARY_ID, Flux3DitFormat, Flux3EncoderFormat, flux3_prompt_cache_precision_order, flux3_prompt_cache_precision_rank};
+
+// The Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo weight-format list. Here for the same reason.
+pub mod edit_weight_format;
+pub use edit_weight_format::{EditDitFormat, EditEncoderFormat};
 
 // The Stable-Diffusion.cpp runtime choice (`General.sdcpp_build` / `sdcpp_device` /
 // `sdcpp_threads`) and the image-edit runtime vocabulary (`ImageEditRuntime`). Here because the
@@ -830,6 +839,20 @@ pub fn flux3_klein_settings_path() -> PathBuf {
     data_dir().join("flux3_klein_settings.json")
 }
 
+/// Persisted Fibo 2.0 Edit Turbo engine settings, kept out of `user_config.json` for the same
+/// reason as the FLUX.3 klein ones.
+#[must_use]
+pub fn fibo2_edit_settings_path() -> PathBuf {
+    data_dir().join("fibo2_edit_settings.json")
+}
+
+/// Persisted Qwen Image 2.1 Turbo engine settings, kept out of `user_config.json` for the same
+/// reason as the FLUX.3 klein ones.
+#[must_use]
+pub fn qwen_image21_settings_path() -> PathBuf {
+    data_dir().join("qwen_image21_settings.json")
+}
+
 /// Dedicated settings file of the «Lama» region-edit engine (the selected model and
 /// the parameters of both backend methods), kept out of `user_config.json` for the
 /// same reason as the SDXL, FLUX.1-Fill and watermark ones: its background saves must
@@ -1252,6 +1275,25 @@ pub fn flux2_klein_vae_dir(variant: Flux2Variant) -> PathBuf {
 #[must_use]
 pub fn flux3_klein_dir() -> PathBuf {
     side_models_dir().join("FLUX.3-image-klein")
+}
+
+/// Fibo 2.0 Edit Turbo: root of the model package under [`side_models_dir`], which the app's
+/// pinned model catalog fills (`ms_sysprobe::ai_models::external_catalog`,
+/// `fibo2_edit_package_specs`). The directory name mirrors the catalog's (a catalog test checks
+/// every spec's files against this root). It is the `source_root` of every request of this
+/// engine; where each component lives inside it is the catalog's answer
+/// (`fibo2_edit_dit_relative_path`, `fibo2_edit_encoder_relative_path`).
+#[must_use]
+pub fn fibo2_edit_dir() -> PathBuf {
+    side_models_dir().join("Fibo-2.0-Edit-Turbo")
+}
+
+/// Qwen Image 2.1 Turbo: root of the model package under [`side_models_dir`]; the same contract
+/// as [`fibo2_edit_dir`] (`qwen_image21_package_specs`, `qwen_image21_dit_relative_path`,
+/// `qwen_image21_encoder_relative_path`).
+#[must_use]
+pub fn qwen_image21_dir() -> PathBuf {
+    side_models_dir().join("Qwen-Image-2.1-Turbo")
 }
 
 /// Visible-watermark-removal models. Each network gets its own subdirectory
@@ -3444,6 +3486,21 @@ mod tests {
             assert_ne!(flux3_klein_dir(), flux2_klein_dir(variant));
             assert_ne!(flux3_klein_settings_path(), flux2_klein_settings_path(variant));
         }
+    }
+
+    /// The Fibo and Qwen package directories and settings files are the backend's and the
+    /// download script's contract, and collide with nothing.
+    #[test]
+    fn the_edit_model_paths_are_frozen_and_distinct() {
+        assert!(fibo2_edit_dir().ends_with("Fibo-2.0-Edit-Turbo"));
+        assert!(qwen_image21_dir().ends_with("Qwen-Image-2.1-Turbo"));
+        assert!(fibo2_edit_dir().starts_with(side_models_dir()));
+        assert!(qwen_image21_dir().starts_with(side_models_dir()));
+        assert!(fibo2_edit_settings_path().ends_with("fibo2_edit_settings.json"));
+        assert!(qwen_image21_settings_path().ends_with("qwen_image21_settings.json"));
+        assert_ne!(fibo2_edit_dir(), qwen_image21_dir());
+        assert_ne!(fibo2_edit_settings_path(), qwen_image21_settings_path());
+        assert_ne!(fibo2_edit_dir(), flux3_klein_dir());
     }
 
     #[test]

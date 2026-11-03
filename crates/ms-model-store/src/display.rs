@@ -8,9 +8,10 @@ label and the byte-size formatter. Pure (reads only the active i18n catalog); pr
 technical tokens (quant ids, dtypes) are i18n exclusions.
 
 Key items:
-- `external_model_display_name()`: the user-facing name of every catalog spec (FLUX.2 klein
-  and FLUX.3 klein parts through the catalog's reverse lookups `flux2_klein_spec_role` /
-  `flux3_klein_spec_role`).
+- `external_model_display_name()`: the user-facing name of every catalog spec (FLUX.2 klein,
+  FLUX.3 klein, Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo parts through the catalog's reverse
+  lookups `flux2_klein_spec_role`, `flux3_klein_spec_role`, `fibo2_edit_spec_role`,
+  `qwen_image21_spec_role`).
 - `paddle_vl_variant_label()`: the localized label of a PaddleOCR-VL weight variant.
 - `bundle_display_name()`: a bundle's specs' names joined.
 - `main_repo_display_name()`: the name of a main-repository entry.
@@ -34,8 +35,9 @@ use ms_sysprobe::ai_models::reline::RelineError;
 use ms_sysprobe::ai_models::waifu2x::Waifu2xInstallError;
 use ms_sysprobe::ai_models::registry::{Artifact, MainRepoEntry, ModelEntry, all_models};
 use ms_sysprobe::ai_models::external_catalog::{
-    BABERU_OCR, Flux1FillSpecRole, Flux2SpecRole, Flux3SpecRole, MANGA_OCR_BASE_TORCH, PaddleVlVariant, SDXL_CONFIG_BASE, SDXL_CONFIG_INPAINT, SDXL_INPAINT_FP16,
-    SURYA_DETECTION_2025_05_07, SURYA_RECOGNITION_2025_09_23, WatermarkSpecRole, flux1_fill_spec_role, flux2_klein_spec_role, flux3_klein_spec_role, watermark_spec_role,
+    BABERU_OCR, EditSpecRole, Flux1FillSpecRole, Flux2SpecRole, Flux3SpecRole, MANGA_OCR_BASE_TORCH, PaddleVlVariant, SDXL_CONFIG_BASE, SDXL_CONFIG_INPAINT, SDXL_INPAINT_FP16,
+    SURYA_DETECTION_2025_05_07, SURYA_RECOGNITION_2025_09_23, WatermarkSpecRole, fibo2_edit_spec_role, flux1_fill_spec_role, flux2_klein_spec_role, flux3_klein_spec_role, qwen_image21_spec_role,
+    watermark_spec_role,
 };
 
 /// Localized user-facing text of a failed Reline catalog read or model download. English
@@ -180,7 +182,7 @@ pub fn main_repo_short_name(entry: &MainRepoEntry) -> String {
 /// a shorter form keeps its full name: the watermark networks, whose product name is all they have.
 #[must_use]
 pub fn external_model_short_name(spec: &ExternalModelSpec) -> String {
-    if let Some(name) = flux2_klein_short_name(spec).or_else(|| flux3_klein_short_name(spec)) {
+    if let Some(name) = flux2_klein_short_name(spec).or_else(|| flux3_klein_short_name(spec)).or_else(|| edit_model_short_name(spec)) {
         return name;
     }
     if let Some(role) = flux1_fill_spec_role(spec.id) {
@@ -237,6 +239,20 @@ fn flux3_klein_short_name(spec: &ExternalModelSpec) -> Option<String> {
         Flux3SpecRole::DitConfig => t!("settings.models.short.config_files").to_owned(),
         Flux3SpecRole::Dit(format) => format.quant_token().map_or_else(|| format.wire().to_owned(), gguf_short_name),
         Flux3SpecRole::TextEncoder(format) => format.quant_token().map_or_else(|| format.wire().to_owned(), gguf_short_name),
+    };
+    Some(name)
+}
+
+/// [`external_model_short_name`] of a Fibo 2.0 Edit Turbo or Qwen Image 2.1 Turbo spec, `None` for
+/// any other spec and for the vision file, which has no shorter form than its full name.
+fn edit_model_short_name(spec: &ExternalModelSpec) -> Option<String> {
+    let name = match fibo2_edit_spec_role(spec.id).or_else(|| qwen_image21_spec_role(spec.id))? {
+        // A technical token, an i18n exclusion.
+        EditSpecRole::Vae => "VAE".to_owned(),
+        EditSpecRole::EncoderBase => t!("settings.models.short.config_files").to_owned(),
+        EditSpecRole::Dit(format) => format.quant_token().map_or_else(|| format.wire().to_owned(), gguf_short_name),
+        EditSpecRole::Encoder(format) => format.quant_token().map_or_else(|| format.wire().to_owned(), gguf_short_name),
+        EditSpecRole::Vision => return None,
     };
     Some(name)
 }
@@ -302,7 +318,7 @@ pub fn external_model_display_name(spec: &ExternalModelSpec) -> String {
     if let Some(name) = flux2_klein_display_name(spec) {
         return name;
     }
-    if let Some(name) = flux3_klein_display_name(spec) {
+    if let Some(name) = flux3_klein_display_name(spec).or_else(|| fibo2_edit_display_name(spec)).or_else(|| qwen_image21_display_name(spec)) {
         return name;
     }
     if let Some(role) = flux1_fill_spec_role(spec.id) {
@@ -399,6 +415,44 @@ fn flux3_klein_display_name(spec: &ExternalModelSpec) -> Option<String> {
         Flux3SpecRole::TextEncoder(format) => match format.quant_token() {
             Some(quant) => tf!("translation.ocr_model.flux3_klein_text_encoder_gguf_name", quant = quant),
             None => tf!("translation.ocr_model.flux3_klein_text_encoder_name", dtype = format.wire()),
+        },
+    };
+    Some(name)
+}
+
+/// The display name of a Fibo 2.0 Edit Turbo spec, `None` for any other spec. The role comes from
+/// the catalog's reverse lookup; the format is a technical literal substituted as is.
+fn fibo2_edit_display_name(spec: &ExternalModelSpec) -> Option<String> {
+    let name = match fibo2_edit_spec_role(spec.id)? {
+        EditSpecRole::Vae => t!("translation.ocr_model.fibo2_edit_vae_name").to_string(),
+        EditSpecRole::EncoderBase => t!("translation.ocr_model.fibo2_edit_encoder_base_name").to_string(),
+        EditSpecRole::Vision => t!("translation.ocr_model.fibo2_edit_vision_name").to_string(),
+        EditSpecRole::Dit(format) => match format.quant_token() {
+            Some(quant) => tf!("translation.ocr_model.fibo2_edit_dit_gguf_name", quant = quant),
+            None => tf!("translation.ocr_model.fibo2_edit_dit_name", format = format.wire()),
+        },
+        EditSpecRole::Encoder(format) => match format.quant_token() {
+            Some(quant) => tf!("translation.ocr_model.fibo2_edit_encoder_gguf_name", quant = quant),
+            None => tf!("translation.ocr_model.fibo2_edit_encoder_name", dtype = format.wire()),
+        },
+    };
+    Some(name)
+}
+
+/// The display name of a Qwen Image 2.1 Turbo spec, `None` for any other spec. The role comes from
+/// the catalog's reverse lookup; the format is a technical literal substituted as is.
+fn qwen_image21_display_name(spec: &ExternalModelSpec) -> Option<String> {
+    let name = match qwen_image21_spec_role(spec.id)? {
+        EditSpecRole::Vae => t!("translation.ocr_model.qwen_image21_vae_name").to_string(),
+        EditSpecRole::EncoderBase => t!("translation.ocr_model.qwen_image21_encoder_base_name").to_string(),
+        EditSpecRole::Vision => t!("translation.ocr_model.qwen_image21_vision_name").to_string(),
+        EditSpecRole::Dit(format) => match format.quant_token() {
+            Some(quant) => tf!("translation.ocr_model.qwen_image21_dit_gguf_name", quant = quant),
+            None => tf!("translation.ocr_model.qwen_image21_dit_name", format = format.wire()),
+        },
+        EditSpecRole::Encoder(format) => match format.quant_token() {
+            Some(quant) => tf!("translation.ocr_model.qwen_image21_encoder_gguf_name", quant = quant),
+            None => tf!("translation.ocr_model.qwen_image21_encoder_name", dtype = format.wire()),
         },
     };
     Some(name)
@@ -559,6 +613,45 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), count, "names must be distinct: {names:?}");
+    }
+
+    /// Every Fibo and Qwen Image catalog spec has its own name, naming its model and format, in
+    /// English and in Russian (a Qwen name must not read as a Fibo one, or as a FLUX one).
+    #[test]
+    fn edit_model_parts_have_distinct_names_with_their_format() {
+        let _locale = crate::english_locale_for_test();
+        let specs = ms_sysprobe::ai_models::external_catalog::all_specs();
+        let mut names = Vec::new();
+        for (product, role_of) in [("Fibo 2.0 Edit Turbo", fibo2_edit_spec_role as fn(&str) -> Option<EditSpecRole>), ("Qwen Image 2.1 Turbo", qwen_image21_spec_role)] {
+            for spec in &specs {
+                let Some(role) = role_of(spec.id) else { continue };
+                let name = external_model_display_name(spec);
+                assert!(name.contains(product), "{name}");
+                match role {
+                    EditSpecRole::Vae | EditSpecRole::EncoderBase | EditSpecRole::Vision => {}
+                    EditSpecRole::Dit(format) => assert!(name.contains(format.quant_token().unwrap_or(format.wire())), "{name}"),
+                    EditSpecRole::Encoder(format) => assert!(name.contains(format.quant_token().unwrap_or(format.wire())), "{name}"),
+                }
+                names.push(name);
+            }
+        }
+        assert_eq!(names.len(), 22, "every Fibo and Qwen Image catalog spec is named");
+        let count = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), count, "names must be distinct: {names:?}");
+    }
+
+    #[test]
+    fn edit_model_short_names_drop_the_model_and_the_part() {
+        use ms_sysprobe::ai_models::external_catalog::{FIBO2_EDIT_DIT_BF16, FIBO2_EDIT_ENCODER_BASE, FIBO2_EDIT_VAE, FIBO2_EDIT_VISION, QWEN_IMAGE21_DIT_GGUF_Q6_K, QWEN_IMAGE21_ENCODER_GGUF_Q4_K_M};
+        let _locale = crate::english_locale_for_test();
+        assert_eq!(external_model_short_name(&FIBO2_EDIT_VAE), "VAE");
+        assert_eq!(external_model_short_name(&FIBO2_EDIT_DIT_BF16), "bf16");
+        assert_eq!(external_model_short_name(&FIBO2_EDIT_ENCODER_BASE), t!("settings.models.short.config_files"));
+        assert_eq!(external_model_short_name(&QWEN_IMAGE21_DIT_GGUF_Q6_K), "GGUF Q6_K");
+        assert_eq!(external_model_short_name(&QWEN_IMAGE21_ENCODER_GGUF_Q4_K_M), "GGUF Q4_K_M");
+        assert_eq!(external_model_short_name(&FIBO2_EDIT_VISION), external_model_display_name(&FIBO2_EDIT_VISION), "no shorter form");
     }
 
     /// A short name never repeats what the rows above it say, and the tooltip keeps the full one.

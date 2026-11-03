@@ -189,8 +189,8 @@ def build_matrix(
     """All combos, variant-major (so `--warm` reuses a resident DiT), the step
     grid innermost (RAM step outer, VRAM step inner: each row of a grid runs
     from the fastest VRAM step down), each with its reference cap (`_combo_ref_cap`). A missing variant
-    and a VL setting on a case without references are skipped with the
-    reason."""
+    and an encoder setting on a case with fewer references than it needs
+    (`EncoderSetting.min_references`) are skipped with the reason."""
     combos: list[Combo] = []
     skipped: list[tuple[str, str]] = []
     for variant in variants:
@@ -205,8 +205,8 @@ def build_matrix(
                         for ram_step in ram_steps or [RamStep.AUTO]:
                             for vram_step in vram_steps or [VramStep.AUTO]:
                                 combo = Combo(variant=variant, size=size, case=case, encoder=setting, ae_dtype=ae_dtype, vram_step=vram_step, ram_step=ram_step, ref_max_pixels=_combo_ref_cap(ref_cap, size))
-                                if setting.needs_references and not case.references:
-                                    skipped.append((combo.combo_id, "vl_refs needs references"))
+                                if len(case.references) < setting.min_references:
+                                    skipped.append((combo.combo_id, f"{label} needs at least {setting.min_references} references"))
                                     continue
                                 combos.append(combo)
     return Matrix(combos=tuple(combos), skipped=tuple(skipped))

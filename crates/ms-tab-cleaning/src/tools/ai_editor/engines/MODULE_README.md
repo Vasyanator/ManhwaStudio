@@ -51,8 +51,8 @@ functions with unit tests, not conditionals inside the drawing code.
 ## Files and submodules
 - `mod.rs`: the catalog — `all_engines()`, the `HostSpec::catalog` of `../mod.rs`. It also decides ONE
   thing beyond the list: the engine at index 0 is the one selected when the tool is created, which
-  is why FLUX.2 klein 9B stays at the head and `flux3_klein`, `lama` then `sdxl` are appended
-  after the FLUX.2 entries. Screen
+  is why FLUX.2 klein 9B stays at the head and the `reference_edit` entries (`FLUX3`, `FIBO2_EDIT`,
+  `QWEN_IMAGE21`), `lama` then `sdxl` are appended after the FLUX.2 entries. Screen
   order is unaffected — the picker draws «Без промпта» before «С промптом», so «Lama» appears first
   regardless.
 - `run_job.rs`: `EngineRunJob` — the run in flight of an engine whose run may download an
@@ -129,9 +129,13 @@ functions with unit tests, not conditionals inside the drawing code.
   replaced it; cancelling also stops the backend through `CallHandle::cancel` instead of only
   dropping the answer.
 
-- `flux3_klein/`: the FLUX.3 klein engine — a DIRECTORY with FLUX.2 klein's three layers
-  (`ui/` draws, `decisions.rs` decides, `engine/` owns the state) and exactly ONE picker entry
-  (`flux3_klein`, «С промптом»); its own `MODULE_README.md` is the map. IPC methods
+- `reference_edit/`: the engine of the models that take the region as a reference — a DIRECTORY
+  with FLUX.2 klein's three layers (`ui/` draws, `decisions.rs` decides, `engine/` owns the state)
+  and ONE picker entry per `EngineDescriptor` (`models/`; a new model is a descriptor, no branch in
+  the engine). The descriptors are FLUX.3 klein (`FLUX3`, entry `flux3_klein`), Fibo 2.0 Edit Turbo
+  (`FIBO2_EDIT`, `fibo2_edit`) and Qwen Image 2.1 Turbo (`QWEN_IMAGE21`, `qwen_image21`), all «С
+  промптом». What follows describes FLUX.3; `reference_edit/MODULE_README.md` is the map and says
+  where the other two differ. IPC methods
   `inpaint.flux3_klein` (streaming, cancelled MID-RUN through `CallHandle::cancel`), `.status`,
   `.unload`, plus the forecast `large_models.profiles` with `model: "flux3_klein"`. FLUX.3 has no mask input: the REGION is
   reference #0 and the output is the region's size; the painted mask is permission to change
@@ -256,7 +260,7 @@ functions with unit tests, not conditionals inside the drawing code.
   leave a slot (the marks reference is one more extra reference, nine at most), and
   `OVERLAY_ONLY` once the list is full — `marks_support()` is re-read every frame, so the host
   switches the mode itself. `run_input` still refuses a request whose references would exceed
-  nine. See `flux3_klein/MODULE_README.md`.
+  nine. See `reference_edit/MODULE_README.md`.
 - **Lama's mask is MANDATORY and means the OPPOSITE of FLUX.2 klein's.** `allows_empty_mask()` is
   unconditionally `false`: the mask says WHAT TO REMOVE, so an empty one describes no work at all,
   and the host disables «Обработать» rather than sending a request whose only possible answer is the
@@ -451,7 +455,7 @@ functions with unit tests, not conditionals inside the drawing code.
   (`ms_sysprobe::ai_models::external_catalog`, `flux2_klein_package_specs`); the backend's
   `.download.*` pair was retired at protocol 22 and the backend fetches no FLUX.2 file. FLUX.3
   klein follows the same pattern (`flux3_klein_package_specs`, its `.download.*` pair retired
-  at protocol 24; `flux3_klein/MODULE_README.md`). What this side owns:
+  at protocol 24; `reference_edit/MODULE_README.md`). What this side owns:
   - **The engine holds an `OcrModelDownloadController`** (`ms_tab_translation::ocr_model_download`)
     and polls it from `AiEngine::poll`: it probes the bundle of the SELECTED variant, source and
     formats (`flux2_catalog_bundle`), runs the download / verify job and automatically adopts
@@ -475,8 +479,9 @@ functions with unit tests, not conditionals inside the drawing code.
     encoder, keyed by the component paths, so selecting the other engine unloads the previous
     model. This side orchestrates nothing and only says so, in one line at the top of
     «Установка модели» (`variant_residency_hint`).
-- Every `t!` key of FLUX.3 klein lives under `cleaning.tools.flux3_klein.*` (stage names
-  `cleaning.tools.flux3_klein.stage_<id>`); the catalog block's own texts are
+- The `reference_edit` host's shared texts live under `cleaning.tools.reference_edit.*` (stage
+  names `cleaning.tools.reference_edit.stage_<id>`), each model's own under
+  `cleaning.tools.{flux3_klein,fibo2_edit,qwen_image21}.*`; the catalog block's own texts are
   `translation.ocr_model.*` and `cleaning.tools.catalog_download.*`.
 - Every `t!` key of FLUX.2 klein lives under `cleaning.tools.flux2_klein.*` (its own download
   sentences under `cleaning.tools.flux2_klein.download.*`); the texts of `shared/` live under
@@ -496,10 +501,12 @@ functions with unit tests, not conditionals inside the drawing code.
 - To change which paths a run uses, or to add a third source mode:
   `Flux2KleinSettings::effective_paths` and `Flux2SourceMode` — never a second computation at a
   call site.
+- To add a model of that kind: a descriptor in `reference_edit/models/` and a `push` in `mod.rs`.
+- To change what one reference-edit model is (Fibo, Qwen): its file in `reference_edit/models/`.
 - To change FLUX.3 klein's parameters, references, weight formats, catalog block or panel:
-  `flux3_klein/`, whose `MODULE_README.md` says which file owns which (which files a format
+  `reference_edit/` (its facts: `models/flux3.rs`), whose `MODULE_README.md` says which file owns which (which files a format
   needs and where they lie: `ms_sysprobe::ai_models::external_catalog::flux3_klein`); its size contract is
-  `Flux3KleinEngine::frame_constraints` (pinned against the backend's `validate_region_size` by a
+  the `frame` of `reference_edit/models/flux3.rs` (pinned against the backend's `validate_region_size` by a
   test).
 - To change FLUX.2 klein's parameters, prompt block, prompt-cache library, memory steps or
   model-download block: `flux2_klein/`, whose `MODULE_README.md` says which

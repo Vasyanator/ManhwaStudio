@@ -165,7 +165,7 @@ fn a_drive_spec_is_refused_unless_it_is_one_direct_file_with_a_plain_id() {
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The remote of an ungated test spec: in-memory URLs, no token, no access probe.
-const PUBLIC: RemoteSource<'static> = RemoteSource { url: &url_of, token_sent: false, probe: &no_probe };
+const PUBLIC: RemoteSource<'static> = RemoteSource { url: &url_of, token_sent: false, probe: &no_probe, reuse: &[], seed_fs: &crate::ai_models::seed::SeedFs::REAL };
 
 fn sha_hex(bytes: &[u8]) -> String {
     hex_lower(&Sha256::digest(bytes))
@@ -1324,7 +1324,7 @@ fn a_refused_preflight_blocks_the_transfer_and_touches_nothing() {
         let fetcher = FakeFetcher::new(bodies, RangeMode::Honour);
         let log = ProbeLog::new(answer.clone());
         let probe = |repo_id: &str, _cancel: &AtomicBool| log.probe(repo_id);
-        let remote = RemoteSource { url: &url_of, token_sent: true, probe: &probe };
+        let remote = RemoteSource { url: &url_of, token_sent: true, probe: &probe, reuse: &[], seed_fs: &crate::ai_models::seed::SeedFs::REAL };
         let result = download_with(&fetcher, &remote, root.path(), spec, &AtomicBool::new(false), &quiet_policy(), &mut |_| {});
         assert!(matches!(&result, Err(ExternalModelError::AccessDenied { repo_id: "owner/repo", access }) if *access == answer), "{result:?}");
         assert_eq!(log.asked(), vec!["owner/repo".to_owned()]);
@@ -1344,7 +1344,7 @@ fn a_granted_preflight_downloads_and_asks_once() {
     let fetcher = FakeFetcher::new(bodies, RangeMode::Honour);
     let log = ProbeLog::new(HfAccess::Granted);
     let probe = |repo_id: &str, _cancel: &AtomicBool| log.probe(repo_id);
-    let remote = RemoteSource { url: &url_of, token_sent: true, probe: &probe };
+    let remote = RemoteSource { url: &url_of, token_sent: true, probe: &probe, reuse: &[], seed_fs: &crate::ai_models::seed::SeedFs::REAL };
     let dir = download_with(&fetcher, &remote, root.path(), spec, &AtomicBool::new(false), &quiet_policy(), &mut |_| {}).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(read(&dir.join("model.bin")), body);
     assert_eq!(log.asked().len(), 1);
@@ -1359,7 +1359,7 @@ fn an_all_present_gated_spec_makes_no_request() {
     place_files(root.path(), spec, &bodies);
     // No bodies: any request would fail; the probe panics if asked.
     let fetcher = FakeFetcher::new(BTreeMap::new(), RangeMode::Honour);
-    let remote = RemoteSource { url: &url_of, token_sent: false, probe: &no_probe };
+    let remote = RemoteSource { url: &url_of, token_sent: false, probe: &no_probe, reuse: &[], seed_fs: &crate::ai_models::seed::SeedFs::REAL };
     let result = download_with(&fetcher, &remote, root.path(), spec, &AtomicBool::new(false), &quiet_policy(), &mut |_| {});
     assert!(result.is_ok(), "{result:?}");
     assert!(fetcher.calls().is_empty(), "present files are kept by hash, never fetched");
@@ -1377,7 +1377,7 @@ fn an_unreachable_preflight_downloads_anyway() {
     let fetcher = FakeFetcher::new(bodies, RangeMode::Honour);
     let log = ProbeLog::new(HfAccess::Unreachable { detail: "offline".to_owned() });
     let probe = |repo_id: &str, _cancel: &AtomicBool| log.probe(repo_id);
-    let remote = RemoteSource { url: &url_of, token_sent: true, probe: &probe };
+    let remote = RemoteSource { url: &url_of, token_sent: true, probe: &probe, reuse: &[], seed_fs: &crate::ai_models::seed::SeedFs::REAL };
     let dir = download_with(&fetcher, &remote, root.path(), spec, &AtomicBool::new(false), &quiet_policy(), &mut |_| {}).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(read(&dir.join("model.bin")), body);
     assert_eq!(log.asked(), vec!["owner/repo".to_owned()]);
@@ -1399,7 +1399,7 @@ fn the_preflight_honours_the_download_cancel_flag() {
         assert!(flag.load(std::sync::atomic::Ordering::Relaxed), "the probe polls the download's own flag");
         HfAccess::Unreachable { detail: "cancelled".to_owned() }
     };
-    let remote = RemoteSource { url: &url_of, token_sent: true, probe: &probe };
+    let remote = RemoteSource { url: &url_of, token_sent: true, probe: &probe, reuse: &[], seed_fs: &crate::ai_models::seed::SeedFs::REAL };
     let result = download_with(&fetcher, &remote, root.path(), spec, &cancel, &quiet_policy(), &mut |_| {});
     assert!(matches!(result, Err(ExternalModelError::Cancelled)), "{result:?}");
     assert!(fetcher.calls().is_empty());
@@ -1418,7 +1418,7 @@ fn a_401_or_403_during_a_gated_transfer_is_access_denied() {
         // The preflight grants; the refusal comes from the file request itself.
         let log = ProbeLog::new(HfAccess::Granted);
         let probe = |repo_id: &str, _cancel: &AtomicBool| log.probe(repo_id);
-        let remote = RemoteSource { url: &url_of, token_sent, probe: &probe };
+        let remote = RemoteSource { url: &url_of, token_sent, probe: &probe, reuse: &[], seed_fs: &crate::ai_models::seed::SeedFs::REAL };
         let result = download_with(&fetcher, &remote, root.path(), spec, &AtomicBool::new(false), &quiet_policy(), &mut |_| {});
         assert!(matches!(&result, Err(ExternalModelError::AccessDenied { repo_id: "owner/repo", access }) if *access == expected), "{code}: {result:?}");
         assert_eq!(fetcher.offsets(), vec![0], "a refusal is not retried");
@@ -1434,7 +1434,7 @@ fn a_401_or_403_of_an_ungated_hugging_face_spec_stays_an_http_error() {
         let (spec, _) = make_spec("ungated_refused", REV_A, &[("model.bin", &body)]);
         let root = temp_root();
         let fetcher = ScriptedFetcher::new(&body, &[Step::Status(code, None)]);
-        let remote = RemoteSource { url: &url_of, token_sent: true, probe: &no_probe };
+        let remote = RemoteSource { url: &url_of, token_sent: true, probe: &no_probe, reuse: &[], seed_fs: &crate::ai_models::seed::SeedFs::REAL };
         let result = download_with(&fetcher, &remote, root.path(), spec, &AtomicBool::new(false), &quiet_policy(), &mut |_| {});
         assert!(matches!(&result, Err(ExternalModelError::Http { file: "model.bin", detail }) if detail.contains(&code.to_string())), "{code}: {result:?}");
     }

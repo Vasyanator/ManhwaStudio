@@ -113,7 +113,7 @@ the file-size calibration of global §2.5 (recalibrated counts).
   distance transform (`ms_raster::squared_distance_to_mask` / `_with_costs`), region-edit result
   post-processing — colour match, inward feather, composite, the cv2-ellipse mask dilation, the
   post settings' defaults / ranges and their UI body (`ms-region-postprocess`; the Python
-  backend returns raw FLUX klein output and never post-processes),
+  backend returns raw FLUX klein, Fibo and Qwen Image output and never post-processes),
   sRGB <-> CIELAB conversion (`ms_region_postprocess::LabTables` + `encode_srgb`; a caller may own
   only its quantization), the ordered preset writer thread and free default-name allocator
   (`ms_config::preset_store`), the advance between two adjacent glyphs — override guard and
@@ -136,6 +136,15 @@ the file-size calibration of global §2.5 (recalibrated counts).
   export / import (`runtime/prompt_cache_service.py`; a model plugs in a `PromptCacheAdapter`), the
   prompt-cache controller, its gates, cache line, jobs and UI (`ms-tab-cleaning`
   `engines/shared/prompt_cache*`),
+  the two-handle region-edit run — admissions, failure path, health, and for a model over a stock
+  Qwen3-VL encoder also the phase order, `.status`, profiles, progress frames and the answer
+  (`inpaint/edit_engine`: `service_core`, `vl_service`, `vl_model`; a model package writes its DiT,
+  encoder forward, `FIELDS` and phase bodies, never a run order),
+  building a truncated Qwen3-VL (`runtime/qwen3vl_encoder.py`) and its mmproj vision tower
+  (`runtime/qwen3vl_mmproj.py`; kept layers, tokenization and refusal prefixes are the model's),
+  what a reference-edit model is on the Rust side (`ms-tab-cleaning` `engines/reference_edit`: one
+  engine, one `EngineDescriptor` per model in `models/`; a new model is a descriptor, never a branch
+  in the engine),
   installing a pinned native-library package — download, verify, extract, marker, removal
   (`ms-native-package`; known unmigrated copies: KG-035),
   the stable-diffusion.cpp release pin, its package rows, members, host floors and package directory
@@ -147,9 +156,11 @@ the file-size calibration of global §2.5 (recalibrated counts).
   weight-container dispatch (`runtime/tensor_container`; GGUF header parsing `runtime/gguf_stream`),
   GGUF dequantizing layers (`runtime/gguf_layers`; never set `DIFFUSERS_GGUF_CUDA_KERNELS`, ROCm
   reports a CUDA-like capability), the FLUX.2 weight-format list (`ms_config::Flux2WeightFormat`;
+  Python lists no quants), the Fibo and Qwen Image weight-format list (`ms_config::edit_weight_format`;
   Python lists no quants), llama.cpp <-> HF Qwen3 tensor names (the `gguf` package's own map via
-  `runtime/qwen3_gguf.py`, shared by FLUX.2 and FLUX.3), adoption of present-but-unmarked catalog files
-  (`ms_sysprobe::ai_models::external::adopt_external_model`), the model tree and main-repo file lists
+  `runtime/qwen3_gguf.py`, shared by FLUX.2, FLUX.3 and `qwen3vl_encoder`), adoption of present-but-unmarked catalog files
+  (`ms_sysprobe::ai_models::external::adopt_external_model`), reuse of a catalog file another model
+  already holds (`ai_models::seed`, by size + sha256; model directories and markers are never shared), the model tree and main-repo file lists
   (`ai_models::registry`; every downloadable model is a leaf there), model delete, tombstone and
   shared-file refcount (`external::delete_external_models`, `delete_main_repo_entry`), the disk walk and
   legacy leftover patterns (`ai_models::disk_usage`), running model jobs (`ms_model_store::jobs`: no
@@ -203,7 +214,7 @@ the file-size calibration of global §2.5 (recalibrated counts).
 - Never rsync/scp the whole `modules/` directory to another machine: it holds private browser
   profiles (`modules/browser_profiles/`). Copy only the files a measurement needs.
 - Regenerate a calibration table (`runtime/large_models/calibration/<device_class>.json`) with
-  `venv/bin/python tools/large_model_calibration` on an idle GPU: `flux2` / `flux3` measure,
+  `venv/bin/python tools/large_model_calibration` on an idle GPU: `flux2` / `flux3` / `fibo2` / `qwen_image21` measure,
   `fit <reports> --base <table> --out <table>`, then `check` a validation grid (its `MODULE_README.md`).
 
 ## Input (`ms-input`)

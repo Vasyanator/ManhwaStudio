@@ -204,11 +204,12 @@ def require_known_encoder_names(names: Iterable[str], keep: int, *, source: Path
         )
 
 
-def gguf_encoder_quant_types(spans: Sequence[Any], keep: int) -> dict[str, int]:
-    """`{Qwen3Model state key: ggml type}` of every block-quantized tensor the truncated model loads.
+def gguf_encoder_quant_types(spans: Sequence[Any], keep: int, *, prefix: str = "") -> dict[str, int]:
+    """`{prefix + Qwen3Model state key: ggml type}` of every block-quantized tensor the truncated model loads.
 
     `spans` are the file's `TensorSpan`s; plain (F32 / F16 / BF16) tensors and
-    skipped names are absent.
+    skipped names are absent. `prefix` is the text half's path inside a larger
+    model (`language_model.` of `Qwen3VLModel`, the keys `swap_gguf_modules` walks).
 
     # Raises
     `ValueError` for an unknown name (`encoder_state_key_of_gguf`).
@@ -219,7 +220,7 @@ def gguf_encoder_quant_types(spans: Sequence[Any], keep: int) -> dict[str, int]:
             continue
         state_key = encoder_state_key_of_gguf(span.name, keep)
         if state_key is not None:
-            found[state_key] = int(span.quant_type)
+            found[f"{prefix}{state_key}"] = int(span.quant_type)
     return found
 
 

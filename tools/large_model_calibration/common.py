@@ -2,7 +2,7 @@
 File: tools/large_model_calibration/common.py
 
 Purpose:
-What both measurement drivers (`flux3.py`, `flux2.py`) share: list / size
+What the measurement drivers (`flux3.py`, `flux2.py`, `vl_edit.py`) share: list / size
 parsing, the output directory rule, logging setup, device resolution, the
 residency stack a measured service runs under, and the device facts taken
 before the first device call.

@@ -7,8 +7,8 @@ its own tokens), then shared single-stream blocks over every sample's tokens,
 and a final layer that returns the velocity of the image tokens.
 
 Main responsibilities:
-- the math helpers `timestep_embedding`, `rope`, `rope_embed`, `rmsnorm_rope`,
-  `layernorm_modulation`, `packed_attention`;
+- the math helpers `layernorm_modulation`, `packed_attention` (the timestep
+  and rope math lives in `../edit_engine/dit_math.py`);
 - the modules `RMSNorm`, `QKNorm`, `MLPEmbedder`, `ModeModulation`,
   `LastLayer`, `Block` and the model `Flux3Dit`.
 
@@ -22,15 +22,14 @@ Notes:
   Apache License, Version 2.0 (see `LICENSE` in this directory).
 - Modified:
   - config-driven dimensions (`DitConfig`) instead of module constants;
-    `rope_embed` takes `axes_dim` and `theta`;
   - default SDPA (`F.scaled_dot_product_attention`, backend chosen by torch)
     instead of the forced `CUDNN_ATTENTION`, which fails on ROCm gfx1201;
-  - `rmsnorm_rope` disables autocast for the tensor's own device type instead
-    of a hard-coded `"cuda"` (same effect on CUDA/HIP, no warning on CPU);
   - only the distilled flow-map model is built (`DitConfig.flow_map` is always
     true), so `timesteps_ref` is mandatory and its length is checked; a pack
     without image tokens is refused;
-  - `Packed` and `MODES` moved to `packing.py`; the class is `Flux3Dit`.
+  - `Packed` and `MODES` moved to `packing.py`; the timestep and rope helpers
+    moved to `../edit_engine/dit_math.py` (its header lists their changes);
+    the class is `Flux3Dit`.
 - Kept exactly as the reference, because they change the output: the phantom
   token of an empty mode (projected, never attended), bf16 timesteps (the
   embedding is cast back to the timestep dtype), text padding tokens attended
@@ -44,20 +43,17 @@ Notes:
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Sequence
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from ..edit_engine.dit_math import TIMESTEP_DIM, rmsnorm_rope, rope_embed, timestep_embedding
 from .config import DitConfig
 from .packing import MODES, Packed
 
 log = logging.getLogger(__name__)
-
-#: Width of the sinusoidal timestep embedding fed to the time MLPs.
-TIMESTEP_DIM = 256
 
 #: Modes with their own input embedder and per-mode blocks (text has `txt_in`).
 _CONTENT_MODES = ("image", "image_cond")
@@ -69,41 +65,6 @@ _MODULATION_KEYS = ("image", "image_cond", "txt")
 def _modulation_key(mode: str) -> str:
     """The modulation `ModuleDict` key of `mode` (`text` -> `txt`)."""
     return "txt" if mode == "text" else mode
-
-
-def timestep_embedding(t: Tensor, dim: int = TIMESTEP_DIM, max_period: int = 10000) -> Tensor:
-    """Sinusoidal embedding `[cos, sin]` of `1000 * t` (`t` shape `[L]`), in `t`'s dtype."""
-    t = 1000.0 * t
-    half = dim // 2
-    freqs = torch.exp(-math.log(max_period) * torch.arange(half, device=t.device, dtype=torch.float32) / half)
-    args = t[:, None].float() * freqs[None]
-    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1).to(t)
-
-
-def rope(pos: Tensor, dim: int, theta: float) -> Tensor:
-    """Rotation matrices `[..., n, dim // 2, 2, 2]` (float32) of one rope axis, computed in float64."""
-    scale = torch.arange(0, dim, 2, dtype=torch.float64, device=pos.device) / dim
-    out = torch.einsum("...n,d->...nd", pos, 1.0 / (theta**scale))
-    out = torch.stack([torch.cos(out), -torch.sin(out), torch.sin(out), torch.cos(out)], dim=-1)
-    return out.reshape(*out.shape[:-1], 2, 2).float()
-
-
-def rope_embed(ids: Tensor, axes_dim: Sequence[int], theta: float) -> Tensor:
-    """ids `(B, L, n_axes)` -> rotation matrices `(B, 1, L, head_dim // 2, 2, 2)`, outside autocast."""
-    with torch.autocast(device_type=ids.device.type, enabled=False):
-        emb = torch.cat([rope(ids[..., i], axes_dim[i], theta) for i in range(len(axes_dim))], dim=-3)
-    return emb.unsqueeze(1)
-
-
-def rmsnorm_rope(x: Tensor, scale: Tensor, freqs: Tensor, eps: float = 1e-6) -> Tensor:
-    """RMS-normalize `x (B, H, L, D)` by `scale [D]` and rotate it by `freqs`, in float32; returns `x.dtype`."""
-    with torch.autocast(device_type=x.device.type, enabled=False):
-        b, h, length, d = x.shape
-        x_f = x.float()
-        x_norm = x_f * x_f.pow(2).mean(-1, keepdim=True).add(eps).rsqrt() * scale.float()
-        x_r, freqs = x_norm.reshape(b, h, length, d // 2, 1, 2), freqs.float()
-        rotated = freqs[..., 0] * x_r[..., 0] + freqs[..., 1] * x_r[..., 1]
-        return rotated.reshape(b, h, length, d).to(x.dtype)
 
 
 def layernorm_modulation(x: Tensor, scale: Tensor, shift: Tensor) -> Tensor:

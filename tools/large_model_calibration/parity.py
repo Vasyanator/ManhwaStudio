@@ -87,7 +87,8 @@ def _forward(dit: Any, package: fk.PackageConfig, text: tuple[Any, Any], device:
     """
     import torch
 
-    from modules.ai_backend.inpaint.flux3_klein import autoencoder, packing, sampling
+    from modules.ai_backend.inpaint.edit_engine import flux2_autoencoder as autoencoder
+    from modules.ai_backend.inpaint.flux3_klein import packing, sampling
 
     dit_config = package.dit
     latent_h, latent_w = autoencoder.latent_shape(PARITY_SIZE, PARITY_SIZE)

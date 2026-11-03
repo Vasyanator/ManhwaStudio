@@ -8,7 +8,7 @@ service's `PhaseObserver` hook (`recorder.StepRecorder`), annotating each
 model phase with the work the forecast charges for it.
 
 Key declarations:
-- `EncoderSetting`, `ENCODER_SETTINGS` - the `--encoder-modes` axis
+- `EncoderSetting`, `ENCODER_SETTINGS` - the `--encoder-modes` axis (which references the encoder sees)
 - `Combo` - one matrix point (incl. the two resource steps); `ComboOutcome` -
   what one run produced (incl. the steps it ended on, the manager's full
   forecast of the requested cell before the run)
@@ -17,6 +17,8 @@ Key declarations:
   `PairedReport`: the pipeline's resolved steps, the run's FULL device / host
   peaks of both handles, every activation counted, or the refusal of either
   handle), read before the admission
+- `paired_answer()` - the JSON answer of any two-handle `PairedReport` (also
+  `vl_edit.forecast_edit`'s)
 - `WorkCapture` - per model phase the spec's own `PhaseWork` (the `x` of
   every cost-table fit) plus the cost-table key, captured from the manager
   calls the service makes (a FLUX.3 run admits two models: the pipeline and
@@ -49,6 +51,7 @@ from modules.ai_backend.inpaint.flux3_klein import (
     Fp8Compute,
     WeightFormat,
 )
+from modules.ai_backend.inpaint.edit_engine.run_options import ENCODER_IMAGES_ALL, ENCODER_IMAGES_NONE, EncoderImages
 from modules.ai_backend.runtime.large_models.tiers import RamStep, Steps, VramStep
 
 from .cases import Case
@@ -64,28 +67,41 @@ log = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class EncoderSetting:
-    """One value of the `--encoder-modes` axis: an encoder mode (where the encoder lives is the steps' choice).
+    """One value of the `--encoder-modes` axis: which references go to the encoder (where the encoder lives is the steps' choice).
 
-    `needs_references` settings are skipped (and logged) for cases without
-    references, where the service refuses them.
+    `images` are `Flux3Options.encoder_images` (reference #0 plays the region);
+    `mode` is the encoder build they ask for. A case with fewer than
+    `min_references` references is skipped (and logged): the service refuses
+    an image setting without references, and a references-only setting over
+    one reference is the `text` run (the presence rule).
     """
 
     label: str
-    mode: EncoderMode
+    images: EncoderImages
 
     @property
-    def needs_references(self) -> bool:
-        """True for the VL experiment, which the service refuses without references."""
-        return self.mode is EncoderMode.VL_REFS
+    def mode(self) -> EncoderMode:
+        """The encoder build of `images` (`Flux3Options.encoder_mode`'s rule)."""
+        return EncoderMode.VL_REFS if self.images.any else EncoderMode.TEXT
+
+    @property
+    def min_references(self) -> int:
+        """The fewest case references this setting is measured on: 0 for `text`, 1 with the region switch, 2 for references alone."""
+        if self.images.region:
+            return 1
+        return 2 if self.images.references else 0
 
 
-#: Every `--encoder-modes` value; `text` and `vl_refs` are a like-for-like
-#: pair (same seed, caption and steps).
+#: Every `--encoder-modes` value; `text` and `vl_refs` (both switches on) are a
+#: like-for-like pair (same seed, caption and steps); `vl_region` /
+#: `vl_references` show the encoder reference #0 alone / every later one.
 ENCODER_SETTINGS: dict[str, EncoderSetting] = {
     setting.label: setting
     for setting in (
-        EncoderSetting("text", EncoderMode.TEXT),
-        EncoderSetting("vl_refs", EncoderMode.VL_REFS),
+        EncoderSetting("text", ENCODER_IMAGES_NONE),
+        EncoderSetting("vl_refs", ENCODER_IMAGES_ALL),
+        EncoderSetting("vl_region", EncoderImages(region=True, references=False)),
+        EncoderSetting("vl_references", EncoderImages(region=False, references=True)),
     )
 }
 
@@ -165,6 +181,7 @@ class Combo:
             "references": list(self.case.references),
             "encoder": self.encoder.label,
             "encoder_mode": self.encoder.mode.value,
+            "encoder_images": self.encoder.images.tag,
             "ae_dtype": self.ae_dtype.value,
             "vram_step": self.vram_step.value,
             "ram_step": self.ram_step.value,
@@ -247,6 +264,7 @@ def work_dict(spec: Any, phase_name: str, work: Any, *, weight_format: str, comp
         "pixels": int(work.pixels),
         "passes": int(work.passes),
         "extra_device_bytes": int(work.extra_device_bytes),
+        "extra_host_bytes": int(work.extra_host_bytes),
         "block_bytes": block_bytes,
     }
 
@@ -338,28 +356,29 @@ def forecast_combo(service: Flux3KleinService, request: Flux3Request, options: F
     `paired_answer`'s. A failure here (the request itself is invalid) is
     recorded as `error`; `generate` then fails the same way.
     """
+    from modules.ai_backend.inpaint.flux3_klein.large_model import FLUX3_PAIR
+
     try:
         plan = service._plan(request, options)
         report = service.plan_pair(plan.model_options, plan.shape, format=None, steps=options.steps)
     except Exception as exc:  # noqa: BLE001 - recorded beside the combo; the generation reports the same failure
         log.warning("forecast of %s failed: %s", options.steps.label, exc)
         return {"error": f"{type(exc).__name__}: {exc}"}
-    return paired_answer(report, rss_before, options.steps.label)
+    return paired_answer(report, rss_before, options.steps.label, FLUX3_PAIR)
 
 
-def paired_answer(report: Any, rss_before: int | None, label: str) -> dict[str, Any]:
-    """The JSON answer of a two-handle `PairedReport` (FLUX.3), keys as `selected_answer`.
+def paired_answer(report: Any, rss_before: int | None, label: str, pair: Any) -> dict[str, Any]:
+    """The JSON answer of a two-handle `PairedReport` planned over the `PairPhases` `pair`, keys as `selected_answer`.
 
     `fits` / `vram` / `ram` / `same_as_*` are the PIPELINE's resolved steps
     (the encoder is planned with the same request beside it); a refused
     pipeline or encoder answers that refusal (`reason`, `shortest_resource`,
     its closest attempt's peaks). Planned, `full_device_peak` is the run's
     device peak under the two-handle rule (`PairedReport.run_device_peak`
-    over `FLUX3_PAIR`), `full_host_peak` the run's host peak (absolute RSS,
+    over `pair`), `full_host_peak` the run's host peak (absolute RSS,
     the baseline counted once: `run_host_peak`), `device_calibrated` both
     handles' flag.
     """
-    from modules.ai_backend.inpaint.flux3_klein.large_model import FLUX3_PAIR
     from modules.ai_backend.runtime.large_models.planner import Planned
 
     alone = report.alone.selected
@@ -368,7 +387,7 @@ def paired_answer(report: Any, rss_before: int | None, label: str) -> dict[str, 
         return selected_answer(alone, rss_before, label)
     if encoder is not None and not isinstance(encoder, Planned):
         return selected_answer(encoder, rss_before, f"{label} (text encoder)")
-    device_peak = report.run_device_peak(FLUX3_PAIR)
+    device_peak = report.run_device_peak(pair)
     host_peak = report.run_host_peak()
     calibrated = alone.full_forecast.device_calibrated and (encoder is None or encoder.full_forecast.device_calibrated)
     answer: dict[str, Any] = {
@@ -459,7 +478,7 @@ def run_combo(
     options = Flux3Options(
         model_root=model_root,
         variant=combo.variant,
-        encoder_mode=combo.encoder.mode,
+        encoder_images=combo.encoder.images,
         fp8_compute=fp8_compute,
         ae_dtype=combo.ae_dtype,
         vl_ref_max_pixels=vl_ref_max_pixels,

@@ -27,6 +27,7 @@ import unittest
 from pathlib import Path
 
 from ...runtime.large_models.tiers import RamStep, VramStep
+from ..edit_engine.run_options import ENCODER_IMAGES_ALL, ENCODER_IMAGES_NONE, EncoderImages
 from . import wire
 from .config import ENCODER_BF16_SOURCE, NATIVE_DIT_FORMATS, EncoderSource, GgufDit, WeightFormat
 from .params import MAX_SEED, AeDtype, EncoderMode, Flux3Options, Fp8Compute
@@ -44,6 +45,7 @@ class NormalizeTests(unittest.TestCase):
         options = normalized.options
         self.assertEqual(options.model_root, Path(self.ROOT))
         self.assertEqual((options.variant, options.encoder_mode, options.fp8_compute, options.ae_dtype), (WeightFormat.FP8R, EncoderMode.TEXT, Fp8Compute.AUTO, AeDtype.FLOAT32))
+        self.assertEqual(options.encoder_images, ENCODER_IMAGES_NONE)
         self.assertEqual((options.vram_step, options.ram_step), (VramStep.AUTO, RamStep.AUTO))
         self.assertIsNone(options.reference_max_pixels)
         self.assertIsNone(options.device)
@@ -57,7 +59,8 @@ class NormalizeTests(unittest.TestCase):
         normalized = self._normalize(
             True,
             format="nvfp4",
-            encoder_mode="vl_refs",
+            region_to_encoder=True,
+            references_to_encoder=True,
             ae_dtype="bfloat16",
             fp8_compute="dequant",
             reference_max_pixels=512 * 512,
@@ -73,12 +76,13 @@ class NormalizeTests(unittest.TestCase):
         )
         options = normalized.options
         self.assertEqual((options.variant, options.encoder_mode, options.ae_dtype, options.fp8_compute), (WeightFormat.NVFP4, EncoderMode.VL_REFS, AeDtype.BFLOAT16, Fp8Compute.DEQUANT))
+        self.assertEqual(options.encoder_images, ENCODER_IMAGES_ALL)
         self.assertEqual((options.reference_max_pixels, options.vram_step, options.ram_step, options.encoder_on_cpu), (512 * 512, VramStep.HALF, RamStep.MIN, False))
         self.assertEqual((normalized.prompt, normalized.steps, normalized.seed, normalized.whole_region), ("remove the text", 20, MAX_SEED, True))
         self.assertEqual(normalized.prompt_cache, Flux3PromptCacheRequest(LIBRARY_ID, ("bf16", "q8_0", "q4_k_m")))
         self.assertEqual(
             wire.FIELDS,
-            {"source_root", "dit_formats", "format", "text_encoder_format", "text_encoder_formats", "encoder_mode", "ae_dtype", "fp8_compute", "reference_max_pixels", "prompt", "steps", "seed", "vram_step", "ram_step", "encoder_on_cpu", "whole_region", "prompt_library", "prompt_cache_precision_order"},
+            {"source_root", "dit_formats", "format", "text_encoder_format", "text_encoder_formats", "region_to_encoder", "references_to_encoder", "ae_dtype", "fp8_compute", "reference_max_pixels", "prompt", "steps", "seed", "vram_step", "ram_step", "encoder_on_cpu", "whole_region", "prompt_library", "prompt_cache_precision_order"},
         )
 
     def test_the_post_processing_fields_are_unknown_keys(self) -> None:
@@ -97,7 +101,9 @@ class NormalizeTests(unittest.TestCase):
         cases = {
             "bogus": {"bogus": 1},
             "format": {"format": "fp16"},
-            "encoder_mode": {"encoder_mode": "vl"},
+            "region_to_encoder": {"region_to_encoder": "yes"},
+            "references_to_encoder": {"references_to_encoder": 1},
+            "encoder_mode": {"encoder_mode": "vl_refs"},
             "ae_dtype": {"ae_dtype": 32},
             "fp8_compute": {"fp8_compute": "fast"},
             "vram_step": {"vram_step": "huge"},
@@ -147,7 +153,7 @@ class NormalizeTests(unittest.TestCase):
             "dit_formats": {"dit_formats": []},
             "dit_formats[1].id": {"dit_formats": [{"id": "bf16"}, {"id": "bf16"}]},
             "text_encoder_formats[0].path": {"text_encoder_formats": [{"id": "q8_0", "path": "relative.gguf"}]},
-            "encoder_mode": {"text_encoder_formats": [{"id": "q8_0", "path": "/m/q8.gguf"}], "text_encoder_format": "q8_0", "encoder_mode": "vl_refs"},
+            "region_to_encoder": {"text_encoder_formats": [{"id": "q8_0", "path": "/m/q8.gguf"}], "text_encoder_format": "q8_0", "region_to_encoder": True},
             "steps": {"steps": 65},
             "whole_region": {"whole_region": "true"},
             "source_root": {"source_root": 5},
@@ -244,13 +250,32 @@ class FormatCandidateTests(unittest.TestCase):
             with self.subTest(field=field):
                 self._refused(field, text_encoder_formats=value)
 
-    def test_vl_refs_with_a_gguf_encoder_is_refused_by_name(self) -> None:
+    def test_images_with_a_gguf_encoder_are_refused_by_name(self) -> None:
         candidates = [{"id": "q8_0", "path": self.ENC}]
-        for field in ("encoder_mode", "text_encoder_format"):
-            with self.subTest(field=field):
-                self._refused(field, text_encoder_formats=candidates, text_encoder_format="q8_0", encoder_mode="vl_refs")
+        # Every switch on is refused as sent (FLUX.3 has no mmproj), naming both switches and the format.
+        for switches in ({"region_to_encoder": True}, {"references_to_encoder": True}, {"region_to_encoder": True, "references_to_encoder": True}):
+            for field in ("region_to_encoder", "references_to_encoder", "text_encoder_format"):
+                with self.subTest(switches=switches, field=field):
+                    self._refused(field, text_encoder_formats=candidates, text_encoder_format="q8_0", **switches)
+        # Both off (or absent) with a GGUF encoder is the text mode.
+        self.assertEqual(self._normalize(text_encoder_formats=candidates, text_encoder_format="q8_0", region_to_encoder=False, references_to_encoder=False).options.encoder_images, ENCODER_IMAGES_NONE)
         # The bf16 encoder keeps VL_REFS, whatever GGUF candidates are offered.
-        self.assertIs(self._normalize(text_encoder_formats=candidates, encoder_mode="vl_refs").options.encoder_mode, EncoderMode.VL_REFS)
+        self.assertIs(self._normalize(text_encoder_formats=candidates, region_to_encoder=True).options.encoder_mode, EncoderMode.VL_REFS)
+
+    def test_the_encoder_image_switches(self) -> None:
+        """Each switch reads alone, absent and `null` = off, and the switches pass as sent (the presence rule is the run's)."""
+        cases = {
+            (): ENCODER_IMAGES_NONE,
+            (("region_to_encoder", None), ("references_to_encoder", None)): ENCODER_IMAGES_NONE,
+            (("region_to_encoder", True),): EncoderImages(region=True, references=False),
+            (("references_to_encoder", True),): EncoderImages(region=False, references=True),
+            (("region_to_encoder", True), ("references_to_encoder", True)): ENCODER_IMAGES_ALL,
+        }
+        for sent, expected in cases.items():
+            with self.subTest(sent=sent):
+                self.assertEqual(self._normalize(**dict(sent)).options.encoder_images, expected)
+        # The retired single field is an unknown key now.
+        self._refused("encoder_mode", encoder_mode="text")
 
     def test_nulls_read_as_absent(self) -> None:
         normalized = self._normalize(dit_formats=None, text_encoder_formats=None, text_encoder_format=None)

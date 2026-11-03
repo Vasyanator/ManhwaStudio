@@ -130,7 +130,8 @@ shared wiki view). The studio never references
   marker written last, removal (marker first). GUI-free, no i18n, no config; consumers (`ms-onnx-runtime`)
   own their catalog, error texts and UI.
 - `ms-config` — runtime root (`data_dir` / `program_dir`), `user_config` sections and defaults,
-  `ConfigSaver`, storage-mode startup, `AppTab`, version formatting.
+  `ConfigSaver`, storage-mode startup, `AppTab`, version formatting, the weight-format vocabularies of
+  the AI region editors (`flux2_weight_format`, `flux3_weight_format`, `edit_weight_format`).
 - `ms-text-render` — the production text renderer (cosmic-text shaping, vector-first glyph
   raster, effects); re-exported to the typing crate as `render_next`.
 - `ms-page-ops` — journalled structural page operations; owns `Page` and `ProjectPaths`.
@@ -165,7 +166,7 @@ shared wiki view). The studio never references
   `--no-ai` + platform, the route-availability rule, the effective runtime) and
   `backend_health` (push-driven backend health snapshot, probe thread, device control).
 - `ms-region-postprocess` — the one owner of region-edit result post-processing for engines
-  that answer RAW pixels (FLUX klein): persisted settings (defaults, ranges, whole-region rule),
+  that answer RAW pixels (FLUX klein, Fibo, Qwen Image): persisted settings (defaults, ranges, whole-region rule),
   global and local CIELAB colour match, inward feather, composite over the original, the cached
   re-derivation `RegionPostprocessor`, the cv2-exact ellipse dilation (also the FLUX.2 latent mask
   built before a run) and the «Постобработка» section body UI. Core GUI-free, no I/O, no logging.
@@ -440,7 +441,10 @@ change) through `ms_studio_tab::StudioTab`; drawing and every ordered sequence s
   `AiEngine`, one run = one image; the host keeps a frame's pending generation variants and drives
   the N-variant sequence) — the local AI region editor (`tools/ai_editor`) and the cloud «ИИ редактирование
   (API)» (`tools/ai_api_editor`, no Torch, over `ms_ai_api::image_edit`) — and the watermark
-  engine. FLUX klein engines answer RAW model output; the host finishes it through
+  engine. The local editor's engines are FLUX.2 klein, LaMa, SDXL and `engines/reference_edit`: ONE
+  engine with one `EngineDescriptor` per model (`models/`: FLUX.3 klein, Fibo 2.0 Edit Turbo, Qwen
+  Image 2.1 Turbo), where a capability a descriptor lacks is neither drawn, polled nor sent. FLUX
+  klein, Fibo and Qwen Image answer RAW model output; the host finishes it through
   `ms-region-postprocess` and re-derives the pending result live when post settings change. Writes only through `CleanOverlaysModel`.
 - **Typing** — `ms-tab-typing` (+ renderer `ms-text-render`): text layers in `LayerDoc`, masks,
   export (PNG, PSD, lossless PDF), custom fonts (compile service, the shared hybrid editor hosted
@@ -536,10 +540,32 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
   per request (`LargeModelSpec.host_pin`; «Энкодер на CPU», `encoder_on_cpu`, default on for both
   klein models): a pinned component runs on the CPU at every VRAM step and only the RAM step
   places it; the pin is part of the residency and learned-floor keys. Both klein models run as two
-  handles, pipeline and text encoder (one rule, `runtime/large_models/paired.py`); a TEXT-mode run
+  handles, pipeline and text encoder (one rule, `runtime/large_models/paired.py`); a text-only run
   whose prompts are all served by the prompt library (`runtime/prompt_cache_service.py`) never
-  acquires the encoder handle. Detail:
+  acquires the encoder handle. FLUX.3 may also show the region and the references to the encoder
+  (two switches, default off); such a run bypasses the library and is served by the encode cache
+  below. Detail:
   `modules/ai_backend/runtime/large_models/MODULE_README.md`.
+- **Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo** (`inpaint/fibo2_edit/`, `inpaint/qwen_image21/`,
+  methods `inpaint.fibo2_edit`, `inpaint.qwen_image21`): two more two-handle large models for region
+  editing, PyTorch only (no sd.cpp route). `inpaint/edit_engine/` owns what they share with FLUX.3
+  (`service_core`, neutral AE and math) and with each other (`vl_service` + `vl_model`: run order,
+  admissions, `.status`, progress, answer); a model writes its DiT, encoder forward, `FIELDS` and phase
+  bodies. `runtime/qwen3vl_encoder.py` builds the truncated Qwen3-VL. Every image of an edit always
+  reaches the model through the VAE, and also through the encoder's vision tower when its switch is on
+  (`region_to_encoder`, `references_to_encoder`; default on, the trained layout; one presence rule,
+  `EncoderImages.effective`). A GGUF encoder is a text half that sees images only with its mmproj
+  vision file (`runtime/qwen3vl_mmproj.py`; a missing one is refused by name); with no image for the
+  encoder a text build without the tower runs and no mmproj is read. Encoding with pixels means no
+  prompt library: the outputs of the last runs stay in a memory cache (`edit_engine/encode_cache.py`,
+  keyed by the prompt, the pixel digests of the images the encoder saw, the switches and the encoder
+  files' identity; FLUX.3's image runs use it too) that serves the variants of one frame and unchanged
+  re-runs, and is no way to run without the encoder files. Fibo's mask is an input (the backend greys
+  the masked pixels for both the VAE and the tower). Qwen has no mask input: the backend draws a red
+  ring around the mask's bounding box on the region for the VAE and the tower, outside the box, so the
+  client's composite, the only guarantee of an untouched outside, never carries it to the page. Qwen's DiT keeps
+  the K and V of the text and reference tokens in a host cache, which the denoise declares as
+  `PhaseWork.extra_host_bytes` and whose `kv_cache_off` rung frees (`Fallback.on_host_failure`).
 - **One ONNX selection** (`General.ai_onnx_build` / `ai_onnx_provider` / `ai_onnx_device_id`)
   drives both runtimes. An unavailable accelerator falls back to the CPU build with a log; a
   different build needs an app restart.
@@ -569,12 +595,18 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
   delete, so each panel re-probes. Delete is per file with a refcount over sibling specs, under the
   spec's busy guard, behind a before-delete unload hook; a tombstone keeps a deleted spec from
   reading partial or being adopted back, and a symlinked directory is refused untouched.
+  **Seed by pin** (`ai_models::seed`): during an explicit download, a catalog file absent at its path
+  whose twin (same size and sha256) lies in another model's directory arrives as a hard link, or a copy
+  when the filesystem refuses one, and still passes the download's keep-by-hash. Directories and
+  markers stay per model; a delete sees names only, so the other model stays installed; disk totals
+  count an inode once. Fibo reuses FLUX.3's VAE and encoder files this way.
   The main model repo is unpinned (size + server identity, LFS sha256 when announced; pre-download
   sizes come from the generated `main_repo_manifest.json`). Third-party models — Baberu OCR,
   the PaddleOCR-VL variants, EasyOCR (one shared dir, detector stored once), Surya, the SDXL configs,
   the one curated SDXL inpaint repo, FLUX.2 klein 4B and 9B (the BFL packages, the GGUF
   transformer and Qwen3 encoder quants, the 9B uncensored encoder), FLUX.3 klein (the BFL package,
-  the unsloth DiT and Qwen3-VL encoder GGUF quants), FLUX.1 Fill (GGUF quants + Flex.1-alpha
+  the unsloth DiT and Qwen3-VL encoder GGUF quants), Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo
+  (bf16 and GGUF DiT, Qwen3-VL encoder with its GGUF quants and mmproj), FLUX.1 Fill (GGUF quants + Flex.1-alpha
   components), the watermark checkpoints (Google Drive) with their upstream source files and the
   MangaOCR PyTorch export (existing unmarked files are adopted by hash, never re-downloaded) — come
   from the pinned external catalog
@@ -593,7 +625,8 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
   Every weight file goes through ONE container seam (`runtime/tensor_container`: safetensors or
   GGUF, header `runtime/gguf_stream`); quantized tensors stay quantized in memory as uint8 rows and
   are dequantized per forward (`runtime/gguf_layers`, diffusers' pure-torch kernels only), so the
-  large-model manager places, parks and streams them like any other weight.
+  large-model manager places, parks and streams them like any other weight. Fibo and Qwen Image offer
+  one format list (`ms_config::edit_weight_format`), FLUX.3 its own (`flux3_weight_format`).
 - **Downloaded code.** PaddleOCR-VL model code is vendored (`ocr/paddle_vl_vendor/`, no
   `trust_remote_code`). `modules/ai_backend/watermark/` is the only place that executes
   network-downloaded code (pinned commit, SHA-256 verified, hashed bytes are executed bytes).
@@ -669,7 +702,8 @@ logged error); the GUI thread only polls and applies results.
 | Native ONNX load and inference | `ms-native-runtime` (called from those workers) |
 | AI backend process supervisor | `ms-settings-ui/src/ai_backend_supervisor.rs` |
 | sd.cpp package install / removal / status refresh; device probe (short-lived worker); generation in the warm `--sdcpp-worker` child | `ms-sdcpp` (`install`, `status`, `client`, `worker`), driven by `ms-settings-ui` `ai_backend_panel/sdcpp_tab.rs` and the cleaning engines' `shared/sdcpp_run.rs` |
-| Large-model run (admission, per-phase loads and block moves with prefetch, degrade retries) | `modules/ai_backend/runtime/large_models/` (`Session`), driven by the FLUX klein services |
+| Large-model run (admission, per-phase loads and block moves with prefetch, degrade retries) | `modules/ai_backend/runtime/large_models/` (`Session`), driven by the FLUX klein, Fibo and Qwen Image services |
+| Two-handle region-edit run (admissions, encode or cache hit, reference encode, denoise, decode, progress, answer) | `modules/ai_backend/inpaint/edit_engine/` (`service_core`, `vl_service`), one service per model |
 | Storage-mode conversion job | `ms-settings-ui/src/storage_mode_job.rs` |
 | Model job service (one job at a time: download, verify, adoption, delete; survives launcher <-> studio; a panicking job frees the slot) | `ms-model-store/src/jobs.rs`, viewed by every `OcrModelDownloadController` |
 | Structural page ops, thumbnails, viewer clean decode | `ms-tab-page-manager` + `ms-page-ops` |
@@ -750,7 +784,9 @@ Detail: `src/studio/MODULE_README.md`, `crates/ms-models/src/MODULE_README.md`,
 - One owner of the backend memory budget: usable memory `runtime/memory_budget.py`, ledger and
   reclaim `runtime/residency/`; no pool or service plans against a probe of its own.
 - Never a host OOM: a large-model plan must fit the host budget before admission and every load
-  or move is guarded live (`HostWatch`); device plans never exceed `total - reserve`. On Linux
+  or move is guarded live (`HostWatch`); per-run host tensors that are no weight are declared by
+  their phase (`PhaseWork.extra_host_bytes`), so the plan sees them; device plans never exceed
+  `total - reserve`. On Linux
   the backend sets its own `oom_score_adj` to 1000, so the kernel's last resort hits the backend,
   not the app.
 - Single copy of weights: a weight block lives in exactly one place (device, host or file) apart

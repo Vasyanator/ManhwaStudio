@@ -6,7 +6,7 @@ where each of its bytes may live during each phase of a run (the user's two reso
 «Видеопамять» x «Оперативная память»), the planner that fits a step pair to the memory budget, and the one forecast arithmetic (device peak,
 host peak, seconds) that both the UI and the guard use, the mechanics that move the bytes, and the
 manager that admits and drives a run (degrade ladder per axis, learned floors per axis, the large
-pool's policy under the residency arbiter). Model packages (FLUX.2 klein, FLUX.3 klein) contribute one
+pool's policy under the residency arbiter). Model packages (FLUX.2 klein, FLUX.3 klein, Fibo 2.0 Edit, Qwen Image 2.1) contribute one
 `spec.LargeModelSpec` each; nothing here names a model family. A model that runs one operation over
 TWO handles (pipeline + text encoder) takes its combined memory rule from `paired`, parametrized
 by its phase names.
@@ -89,7 +89,8 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
 - `__init__.py`: docstring only; imports nothing (keeps every submodule torch-free to import).
 - `spec.py`: what a model package declares — `LargeModelSpec`, `ComponentSpec` (`block_of`,
   `state_keys_of` for 1:N conversions, `device_itemsize`, allowed `ExecDevice`s, block order),
-  `PhaseSpec` (`uses`, `compute`, `work(shape, options) -> PhaseWork`), `RequestShape`,
+  `PhaseSpec` (`uses`, `compute`, `work(shape, options) -> PhaseWork`, with the model-specific
+  `extra_device_bytes` / `extra_host_bytes` terms), `RequestShape`,
   `FormatInfo`, `Role`; manager-side `LargeModelSpec.formats` / `key_of` (`key()`, with the host
   pin suffix) / `fallbacks` (`Fallback`) / `host_pin_of` (`host_pin()`).
 - `inventory.py`: `build_inventory` / `build_inventories` -> `ComponentInventory` (blocks in
@@ -138,7 +139,7 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   the store seam (`LimitsStore`, `JsonLimitsStore`, `MemoryLimitsStore`, `limits_store_path`) and
   `apply_oom_score_backstop` (Linux `oom_score_adj = 1000`, `General.large_models_oom_score_adj`).
 - `paired.py`: the two-handle rule of a service that admits a PIPELINE handle and then a
-  TEXT-ENCODER handle beside its reservation (FLUX.2 klein; FLUX.3 klein): `PairPhases` (the
+  TEXT-ENCODER handle beside its reservation (FLUX.2 klein; FLUX.3 klein; the `inpaint/edit_engine` VL models): `PairPhases` (the
   pipeline phases that bound the run, the `rest` phase whose weights sit beside the encode, the
   encoder's phase), `HandleRequest`, `EncoderNeed` (`counted`), the combined VRAM-axis ceiling
   (`encode_moment_device`, `combined_device_peak`, `encoder_device_cap`, `combined_ceilings`, `live_ceilings`,
@@ -222,6 +223,15 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   over from an earlier phase is NOT modelled and is the main source of under-forecasts in the
   seed measurements. Activations are allocated bytes x `reserved_factor` (what the allocator
   reserves inside a phase).
+- **A phase's host side is more than weights and activation.** `PhaseWork.extra_host_bytes`
+  declares per-run tensors a phase holds in RAM that are not weights and no table measures (a
+  prefix KV cache kept on the host). It joins the phase's `host_activation` on every branch
+  (device-executed, CPU-executed, host run device; once, beside any `extra_device_bytes`), so it
+  is inside the one `host_peak` the UI, the fit, the run reservation and the ladder read, and
+  never a parallel number. It is a per-phase peak term: the declaring phase carries it, a
+  transition and the idle state do not, and a tensor held across phases is declared by each
+  phase that holds it. Not a weight: no ledger unit, tier or residency block, nothing here
+  allocates or frees it (the model service does). `0` forecasts exactly as without the field.
 - **The planner never switches the weight format.** Other formats only appear as
   `Suggestion(kind="format")`, computed with the same planner; the user must choose.
 - `AUTO` is never a plan value (`ResidencyPlan.steps` is concrete). A learned floor makes each
@@ -286,8 +296,9 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   failed: a device failure (OOM, `DeviceShort`, sysmem spill) tries a tighter device room
   (juggling plans), the spec's `fallbacks` of the failing phase, then the next VRAM steps with the
   same RAM step (the accumulated observed deficit taken out of each step's room); a host failure
-  tries the next RAM steps with the same VRAM step. A tighter / next-step plan is taken only if
-  it lowers the failing step's forecast peak. A run that ends by a memory failure drops everything.
+  tries the next RAM steps with the same VRAM step, then only the fallbacks of the failing phase that
+  declare `Fallback.on_host_failure` (a rung that frees RAM, e.g. a host cache; no axis moves). A tighter /
+  next-step plan is taken only if it lowers the failing step's forecast peak. A run that ends by a memory failure drops everything.
 - **The format is never changed by the manager**; a refusal carries the planner's format
   suggestions and names the shortest resource. The user's steps are never rewritten; a learned
   floor (device class, model, format, host pin) is recorded PER AXIS only after a successful run that ended
@@ -328,7 +339,7 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   callback that takes its lock, and (ii) opens several handles in one operation: it then acquires
   every session under its lock, in one fixed handle order (FLUX.2: pipeline, then encoder; a run
   lock is taken blocking, so acquiring outside the lock would invert the order with a concurrent
-  single-handle action). FLUX.3 likewise acquires under its lock, pipeline then encoder (the
+  single-handle action). FLUX.3 and the `inpaint/edit_engine` VL models likewise acquire under the lock, pipeline then encoder (the
   encoder only when the run encodes). A handle's run lock
   serializes its sessions (taken after the lease, released before it); reclaim and `unload` only
   try it; the manager's `_lock` is a leaf over its dicts only. A session is driven by one thread.
@@ -355,7 +366,7 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   `planner.py`; `GridInvariantTests` is the property test of the monotonic invariant.
 - To change the forecast arithmetic (staging, margin, transition accounting, time model), edit
   `forecast.py`; keep it the only place that computes a peak.
-- To recalibrate a device, measure with `tools/large_model_calibration` (`flux3` / `flux2`), write
+- To recalibrate a device, measure with `tools/large_model_calibration` (`flux3` / `flux2` / `fibo2` / `qwen_image21`), write
   `calibration/<device_class>.json` with its `fit` (the class's current table as `--base`), and
   judge a validation run with its `check` (see its `MODULE_README.md`; `parse_tables` documents
   the schema). A new device class is a new file.

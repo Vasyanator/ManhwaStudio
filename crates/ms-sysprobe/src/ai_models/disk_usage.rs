@@ -81,15 +81,26 @@ pub struct LeftoverRemoval {
 /// The physical file behind a path, whatever name or link reaches it. Two paths with equal ids are
 /// one file on disk.
 ///
-/// Unix: device + inode, so hard links are one file too. Elsewhere the canonical path: links and
-/// junctions resolve to one id, NTFS hard links do not (std's file index is unstable, and a hard
-/// link in a model folder is rare enough to cost at most a double count of a size).
+/// Unix: device + inode. Windows: volume serial + file index, read from a handle that followed the
+/// links. So hard links are one file too, and a seeded model folder (`seed.rs`) counts once.
+/// Where neither exists, the canonical path: links resolve to one id, hard links do not.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PhysicalFileId {
     #[cfg(unix)]
     device_and_inode: (u64, u64),
     #[cfg(not(unix))]
-    canonical: PathBuf,
+    identity: FileIdentity,
+}
+
+/// [`PhysicalFileId`] off unix.
+#[cfg(not(unix))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FileIdentity {
+    /// `dwVolumeSerialNumber` and the 64-bit file index of `GetFileInformationByHandle`.
+    #[cfg(windows)]
+    VolumeAndIndex(u32, u64),
+    /// No such pair could be read (or the target has none).
+    Canonical(PathBuf),
 }
 
 impl PhysicalFileId {
@@ -108,11 +119,47 @@ impl PhysicalFileId {
         Ok(Self { device_and_inode: (metadata.dev(), metadata.ino()) })
     }
 
-    /// The id of `path`; the metadata is the unix twin's business.
-    #[cfg(not(unix))]
+    /// The id of `path`, falling back to its canonical path when the handle answers nothing (logged:
+    /// a seeded file then counts twice in a total). The metadata is the unix twin's business.
+    #[cfg(windows)]
     fn from_metadata(path: &Path, _metadata: &Metadata) -> Result<Self, std::io::Error> {
-        Ok(Self { canonical: std::fs::canonicalize(path)? })
+        match volume_and_index(path) {
+            Ok((volume, index)) => Ok(Self { identity: FileIdentity::VolumeAndIndex(volume, index) }),
+            Err(error) => {
+                ms_log::runtime_log::log_warn(format!("{LOG_TAG} no file index, using the canonical path: path={} error={error}", path.display()));
+                Ok(Self { identity: FileIdentity::Canonical(std::fs::canonicalize(path)?) })
+            }
+        }
     }
+
+    /// The id of `path`; the metadata is the unix twin's business.
+    #[cfg(not(any(unix, windows)))]
+    fn from_metadata(path: &Path, _metadata: &Metadata) -> Result<Self, std::io::Error> {
+        Ok(Self { identity: FileIdentity::Canonical(std::fs::canonicalize(path)?) })
+    }
+}
+
+/// Volume serial and file index of what `path` reaches, links followed. The handle has no access
+/// rights (`access_mode(0)`), so a file another process holds exclusively still answers, and
+/// `FILE_FLAG_BACKUP_SEMANTICS` is what lets it open a directory: the walk identifies those too.
+///
+/// # Errors
+/// The error of opening `path` or of the query.
+#[cfg(windows)]
+fn volume_and_index(path: &Path) -> Result<(u32, u64), std::io::Error> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle};
+
+    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    // SAFETY: an all-zero `BY_HANDLE_FILE_INFORMATION` is valid: it holds only integers.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle lives as long as `file`, and `info` is a writable struct of the asked type.
+    let queried = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+    if queried == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
 }
 
 /// Measures `roots`: every physical file once, however many names or links reach it. The links

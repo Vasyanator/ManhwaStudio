@@ -39,4 +39,6 @@ from . import flux_fill     # noqa: F401  — inpaint.flux_fill (+ unload, + sta
 from . import watermark     # noqa: F401  — watermark.detect / .remove / .status / .unload
 from . import flux2_klein   # noqa: F401  — inpaint.flux2_klein (+ status, unload, component_action, prompt_cache.*)
 from . import flux3_klein   # noqa: F401  — inpaint.flux3_klein (+ status, unload, prompt_cache.*)
+from . import fibo2_edit    # noqa: F401  — inpaint.fibo2_edit (+ status, unload)
+from . import qwen_image21  # noqa: F401  — inpaint.qwen_image21 (+ status, unload)
 from . import large_models  # noqa: F401  — large_models.{profiles,limits.set,status,unload,learned.reset}

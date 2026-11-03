@@ -9,7 +9,7 @@ is validated and given its defaults (`normalize_request`).
 Key declarations:
 - `EncoderMode`, `Fp8Compute`, `AeDtype` (and `VramStep` / `RamStep` / `Steps`,
   re-used from the large-model core; `DitSource` / `GgufDit` / `EncoderSource`
-  from `config`)
+  from `config`; `EncoderImages` from `edit_engine.run_options`)
 - `Flux3Options`, `Flux3Request`, `NormalizedRequest`
 - `normalize_request()`, `default_seed()`
 - `MIN_REFERENCE_PIXELS` (lower bound of `Flux3Options.reference_max_pixels`)
@@ -20,6 +20,10 @@ Notes:
   (sha256 of the caption mod 2**32) mirror black-forest-labs/flux-3-image-klein
   (commit e53f4ea, Apache-2.0, see `LICENSE` in this directory): `pipeline.py`
   `MIN_SIDE`/`MAX_SIDE`, `autoencoder.py` `DOWNSAMPLING_RATIO`, `generate.py`.
+- Which images the encoder sees is `Flux3Options.encoder_images` (the two
+  «через энкодер» switches); `EncoderMode` is the encoder BUILD that follows from
+  it (`Flux3Options.encoder_mode`), the vocabulary of the registrations, the
+  residency key, the calibration rows and the learned floors.
 - A missing width/height stays `None` here: the default size depends on the
   references and is decided by the packing step.
 """
@@ -34,6 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ...runtime.large_models.tiers import RamStep, Steps, VramStep
+from ..edit_engine.run_options import ENCODER_IMAGES_NONE, EncoderImages
 from .config import ENCODER_BF16_SOURCE, MAX_REFERENCES, NATIVE_DIT_FORMATS, DitSource, EncoderSource, GgufDit, SamplerConfig, WeightFormat
 
 if TYPE_CHECKING:
@@ -62,8 +67,12 @@ MAX_SEED = 2**64 - 1
 
 
 class EncoderMode(Enum):
-    """How the caption is encoded: text only (the reference), or Qwen3-VL with the
-    reference images also shown to the encoder (experimental)."""
+    """Which encoder build runs: the text half alone (the reference), or the whole
+    Qwen3-VL with images shown to its vision tower (experimental).
+
+    Derived from `Flux3Options.encoder_images` (`VL_REFS` iff any image goes to the
+    tower), never set by a caller.
+    """
 
     TEXT = "text"
     VL_REFS = "vl_refs"
@@ -101,7 +110,8 @@ class Flux3Options:
     client offers, best first (the `formats` rows and their quality order);
     empty = `NATIVE_DIT_FORMATS`, with a GGUF `variant` appended last, so a
     direct caller need not repeat it. `encoder` is the text encoder's source
-    (default the bf16 shards; a GGUF encoder serves `EncoderMode.TEXT` only);
+    (default the bf16 shards; a GGUF encoder serves `EncoderMode.TEXT` only, so
+    no image may go to its tower);
     `encoder_formats` every encoder candidate the client offers, best first
     (the encoder handle's `formats` rows and their quality order; empty =
     `bf16`, with a GGUF `encoder` appended last). `vram_step` («Видеопамять») and
@@ -111,7 +121,12 @@ class Flux3Options:
     except under `encoder_on_cpu` («Энкодер на CPU»): the encoder then runs on
     the CPU from RAM at every VRAM step and the RAM step alone keeps, releases
     or re-reads it (the spec's host pin, `large_model.build_spec`; the pin is
-    part of the residency key, the steps are not). `vl_ref_max_pixels` caps each reference image shown
+    part of the residency key, the steps are not). `encoder_images` says which
+    references the encoder's vision tower sees beside the caption (`region` =
+    reference #0, `references` = every later one; default none: the reference's
+    text-only encode); a run applies `EncoderImages.effective` to the request's
+    references, and the encoder build (`encoder_mode`) follows from it.
+    `vl_ref_max_pixels` caps each reference image shown
     to the encoder in `VL_REFS` mode; `device` `None` means the backend's
     selected device. `reference_max_pixels` lowers the pixel cap of every
     prepared reference (aspect kept, sides on the 16 grid, never upscaled)
@@ -123,8 +138,9 @@ class Flux3Options:
     # Raises
     `ValueError` (construction) when `variant` is neither a `WeightFormat` nor
     a `GgufDit` or is not one of `dit_formats`, `dit_formats` holds another
-    type or a duplicate id, `encoder` is not an `EncoderSource` or is a GGUF
-    encoder in `EncoderMode.VL_REFS` or is not one of `encoder_formats`,
+    type or a duplicate id, `encoder_images` is not an `EncoderImages`,
+    `encoder` is not an `EncoderSource` or is a GGUF encoder while any image
+    goes to the encoder (`EncoderMode.VL_REFS`) or is not one of `encoder_formats`,
     `encoder_formats` holds another type or a duplicate id, `vram_step` not a `VramStep`, `ram_step` not a `RamStep`, `encoder_on_cpu`
     not a bool, `vl_ref_max_pixels` not a positive int, or
     `reference_max_pixels` neither `None` nor an int of at least
@@ -133,7 +149,7 @@ class Flux3Options:
 
     model_root: Path
     variant: DitSource
-    encoder_mode: EncoderMode = EncoderMode.TEXT
+    encoder_images: EncoderImages = ENCODER_IMAGES_NONE
     fp8_compute: Fp8Compute = Fp8Compute.AUTO
     ae_dtype: AeDtype = AeDtype.FLOAT32
     vl_ref_max_pixels: int = 512 * 512
@@ -161,6 +177,8 @@ class Flux3Options:
             raise ValueError(f"variant «{self.variant.value}» не входит в предложенные форматы {ids}")
         # Frozen dataclass: the normalized default is stored once, here.
         object.__setattr__(self, "dit_formats", offered)
+        if not isinstance(self.encoder_images, EncoderImages):
+            raise ValueError(f"encoder_images должен быть EncoderImages, а не {self.encoder_images!r}")
         if not isinstance(self.encoder, EncoderSource):
             raise ValueError(f"encoder должен быть источником текстового энкодера, а не {self.encoder!r}")
         if self.encoder.is_gguf and self.encoder_mode is EncoderMode.VL_REFS:
@@ -197,6 +215,11 @@ class Flux3Options:
     def steps(self) -> Steps:
         """The requested position on both axes (may hold `AUTO` on either), as the manager takes it."""
         return Steps(self.vram_step, self.ram_step)
+
+    @property
+    def encoder_mode(self) -> EncoderMode:
+        """The encoder build `encoder_images` asks for: `VL_REFS` when any image goes to the tower, else `TEXT`."""
+        return EncoderMode.VL_REFS if self.encoder_images.any else EncoderMode.TEXT
 
 
 @dataclass(frozen=True)

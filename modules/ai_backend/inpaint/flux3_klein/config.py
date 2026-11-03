@@ -8,20 +8,23 @@ carries, and where every file of a package lives on disk.
 
 Main responsibilities:
 - reference constants (`MAX_REFERENCES`, `TEXT_MAX_TOKENS`, `TEXT_PAD_MULTIPLE`,
-  `TEXT_OUTPUT_LAYERS`, `FLOW_MAP_KEY`);
+  `TEXT_OUTPUT_LAYERS`, `FLOW_MAP_KEY`) and the encoder facts derived for this
+  model, one owner each (`ENCODER_KEEP_LAYERS`, `VL_PIXELS_PER_TOKEN`,
+  `VL_WRAPPER_TOKENS_PER_REFERENCE`);
 - `read_package_config` -> `PackageConfig` (`DitConfig`, `SamplerConfig`);
 - `detect_weight_format` (header -> `WeightFormat`) and
   `require_declared_format` (config vs header);
 - the DiT and text-encoder SOURCES a request names (`DitSource` =
   `WeightFormat` | `GgufDit`, `EncoderSource`) and their id rule
-  (`FORMAT_ID_PATTERN`);
+  (`edit_engine.formats`: `FORMAT_ID_PATTERN`);
 - `resolve_model_files` -> `ModelFiles`, `variant_availability`,
   `package_ae_file` / `package_text_encoder_dir` (the variant-independent files);
 - the text encoder's checkpoint layout: `text_encoder_shards` (the shard files
   of `model.safetensors.index.json`), `text_encoder_files` /
   `text_encoder_availability` (per `EncoderSource`) and the checkpoint key ->
   state key maps of the two encoder modes (`text_mode_key_map`,
-  `vl_mode_key_map`).
+  `vl_mode_key_map`); the shard list and the maps are bindings of
+  `runtime.qwen3vl_encoder`.
 
 Key declarations:
 - `WeightFormat`, `GgufDit`, `DitSource`, `EncoderSource`, `DitConfig`,
@@ -40,7 +43,8 @@ puts them under `<root>/transformer_gguf/` and `<root>/text_encoder_gguf/`, but
 this module never derives a GGUF path): a GGUF DiT reads `<root>/config.json`.
 
 Notes:
-- Torch-free and stdlib-only; filesystem access is limited to reading
+- Torch-free (stdlib plus the torch-free `runtime.encoder_truncation` and
+  `runtime.qwen3vl_encoder`); filesystem access is limited to reading
   `config.json` / the encoder's shard index and `is_file`/`is_dir` checks (the
   large-model spec, `large_model.py`, sizes the components from here without
   importing torch).
@@ -56,13 +60,18 @@ from __future__ import annotations
 
 import json
 import logging
-import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+
+from ...runtime.encoder_truncation import keep_layers_for_hidden_states
+from ...runtime.qwen3vl_encoder import shard_files, text_key_map, vl_key_map
+# `ENCODER_BF16` and `ENCODER_BF16_SOURCE` are read as `config.<name>` by this package.
+from ..edit_engine.formats import ENCODER_BF16, ENCODER_BF16_SOURCE, EncoderSource
+from ..edit_engine.formats import GgufDit as EditGgufDit
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +88,19 @@ TEXT_PAD_MULTIPLE = 80
 
 #: Hidden-state indices the DiT's text input concatenates (8 x 2560 = 20480).
 TEXT_OUTPUT_LAYERS: tuple[int, ...] = (4, 8, 12, 16, 20, 24, 28, 32)
+
+#: Decoder layers the encoder keeps: `max(TEXT_OUTPUT_LAYERS) + 1` = 33. The
+#: `+ 1` keeps `hidden_states[32]` raw (rule and measurement:
+#: `runtime.encoder_truncation.keep_layers_for_hidden_states`).
+ENCODER_KEEP_LAYERS = keep_layers_for_hidden_states(TEXT_OUTPUT_LAYERS)
+
+#: Pixels per LLM token of one image in the VL mode: one token per
+#: (patch 16 x merge 2)^2 = 32 x 32 px of the resized image.
+VL_PIXELS_PER_TOKEN = 32 * 32
+
+#: Tokens the chat template adds around every image: `<|vision_start|>` and
+#: `<|vision_end|>`.
+VL_WRAPPER_TOKENS_PER_REFERENCE = 2
 
 #: A DiT key that exists only in the distilled flow-map model; the CFG "base"
 #: model lacks it.
@@ -105,54 +127,13 @@ class WeightFormat(Enum):
     NVFP4 = "nvfp4"
 
 
-#: A format / encoder id the client may send (owned by the Rust catalog; opaque
-#: here except the native `WeightFormat` values and `ENCODER_BF16`).
-FORMAT_ID_PATTERN = re.compile(r"^[a-z0-9_]{1,32}$")
+class GgufDit(EditGgufDit):
+    """`edit_engine.formats.GgufDit` of this model: the three `WeightFormat` ids are never GGUF.
 
-#: The id of the bf16 text encoder: the shards of `<root>/text_encoder`.
-ENCODER_BF16 = "bf16"
-
-
-def _require_format_id(value: object, *, what: str) -> str:
-    """`value` as a format id, or `ValueError` naming `what` (`FORMAT_ID_PATTERN`)."""
-    if not isinstance(value, str) or FORMAT_ID_PATTERN.match(value) is None:
-        raise ValueError(f"{what}: идентификатор формата должен соответствовать {FORMAT_ID_PATTERN.pattern}, получено {value!r}")
-    return value
-
-
-def _require_absolute(path: object, *, what: str) -> Path:
-    """`path` as an absolute `Path`, or `ValueError` naming `what`."""
-    if not isinstance(path, Path) or not path.is_absolute():
-        raise ValueError(f"{what}: путь к файлу должен быть абсолютным, получено {path!r}")
-    return path
-
-
-@dataclass(frozen=True)
-class GgufDit:
-    """A GGUF DiT candidate: the client's format `id` (`q8_0`, ...) and the absolute `path` of its file.
-
-    `value` equals `id`, so a `DitSource` names its format the same way
-    whether it is native (`WeightFormat.value`) or GGUF. The DiT config is the
-    package root's `config.json`.
-
-    # Raises
-    `ValueError` (construction) for an id outside `FORMAT_ID_PATTERN`, a
-    native id (`bf16` / `fp8r` / `nvfp4` are never GGUF), or a relative path.
+    The DiT config is the package root's `config.json`.
     """
 
-    id: str
-    path: Path
-
-    def __post_init__(self) -> None:
-        _require_format_id(self.id, what="GGUF DiT")
-        if self.id in {fmt.value for fmt in WeightFormat}:
-            raise ValueError(f"GGUF DiT: «{self.id}» — идентификатор собственного формата пакета, а не GGUF")
-        _require_absolute(self.path, what=f"GGUF DiT «{self.id}»")
-
-    @property
-    def value(self) -> str:
-        """The format id (the `WeightFormat.value` counterpart)."""
-        return self.id
+    native_ids = frozenset(fmt.value for fmt in WeightFormat)
 
 
 #: The DiT a request runs: a native export of the package or a GGUF file.
@@ -161,39 +142,6 @@ DitSource = WeightFormat | GgufDit
 #: The native formats in quality order (best first): the candidate list of a
 #: request that names none.
 NATIVE_DIT_FORMATS: tuple[WeightFormat, ...] = (WeightFormat.BF16, WeightFormat.FP8R, WeightFormat.NVFP4)
-
-
-@dataclass(frozen=True)
-class EncoderSource:
-    """The text encoder a request runs: `ENCODER_BF16` (`path` `None`: the
-    `<root>/text_encoder` shards) or a GGUF file (`id` from the client, `path`
-    absolute). A GGUF encoder is the TEXT half of Qwen3-VL only (no vision
-    tower), so it cannot serve `EncoderMode.VL_REFS`.
-
-    # Raises
-    `ValueError` (construction) for an id outside `FORMAT_ID_PATTERN`, `bf16`
-    with a path, or another id without an absolute path.
-    """
-
-    id: str
-    path: Path | None = None
-
-    def __post_init__(self) -> None:
-        _require_format_id(self.id, what="текстовый энкодер")
-        if self.id == ENCODER_BF16:
-            if self.path is not None:
-                raise ValueError(f"текстовый энкодер «{ENCODER_BF16}» берётся из папки text_encoder пакета и не принимает путь ({self.path})")
-            return
-        _require_absolute(self.path, what=f"текстовый энкодер «{self.id}»")
-
-    @property
-    def is_gguf(self) -> bool:
-        """True for a GGUF file encoder (every id but `ENCODER_BF16`)."""
-        return self.path is not None
-
-
-#: The default encoder: the bf16 shards of the package.
-ENCODER_BF16_SOURCE = EncoderSource(ENCODER_BF16)
 
 
 @dataclass(frozen=True)
@@ -585,36 +533,14 @@ def variant_availability(root: Path) -> dict[WeightFormat, str | None]:
 #: Owner prefix of the encoder layout's refusal texts.
 _ENCODER_OWNER = "FLUX.3 klein (текстовый энкодер)"
 
-_INDEX_FILE = "model.safetensors.index.json"
-_CHECKPOINT_ROOT = "model."
-_LANGUAGE_PREFIX = "language_model."
-_VISUAL_PREFIX = "visual."
-_LAYER_KEY = re.compile(r"^layers\.(\d+)\.")
-
-
 def text_encoder_shards(directory: Path) -> list[Path]:
-    """The distinct shard files named by `<directory>/model.safetensors.index.json`, in name order.
+    """The distinct shard files of `directory`, in name order (`runtime.qwen3vl_encoder.shard_files`).
 
     # Raises
     `FileNotFoundError` for a missing index or shard; `ValueError` for an index
     that is not JSON or has no `weight_map` object.
     """
-    index_path = directory / _INDEX_FILE
-    try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise FileNotFoundError(f"{_ENCODER_OWNER}: не найден {index_path}") from exc
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"{_ENCODER_OWNER}: не удалось прочитать {index_path}: {exc}") from exc
-    weight_map = index.get("weight_map") if isinstance(index, dict) else None
-    if not isinstance(weight_map, dict) or not weight_map:
-        raise ValueError(f"{_ENCODER_OWNER}: в {index_path} нет непустого объекта weight_map")
-    names = sorted({str(name) for name in weight_map.values()})
-    files = [directory / name for name in names]
-    missing = [str(path) for path in files if not path.is_file()]
-    if missing:
-        raise FileNotFoundError(f"{_ENCODER_OWNER}: не найдены файлы весов: {', '.join(missing)}")
-    return files
+    return shard_files(directory, owner=_ENCODER_OWNER)
 
 
 def text_encoder_files(root: Path, encoder: EncoderSource) -> list[Path]:
@@ -646,51 +572,6 @@ def text_encoder_availability(root: Path, encoder: EncoderSource) -> tuple[str |
         return str(exc), 0
 
 
-def _language_key(rest: str, keep_layers: int) -> str | None:
-    """`rest` (a key below `model.language_model.`) unchanged, or `None` for a
-    decoder layer at or above `keep_layers`."""
-    match = _LAYER_KEY.match(rest)
-    if match is not None and int(match.group(1)) >= keep_layers:
-        return None
-    return rest
-
-
-def text_mode_key_map(keep_layers: int) -> Callable[[str], str | None]:
-    """Checkpoint key -> `Qwen3VLTextModel` state key for the TEXT mode.
-
-    Strips `model.language_model.`; skips `model.visual.*` and decoder layers
-    `>= keep_layers` (never read). Any other key is returned unchanged, so the
-    fill refuses it as unexpected (e.g. an `lm_head` this export never had).
-    """
-
-    def key_map(key: str) -> str | None:
-        if not key.startswith(_CHECKPOINT_ROOT):
-            return key
-        rest = key[len(_CHECKPOINT_ROOT) :]
-        if rest.startswith(_VISUAL_PREFIX):
-            return None
-        if rest.startswith(_LANGUAGE_PREFIX):
-            return _language_key(rest[len(_LANGUAGE_PREFIX) :], keep_layers)
-        return key
-
-    return key_map
-
-
-def vl_mode_key_map(keep_layers: int) -> Callable[[str], str | None]:
-    """Checkpoint key -> `Qwen3VLModel` state key for the VL_REFS mode.
-
-    Strips `model.`; skips language decoder layers `>= keep_layers`. The vision
-    tower is loaded whole. Keys outside `model.` are returned unchanged (and so
-    refused as unexpected).
-    """
-
-    def key_map(key: str) -> str | None:
-        if not key.startswith(_CHECKPOINT_ROOT):
-            return key
-        rest = key[len(_CHECKPOINT_ROOT) :]
-        if rest.startswith(_LANGUAGE_PREFIX):
-            kept = _language_key(rest[len(_LANGUAGE_PREFIX) :], keep_layers)
-            return None if kept is None else _LANGUAGE_PREFIX + kept
-        return rest
-
-    return key_map
+#: Checkpoint key -> state key maps of `EncoderMode.TEXT` / `VL_REFS`.
+text_mode_key_map = text_key_map
+vl_mode_key_map = vl_key_map

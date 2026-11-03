@@ -6,10 +6,12 @@ FLUX.3 klein's side of the shared prompt library (`runtime/prompt_library.py`,
 orchestrated by `runtime/prompt_cache_service.py`): the library id, how the
 Qwen3-VL text encoder that produced an embedding is identified, the embedding
 width the DiT accepts, and the `PromptCacheAdapter` the service plugs in. Only
-TEXT-mode encodes are cached (D11): in `vl_refs` mode the encoder sees the
-references, and the region (reference #0) changes on every run, so such an
-embedding would almost never be reused; the service never reads or writes the
-library or the memory in that mode.
+TEXT-mode encodes are cached here (D11): in `vl_refs` mode the encoder sees
+references, and the region (reference #0) changes on almost every frame, so
+such an embedding has no place in a library; the service never reads or writes
+the library or the memory in that mode (its image encodes live only in the
+in-memory encode cache, `edit_engine.encode_cache`, which serves the variants
+of one frame).
 
 Encoding a caption costs reading the Qwen3-VL encoder (~8.9 GB bf16) while the
 embedding is `[L, 20480]` bf16 (L = the padded token count: ~6.5 MB for a

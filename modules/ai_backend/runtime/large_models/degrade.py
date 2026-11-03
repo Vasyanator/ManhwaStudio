@@ -19,7 +19,8 @@ Main responsibilities:
   `FALLBACK` (the spec's model-specific options, e.g. tiled decode),
   `NEXT_VRAM_STEP` (the next more economical VRAM step, same RAM step, deficit
   carried). Host failures: `NEXT_RAM_STEP` (the next more economical RAM step,
-  same VRAM step). At most `MAX_RETRIES` retries per run;
+  same VRAM step), then `FALLBACK`, only a rung that declares
+  `Fallback.on_host_failure`. At most `MAX_RETRIES` retries per run;
 - `FloorKey`, `FloorEntry`, `FloorsStore` (protocol), `LearnedFloors`.
 
 Contracts:
@@ -234,7 +235,8 @@ class Ladder:
         the same RAM step, also planned with the deficit taken out (the device
         evidently had that much less room than the forecast assumed; the
         deficits of a run accumulate). Host failures try only the more
-        economical RAM steps with the same VRAM step. A tighter or next-step
+        economical RAM steps with the same VRAM step, then each unused
+        fallback of the failing phase that declares `on_host_failure`. A tighter or next-step
         plan is taken only if it lowers the forecast peak of the failing step
         (device side; the host peak for a host failure): a gentler step that
         needs as much there cannot help. A fallback is taken whenever it plans
@@ -244,7 +246,7 @@ class Ladder:
             extra = self.extra_device_bytes + max(1, failure.deficit_bytes)
             rung = self._tighter(failure, extra) or self._fallback(failure) or self._next_vram(failure, extra)
         else:
-            rung = self._next_ram(failure)
+            rung = self._next_ram(failure) or self._fallback(failure, host_failure=True)
         if rung is not None:
             return self._adopt(rung)
         log.warning("large models %s: no gentler plan for %s at %s after %d retr%s", self._spec.family, failure.kind.value, failure.step, self.retries, "y" if self.retries == 1 else "ies")
@@ -262,11 +264,14 @@ class Ladder:
             return None
         return Rung(RungKind.TIGHTER_DEVICE, failure, result, self.options, f"device room -{extra} B", extra)
 
-    def _fallback(self, failure: RunFailure) -> Rung | None:
+    def _fallback(self, failure: RunFailure, *, host_failure: bool = False) -> Rung | None:
+        """The next unused fallback of the failing phase that plans; on a host failure, only one declaring `on_host_failure`."""
         if failure.phase is None:
             return None
         for fallback in self._spec.fallbacks:
             if fallback.name in self.applied_fallbacks or failure.phase not in fallback.phases:
+                continue
+            if host_failure and not fallback.on_host_failure:
                 continue
             options = fallback.apply(self.options)
             # Marked as tried whatever the outcome: a fallback that cannot be

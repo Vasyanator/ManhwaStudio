@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ...runtime.large_models.tiers import RamStep, Steps, VramStep
+from ..edit_engine.run_options import ENCODER_IMAGES_ALL, ENCODER_IMAGES_NONE, EncoderImages
 from . import params as p
 from .config import ENCODER_BF16_SOURCE, MAX_REFERENCES, NATIVE_DIT_FORMATS, EncoderSource, GgufDit, SamplerConfig, WeightFormat
 
@@ -99,6 +100,7 @@ class NormalizeRequestTests(unittest.TestCase):
 class Flux3OptionsTests(unittest.TestCase):
     def test_defaults(self) -> None:
         options = p.Flux3Options(model_root=Path("/fictional/flux3"), variant=WeightFormat.FP8R)
+        self.assertEqual(options.encoder_images, ENCODER_IMAGES_NONE)
         self.assertIs(options.encoder_mode, p.EncoderMode.TEXT)
         self.assertIs(options.fp8_compute, p.Fp8Compute.AUTO)
         self.assertIs(options.ae_dtype, p.AeDtype.FLOAT32)
@@ -189,10 +191,25 @@ class SourceTests(unittest.TestCase):
     def test_a_gguf_encoder_serves_the_text_mode_only(self) -> None:
         options = p.Flux3Options(model_root=self.ROOT, variant=WeightFormat.BF16, encoder=self.ENC)
         self.assertTrue(options.encoder.is_gguf)
-        with self.assertRaises(ValueError) as caught:
-            p.Flux3Options(model_root=self.ROOT, variant=WeightFormat.BF16, encoder=self.ENC, encoder_mode=p.EncoderMode.VL_REFS)
-        self.assertIn("q8_0", str(caught.exception))
-        self.assertIs(p.Flux3Options(model_root=self.ROOT, variant=WeightFormat.BF16, encoder_mode=p.EncoderMode.VL_REFS).encoder, ENCODER_BF16_SOURCE)
+        for images in (ENCODER_IMAGES_ALL, EncoderImages(region=True, references=False), EncoderImages(region=False, references=True)):
+            with self.subTest(images=images.tag), self.assertRaises(ValueError) as caught:
+                p.Flux3Options(model_root=self.ROOT, variant=WeightFormat.BF16, encoder=self.ENC, encoder_images=images)
+            self.assertIn("q8_0", str(caught.exception))
+        self.assertIs(p.Flux3Options(model_root=self.ROOT, variant=WeightFormat.BF16, encoder_images=ENCODER_IMAGES_ALL).encoder, ENCODER_BF16_SOURCE)
+
+    def test_the_encoder_build_follows_the_images(self) -> None:
+        """`encoder_mode` is derived: `VL_REFS` exactly when any image goes to the encoder."""
+        cases = {
+            ENCODER_IMAGES_NONE: p.EncoderMode.TEXT,
+            EncoderImages(region=True, references=False): p.EncoderMode.VL_REFS,
+            EncoderImages(region=False, references=True): p.EncoderMode.VL_REFS,
+            ENCODER_IMAGES_ALL: p.EncoderMode.VL_REFS,
+        }
+        for images, mode in cases.items():
+            with self.subTest(images=images.tag):
+                self.assertIs(p.Flux3Options(model_root=self.ROOT, variant=WeightFormat.BF16, encoder_images=images).encoder_mode, mode)
+        with self.assertRaises(ValueError):
+            p.Flux3Options(model_root=self.ROOT, variant=WeightFormat.BF16, encoder_images=True)  # type: ignore[arg-type]
 
     def test_source_construction_rules(self) -> None:
         for args in (("bf16", Path("/x.gguf")), ("Q8_0", Path("/x.gguf")), ("q8_0", Path("x.gguf")), ("", Path("/x.gguf"))):

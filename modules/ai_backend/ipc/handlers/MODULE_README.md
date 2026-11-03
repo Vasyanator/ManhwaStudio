@@ -80,7 +80,8 @@ It reaches services only through `ctx.state.<AppState field>`, streams intermedi
   was not given, so `step`/`total` keep meaning the overall level and every four-positional-argument
   caller emits exactly the frame it always did. See `PROTOCOL.md`.
 - `flux3_klein.py`: `inpaint.flux3_klein` (+ `.status`, `.unload` and the four `.prompt_cache.*`
-  methods) — FLUX.3 klein region editing over `ctx.state.flux3_klein`. The run's blob
+  methods) — FLUX.3 klein region editing over `ctx.state.flux3_klein`. The run, `.status` and
+  `.unload` are `register_edit_engine`'s. The run's blob
   is `region ++ mask ++ references` split by `image_len` / `mask_len` / `reference_lens` (0..9
   positive lengths, strict sum; `MAX_REFERENCES` mirrors `wire.MAX_EXTRA_REFERENCES`); `params` is
   forwarded verbatim to `inpaint/flux3_klein/region.py` (whose `wire.py` is the one params owner).
@@ -92,6 +93,22 @@ It reaches services only through `ctx.state.<AppState field>`, streams intermedi
   `prompt_cache_handlers.py`'s; the build passes `_RegionPromptBuild` as the service, which runs
   `region.build_prompt_cache` (the run's frame builder: stages `prepare` / `encoder_load` /
   `encode` / `encoder_release`, the cancel checked at every stage begin too).
+- `fibo2_edit.py`: `inpaint.fibo2_edit` (+ `.status`, `.unload`) — Fibo 2.0 Edit region editing over
+  `ctx.state.fibo2_edit`, all three `register_edit_engine`'s. One image only: `MAX_REFERENCES` is 0,
+  mirroring `wire.MAX_EXTRA_REFERENCES`, so a non-empty `reference_lens` is a request error. `params`
+  is forwarded verbatim to `inpaint/fibo2_edit/region.py` (`wire.py` is the one params owner);
+  `Fibo2Canceled` becomes `Interrupted`.
+- `qwen_image21.py`: `inpaint.qwen_image21` (+ `.status`, `.unload`) — Qwen Image 2.1 region editing over
+  `ctx.state.qwen_image21`, all three `register_edit_engine`'s. Up to nine references: `MAX_REFERENCES` mirrors
+  `wire.MAX_EXTRA_REFERENCES`. `params` is forwarded verbatim to `inpaint/qwen_image21/region.py` (`wire.py` is
+  the one params owner); `Qwen21Canceled` becomes `Interrupted`.
+- `edit_engine.py`: `register_edit_engine(*, run_method, status_method, unload_method, service_of,
+  edit_region, canceled, max_references)`, the three methods every two-handle region-edit model has
+  (a run with a mid-run cancel, `.status`, `.unload`). `edit_region` and `canceled` are functions
+  that import the model package when called, so a group stays torch-free at import. Registers
+  nothing by itself. Not imported by `__init__.py` (it is not a group).
+- `region_blob.py`: `split_region_blob(header, blob, *, method, max_references)`, the strict split
+  of `region ++ mask ++ references`. Not imported by `__init__.py` (it is not a group).
 - `streaming.py`: helpers shared by the region-editor groups (`flux2_klein.py`, `flux3_klein.py`),
   registering no method: `require_segment_len`, `require_params` and `progress_forwarder` (a dead peer
   never aborts the work; the first failed frame of a request is logged once).

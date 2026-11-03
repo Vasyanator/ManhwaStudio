@@ -202,8 +202,36 @@ from __future__ import annotations
 # when upscaling (`model_name` / `model_url` removed, `model_dir` removed from the
 # health entry); `ocr.manga` requires `manga_torch_dir` for `base_torch`.
 # `inpaint.flux_fill.status`, `watermark.status` and `reline.models` removed.
+# 27: Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo region editing: new methods
+# `inpaint.fibo2_edit` and `inpaint.qwen_image21` (streaming, blob region + mask +
+# references, at most 0 / 9), each with `.status` and `.unload`. Their `params`
+# are `source_root, dit_formats, format, text_encoder_format,
+# text_encoder_formats, prompt, seed, vram_step, ram_step, encoder_on_cpu,
+# whole_region`: every `dit_formats` id carries an absolute `path`, `bf16`
+# included; `text_encoder_formats` are GGUF ids with `path` + `vision_path`, and
+# `bf16` is implicit. The answer, `.status` and the progress frames have FLUX.3's
+# key sets, with `applied.encoder_mode: "vl"`, `applied.fp8_compute: null`,
+# `prompt_cached: false` and `prompt_cache_entry: null`. The `health` payload gains
+# `inpaint.fibo2_edit` and `inpaint.qwen_image21`; `large_models.profiles` serves
+# both `model` names.
+# 28: which images go to the encoder's vision tower is two switches,
+# `region_to_encoder` and `references_to_encoder` (bools; absent or `null` = the
+# model's default). FLUX.3 klein: `encoder_mode` is removed (an unknown key now)
+# and replaced by both switches, default `false`; any of them on with a GGUF
+# `text_encoder_format` is refused naming both fields and `text_encoder_format`;
+# `.prompt_cache.build` is refused while one is on, and `.status`
+# `prompt_cached` is `false` while one is on as sent; `applied.encoder_mode`
+# stays `text` / `vl_refs` (the build that ran). Fibo 2.0 Edit Turbo gains
+# `region_to_encoder` and Qwen Image 2.1 Turbo both switches, default `true`;
+# with every image off the prompt is encoded by a text build without the vision
+# tower and `applied.encoder_mode` is `text` (else `vl`); a GGUF candidate's
+# `vision_path` is required only while a switch is on as sent. For every model a
+# references switch with no reference after the region counts as off. New
+# `large_models.profiles` encoder registrations
+# `fibo2_edit_text_encoder.{text,text_gguf}` and
+# `qwen_image21_text_encoder.{text,text_gguf}`.
 # ============================================================================
-PROTOCOL_VERSION = 26
+PROTOCOL_VERSION = 28
 
 # ============================================================================
 # FRAME SIZE GUARDS
@@ -331,13 +359,26 @@ METHOD_INPAINT_FLUX2_KLEIN_PROMPT_CACHE_IMPORT = "inpaint.flux2_klein.prompt_cac
 METHOD_INPAINT_FLUX3_KLEIN = "inpaint.flux3_klein"                    # streams load+gen progress
 METHOD_INPAINT_FLUX3_KLEIN_STATUS = "inpaint.flux3_klein.status"      # package files + health
 METHOD_INPAINT_FLUX3_KLEIN_UNLOAD = "inpaint.flux3_klein.unload"
-# FLUX.3 klein prompt library (v24, TEXT encoder mode only): the FLUX.2 shape
+# FLUX.3 klein prompt library (v24, text-only encodes only: v28 refuses a build
+# while `region_to_encoder` / `references_to_encoder` is on): the FLUX.2 shape
 # of the four methods over the one library `prompt_cache/flux3_klein/`; a
 # cached caption runs without reading (or having) the text encoder.
 METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_BUILD = "inpaint.flux3_klein.prompt_cache.build"
 METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_LIST = "inpaint.flux3_klein.prompt_cache.list"
 METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_EXPORT = "inpaint.flux3_klein.prompt_cache.export"
 METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_IMPORT = "inpaint.flux3_klein.prompt_cache.import"
+# Fibo 2.0 Edit Turbo region editing (v27, `ipc/handlers/fibo2_edit.py`, PROTOCOL.md
+# "Fibo 2.0 Edit Turbo"): the mask is a model input, no references, fixed 4 steps.
+# The app's model catalog owns the files; the frames and the cancel are FLUX.3's.
+METHOD_INPAINT_FIBO2_EDIT = "inpaint.fibo2_edit"                      # streams load+gen progress
+METHOD_INPAINT_FIBO2_EDIT_STATUS = "inpaint.fibo2_edit.status"        # package files + health
+METHOD_INPAINT_FIBO2_EDIT_UNLOAD = "inpaint.fibo2_edit.unload"
+# Qwen Image 2.1 Turbo region editing (v27, `ipc/handlers/qwen_image21.py`, PROTOCOL.md
+# "Qwen Image 2.1 Turbo"): the region is the first reference, up to 9 more follow,
+# the mask only limits the client's composite, fixed 8 steps.
+METHOD_INPAINT_QWEN_IMAGE21 = "inpaint.qwen_image21"                  # streams load+gen progress
+METHOD_INPAINT_QWEN_IMAGE21_STATUS = "inpaint.qwen_image21.status"    # package files + health
+METHOD_INPAINT_QWEN_IMAGE21_UNLOAD = "inpaint.qwen_image21.unload"
 
 # --- Visible watermark removal ---
 # Primary flow is `watermark.detect` (mask only, fed to the existing inpainters);
@@ -422,6 +463,12 @@ ALL_METHODS = frozenset(
         METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_LIST,
         METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_EXPORT,
         METHOD_INPAINT_FLUX3_KLEIN_PROMPT_CACHE_IMPORT,
+        METHOD_INPAINT_FIBO2_EDIT,
+        METHOD_INPAINT_FIBO2_EDIT_STATUS,
+        METHOD_INPAINT_FIBO2_EDIT_UNLOAD,
+        METHOD_INPAINT_QWEN_IMAGE21,
+        METHOD_INPAINT_QWEN_IMAGE21_STATUS,
+        METHOD_INPAINT_QWEN_IMAGE21_UNLOAD,
         METHOD_WATERMARK_DETECT,
         METHOD_WATERMARK_REMOVE,
         METHOD_WATERMARK_UNLOAD,

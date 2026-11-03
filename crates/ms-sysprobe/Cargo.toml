@@ -69,9 +69,11 @@ libc.workspace = true
 # enumeration -> `Win32_Devices_DeviceAndDriverInstallation`; the driver key's
 # `DriverVersion` / memory size and `system_facts`' OS and CPU keys -> `Win32_System_Registry`),
 # and `system_facts`' physical core count (`GetLogicalProcessorInformationEx` ->
-# `Win32_System_SystemInformation`). Feature list is exactly what these modules use.
+# `Win32_System_SystemInformation`), and `ai_models::disk_usage`'s file identity
+# (`GetFileInformationByHandle` -> `Win32_Storage_FileSystem`). Feature list is exactly what these
+# modules use.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Registry", "Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 # Unique, self-removing scratch directories for the `ai_models::external` download tests.

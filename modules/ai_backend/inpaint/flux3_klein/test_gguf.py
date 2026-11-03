@@ -52,7 +52,8 @@ from ...runtime.large_models.manager import LargeModelManager, MemoryLimitsStore
 from ...runtime.large_models.tiers import RAM_ORDER, VRAM_ORDER, RamStep, Steps, VramStep
 from ...runtime.residency.arbiter import ResidencyArbiter
 from ...runtime.safetensors_stream import TensorSpan
-from . import autoencoder, large_model, loading
+from ..edit_engine import flux2_autoencoder as autoencoder
+from . import large_model, loading
 from . import text_encoder as te
 from ._service_test_fixtures import FakeProbes
 from .config import ENCODER_BF16_SOURCE, EncoderSource, GgufDit, PackageConfig, WeightFormat, read_package_config
@@ -308,6 +309,24 @@ class GgufEncoderThroughTheManagerTests(_GgufPackage):
 
         layers, embed, q_proj, meta = self._run(self._options(encoder=self.encoder), Steps(VramStep.MAX, RamStep.KEEP), "encode", inspect)
         self.assertEqual((layers, embed, q_proj, meta), (te.ENCODER_KEEP_LAYERS, GgufEmbedding.__name__, GgufLinear.__name__, []))
+
+    def test_the_public_gguf_builder_goes_through_the_modules_own_check_and_meta_build(self) -> None:
+        # The patch points of the module readme: a patch of either name must reach this builder.
+        directory = self.root / "text_encoder"
+        with patch.object(te, "require_gguf_text_encoder", wraps=te.require_gguf_text_encoder) as require, patch.object(te, "build_text_encoder_meta", wraps=te.build_text_encoder_meta) as build:
+            model = te.build_gguf_text_encoder_meta(directory, self.encoder_path, format_id="q8_0", keep_layers=4)
+        require.assert_called_once_with(self.encoder_path, directory, format_id="q8_0", keep_layers=4)
+        build.assert_called_once_with(directory, mode=EncoderMode.TEXT, keep_layers=4)
+        self.assertEqual(type(model.embed_tokens).__name__, GgufEmbedding.__name__)
+        self.assertEqual(len(model.layers), 4)
+
+    def test_a_patched_check_stops_the_public_gguf_builder_before_the_meta_build(self) -> None:
+        def refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise ValueError("refused by the patch")
+
+        with patch.object(te, "require_gguf_text_encoder", refuse), patch.object(te, "build_text_encoder_meta") as build, self.assertRaisesRegex(ValueError, "refused by the patch"):
+            te.build_gguf_text_encoder_meta(self.root / "text_encoder", self.encoder_path, format_id="q8_0")
+        build.assert_not_called()
 
     def test_the_spec_files_and_variant_follow_the_encoder_source(self) -> None:
         spec = large_model.encoder_spec(EncoderMode.TEXT)

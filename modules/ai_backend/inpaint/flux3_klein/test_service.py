@@ -44,11 +44,13 @@ from ...runtime.large_models.manager import ComponentPlacement, LargeModelRefuse
 from ...runtime.large_models.spec import ExecDevice
 from ...runtime.large_models.tiers import RamStep, Steps, Tier, VramStep
 from ...runtime.residency.holdings import Action, Offer, OfferClass, Pool
-from . import loading, packing, quant, service, text_encoder
+from ..edit_engine import image_tensors, service_core
+from ..edit_engine.phases import Phase
+from ..edit_engine.run_options import ENCODER_IMAGES_ALL, EncoderImages
+from . import loading, quant, service, text_encoder
 from ._service_test_fixtures import Recorder, ServiceRig
 from .config import EncoderSource, GgufDit, WeightFormat
-from .params import AeDtype, EncoderMode, Flux3Options, Flux3Request, Fp8Compute
-from .phases import Phase
+from .params import AeDtype, Flux3Options, Flux3Request, Fp8Compute
 
 
 def large_model_shape(caption: str) -> Any:
@@ -225,7 +227,8 @@ class ManagerWiringTests(_Case):
         too_many = Flux3Request(caption="x", references=tuple(Image.new("RGB", (32, 32)) for _ in range(11)))
         cases = (
             (self._options(), too_many),
-            (self._options(encoder_mode=EncoderMode.VL_REFS), Flux3Request(caption="no refs")),
+            (self._options(encoder_images=ENCODER_IMAGES_ALL), Flux3Request(caption="no refs")),
+            (self._options(encoder_images=EncoderImages(region=True, references=False)), Flux3Request(caption="no region")),
             (self._options(), Flux3Request(caption="   ")),
         )
         for options, request in cases:
@@ -243,7 +246,7 @@ class ReferenceTests(_Case):
         super().setUp()
         self.ae_images: list[tuple[int, ...]] = []
         self.vl_images: list[Any] = []
-        original = packing.to_tensor
+        original = image_tensors.to_tensor
 
         def to_tensor(image: Any) -> torch.Tensor:
             tensor = original(image)
@@ -258,14 +261,14 @@ class ReferenceTests(_Case):
 
         from . import text_encoder
 
-        for owner, name, stub in ((packing, "to_tensor", to_tensor), (text_encoder, "encode_with_references", encode_with_references)):
+        for owner, name, stub in ((image_tensors, "to_tensor", to_tensor), (text_encoder, "encode_with_references", encode_with_references)):
             patcher = patch.object(owner, name, stub)
             patcher.start()
             self.addCleanup(patcher.stop)
 
     def test_vl_refs_shows_the_encoder_the_images_the_ae_receives(self) -> None:
         references = (Image.new("RGB", (64, 48), (200, 0, 0)), Image.new("RGB", (32, 32), (0, 200, 0)))
-        result = self._run(self._options(encoder_mode=EncoderMode.VL_REFS, vl_ref_max_pixels=4096), Flux3Request(caption="two things", references=references))
+        result = self._run(self._options(encoder_images=ENCODER_IMAGES_ALL, vl_ref_max_pixels=4096), Flux3Request(caption="two things", references=references))
         self.assertEqual([(3, image.height, image.width) for image in self.vl_images], self.ae_images)
         info = self.recorder.begin(Phase.REF_ENCODE)
         self.assertEqual((info["n_refs"], info["ref_tokens"]), (2, 4 * 3 + 2 * 2))
@@ -275,7 +278,7 @@ class ReferenceTests(_Case):
 
     def test_reference_max_pixels_caps_what_the_ae_and_the_vl_encoder_see(self) -> None:
         self._run(
-            self._options(encoder_mode=EncoderMode.VL_REFS, reference_max_pixels=96 * 64),
+            self._options(encoder_images=ENCODER_IMAGES_ALL, reference_max_pixels=96 * 64),
             Flux3Request(caption="small", references=(Image.new("RGB", (256, 128), (200, 0, 0)),), width=64, height=64),
         )
         (image,) = self.vl_images
@@ -371,7 +374,7 @@ class HealthTests(_Case):
         )
         for given, expected in cases:
             with self.subTest(given=given):
-                self.assertEqual(service._placement_of(given), expected)
+                self.assertEqual(service_core.placement_of(given), expected)
 
     def test_a_residency_key_change_makes_a_second_handle(self) -> None:
         self._run()
@@ -505,10 +508,10 @@ class WireIntegrationTests(_Case):
     def test_the_profiles_adapter_composes_both_handles(self) -> None:
         from ...runtime.large_models.tiers import AUTO_STEPS
 
-        for mode in ("text", "vl_refs"):
+        for mode, on in (("text", False), ("vl_refs", True)):
             for ae in ("float32", "bfloat16"):
                 with self.subTest(mode=mode, ae=ae):
-                    answer = self.service.large_model_profiles(self._params(encoder_mode=mode, ae_dtype=ae), self._shape(), format=None, steps=AUTO_STEPS)
+                    answer = self.service.large_model_profiles(self._params(region_to_encoder=on, references_to_encoder=on, ae_dtype=ae), self._shape(), format=None, steps=AUTO_STEPS)
                     self.assertEqual((answer["model"], answer["format"]), (f"flux3_klein.ae_{ae}", "fp8r"))
                     self.assertTrue(answer["selected"]["fits"])
                     self.assertIn("host_baseline", answer["selected"]["forecast"])
@@ -610,7 +613,8 @@ class WireIntegrationTests(_Case):
             "format": {"format": 8},
             "ae_dtype": {"ae_dtype": "fp16"},
             "dit_formats": {"dit_formats": []},
-            "encoder_mode": {"text_encoder_formats": [{"id": "q8_0", "path": "/m/q8.gguf"}], "text_encoder_format": "q8_0", "encoder_mode": "vl_refs"},
+            "region_to_encoder": {"text_encoder_formats": [{"id": "q8_0", "path": "/m/q8.gguf"}], "text_encoder_format": "q8_0", "region_to_encoder": True},
+            "references_to_encoder": {"text_encoder_formats": [{"id": "q8_0", "path": "/m/q8.gguf"}], "text_encoder_format": "q8_0", "references_to_encoder": True},
         }
         for field, params in cases.items():
             with self.subTest(field=field):
@@ -724,8 +728,9 @@ class GgufRunTests(_Case):
         self.assertEqual(self.rig.dits, [])
 
     def test_a_gguf_encoder_cannot_be_asked_for_vl_refs(self) -> None:
-        with self.assertRaises(ValueError):
-            self._options(encoder=EncoderSource("q4_k_m", self.rig.root / "enc.gguf"), encoder_mode=EncoderMode.VL_REFS)
+        for images in (ENCODER_IMAGES_ALL, EncoderImages(region=True, references=False), EncoderImages(region=False, references=True)):
+            with self.subTest(images=images.tag), self.assertRaises(ValueError):
+                self._options(encoder=EncoderSource("q4_k_m", self.rig.root / "enc.gguf"), encoder_images=images)
 
 
 class _RecordingLock:

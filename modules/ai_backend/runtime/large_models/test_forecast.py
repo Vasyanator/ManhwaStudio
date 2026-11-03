@@ -10,21 +10,24 @@ execution putting the activation on the host, margin and overhead, the
 `calibrated` / `device_calibrated` flags judged per phase, the cold / warm
 load split, the load transient (a steady reload and the first run's cold
 boundaries, host side only), a host run device folding every device byte
-into the host, and a plan with nothing on the device (a CPU-pinned encoder)
-carrying no device peak.
+into the host, a plan with nothing on the device (a CPU-pinned encoder)
+carrying no device peak, and `PhaseWork.extra_host_bytes` (host side only, on
+every branch, once, inside the peak the planner judges).
 """
 
 from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
-from ._test_fixtures import GIB, MIB, simple_tables, toy_files, toy_inventories, toy_spec
+from ._test_fixtures import GIB, MIB, budgets, simple_tables, toy_files, toy_formats, toy_inventories, toy_spec
 from .forecast import forecast
-from .spec import ExecDevice, RequestShape
-from .tiers import ComponentPlan, PhasePlan, RamStep, ResidencyPlan, Steps, Tier, VramStep, derive_transitions
+from .planner import REASON_HOST_SHORT, Planned, PlanRefusal, plan as plan_request
+from .spec import ExecDevice, LargeModelSpec, PhaseSpec, PhaseWork, RequestShape
+from .tiers import ComponentPlan, Limits, PhasePlan, RamStep, ResidencyPlan, Steps, Tier, VramStep, derive_transitions
 
 _RUN, _CPU = ExecDevice.RUN_DEVICE, ExecDevice.CPU
 _DIT = 8 * GIB + 64 * MIB
@@ -47,13 +50,26 @@ def _plan(phases: dict[str, tuple[ComponentPlan, ...]], idle: tuple[ComponentPla
 _NOTHING = (_cp("dit", Tier.DROPPED), _cp("encoder", Tier.DROPPED), _cp("ae", Tier.DROPPED))
 
 
+def _with_extras(spec: LargeModelSpec, *, host: dict[str, int], device: dict[str, int] | None = None) -> LargeModelSpec:
+    """`spec` whose phases named in `host` / `device` declare those extra bytes on top of their work."""
+
+    def extended(phase: PhaseSpec) -> PhaseSpec:
+        def work(shape: RequestShape, options: object) -> PhaseWork:
+            return replace(phase.work(shape, options), extra_host_bytes=host.get(phase.name, 0), extra_device_bytes=(device or {}).get(phase.name, 0))
+
+        return replace(phase, work=work)
+
+    return replace(spec, phases=tuple(extended(phase) for phase in spec.phases))
+
+
 class ForecastTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._dir = tempfile.TemporaryDirectory()
         files = {"big": toy_files(Path(cls._dir.name), "big")}
         cls.spec = toy_spec(files)
-        cls.inventories = toy_inventories(cls.spec, files)["big"]
+        cls.inventories_by_format = toy_inventories(cls.spec, files)
+        cls.inventories = cls.inventories_by_format["big"]
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -241,6 +257,82 @@ class ForecastTests(unittest.TestCase):
         self.assertFalse(result.phases["denoise"].calibrated)
         self.assertFalse(result.calibrated)
         self.assertTrue(result.device_calibrated, "no phase executes on a separate device")
+
+    def _branch_plans(self) -> dict[str, ResidencyPlan]:
+        """One plan per forecast branch of a phase: on the device, on the CPU, juggled from RAM, streamed from disk."""
+        all_device = (_cp("dit", Tier.DEVICE), _cp("encoder", Tier.DEVICE), _cp("ae", Tier.DEVICE))
+        cpu_encode = (_cp("dit", Tier.DROPPED), _cp("encoder", Tier.HOST, exec_device=_CPU), _cp("ae", Tier.DROPPED))
+        host_juggled = (_cp("dit", Tier.HOST, resident=2), _cp("encoder", Tier.DROPPED), _cp("ae", Tier.DROPPED))
+        disk_juggled = (_cp("dit", Tier.DISK, resident=2), _cp("encoder", Tier.DROPPED), _cp("ae", Tier.DROPPED))
+        return {
+            "device": _plan({"encode": all_device, "denoise": all_device, "decode": all_device}, all_device),
+            "cpu": _plan({"encode": cpu_encode, "denoise": _NOTHING, "decode": _NOTHING}, _NOTHING),
+            "host juggled": _plan({"encode": _NOTHING, "denoise": host_juggled, "decode": _NOTHING}, _NOTHING),
+            "disk juggled": _plan({"encode": _NOTHING, "denoise": disk_juggled, "decode": _NOTHING}, _NOTHING),
+        }
+
+    def test_extra_host_bytes_zero_forecasts_exactly_as_without_it(self) -> None:
+        zero = _with_extras(self.spec, host={"encode": 0, "denoise": 0, "decode": 0})
+        for name, plan in self._branch_plans().items():
+            for host_device in (False, True):
+                with self.subTest(plan=name, host_device=host_device):
+                    plain = forecast(self.spec, plan, self.inventories, _SHAPE, simple_tables(), compute_path="native", baseline_rss=2 * GIB, host_device=host_device)
+                    declared = forecast(zero, plan, self.inventories, _SHAPE, simple_tables(), compute_path="native", baseline_rss=2 * GIB, host_device=host_device)
+                    self.assertEqual(declared, plain)
+
+    def test_extra_host_bytes_add_to_the_host_side_of_their_phase_only(self) -> None:
+        """Every branch, either run device: exactly `extra` on that phase's host activation and host peak, nothing else moves."""
+        extra = 3 * GIB
+        for name, plan in self._branch_plans().items():
+            phase = "encode" if name == "cpu" else "denoise"
+            spec = _with_extras(self.spec, host={phase: extra})
+            for host_device in (False, True):
+                with self.subTest(plan=name, host_device=host_device):
+                    plain = forecast(self.spec, plan, self.inventories, _SHAPE, simple_tables(), compute_path="native", baseline_rss=2 * GIB, host_device=host_device)
+                    result = forecast(spec, plan, self.inventories, _SHAPE, simple_tables(), compute_path="native", baseline_rss=2 * GIB, host_device=host_device)
+                    was = plain.phases[phase]
+                    self.assertEqual(result.phases[phase], replace(was, host_peak=was.host_peak + extra, host_activation=was.host_activation + extra))
+                    self.assertEqual({key: entry for key, entry in result.phases.items() if key != phase}, {key: entry for key, entry in plain.phases.items() if key != phase}, "the other phases and the idle state")
+                    self.assertEqual(dict(result.transitions), dict(plain.transitions), "a phase term: no transition carries it")
+                    self.assertEqual((result.device_peak, result.time), (plain.device_peak, plain.time), "bytes in RAM: no device byte, no second")
+                    self.assertEqual(result.host_peak, max(plain.host_peak, was.host_peak + extra), "the overall host peak is the same max")
+
+    def test_extra_host_bytes_on_a_device_phase(self) -> None:
+        all_device = (_cp("dit", Tier.DEVICE), _cp("encoder", Tier.DEVICE), _cp("ae", Tier.DEVICE))
+        spec = _with_extras(self.spec, host={"denoise": 3 * GIB})
+        result = forecast(spec, _plan({"encode": all_device, "denoise": all_device, "decode": all_device}, all_device), self.inventories, _SHAPE, simple_tables(), compute_path="native", baseline_rss=2 * GIB)
+        phase = result.phases["denoise"]
+        self.assertEqual((phase.device_activation, phase.host_activation), (GIB, 3 * GIB))
+        self.assertEqual(phase.host_peak, 2 * GIB + 3 * GIB, "no weight in RAM: baseline + the extra")
+        self.assertEqual(result.host_peak, 5 * GIB)
+
+    def test_extra_host_bytes_are_counted_once_on_a_host_run_device(self) -> None:
+        """The fold takes device-side bytes only: the extra device and extra host bytes both reach the host, once each."""
+        all_device = (_cp("dit", Tier.DEVICE), _cp("encoder", Tier.DEVICE), _cp("ae", Tier.DEVICE))
+        spec = _with_extras(self.spec, host={"denoise": 3 * GIB}, device={"denoise": 2 * GIB})
+        result = forecast(spec, _plan({"encode": all_device, "denoise": all_device, "decode": all_device}, all_device), self.inventories, _SHAPE, simple_tables(), compute_path="native", baseline_rss=2 * GIB, host_device=True)
+        phase = result.phases["denoise"]
+        self.assertEqual((phase.device_peak, phase.device_activation), (0, 0))
+        self.assertEqual(phase.host_activation, GIB + 2 * GIB + 3 * GIB, "activation + extra device + extra host")
+        self.assertEqual(phase.host_peak, 2 * GIB + _DIT + _ENC + _AE + 6 * GIB)
+
+    def test_the_planner_judges_the_extra_host_bytes(self) -> None:
+        """The one host peak: the same request fits without the term and is refused on the host with it."""
+        steps = Steps(VramStep.MAX, RamStep.KEEP)
+        room = budgets(vram_free_gib=32.0, ram_available_gib=4.0)
+
+        def planned(spec: LargeModelSpec) -> Planned | PlanRefusal:
+            return plan_request(spec, self.inventories_by_format, format="big", formats=toy_formats(), steps=steps, limits=Limits(), budgets=room, shape=_SHAPE, tables=simple_tables())
+
+        plain = planned(self.spec)
+        self.assertIsInstance(plain, Planned)
+        refused = planned(_with_extras(self.spec, host={"denoise": 3 * GIB}))
+        self.assertIsInstance(refused, PlanRefusal)
+        self.assertEqual((refused.reason, refused.shortest_resource), (REASON_HOST_SHORT, "host"))
+
+    def test_extra_host_bytes_must_not_be_negative(self) -> None:
+        with self.assertRaisesRegex(ValueError, "extra_host_bytes=-1"):
+            PhaseWork(extra_host_bytes=-1)
 
 
 if __name__ == "__main__":

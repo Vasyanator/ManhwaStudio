@@ -19,8 +19,8 @@ Key items:
 - `DownloadNotice`: the outcome of the last finished download of a bundle (cancelled /
   failed / refused by a gated repository), shown NEXT TO the state, never instead of it.
 - `OcrModelPanelSnapshot`: what a panel's download block needs for one bundle in one frame
-  (aggregated state, bytes still to download — a `Partial` spec counts only what it lacks —,
-  notice, the OTHER bundle's download that blocks this one, if any, and the `RepoAccessLine`s
+  (aggregated state, bytes still to download — a `Partial` spec counts only what it lacks, and
+  no spec what a catalog twin on disk will provide —, notice, the OTHER bundle's download that blocks this one, if any, and the `RepoAccessLine`s
   of its gated repositories).
 - Gated Hugging Face repositories (`ExternalSource::HuggingFace { gated: true }`): the
   controller checks access (`ms_sysprobe::ai_models::hf_access::hf_repo_access`, injected as
@@ -34,7 +34,9 @@ Key items:
   instant) and as soon as any job ends. A download re-checks the repositories of its pending
   specs before ANY transfer, with the job's cancel flag, and ends with `DownloadNotice::Access`
   on a definite refusal (`HfAccess::refuses_download`); an `Unreachable` answer does not stop
-  it (the transfer decides). The Download button is never disabled by an access answer.
+  it (the transfer decides). The Download button is never disabled by an access answer. A spec
+  with no byte left to transfer (`remaining_bytes`: its files are on disk or reusable) is not
+  asked about: no repository can refuse what does not travel.
 - `OcrModelDownloadController`: one status worker (stat-only, per-spec probes) plus a per-viewer
   window onto the process-global job service (`jobs::JobService`), which runs at most one job
   at a time — a DOWNLOAD (the bundle's not-installed specs, sequentially) or a
@@ -71,10 +73,11 @@ Key items:
 
 Notes:
 - The GUI thread never stats files or touches the network here: status probes and the
-  download run on worker threads; `poll` only drains a channel and reads a snapshot.
+  download run on worker threads; `poll` only drains a channel and reads a snapshot. That is why
+  `reusable_bytes` runs beside the status probe and arrives with its answer.
 - Bundle aggregation (`aggregate_bundle`): a status worker failure wins, then "not probed yet"
   (unknown / checking), then "all installed", then `Partial` (the bytes of every partial spec)
-  over `Missing`; the bytes to download are the totals of the specs not installed. A spec that
+  over `Missing`; the bytes to download are `remaining_bytes` of the specs not installed. A spec that
   two bundles share (Surya detection: Surya OCR and the Surya text detector) has ONE probed
   state, so both bundles agree.
 - Every finished download that did not install the bundle (cancel, failure) re-probes its
@@ -115,6 +118,7 @@ use ms_sysprobe::ai_models::external::{
 };
 use ms_sysprobe::ai_models::external_catalog::all_specs;
 use ms_sysprobe::ai_models::hf_access::{HfAccess, hf_repo_access};
+use ms_sysprobe::ai_models::seed::reusable_bytes;
 use ms_sysprobe::ai_models::store_revision;
 use ms_thread as thread;
 use web_time::{Duration, Instant};
@@ -307,13 +311,19 @@ pub(crate) type AccessProbe = fn(&str, &AtomicBool) -> HfAccess;
 /// thread once per `poll`, so it must be a cache read.
 pub(crate) type TokenReader = fn() -> String;
 
+/// Blocking stat-only read of the bytes of one spec a catalog twin on disk will provide (worker
+/// thread only); see `ms_sysprobe::ai_models::seed::reusable_bytes`.
+pub(crate) type ReusableProbe = fn(&'static ExternalModelSpec) -> u64;
+
 /// The access-check seam: the probe the controller runs on a worker for a gated repository a
-/// shown bundle still needs (and the download thread runs before any transfer), and the token
-/// reader whose change invalidates every answer.
+/// shown bundle still needs (and the download thread runs before any transfer), the token
+/// reader whose change invalidates every answer, and the probe that tells which bytes travel at
+/// all: only those need a repository's answer.
 #[derive(Clone, Copy)]
 pub struct AccessCheck {
     pub(crate) probe: AccessProbe,
     pub(crate) token: TokenReader,
+    pub(crate) reusable: ReusableProbe,
 }
 
 /// A fingerprint of a token value, so the controller can tell a token change without keeping
@@ -355,13 +365,18 @@ pub(crate) fn real_jobs() -> Jobs {
 
 /// The real access-check seam.
 pub(crate) fn real_access_check() -> AccessCheck {
-    AccessCheck { probe: real_access_probe, token: real_token_reader }
+    AccessCheck { probe: real_access_probe, token: real_token_reader, reusable: real_reusable_probe }
 }
 
 /// Production status probe: resolves the `side_models` root on the worker (path
 /// resolution may stat program markers) and stats the spec there.
 fn real_status_probe(spec: &'static ExternalModelSpec) -> ExternalModelStatus {
     external_model_status(&config::side_models_dir(), spec)
+}
+
+/// Production reuse probe under `ms_config::side_models_dir()`, against the whole catalog.
+fn real_reusable_probe(spec: &'static ExternalModelSpec) -> u64 {
+    reusable_bytes(&config::side_models_dir(), spec, &all_specs())
 }
 
 /// Production download job under `ms_config::side_models_dir()`.
@@ -408,8 +423,9 @@ fn real_verify_job(
 
 /// Events the status worker and the access checks send back to the controller.
 enum WorkerEvent {
-    /// A probe answer; `adoptable` is the "present but unmarked" probe, run only for `Missing`.
-    Status { spec_id: &'static str, status: ExternalModelStatus, adoptable: bool },
+    /// A probe answer; `adoptable` is the "present but unmarked" probe, run only for `Missing`,
+    /// `reusable` the bytes a catalog twin will provide, read for any spec not installed.
+    Status { spec_id: &'static str, status: ExternalModelStatus, adoptable: bool, reusable: u64 },
     /// The controller's access check of `repo_id`, started under the token with fingerprint
     /// `token`, answered `access`.
     Access { repo_id: &'static str, token: u64, access: HfAccess },
@@ -515,6 +531,8 @@ pub struct OcrModelDownloadController {
     /// Probed state per spec id (never `Downloading`: the running job owns that). An entry
     /// also marks a spec as known here: finishes of foreign jobs only touch known specs.
     states: HashMap<&'static str, OcrModelDownloadState>,
+    /// Bytes a catalog twin will provide, per spec id, from the last status answer (absent: none).
+    reusable: HashMap<&'static str, u64>,
     /// Outcome of the last unsuccessful download per bundle key (see [`DownloadNotice`]), seeded
     /// from the service so a job's end reaches a screen created after it.
     notices: HashMap<String, DownloadNotice>,
@@ -592,7 +610,8 @@ impl OcrModelDownloadController {
         let status_stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&status_stop);
         // Detached: the worker holds only what it owns, and ends by itself (see `Drop`).
-        drop(thread::spawn(move || status_worker_loop(&status_rx, &worker_tx, &worker_stop, status, unmarked)));
+        let reusable = access_check.reusable;
+        drop(thread::spawn(move || status_worker_loop(&status_rx, &worker_tx, &worker_stop, StatusProbes { status, unmarked, reusable })));
         let access_token = token_fingerprint(&(access_check.token)());
         Self {
             service,
@@ -610,6 +629,7 @@ impl OcrModelDownloadController {
             pending_access: 0,
             unreachable_recheck: UNREACHABLE_RECHECK,
             states: HashMap::new(),
+            reusable: HashMap::new(),
             notices: service.notices_for(access_token),
             status_tx,
             status_stop,
@@ -665,7 +685,7 @@ impl OcrModelDownloadController {
     fn check_access(&mut self, specs: &[&'static ExternalModelSpec]) {
         for spec in specs {
             let Some(repo_id) = spec.gated_repo() else { continue };
-            let needs_download = matches!(self.states.get(spec.id), Some(OcrModelDownloadState::Missing | OcrModelDownloadState::Partial { .. }));
+            let needs_download = self.has_bytes_to_transfer(spec);
             let answered = match self.access.get(repo_id) {
                 None => false,
                 Some(RepoAccessState::Checking) => true,
@@ -844,7 +864,7 @@ impl OcrModelDownloadController {
         let mut changed = self.sync_access_token();
         loop {
             match self.evt_rx.try_recv() {
-                Ok(WorkerEvent::Status { spec_id, status, adoptable }) => {
+                Ok(WorkerEvent::Status { spec_id, status, adoptable, reusable }) => {
                     self.pending_probes = self.pending_probes.saturating_sub(1);
                     // A probe answered after a download started describes the old disk
                     // state; the download owns the state until it finishes.
@@ -853,6 +873,7 @@ impl OcrModelDownloadController {
                     self.adopt_decided.retain(|decided| !decided.iter().any(|spec| spec.id == spec_id));
                     if !self.download.as_ref().is_some_and(|active| active.owns(spec_id)) {
                         changed |= self.set_state(spec_id, state_from_status(status));
+                        changed |= self.reusable.insert(spec_id, reusable).unwrap_or(0) != reusable;
                         if adoptable {
                             self.adoptable.insert(spec_id);
                         } else {
@@ -1075,7 +1096,7 @@ impl OcrModelDownloadController {
             .iter()
             .map(|spec| (*spec, self.states.get(spec.id).cloned().unwrap_or(OcrModelDownloadState::Unknown)))
             .collect();
-        let (aggregated, missing_bytes) = aggregate_bundle(&probed);
+        let (aggregated, missing_bytes) = aggregate_bundle(&probed, &self.reusable);
         let (state, other_download) = match &self.download {
             Some(active) if active.owns_bundle(&key) => (active.state(), None),
             Some(active) => (
@@ -1093,14 +1114,21 @@ impl OcrModelDownloadController {
         OcrModelPanelSnapshot { bundle_key: key, state, missing_bytes, notice, other_download, access }
     }
 
+    /// Whether `spec` was probed `Missing` / `Partial` and a download of it would transfer bytes.
+    fn has_bytes_to_transfer(&self, spec: &ExternalModelSpec) -> bool {
+        self.states.get(spec.id).is_some_and(|state| {
+            matches!(state, OcrModelDownloadState::Missing | OcrModelDownloadState::Partial { .. }) && remaining_bytes(spec, state, self.reusable.get(spec.id).copied().unwrap_or(0)) > 0
+        })
+    }
+
     /// The access lines of `specs`: each gated repository of a spec probed `Missing` /
-    /// `Partial`, once, in bundle order, with its answer under the current token (`None`
+    /// `Partial` with bytes left to transfer, once, in bundle order, with its answer under the current token (`None`
     /// while unchecked or checking).
     fn access_lines(&self, specs: &[&'static ExternalModelSpec]) -> Vec<RepoAccessLine> {
         let mut lines: Vec<RepoAccessLine> = Vec::new();
         for spec in specs {
             let Some(repo_id) = spec.gated_repo() else { continue };
-            let needs_download = matches!(self.states.get(spec.id), Some(OcrModelDownloadState::Missing | OcrModelDownloadState::Partial { .. }));
+            let needs_download = self.has_bytes_to_transfer(spec);
             if !needs_download || lines.iter().any(|line| line.repo_id == repo_id) {
                 continue;
             }
@@ -1139,24 +1167,35 @@ impl Drop for OcrModelDownloadController {
     }
 }
 
+/// What the status worker runs per spec.
+#[derive(Clone, Copy)]
+struct StatusProbes {
+    status: StatusProbe,
+    unmarked: UnmarkedProbe,
+    reusable: ReusableProbe,
+}
+
 /// Status worker: answers probes in order until `stop` is set or the controller is gone; a `Missing`
-/// answer also runs the stat-only `unmarked` probe (adoption candidate). `stop` is read before every
-/// probe, so a queue of probes cannot outlive the controller.
-fn status_worker_loop(probes: &Receiver<&'static ExternalModelSpec>, events: &Sender<WorkerEvent>, stop: &AtomicBool, probe: StatusProbe, unmarked: UnmarkedProbe) {
-    while let Ok(spec) = probes.recv() {
+/// answer also runs the stat-only `unmarked` probe (adoption candidate), any answer but `Installed`
+/// the stat-only `reusable` one. `stop` is read before every probe, so a queue of probes cannot
+/// outlive the controller.
+fn status_worker_loop(specs: &Receiver<&'static ExternalModelSpec>, events: &Sender<WorkerEvent>, stop: &AtomicBool, probes: StatusProbes) {
+    while let Ok(spec) = specs.recv() {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let status = probe(spec);
-        let adoptable = status == ExternalModelStatus::Missing && unmarked(spec);
-        if events.send(WorkerEvent::Status { spec_id: spec.id, status, adoptable }).is_err() {
+        let status = (probes.status)(spec);
+        let adoptable = status == ExternalModelStatus::Missing && (probes.unmarked)(spec);
+        let reusable = if status == ExternalModelStatus::Installed { 0 } else { (probes.reusable)(spec) };
+        if events.send(WorkerEvent::Status { spec_id: spec.id, status, adoptable, reusable }).is_err() {
             break;
         }
     }
 }
 
 /// The body of the download thread: probes every spec of the bundle, checks access to every
-/// gated repository the specs not installed download from (each once, through `access` with
+/// gated repository the specs not installed download from, a spec with no byte left to transfer
+/// excepted (each once, through `access.probe` with
 /// `cancel`; `access_seen` is told every answer; only a definite refusal stops the job, an
 /// `Unreachable` answer lets the transfer decide), then downloads those specs in order and maps each
 /// spec's progress onto the bundle (file index and byte counters continue across specs; the
@@ -1170,19 +1209,22 @@ fn status_worker_loop(probes: &Receiver<&'static ExternalModelSpec>, events: &Se
 /// access check included).
 pub(crate) fn run_bundle_download(
     jobs: Jobs,
-    access: AccessProbe,
+    access: AccessCheck,
     specs: &[&'static ExternalModelSpec],
     cancel: &AtomicBool,
     report: &mut dyn FnMut(&ExternalDownloadProgress),
     installed: &mut dyn FnMut(&'static ExternalModelSpec),
     access_seen: &mut dyn FnMut(&'static str, &HfAccess),
 ) -> Result<(), ExternalModelError> {
-    let pending: Vec<&'static ExternalModelSpec> =
-        specs.iter().copied().filter(|spec| (jobs.status)(spec) != ExternalModelStatus::Installed).collect();
+    let probed: Vec<(&'static ExternalModelSpec, ExternalModelStatus)> =
+        specs.iter().map(|spec| (*spec, (jobs.status)(spec))).filter(|(_spec, status)| *status != ExternalModelStatus::Installed).collect();
+    // A seeded spec is gated only where it really fetches: `download_external_model`'s preflight
+    // answers for itself, but a refusal here would end the job before that.
+    let travels = |spec: &'static ExternalModelSpec, status: ExternalModelStatus| remaining_bytes(spec, &state_from_status(status), (access.reusable)(spec)) > 0;
     // Access first, for the whole bundle: a refusal must end the job before ANY transfer, not
     // after an open repository's spec already downloaded gigabytes.
     let mut checked: Vec<&'static str> = Vec::new();
-    for repo_id in pending.iter().filter_map(|spec| spec.gated_repo()) {
+    for repo_id in probed.iter().filter(|(spec, status)| travels(spec, *status)).filter_map(|(spec, _status)| spec.gated_repo()) {
         if checked.contains(&repo_id) {
             continue;
         }
@@ -1190,7 +1232,7 @@ pub(crate) fn run_bundle_download(
             return Err(ExternalModelError::Cancelled);
         }
         checked.push(repo_id);
-        let answer = access(repo_id, cancel);
+        let answer = (access.probe)(repo_id, cancel);
         if cancel.load(Ordering::Relaxed) {
             return Err(ExternalModelError::Cancelled);
         }
@@ -1204,6 +1246,7 @@ pub(crate) fn run_bundle_download(
             ));
         }
     }
+    let pending: Vec<&'static ExternalModelSpec> = probed.iter().map(|(spec, _status)| *spec).collect();
     let file_count = pending.iter().map(|spec| spec.files.len()).sum::<usize>();
     let total_bytes = pending.iter().fold(0_u64, |total, spec| total.saturating_add(spec.total_bytes()));
     let mut files_before = 0_usize;
@@ -1370,27 +1413,32 @@ fn state_from_status(status: ExternalModelStatus) -> OcrModelDownloadState {
     }
 }
 
+/// The bytes a download of `spec`, last seen in `state`, would transfer: nothing when installed,
+/// else its total minus the `bytes_present` of a `Partial` probe and the `reusable` bytes a
+/// catalog twin will provide, floor 0 (an estimate — the download hashes what is present and may
+/// fetch a file again).
+fn remaining_bytes(spec: &ExternalModelSpec, state: &OcrModelDownloadState, reusable: u64) -> u64 {
+    let not_transferred = match state {
+        OcrModelDownloadState::Installed => return 0,
+        OcrModelDownloadState::Partial { bytes_present } => *bytes_present,
+        OcrModelDownloadState::Unknown
+        | OcrModelDownloadState::Checking
+        | OcrModelDownloadState::Missing
+        | OcrModelDownloadState::Downloading(_)
+        | OcrModelDownloadState::Verifying(_)
+        | OcrModelDownloadState::Unavailable(_) => 0,
+    };
+    spec.total_bytes().saturating_sub(not_transferred).saturating_sub(reusable)
+}
+
 /// Aggregates the per-spec states of a bundle into the bundle's state and the bytes a
-/// download would transfer: per spec not installed, its total minus the `bytes_present` of a
-/// `Partial` probe (an estimate — the download hashes what is present and may fetch a file
-/// again). Priority: the first
+/// download would transfer, the sum of [`remaining_bytes`] with `reusable` read by spec id.
+/// Priority: the first
 /// `Unavailable` reason, a `Downloading` / `Verifying` report, `Unknown`, `Checking`; then `Installed`
 /// when every spec is; then `Partial` with the bytes of every partial spec; else `Missing`.
 /// An empty bundle is `Installed` with nothing to download.
-fn aggregate_bundle(entries: &[(&ExternalModelSpec, OcrModelDownloadState)]) -> (OcrModelDownloadState, u64) {
-    let missing_bytes = entries.iter().fold(0_u64, |total, (spec, state)| {
-        let remaining = match state {
-            OcrModelDownloadState::Installed => 0,
-            OcrModelDownloadState::Partial { bytes_present } => spec.total_bytes().saturating_sub(*bytes_present),
-            OcrModelDownloadState::Unknown
-            | OcrModelDownloadState::Checking
-            | OcrModelDownloadState::Missing
-            | OcrModelDownloadState::Downloading(_)
-            | OcrModelDownloadState::Verifying(_)
-            | OcrModelDownloadState::Unavailable(_) => spec.total_bytes(),
-        };
-        total.saturating_add(remaining)
-    });
+fn aggregate_bundle(entries: &[(&ExternalModelSpec, OcrModelDownloadState)], reusable: &HashMap<&'static str, u64>) -> (OcrModelDownloadState, u64) {
+    let missing_bytes = entries.iter().fold(0_u64, |total, (spec, state)| total.saturating_add(remaining_bytes(spec, state, reusable.get(spec.id).copied().unwrap_or(0))));
     let states = || entries.iter().map(|(_, state)| state);
     if let Some(reason) =
         states().find_map(|state| if let OcrModelDownloadState::Unavailable(reason) = state { Some(reason.clone()) } else { None })
@@ -1545,12 +1593,14 @@ fn offered_label(state: &OcrModelDownloadState, missing_bytes: u64) -> Option<St
 /// The download caption a panel shows for a bundle whose specs got these stat-only probe
 /// answers (see [`offered_download_label`]); an all-`Installed` answer, which offers no
 /// button, falls back to the plain "Download (size of the whole bundle)" caption so a caller
-/// always has a button to name. Callers name it in their "not downloaded" errors.
+/// always has a button to name. Callers name it in their "not downloaded" errors. Probe answers
+/// carry no reuse figure, so the size in this caption ignores catalog twins: it may read above the
+/// panel's; the button it names is the same one.
 #[must_use]
 pub fn download_label_for_statuses(statuses: &[(&ExternalModelSpec, ExternalModelStatus)]) -> String {
     let entries: Vec<(&ExternalModelSpec, OcrModelDownloadState)> =
         statuses.iter().map(|(spec, status)| (*spec, state_from_status(*status))).collect();
-    let (state, missing_bytes) = aggregate_bundle(&entries);
+    let (state, missing_bytes) = aggregate_bundle(&entries, &HashMap::new());
     offered_label(&state, missing_bytes).unwrap_or_else(|| {
         download_button_label(statuses.iter().fold(0_u64, |total, (spec, _)| total.saturating_add(spec.total_bytes())))
     })
@@ -1725,7 +1775,12 @@ pub mod fakes {
     }
 
     /// Every repository granted, no token stored: access checks never refuse.
-    pub const GRANTED_ACCESS: AccessCheck = AccessCheck { probe: always_granted, token: no_token };
+    pub const GRANTED_ACCESS: AccessCheck = AccessCheck { probe: always_granted, token: no_token, reusable: nothing_reusable };
+
+    /// No catalog twin on disk.
+    pub fn nothing_reusable(_spec: &'static ExternalModelSpec) -> u64 {
+        0
+    }
 
     pub fn always_granted(_repo_id: &str, _cancel: &AtomicBool) -> HfAccess {
         HfAccess::Granted
@@ -1811,7 +1866,7 @@ pub mod fakes {
 #[cfg(test)]
 mod tests {
     use super::fakes::{
-        FAKE_SPEC, GRANTED_ACCESS, OTHER_SPEC, PARTIAL_BYTES, THIRD_SPEC, adopt_waits_for_cancel, always_granted, always_unmarked,
+        FAKE_SPEC, GRANTED_ACCESS, OTHER_SPEC, PARTIAL_BYTES, THIRD_SPEC, adopt_waits_for_cancel, always_unmarked,
         busy_failure, complete_download, damaged_verify, hash_failure, installed_probe, intact_verify, missing_probe, ok_adopt,
         ok_download, other_installed_probe, partial_probe, third_fails, third_mismatches_adopt, verify_waits_for_cancel,
         waits_for_cancel,
@@ -1972,7 +2027,7 @@ mod tests {
         let mut installed = Vec::new();
         let cancel = AtomicBool::new(false);
         let specs: &[&'static ExternalModelSpec] = &[&FAKE_SPEC, &OTHER_SPEC, &THIRD_SPEC];
-        let result = run_bundle_download(jobs, always_granted, specs, &cancel, &mut |p| reports.push(*p), &mut |spec| installed.push(spec.id), &mut |_, _| {});
+        let result = run_bundle_download(jobs, GRANTED_ACCESS, specs, &cancel, &mut |p| reports.push(*p), &mut |spec| installed.push(spec.id), &mut |_, _| {});
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(installed, [FAKE_SPEC.id, THIRD_SPEC.id]);
         let total = FAKE_SPEC.total_bytes() + THIRD_SPEC.total_bytes();
@@ -1991,14 +2046,14 @@ mod tests {
         let mut installed = Vec::new();
         let jobs = Jobs { status: missing_probe, download: third_fails, verify: intact_verify };
         let specs: &[&'static ExternalModelSpec] = &[&FAKE_SPEC, &THIRD_SPEC, &OTHER_SPEC];
-        let result = run_bundle_download(jobs, always_granted, specs, &cancel, &mut |_| {}, &mut |spec| installed.push(spec.id), &mut |_, _| {});
+        let result = run_bundle_download(jobs, GRANTED_ACCESS, specs, &cancel, &mut |_| {}, &mut |spec| installed.push(spec.id), &mut |_, _| {});
         assert!(matches!(result, Err(ExternalModelError::HashMismatch { .. })), "{result:?}");
         assert_eq!(installed, [FAKE_SPEC.id]);
 
         cancel.store(true, Ordering::Relaxed);
         installed.clear();
         let jobs = Jobs { status: missing_probe, download: complete_download, verify: intact_verify };
-        let result = run_bundle_download(jobs, always_granted, BUNDLE, &cancel, &mut |_| {}, &mut |spec| installed.push(spec.id), &mut |_, _| {});
+        let result = run_bundle_download(jobs, GRANTED_ACCESS, BUNDLE, &cancel, &mut |_| {}, &mut |spec| installed.push(spec.id), &mut |_, _| {});
         assert!(matches!(result, Err(ExternalModelError::Cancelled)), "{result:?}");
         assert!(installed.is_empty());
     }
@@ -2039,22 +2094,22 @@ mod tests {
     fn bundle_aggregation_follows_the_priority_and_sums_partial_and_missing_bytes() {
         let partial = |bytes_present| OcrModelDownloadState::Partial { bytes_present };
         let both_missing = [missing(&FAKE_SPEC), missing(&THIRD_SPEC)];
-        assert_eq!(aggregate_bundle(&both_missing), (OcrModelDownloadState::Missing, 180));
+        assert_eq!(aggregate_bundle(&both_missing, &HashMap::new()), (OcrModelDownloadState::Missing, 180));
         let one_installed = [(&FAKE_SPEC, OcrModelDownloadState::Installed), missing(&THIRD_SPEC)];
-        assert_eq!(aggregate_bundle(&one_installed), (OcrModelDownloadState::Missing, 30));
+        assert_eq!(aggregate_bundle(&one_installed, &HashMap::new()), (OcrModelDownloadState::Missing, 30));
         let partials = [(&FAKE_SPEC, partial(10)), (&THIRD_SPEC, partial(5))];
         // A partial spec costs only what it lacks.
-        assert_eq!(aggregate_bundle(&partials), (partial(15), 165));
+        assert_eq!(aggregate_bundle(&partials, &HashMap::new()), (partial(15), 165));
         let mixed = [(&FAKE_SPEC, partial(10)), missing(&THIRD_SPEC)];
-        assert_eq!(aggregate_bundle(&mixed), (partial(10), 170));
+        assert_eq!(aggregate_bundle(&mixed, &HashMap::new()), (partial(10), 170));
         let checking = [(&FAKE_SPEC, OcrModelDownloadState::Checking), (&THIRD_SPEC, OcrModelDownloadState::Installed)];
-        assert_eq!(aggregate_bundle(&checking).0, OcrModelDownloadState::Checking);
+        assert_eq!(aggregate_bundle(&checking, &HashMap::new()).0, OcrModelDownloadState::Checking);
         let unknown = [(&FAKE_SPEC, OcrModelDownloadState::Checking), (&THIRD_SPEC, OcrModelDownloadState::Unknown)];
-        assert_eq!(aggregate_bundle(&unknown).0, OcrModelDownloadState::Unknown);
+        assert_eq!(aggregate_bundle(&unknown, &HashMap::new()).0, OcrModelDownloadState::Unknown);
         let gone = [(&FAKE_SPEC, OcrModelDownloadState::Unknown), (&THIRD_SPEC, OcrModelDownloadState::Unavailable("x".to_owned()))];
-        assert_eq!(aggregate_bundle(&gone).0, OcrModelDownloadState::Unavailable("x".to_owned()));
+        assert_eq!(aggregate_bundle(&gone, &HashMap::new()).0, OcrModelDownloadState::Unavailable("x".to_owned()));
         let installed = [(&FAKE_SPEC, OcrModelDownloadState::Installed), (&THIRD_SPEC, OcrModelDownloadState::Installed)];
-        assert_eq!(aggregate_bundle(&installed), (OcrModelDownloadState::Installed, 0));
+        assert_eq!(aggregate_bundle(&installed, &HashMap::new()), (OcrModelDownloadState::Installed, 0));
         // The status-based label uses the same rule: one spec installed -> only the other's size.
         assert_eq!(
             download_label_for_statuses(&[(&FAKE_SPEC, ExternalModelStatus::Installed), (&THIRD_SPEC, ExternalModelStatus::Missing)]),
@@ -2198,7 +2253,8 @@ mod tests {
         for spec in BUNDLE {
             assert!(probes.send(*spec).is_ok());
         }
-        status_worker_loop(&queued, &events, &AtomicBool::new(true), no_probe, |_spec| false);
+        let probes = StatusProbes { status: no_probe, unmarked: |_spec| false, reusable: |_spec| 0 };
+        status_worker_loop(&queued, &events, &AtomicBool::new(true), probes);
         assert!(answers.try_recv().is_err());
     }
 
@@ -2453,7 +2509,7 @@ mod tests {
         let mut controller = OcrModelDownloadController::with_parts(
             Jobs { status: missing_probe, download: ok_download, verify: intact_verify },
             super::fakes::NO_ADOPTION,
-            AccessCheck { probe: once_probe, token: fixed_token },
+            AccessCheck { probe: once_probe, token: fixed_token, ..GRANTED_ACCESS },
             fresh_record(),
         );
         show_until_settled(&mut controller, GATED_BUNDLE);
@@ -2490,7 +2546,7 @@ mod tests {
         let mut controller = OcrModelDownloadController::with_parts(
             Jobs { status: missing_probe, download: ok_download, verify: intact_verify },
             super::fakes::NO_ADOPTION,
-            AccessCheck { probe: rotating_probe, token: rotating_token },
+            AccessCheck { probe: rotating_probe, token: rotating_token, ..GRANTED_ACCESS },
             fresh_record(),
         );
         show_until_settled(&mut controller, &[&GATED_SPEC]);
@@ -2529,7 +2585,7 @@ mod tests {
         let mut controller = OcrModelDownloadController::with_parts(
             Jobs { status: missing_probe, download: counted_download, verify: intact_verify },
             super::fakes::NO_ADOPTION,
-            AccessCheck { probe: denied_probe, token: fixed_token },
+            AccessCheck { probe: denied_probe, token: fixed_token, ..GRANTED_ACCESS },
             fresh_record(),
         );
         controller.start_download(GATED_BUNDLE);
@@ -2549,7 +2605,7 @@ mod tests {
         let jobs = Jobs { status: missing_probe, download: complete_download, verify: intact_verify };
         let result = run_bundle_download(
             jobs,
-            |_, _| HfAccess::NoToken,
+            AccessCheck { probe: |_, _| HfAccess::NoToken, ..GRANTED_ACCESS },
             GATED_BUNDLE,
             &AtomicBool::new(false),
             &mut |_| {},
@@ -2569,7 +2625,7 @@ mod tests {
         let jobs = Jobs { status: missing_probe, download: complete_download, verify: intact_verify };
         let result = run_bundle_download(
             jobs,
-            |_, _| HfAccess::Unreachable { detail: "offline".to_owned() },
+            AccessCheck { probe: |_, _| HfAccess::Unreachable { detail: "offline".to_owned() }, ..GRANTED_ACCESS },
             GATED_BUNDLE,
             &AtomicBool::new(false),
             &mut |_| {},
@@ -2600,7 +2656,7 @@ mod tests {
         let mut controller = OcrModelDownloadController::with_parts(
             Jobs { status: missing_probe, download: ok_download, verify: intact_verify },
             super::fakes::NO_ADOPTION,
-            AccessCheck { probe: token_swap_probe, token: token_swap_token },
+            AccessCheck { probe: token_swap_probe, token: token_swap_token, ..GRANTED_ACCESS },
             fresh_record(),
         );
         controller.start_download(&[&GATED_SPEC]);
@@ -2630,7 +2686,7 @@ mod tests {
         let mut controller = OcrModelDownloadController::with_parts(
             Jobs { status: missing_probe, download: ok_download, verify: intact_verify },
             super::fakes::NO_ADOPTION,
-            AccessCheck { probe: unreachable_probe, token: fixed_token },
+            AccessCheck { probe: unreachable_probe, token: fixed_token, ..GRANTED_ACCESS },
             fresh_record(),
         );
         show_until_settled(&mut controller, &[&GATED_SPEC]);
@@ -2669,7 +2725,7 @@ mod tests {
         let mut controller = OcrModelDownloadController::with_parts(
             Jobs { status: installed_probe, download: ok_download, verify: intact_verify },
             super::fakes::NO_ADOPTION,
-            AccessCheck { probe: installed_counting_probe, token: fixed_token },
+            AccessCheck { probe: installed_counting_probe, token: fixed_token, ..GRANTED_ACCESS },
             fresh_record(),
         );
         show_until_settled(&mut controller, GATED_BUNDLE);
@@ -2679,6 +2735,93 @@ mod tests {
         poll_until(&mut controller, |c| !c.is_active());
         assert_eq!(INSTALLED_CHECKS.load(Ordering::SeqCst), 0, "nothing pending, nothing checked");
         assert_eq!(controller.panel_snapshot(GATED_BUNDLE).notice, None);
+    }
+
+    /// Every spec's whole size is on disk under another name.
+    fn all_reusable(spec: &'static ExternalModelSpec) -> u64 {
+        spec.total_bytes()
+    }
+
+    fn ninety_reusable(_spec: &'static ExternalModelSpec) -> u64 {
+        90
+    }
+
+    static REUSE_CHECKS: AtomicUsize = AtomicUsize::new(0);
+    static REUSE_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+    fn reuse_counting_probe(_repo_id: &str, _cancel: &AtomicBool) -> HfAccess {
+        REUSE_CHECKS.fetch_add(1, Ordering::SeqCst);
+        HfAccess::NoToken
+    }
+    fn reuse_counted_download(
+        spec: &'static ExternalModelSpec,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(&ExternalDownloadProgress),
+    ) -> Result<PathBuf, ExternalModelError> {
+        REUSE_DOWNLOADS.fetch_add(1, Ordering::SeqCst);
+        complete_download(spec, cancel, progress)
+    }
+
+    #[test]
+    fn a_twin_lowers_the_price_of_a_spec_not_installed_down_to_nothing() {
+        let partial = |bytes_present| OcrModelDownloadState::Partial { bytes_present };
+        let reusable = HashMap::from([(FAKE_SPEC.id, 100_u64), (THIRD_SPEC.id, 1000_u64)]);
+        let both_missing = [missing(&FAKE_SPEC), missing(&THIRD_SPEC)];
+        assert_eq!(aggregate_bundle(&both_missing, &reusable), (OcrModelDownloadState::Missing, 50), "150 - 100, and 30 floored at 0");
+        let on_top_of_partial = [(&FAKE_SPEC, partial(40))];
+        assert_eq!(aggregate_bundle(&on_top_of_partial, &reusable), (partial(40), 10));
+        let installed = [(&FAKE_SPEC, OcrModelDownloadState::Installed)];
+        assert_eq!(aggregate_bundle(&installed, &reusable), (OcrModelDownloadState::Installed, 0));
+    }
+
+    /// The figure comes with the status answer, so the per-frame snapshot reads no disk.
+    #[test]
+    fn the_status_worker_prices_a_twin_and_skips_an_installed_spec() {
+        let mut controller = OcrModelDownloadController::with_parts(
+            Jobs { status: missing_probe, download: ok_download, verify: intact_verify },
+            super::fakes::NO_ADOPTION,
+            AccessCheck { reusable: ninety_reusable, ..GRANTED_ACCESS },
+            fresh_record(),
+        );
+        show_until_settled(&mut controller, FAKE);
+        assert_eq!(controller.panel_snapshot(FAKE).missing_bytes, FAKE_SPEC.total_bytes() - 90);
+
+        let mut installed = OcrModelDownloadController::with_parts(
+            Jobs { status: installed_probe, download: ok_download, verify: intact_verify },
+            super::fakes::NO_ADOPTION,
+            AccessCheck { reusable: |_spec| panic!("an installed spec is not priced"), ..GRANTED_ACCESS },
+            fresh_record(),
+        );
+        show_until_settled(&mut installed, FAKE);
+        assert_eq!(installed.panel_snapshot(FAKE).missing_bytes, 0);
+    }
+
+    /// A gated bundle whose bytes all lie on disk under other names needs no token: no line, no
+    /// check, and the job reaches the download, which seeds it.
+    #[test]
+    fn a_gated_spec_with_nothing_to_transfer_is_not_checked() {
+        const GATED_ONLY: &[&ExternalModelSpec] = &[&GATED_SPEC, &GATED_TWIN_SPEC];
+        let mut controller = OcrModelDownloadController::with_parts(
+            Jobs { status: missing_probe, download: reuse_counted_download, verify: intact_verify },
+            super::fakes::NO_ADOPTION,
+            AccessCheck { probe: reuse_counting_probe, token: fixed_token, reusable: all_reusable },
+            fresh_record(),
+        );
+        show_until_settled(&mut controller, GATED_ONLY);
+        assert_eq!(REUSE_CHECKS.load(Ordering::SeqCst), 0);
+        assert!(controller.panel_snapshot(GATED_ONLY).access.is_empty());
+        controller.start_download(GATED_ONLY);
+        poll_until(&mut controller, |c| !c.is_active());
+        assert_eq!(REUSE_CHECKS.load(Ordering::SeqCst), 0, "nothing travels, nothing to refuse");
+        assert_eq!(REUSE_DOWNLOADS.load(Ordering::SeqCst), 2);
+    }
+
+    /// One byte left to transfer is enough to ask.
+    #[test]
+    fn a_gated_spec_with_bytes_left_is_still_checked_by_the_job() {
+        let jobs = Jobs { status: missing_probe, download: complete_download, verify: intact_verify };
+        let access = AccessCheck { probe: |_, _| HfAccess::NoToken, reusable: |spec| spec.total_bytes() - 1, ..GRANTED_ACCESS };
+        let result = run_bundle_download(jobs, access, &[&GATED_SPEC], &AtomicBool::new(false), &mut |_| {}, &mut |_| {}, &mut |_, _| {});
+        assert!(matches!(result, Err(ExternalModelError::AccessDenied { access: HfAccess::NoToken, .. })), "{result:?}");
     }
 
     /// L1: no English diagnostic detail reaches the user-facing text.

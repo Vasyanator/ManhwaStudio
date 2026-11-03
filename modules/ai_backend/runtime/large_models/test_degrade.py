@@ -5,7 +5,7 @@ Purpose:
 Contract tests of `degrade.py`: which exceptions are memory failures and how
 big their deficit is, the rung order of the ladder (device failures: tighter
 device room -> fallbacks -> more economical VRAM steps, the RAM step kept;
-host failures: more economical RAM steps only, the VRAM step kept), the retry
+host failures: more economical RAM steps, the VRAM step kept, then a declared fallback), the retry
 cap, and the learned floors per axis (each axis only lowered, merged
 independently, reset, a failing store write kept in memory).
 
@@ -208,6 +208,41 @@ class LadderTests(unittest.TestCase):
         rung = other.degrade(_failure(phase="denoise"))
         assert rung is not None
         self.assertIs(rung.kind, RungKind.NEXT_VRAM_STEP)
+
+    def _host_failure_rig(self, *, declared: bool) -> Ladder:
+        """A ladder with no gentler RAM step left and a denoise fallback that plans."""
+        rung = Fallback("kv", frozenset({"denoise"}), lambda options: {**options, "kv": False}, on_host_failure=declared)
+        spec = LargeModelSpec(family=self.plans.base_spec.family, components=self.plans.base_spec.components, phases=self.plans.base_spec.phases, fallbacks=(rung,))
+        start = self._planned(Steps(_MAX, _KEEP))
+
+        def replan(request: Any) -> Any:
+            return start if request.options == {"kv": False} else PlanRefusal("host_short", "host", None)
+
+        return Ladder(spec, start=start, options={"kv": True}, replan=replan)
+
+    @staticmethod
+    def _host_failure() -> Any:
+        return _failure(FailureKind.HOST_SHORT, phase="denoise")
+
+    def test_a_host_failure_takes_a_declared_fallback_after_the_ram_steps(self) -> None:
+        ladder = self._host_failure_rig(declared=True)
+        rung = ladder.degrade(self._host_failure())
+        assert rung is not None
+        self.assertIs(rung.kind, RungKind.FALLBACK)
+        self.assertEqual(ladder.options, {"kv": False})
+        self.assertEqual(ladder.plan.steps, Steps(_MAX, _KEEP), "no axis moved")
+        self.assertIs(rung.failure.kind, FailureKind.HOST_SHORT)
+
+    def test_an_undeclared_fallback_never_answers_a_host_failure(self) -> None:
+        ladder = self._host_failure_rig(declared=False)
+        self.assertIsNone(ladder.degrade(self._host_failure()))
+        self.assertEqual(ladder.applied_fallbacks, [], "not spent: a device failure may still take it")
+        self.assertEqual(ladder.options, {"kv": True})
+
+    def test_flux2_declares_no_host_rung(self) -> None:
+        from ...inpaint.flux2_klein import large_model as flux2
+
+        self.assertEqual([fallback.on_host_failure for fallback in flux2.pipeline_spec("bfloat16").fallbacks], [False, False])
 
     def test_host_failure_walks_only_the_ram_axis(self) -> None:
         start = self._planned(Steps(_PHASE, _KEEP))

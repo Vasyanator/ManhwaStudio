@@ -590,7 +590,150 @@
         "Qwen3VL-4B-Instruct-Q8_0.gguf",
         "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
       ],
-      "note": "ms_sysprobe external_catalog FLUX3_KLEIN_TEXT_ENCODER_GGUF_* (one per ms_config::Flux3EncoderFormat GGUF quant; text-only, the vision tower is the separate mmproj file, not pinned)"
+      "note": "ms_sysprobe external_catalog FLUX3_KLEIN_TEXT_ENCODER_GGUF_* (one per ms_config::Flux3EncoderFormat GGUF quant) and FIBO2_EDIT_ENCODER_GGUF_* (the same files at the same commit, seeded by pin); text-only, the vision tower is the separate mmproj file of unsloth/Qwen3-VL-4B-Instruct-GGUF, pinned below for Fibo, which needs it, and not read by FLUX.3"
+    },
+    {
+      "id": "fibo2-edit/Comfy-Org/Fibo-2.0",
+      "kind": "hf_repo",
+      "repo": "Comfy-Org/Fibo-2.0",
+      "revision": "4742d4bec410034142c8e65559e5f00c6f29eccb",
+      "sha_from_tree": true,
+      "paths": [
+        "vae/flux2-vae.safetensors",
+        "diffusion_models/fibo2_edit_turbo_bf16.safetensors"
+      ],
+      "note": "ms_sysprobe external_catalog FIBO2_EDIT_VAE + FIBO2_EDIT_DIT_BF16 (the VAE is byte-identical to FLUX.3's ae.safetensors, so a download seeds it by pin; no int8_convrot file: the backend cannot read that format)"
+    },
+    {
+      "id": "fibo2-edit/vantagewithai/Fibo-2.0-Dev-and-Edit-Turbo-ComfyUI-GGUF",
+      "kind": "hf_repo",
+      "repo": "vantagewithai/Fibo-2.0-Dev-and-Edit-Turbo-ComfyUI-GGUF",
+      "revision": "ace2f69cbd88f8b8c5ee63443696649c3e28155f",
+      "sha_from_tree": true,
+      "paths": [
+        "turbo/fibo2_edit_turbo-Q8_0.gguf",
+        "turbo/fibo2_edit_turbo-Q6_K.gguf",
+        "turbo/fibo2_edit_turbo-Q5_K_M.gguf",
+        "turbo/fibo2_edit_turbo-Q4_K_M.gguf"
+      ],
+      "note": "ms_sysprobe external_catalog FIBO2_EDIT_DIT_GGUF_* (one per ms_config::EditDitFormat GGUF quant; Turbo only, the repository's dev files are not used)"
+    },
+    {
+      "id": "fibo2-edit/Qwen/Qwen3-VL-4B-Instruct",
+      "kind": "hf_repo",
+      "repo": "Qwen/Qwen3-VL-4B-Instruct",
+      "revision": "ebb281ec70b05090aa6165b016eac8ec08e71b17",
+      "sha_from_tree": true,
+      "paths": [
+        "config.json",
+        "generation_config.json",
+        "chat_template.json",
+        "merges.txt",
+        "vocab.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "preprocessor_config.json",
+        "video_preprocessor_config.json",
+        "model.safetensors.index.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors"
+      ],
+      "note": "ms_sysprobe external_catalog FIBO2_EDIT_ENCODER_BASE + FIBO2_EDIT_ENCODER_BF16 (the official transformers 4.57-form configs and processor; the repository has no LICENSE file)"
+    },
+    {
+      "id": "fibo2-edit/unsloth/Qwen3-VL-4B-Instruct-GGUF",
+      "kind": "hf_repo",
+      "repo": "unsloth/Qwen3-VL-4B-Instruct-GGUF",
+      "revision": "00c00da0690c4b14b5539b02c4ea5d7c9102b35e",
+      "sha_from_tree": true,
+      "paths": [
+        "mmproj-BF16.gguf"
+      ],
+      "note": "ms_sysprobe external_catalog FIBO2_EDIT_VISION (the vision tower a GGUF encoder needs; the text half comes from the Qwen/Qwen3-VL-4B-Instruct-GGUF row above)"
+    },
+    {
+      "id": "qwen-image21/Comfy-Org/Qwen-Image-2.1",
+      "kind": "hf_repo",
+      "repo": "Comfy-Org/Qwen-Image-2.1",
+      "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+      "sha_from_tree": true,
+      "paths": [
+        "diffusion_models/qwen_image_2.1_turbo_bf16.safetensors"
+      ],
+      "note": "ms_sysprobe external_catalog QWEN_IMAGE21_DIT_BF16 (Turbo only; no int8_convrot file: the backend cannot read that format)"
+    },
+    {
+      "id": "qwen-image21/Qwen/Qwen-Image-2.1-Turbo",
+      "kind": "hf_repo",
+      "repo": "Qwen/Qwen-Image-2.1-Turbo",
+      "revision": "fc13ba1986fcb905854dc8de2f52eee395f49b5b",
+      "sha_from_tree": true,
+      "paths": [
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors"
+      ],
+      "note": "ms_sysprobe external_catalog QWEN_IMAGE21_VAE"
+    },
+    {
+      "id": "qwen-image21/unsloth/Qwen-Image-2.1-Turbo-GGUF",
+      "kind": "hf_repo",
+      "repo": "unsloth/Qwen-Image-2.1-Turbo-GGUF",
+      "revision": "5d1f9f759ea877ae556cda88dbec958b62ad3809",
+      "sha_from_tree": true,
+      "paths": [
+        "qwen-image-2.1-turbo-Q8_0.gguf",
+        "qwen-image-2.1-turbo-Q6_K.gguf",
+        "qwen-image-2.1-turbo-Q5_K_M.gguf",
+        "qwen-image-2.1-turbo-Q4_K_M.gguf"
+      ],
+      "note": "ms_sysprobe external_catalog QWEN_IMAGE21_DIT_GGUF_* (one per ms_config::EditDitFormat GGUF quant)"
+    },
+    {
+      "id": "qwen-image21/Qwen/Qwen3-VL-8B-Instruct",
+      "kind": "hf_repo",
+      "repo": "Qwen/Qwen3-VL-8B-Instruct",
+      "revision": "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b",
+      "sha_from_tree": true,
+      "paths": [
+        "config.json",
+        "generation_config.json",
+        "chat_template.json",
+        "merges.txt",
+        "vocab.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "preprocessor_config.json",
+        "video_preprocessor_config.json",
+        "model.safetensors.index.json",
+        "model-00001-of-00004.safetensors",
+        "model-00002-of-00004.safetensors",
+        "model-00003-of-00004.safetensors",
+        "model-00004-of-00004.safetensors"
+      ],
+      "note": "ms_sysprobe external_catalog QWEN_IMAGE21_ENCODER_BASE + QWEN_IMAGE21_ENCODER_BF16"
+    },
+    {
+      "id": "qwen-image21/Qwen/Qwen3-VL-8B-Instruct-GGUF",
+      "kind": "hf_repo",
+      "repo": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
+      "revision": "f982a07559d4a2f6c8744d840bf6fccab30eea96",
+      "sha_from_tree": true,
+      "paths": [
+        "Qwen3VL-8B-Instruct-Q8_0.gguf",
+        "Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+      ],
+      "note": "ms_sysprobe external_catalog QWEN_IMAGE21_ENCODER_GGUF_* (one per ms_config::EditEncoderFormat GGUF quant; text half only)"
+    },
+    {
+      "id": "qwen-image21/unsloth/Qwen3-VL-8B-Instruct-GGUF",
+      "kind": "hf_repo",
+      "repo": "unsloth/Qwen3-VL-8B-Instruct-GGUF",
+      "revision": "b93a7ee713758252c555be4210c00540df954dc2",
+      "sha_from_tree": true,
+      "paths": [
+        "mmproj-BF16.gguf"
+      ],
+      "note": "ms_sysprobe external_catalog QWEN_IMAGE21_VISION (the vision tower a GGUF encoder needs)"
     },
     {
       "id": "lama-mpe/main-repo",

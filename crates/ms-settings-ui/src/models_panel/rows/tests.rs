@@ -27,7 +27,7 @@ fn pinned_facts(spec: &'static ExternalModelSpec, status: ExternalModelStatus, p
     let published: Vec<(&'static str, u64)> = spec.files.iter().filter(|file| published.contains(&file.path)).map(|file| (file.path, file.size)).collect();
     let files = published.iter().map(|(path, size)| file_at(&format!("{}/{path}", spec.dir), *size)).collect();
     let disk = ExternalDiskFacts { published, staged_bytes: 0, download_started: false };
-    LeafFacts::Pinned { status, files, own_bytes: pinned_own_bytes(spec, &disk, &all_specs()), adoptable: false, disk, delete_leftovers: 0 }
+    LeafFacts::Pinned { status, files, own_bytes: pinned_own_bytes(spec, &disk, &all_specs()), adoptable: false, disk, delete_leftovers: 0, reusable_bytes: 0 }
 }
 
 /// [`pinned_facts`] of a spec with every file on disk and no marker.
@@ -400,6 +400,26 @@ fn a_script_that_only_sees_the_shared_detector_is_not_downloaded() {
     let first_bytes: u64 = first.files.iter().map(|file| file.size).sum();
     assert_eq!(group.bytes, first_bytes, "the detector counts once, however many scripts see it");
     assert_eq!(group_of(&rows, "text_recognition").bytes, first_bytes);
+}
+
+/// What a catalog twin on disk provides stays out of the offer, down to nothing.
+#[test]
+fn a_twin_on_disk_leaves_its_bytes_out_of_the_offer() {
+    let _locale = english();
+    let spec = &FLUX2_KLEIN_9B_BASE;
+    let offered = |reusable: u64| {
+        let mut facts = pinned_facts(spec, ExternalModelStatus::Missing, &[]);
+        if let LeafFacts::Pinned { reusable_bytes, .. } = &mut facts {
+            *reusable_bytes = reusable;
+        }
+        let rows = rows_over(&store(vec![(spec.id, facts)]));
+        offer(leaf_of(&rows, spec.id)).hover_text().unwrap_or_default()
+    };
+    let saved = spec.total_bytes() / 2;
+    assert!(offered(0).contains(&format_bytes(spec.total_bytes())));
+    assert!(offered(saved).contains(&format_bytes(spec.total_bytes() - saved)));
+    let nothing_travels = t!("settings.models.download_repair_tooltip").to_string();
+    assert!(offered(spec.total_bytes() + 1).contains(&nothing_travels), "floor 0");
 }
 
 /// A download of this script that really started stays `Partial` however little it staged.

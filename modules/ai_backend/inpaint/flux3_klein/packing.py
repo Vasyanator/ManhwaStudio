@@ -3,9 +3,9 @@ File: modules/ai_backend/inpaint/flux3_klein/packing.py
 
 Purpose:
 Everything between PIL images and the DiT's token pack: reference-image
-preparation (single-reference canvas, multi-reference grid), image <-> tensor
-conversion, rope-id scaling, reference token assembly, the initial noise, and
-the mode-major `Packed` the DiT and the sampler share.
+preparation (single-reference canvas, multi-reference grid), rope-id scaling,
+reference token assembly, the initial noise, and the mode-major `Packed` the DiT
+and the sampler share.
 
 Main responsibilities:
 - `Packed` / `MODES` - the DiT input contract (WP3's `dit.py` imports them);
@@ -13,7 +13,6 @@ Main responsibilities:
 - reference preparation: `reference_canvas`, `prepare_reference`,
   `prepare_multi_reference`, `prepare_references` (-> `PreparedReferences`),
   `default_size`;
-- `to_tensor` / `to_pil`;
 - `scaled_ids`, `reference_tokens`, `initial_noise`.
 
 Key declarations:
@@ -37,8 +36,8 @@ Notes:
   `default_size` takes the text-to-image size from the caller; side bounds come
   from `params.py`; the reference pixel caps can be LOWERED by the caller
   (`Flux3Options.reference_max_pixels`, a low-VRAM option absent from the
-  reference; `None` keeps the reference caps exactly); `to_pil` rounds (half
-  to even) where the reference truncates to uint8.
+  reference; `None` keeps the reference caps exactly); `to_tensor` / `to_pil`
+  moved to `../edit_engine/image_tensors.py` (its header lists their changes).
 - Torch, numpy and PIL are imported at module level: this module is only
   imported by the torch-side components.
 """
@@ -302,30 +301,6 @@ def default_size(references: Sequence[Image.Image], text_to_image: tuple[int, in
     (the sampler default) without references, else the first prepared
     reference's own size."""
     return references[0].size if references else text_to_image
-
-
-def to_tensor(image: Image.Image) -> Tensor:
-    """An RGB PIL image -> float32 `[3, H, W]` in [-1, 1] on the CPU.
-
-    # Raises
-    `ValueError` when the image is not RGB.
-    """
-    if image.mode != "RGB":
-        raise ValueError(f"to_tensor: ожидается RGB-изображение, а не режим {image.mode!r}")
-    return torch.from_numpy(np.asarray(image).copy()).permute(2, 0, 1).float() / 127.5 - 1.0
-
-
-def to_pil(image: Tensor) -> Image.Image:
-    """A `[3, H, W]` tensor in [-1, 1] -> RGB PIL image: clamped, then ROUNDED
-    (half to even) to uint8.
-
-    Rounding, not the reference's truncation: truncating biases every pixel up
-    to one level dark, which shows as a seam where the client composites the
-    answer over the untouched region. The clamp comes first, so the scaled
-    value lies in [0, 255] and the rounded one cannot overflow the uint8 range.
-    """
-    array = ((image.float().clamp(-1, 1) + 1) * 127.5).round().to(torch.uint8).permute(1, 2, 0).cpu().numpy()
-    return Image.fromarray(array)
 
 
 def reference_tokens(encoded: Sequence[TokenPair], rope_scale: float) -> TokenPair | None:

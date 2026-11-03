@@ -37,6 +37,9 @@ library (`prompt_cache_handlers.py`); the build goes through
 (`stage` `prepare` / `encoder_load` / `encode` / `encoder_release`) and its
 cancel is checked at every phase begin as well as around the call.
 
+The run, `.status` and `.unload` are `edit_engine.register_edit_engine`'s, shared
+with the other two-handle region-edit models.
+
 The service is `ctx.state.flux3_klein` (`Flux3KleinService`); the run's
 region semantics live in `inpaint/flux3_klein/region.py`. Torch-free at import.
 """
@@ -44,7 +47,6 @@ region semantics live in `inpaint/flux3_klein/region.py`. Torch-free at import.
 from __future__ import annotations
 
 import threading
-import traceback
 from typing import Any
 
 from ..protocol import (
@@ -56,116 +58,38 @@ from ..protocol import (
     METHOD_INPAINT_FLUX3_KLEIN_STATUS,
     METHOD_INPAINT_FLUX3_KLEIN_UNLOAD,
 )
-from ..registry import HandlerContext, Interrupted, register
+from ..registry import HandlerContext, register
+from .edit_engine import register_edit_engine
 from .prompt_cache_handlers import handle_build, handle_export, handle_import, handle_list
-from .streaming import progress_forwarder, require_params, require_segment_len
 
 #: Most user references a request may carry (`inpaint.flux3_klein.wire.MAX_EXTRA_REFERENCES`,
 #: mirrored here so this layer stays import-free; `test_flux3_klein` guards the mirror).
 MAX_REFERENCES = 9
 
 
-def _split_request_blob(header: dict[str, Any], blob: bytes) -> tuple[bytes, bytes, list[bytes]]:
-    """Split the request blob into region PNG + mask PNG + the reference PNGs (strict lengths).
-
-    # Raises
-    `ValueError` for a missing / negative segment length, a `reference_lens`
-    that is not an array of positive integers of at most `MAX_REFERENCES`
-    entries, an empty region or mask, or lengths that do not sum to the blob.
-    """
-    image_len = require_segment_len(header, "image_len", optional=False)
-    mask_len = require_segment_len(header, "mask_len", optional=False)
-    raw = header.get("reference_lens")
-    if raw is None:
-        raw = []
-    if not isinstance(raw, list) or len(raw) > MAX_REFERENCES:
-        raise ValueError(f"Field 'reference_lens' must be an array of at most {MAX_REFERENCES} integers.")
-    reference_lens: list[int] = []
-    for index, value in enumerate(raw):
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            raise ValueError(f"Field 'reference_lens[{index}]' must be a positive integer.")
-        reference_lens.append(value)
-    total = image_len + mask_len + sum(reference_lens)
-    if total != len(blob):
-        raise ValueError(f"Inpaint blob length mismatch: image_len ({image_len}) + mask_len ({mask_len}) + reference_lens ({sum(reference_lens)}) != blob length ({len(blob)}).")
-    if not image_len:
-        raise ValueError("inpaint.flux3_klein requires a non-empty region image in the blob.")
-    if not mask_len:
-        raise ValueError("inpaint.flux3_klein requires a non-empty mask in the blob.")
-    image_png = blob[:image_len]
-    mask_png = blob[image_len : image_len + mask_len]
-    references: list[bytes] = []
-    offset = image_len + mask_len
-    for length in reference_lens:
-        references.append(blob[offset : offset + length])
-        offset += length
-    return image_png, mask_png, references
-
-
-def _handle_inpaint_flux3_klein(
-    ctx: HandlerContext,
-    header: dict[str, Any],
-    blob: bytes,
-    cancel_event: threading.Event,
-) -> tuple[dict[str, Any], bytes]:
-    """Edit one region; readable refusals reach the user verbatim, a cancel is `Interrupted`."""
+def _edit_region(service: Any, image_png: bytes, mask_png: bytes, references: list[bytes], params: dict[str, Any], **streaming: Any) -> dict[str, Any]:
+    """`region.edit_region_bytes`, imported on call so this module stays torch-free."""
     from ...inpaint.flux3_klein import region
+
+    return region.edit_region_bytes(service, image_png, mask_png, references, params, **streaming)
+
+
+def _canceled() -> type[Exception]:
+    """`Flux3Canceled`, imported on call so this module stays torch-free."""
     from ...inpaint.flux3_klein.service import Flux3Canceled
 
-    if cancel_event.is_set():
-        raise Interrupted("inpaint.flux3_klein canceled before start.")
-    image_png, mask_png, references = _split_request_blob(header, blob)
-    params = require_params(header)
-    try:
-        result = region.edit_region_bytes(
-            ctx.state.flux3_klein,
-            image_png,
-            mask_png,
-            references,
-            params,
-            progress_callback=progress_forwarder(ctx, METHOD_INPAINT_FLUX3_KLEIN),
-            should_cancel=cancel_event.is_set,
-        )
-    except Flux3Canceled:
-        raise Interrupted("inpaint.flux3_klein canceled.") from None
-    except (ValueError, FileNotFoundError):
-        raise
-    except Exception:  # noqa: BLE001 - logged with the traceback, then re-raised
-        if cancel_event.is_set():
-            raise Interrupted("inpaint.flux3_klein canceled.") from None
-        traceback.print_exc()
-        raise
-    image = result.pop("image_png")
-    return {"image_len": len(image), **result}, image
+    return Flux3Canceled
 
 
-register(METHOD_INPAINT_FLUX3_KLEIN, _handle_inpaint_flux3_klein)
-
-
-def _handle_status(
-    ctx: HandlerContext,
-    header: dict[str, Any],
-    blob: bytes,
-    cancel_event: threading.Event,
-) -> tuple[dict[str, Any], bytes]:
-    """`Flux3KleinService.status(params)`: file checks only, never a load."""
-    return dict(ctx.state.flux3_klein.status(require_params(header))), b""
-
-
-register(METHOD_INPAINT_FLUX3_KLEIN_STATUS, _handle_status)
-
-
-def _handle_unload(
-    ctx: HandlerContext,
-    header: dict[str, Any],
-    blob: bytes,
-    cancel_event: threading.Event,
-) -> tuple[dict[str, Any], bytes]:
-    """`{unloaded}`: whether any idle FLUX.3 handle held weights."""
-    return {"unloaded": bool(ctx.state.flux3_klein.unload())}, b""
-
-
-register(METHOD_INPAINT_FLUX3_KLEIN_UNLOAD, _handle_unload)
+register_edit_engine(
+    run_method=METHOD_INPAINT_FLUX3_KLEIN,
+    status_method=METHOD_INPAINT_FLUX3_KLEIN_STATUS,
+    unload_method=METHOD_INPAINT_FLUX3_KLEIN_UNLOAD,
+    service_of=lambda ctx: ctx.state.flux3_klein,
+    edit_region=_edit_region,
+    canceled=_canceled,
+    max_references=MAX_REFERENCES,
+)
 
 
 # ---------------------------------------------------------------------------

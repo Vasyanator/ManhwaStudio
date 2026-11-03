@@ -762,7 +762,7 @@ impl JobService {
         match (&job.target, job.kind) {
             (JobTarget::Pinned(specs), JobKind::Download) => {
                 let mut access = Vec::new();
-                let result = run_bundle_download(self.bodies.jobs, self.bodies.access.probe, specs, cancel, &mut report, &mut installed, &mut |repo_id, answer| {
+                let result = run_bundle_download(self.bodies.jobs, self.bodies.access, specs, cancel, &mut report, &mut installed, &mut |repo_id, answer| {
                     access.push((repo_id, answer.clone()));
                 });
                 match &result {

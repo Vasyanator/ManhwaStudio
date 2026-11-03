@@ -30,9 +30,11 @@ Notes:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -44,11 +46,12 @@ from ...runtime import prompt_library as pl
 from ...runtime.large_models.manager import LargeModelRefused
 from ...runtime.large_models.spec import RequestShape
 from ...runtime.large_models.tiers import RamStep, Steps, VramStep
+from ..edit_engine.phases import Phase
+from ..edit_engine.run_options import ENCODER_IMAGES_ALL, ENCODER_IMAGES_NONE, EncoderImages
 from . import prompt_cache, service, text_encoder
-from ._service_test_fixtures import TEXT_LEN, Recorder, ServiceRig, _save
+from ._service_test_fixtures import TEXT_LEN, TEXT_REAL, Recorder, ServiceRig, _save
 from .config import ENCODER_BF16_SOURCE, EncoderSource, WeightFormat
 from .params import EncoderMode, Flux3Options, Flux3Request
-from .phases import Phase
 from .prompt_cache import LIBRARY_ID, Flux3CacheQuery, Flux3PromptCacheAdapter, Flux3PromptCacheRequest
 
 LIBRARY = Flux3PromptCacheRequest(LIBRARY_ID, ("bf16", "q8_0", "q4_k_m"))
@@ -275,23 +278,24 @@ class ServedRunTests(_CacheCase):
         self.assertIsNone(self._profiles()["encoder"])
         self.assertIsNotNone(self._profiles(prompt="another caption")["encoder"])
 
-    def test_vl_refs_is_never_served_nor_remembered(self) -> None:
+    def test_vl_refs_is_never_served_by_the_library_nor_remembered(self) -> None:
         from PIL import Image
 
-        options = self._options(encoder_mode=EncoderMode.VL_REFS)
+        options = self._options(encoder_images=ENCODER_IMAGES_ALL)
         reference = (Image.new("RGB", (64, 64), (1, 2, 3)),)
         self._run(options=options, references=reference)
-        self._run(options=options, references=reference)
-        self.assertEqual([kind for kind, _device in self.rig.encode_calls], ["vl", "vl"])
+        self.assertEqual([kind for kind, _device in self.rig.encode_calls], ["vl"])
         self.assertTrue(self._encoder_admitted())
         self.assertFalse((self.program_root / "prompt_cache").exists())
-        # A TEXT entry of the same caption does not serve VL_REFS either.
-        self.service.prompt_cache_build(self._params())
-        self._run(options=options, references=reference)
-        self.assertEqual(len(self.rig.encode_calls), 4)
-        status = self.service.status(self._params(encoder_mode="vl_refs"))
+        # The image encode is not in the prompt memory: the build encodes the caption as text.
+        self.assertTrue(self.service.prompt_cache_build(self._params())["encoded"])
+        self.assertEqual([kind for kind, _device in self.rig.encode_calls], ["vl", "text"])
+        # A TEXT entry of the same caption does not serve VL_REFS either (new pixels: no encode-cache hit).
+        self._run(options=options, references=(Image.new("RGB", (64, 64), (4, 5, 6)),))
+        self.assertEqual([kind for kind, _device in self.rig.encode_calls], ["vl", "text", "vl"])
+        status = self.service.status(self._params(region_to_encoder=True, references_to_encoder=True))
         self.assertEqual((status["prompt_cached"], status["prompt_cache_entry"]), (False, None))
-        self.assertIsNotNone(self._profiles(encoder_mode="vl_refs")["encoder"])
+        self.assertIsNotNone(self._profiles(region_to_encoder=True, references_to_encoder=True)["encoder"])
 
     def test_the_memory_is_byte_capped(self) -> None:
         with patch.object(service, "PROMPT_EMBED_CACHE_BYTES", 1):
@@ -310,6 +314,147 @@ class ServedRunTests(_CacheCase):
         self._run(cache=None)
         self._run(cache=None)
         self.assertEqual(len(self.rig.encode_calls), 2)
+
+
+#: The two partial switch sets.
+_REGION_ONLY = EncoderImages(region=True, references=False)
+_REFERENCES_ONLY = EncoderImages(region=False, references=True)
+
+
+def _image(color: tuple[int, int, int], size: tuple[int, int] = (64, 64)) -> Any:
+    from PIL import Image
+
+    return Image.new("RGB", size, color)
+
+
+class EncoderImagesTests(_CacheCase):
+    """Which references the encoder sees, the presence rule, and the encode cache of image encodes."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Every image encode: (caption, colours of the images the encoder saw, vl_ref_max_pixels).
+        self.seen: list[tuple[str, tuple[Any, ...], int]] = []
+        encode = text_encoder.encode_with_references
+
+        def recording(handle: Any, caption: str, references: Any, *, vl_ref_max_pixels: int) -> Any:
+            self.seen.append((caption, tuple(image.getpixel((0, 0)) for image in references), vl_ref_max_pixels))
+            return encode(handle, caption, references, vl_ref_max_pixels=vl_ref_max_pixels)
+
+        patcher = patch.object(text_encoder, "encode_with_references", recording)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Region (#0), then two user references: distinct colours name each image.
+        self.region, self.first, self.second = _image((10, 0, 0)), _image((0, 20, 0)), _image((0, 0, 30))
+        self.references = (self.region, self.first, self.second)
+
+    def _vl_run(self, images: EncoderImages, *, caption: str = "edit it", references: tuple[Any, ...] | None = None, **overrides: Any) -> service.Flux3Result:
+        return self._run(caption, options=self._options(encoder_images=images, **overrides), cache=None, references=self.references if references is None else references)
+
+    def test_the_encoder_sees_exactly_the_switched_images(self) -> None:
+        region, first, second = (image.getpixel((0, 0)) for image in self.references)
+        cases = {
+            ENCODER_IMAGES_ALL: (region, first, second),
+            _REGION_ONLY: (region,),
+            _REFERENCES_ONLY: (first, second),
+        }
+        for images, expected in cases.items():
+            with self.subTest(images=images.tag):
+                result = self._vl_run(images, caption=f"edit {images.tag}")
+                # `vl_pixel_budget` shares the budget over exactly these images (`len(references)` of the batch).
+                self.assertEqual(self.seen[-1][1], expected)
+                self.assertIs(result.applied.encoder_mode, EncoderMode.VL_REFS)
+                self.assertEqual(self.recorder.begin(Phase.ENCODE)["encoder_mode"], "vl_refs")
+                self.assertEqual(self.recorder.begin(Phase.REF_ENCODE)["n_refs"], 3, "the AE still sees every reference")
+                self.assertIn("flux3_klein_text_encoder.vl_refs", self.admitted)
+
+    def test_a_references_switch_without_references_is_the_text_build(self) -> None:
+        # The memory serves the TEXT encode of the caption...
+        self._run("edit it", cache=None)
+        self.assertEqual([kind for kind, _device in self.rig.encode_calls], ["text"])
+        # ...so a references-only run over the region alone is that TEXT run: served, no encoder handle.
+        result = self._vl_run(_REFERENCES_ONLY, references=(self.region,))
+        self.assertIs(result.applied.encoder_mode, EncoderMode.TEXT)
+        self.assertFalse(self._encoder_admitted())
+        self.assertEqual(self.seen, [])
+        self.assertEqual(self.recorder.begin(Phase.ENCODER_LOAD)["action"], "cached")
+        # Unserved, it encodes on the TEXT handle.
+        result = self._vl_run(_REFERENCES_ONLY, caption="another caption", references=(self.region,))
+        self.assertIs(result.applied.encoder_mode, EncoderMode.TEXT)
+        self.assertEqual(self.admitted, ["flux3_klein.ae_float32", "flux3_klein_text_encoder.text"])
+        self.assertEqual(self.seen, [])
+        # The forecast applies the same rule over the shape's references (the region alone).
+        params = {"region_to_encoder": False, "references_to_encoder": True, "prompt": "edit it", "prompt_library": None}
+        answer = self.service.large_model_profiles(self._params(**params), RequestShape(64, 64, references=((64, 64),)), format=None, steps=Steps(VramStep.MAX, RamStep.KEEP))
+        self.assertIsNone(answer["encoder"], "served by the memory: the TEXT build is not counted")
+        with_reference = self.service.large_model_profiles(self._params(**params), RequestShape(64, 64, references=((64, 64), (64, 64))), format=None, steps=Steps(VramStep.MAX, RamStep.KEEP))
+        self.assertIsNotNone(with_reference["encoder"], "a reference after the region: the image encode is always counted")
+        # `.status` has no request: a switch on as sent is never `prompt_cached`.
+        self.assertFalse(self.service.status(self._params(**params))["prompt_cached"])
+
+    def test_the_variants_of_one_frame_encode_once(self) -> None:
+        for _variant in range(3):
+            self._vl_run(ENCODER_IMAGES_ALL)
+        self.assertEqual(len(self.seen), 1)
+        # A hit admits the pipeline alone and reports the encoder phases as `cached`.
+        self.assertEqual(self.admitted, ["flux3_klein.ae_float32"])
+        self.assertEqual(self.recorder.begin(Phase.ENCODER_LOAD)["action"], "cached")
+        self.assertEqual((self.recorder.begin(Phase.ENCODER_RELEASE)["text_tokens"], self.recorder.begin(Phase.DENOISE)["text_real_tokens"]), (TEXT_LEN, TEXT_REAL))
+        # Never the prompt memory nor the library: a TEXT run of the same caption still encodes.
+        self._run("edit it", cache=None)
+        self.assertEqual([kind for kind, _device in self.rig.encode_calls], ["vl", "text"])
+        self.assertFalse((self.program_root / "prompt_cache").exists())
+
+    def test_the_cache_survives_unload(self) -> None:
+        self._vl_run(ENCODER_IMAGES_ALL)
+        self.service.unload()
+        self._vl_run(ENCODER_IMAGES_ALL)
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse(self._encoder_admitted())
+
+    def test_every_input_of_the_encode_is_in_the_key(self) -> None:
+        self._vl_run(ENCODER_IMAGES_ALL)
+        misses: dict[str, Callable[[], Any]] = {
+            "another subset": lambda: self._vl_run(_REGION_ONLY),
+            "another vl_ref_max_pixels": lambda: self._vl_run(ENCODER_IMAGES_ALL, vl_ref_max_pixels=256 * 256),
+            "another caption": lambda: self._vl_run(ENCODER_IMAGES_ALL, caption="edit that"),
+            "another pixel of a seen image": lambda: self._vl_run(ENCODER_IMAGES_ALL, references=(self.region, self.first, _image((0, 0, 31)))),
+        }
+        for name, run in misses.items():
+            with self.subTest(miss=name):
+                before = len(self.seen)
+                run()
+                self.assertEqual(len(self.seen), before + 1)
+                self.assertTrue(self._encoder_admitted())
+        # A touched shard (its mtime) misses too.
+        shard = self.rig.root / "text_encoder" / "model-00001-of-00001.safetensors"
+        stat = shard.stat()
+        os.utime(shard, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        before = len(self.seen)
+        self._vl_run(ENCODER_IMAGES_ALL)
+        self.assertEqual(len(self.seen), before + 1)
+
+    def test_an_image_the_encoder_does_not_see_is_not_in_the_key(self) -> None:
+        self._vl_run(_REGION_ONLY)
+        # The user references changed, but the encoder saw the region alone: a hit.
+        self._vl_run(_REGION_ONLY, references=(self.region, _image((1, 1, 1)), _image((2, 2, 2))))
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse(self._encoder_admitted())
+
+    def test_a_hit_still_requires_the_encoder_files(self) -> None:
+        self._vl_run(ENCODER_IMAGES_ALL)
+        self._delete_encoder_weights()
+        with self.assertRaises(FileNotFoundError) as caught:
+            self._vl_run(ENCODER_IMAGES_ALL)
+        self.assertIn("text_encoder_format", str(caught.exception))
+        self.assertEqual(self.admitted, [], "refused before any admission")
+        self.assertEqual(len(self.seen), 1)
+
+    def test_the_text_mode_is_untouched(self) -> None:
+        options = self._options(encoder_images=ENCODER_IMAGES_NONE)
+        self._run("a cat", options=options, cache=None, references=self.references)
+        self._run("a cat", options=options, cache=None, references=self.references)
+        self.assertEqual([kind for kind, _device in self.rig.encode_calls], ["text"])
+        self.assertEqual(self.seen, [])
 
 
 class GoneFileTests(_CacheCase):
@@ -410,7 +555,8 @@ class LibrarySurfaceTests(_CacheCase):
     def test_build_refusals(self) -> None:
         cases = (
             (self._params(prompt="  "), ValueError, "промпт пуст"),
-            (self._params(encoder_mode="vl_refs"), ValueError, "encoder_mode"),
+            (self._params(region_to_encoder=True), ValueError, "region_to_encoder"),
+            (self._params(references_to_encoder=True), ValueError, "references_to_encoder"),
             (self._params(prompt_library=None), ValueError, "prompt_library"),
             (self._params(prompt_library="flux2_klein_9b"), ValueError, "prompt_library"),
         )

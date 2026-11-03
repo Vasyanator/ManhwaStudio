@@ -151,7 +151,7 @@ class HandlerTests(unittest.TestCase):
         from modules.ai_backend.ipc.protocol import METHOD_LARGE_MODELS_PROFILES
 
         ctx = HandlerContext(state=SimpleNamespace(large_models=self.rig.manager, large_model_adapters={"flux3_klein": self.rig.service}), events=None, get_health_snapshot=lambda: {})
-        header = {"model": "flux3_klein", "params": {"source_root": str(self.rig.root), "encoder_mode": "text", "ae_dtype": "float32"}, "shape": {"region_width": SIZE, "region_height": SIZE, "references": [{"w": SIZE, "h": SIZE}]}, "vram_step": "max", "ram_step": "keep"}
+        header = {"model": "flux3_klein", "params": {"source_root": str(self.rig.root), "region_to_encoder": False, "references_to_encoder": False, "ae_dtype": "float32"}, "shape": {"region_width": SIZE, "region_height": SIZE, "references": [{"w": SIZE, "h": SIZE}]}, "vram_step": "max", "ram_step": "keep"}
         answer, _ = get_handler(METHOD_LARGE_MODELS_PROFILES)(ctx, header, b"", threading.Event())
         # The answer is the PIPELINE handle's (B3); the encoder handle is the additive `encoder`.
         self.assertEqual((answer["model"], answer["format"]), ("flux3_klein.ae_float32", "fp8r"))

@@ -51,7 +51,8 @@ the studio, and a new pane picks it up from the service.
   short name of `ms_model_store::display`; its tooltip and every sentence show the full one. A
   group's summary ends at the right edge of the size column.
 - A caption carries no size: the column does. What a download would transfer, dependencies
-  included, is in the button's tooltip (`rows::DownloadOffer::hover_text`).
+  included, is in the button's tooltip (`rows::DownloadOffer::hover_text`). It leaves out what a
+  catalog twin on disk provides (`LeafFacts::Pinned::reusable_bytes`, read by the scan worker).
 - A status never rests on colour alone: each has its own painted shape, and the full text on hover.
 - `RowStatus::Unverified` (`unmarked_files_present`, stat-only): every file on disk, no marker, no
   tombstone. The tree never hashes on its own: «Принять файлы» runs `JobKind::Adopt` through the job

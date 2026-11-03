@@ -40,8 +40,8 @@ Notes:
 */
 
 use ms_backend_ipc::protocol::{
-    METHOD_INPAINT_AOT_UNLOAD, METHOD_INPAINT_FLUX2_KLEIN_UNLOAD, METHOD_INPAINT_FLUX3_KLEIN_UNLOAD, METHOD_INPAINT_FLUX_FILL_UNLOAD, METHOD_INPAINT_LAMA_MPE_UNLOAD,
-    METHOD_INPAINT_LAMA_V2_UNLOAD, METHOD_INPAINT_SDXL_UNLOAD, METHOD_LARGE_MODELS_STATUS, METHOD_WATERMARK_UNLOAD,
+    METHOD_INPAINT_AOT_UNLOAD, METHOD_INPAINT_FIBO2_EDIT_UNLOAD, METHOD_INPAINT_FLUX2_KLEIN_UNLOAD, METHOD_INPAINT_FLUX3_KLEIN_UNLOAD, METHOD_INPAINT_FLUX_FILL_UNLOAD,
+    METHOD_INPAINT_LAMA_MPE_UNLOAD, METHOD_INPAINT_LAMA_V2_UNLOAD, METHOD_INPAINT_QWEN_IMAGE21_UNLOAD, METHOD_INPAINT_SDXL_UNLOAD, METHOD_LARGE_MODELS_STATUS, METHOD_WATERMARK_UNLOAD,
 };
 use ms_backend_ipc::{CallError, shared_client};
 use ms_local_ai::large_models::parse_pool_status;
@@ -106,6 +106,8 @@ const BACKEND_OWNERS: &[BackendOwner] = &[
     owner("flux2_klein_4b", &[METHOD_INPAINT_FLUX2_KLEIN_UNLOAD], true),
     owner("flux2_klein_9b", &[METHOD_INPAINT_FLUX2_KLEIN_UNLOAD], true),
     owner("flux3_klein", &[METHOD_INPAINT_FLUX3_KLEIN_UNLOAD], true),
+    owner("fibo2_edit", &[METHOD_INPAINT_FIBO2_EDIT_UNLOAD], true),
+    owner("qwen_image21", &[METHOD_INPAINT_QWEN_IMAGE21_UNLOAD], true),
 ];
 
 /// The runtimes as `release` needs them.
@@ -358,6 +360,16 @@ mod tests {
         }
         for owner in BACKEND_OWNERS {
             assert!(all_models().iter().any(|model| model.id == owner.model), "{}", owner.model);
+        }
+    }
+
+    /// The two edit models sit in the large pool and each drops through its own method.
+    #[test]
+    fn the_edit_models_unload_through_their_own_method_in_the_large_pool() {
+        for (model, method) in [("fibo2_edit", METHOD_INPAINT_FIBO2_EDIT_UNLOAD), ("qwen_image21", METHOD_INPAINT_QWEN_IMAGE21_UNLOAD)] {
+            let row = BACKEND_OWNERS.iter().find(|owner| owner.model == model).expect("an owner row");
+            assert_eq!(row.unload, [method]);
+            assert!(row.large_pool, "{model}");
         }
     }
 

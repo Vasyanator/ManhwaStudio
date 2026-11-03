@@ -14,14 +14,16 @@ Several unrelated concerns live here:
   the bundle changes.
 - **fixture generation** (`make_ellipsis_ligature_fixture.py`,
   `make_text_detect_fixtures.py`, `make_baberu_fixtures.py`,
-  `make_region_postprocess_fixtures.py`) — building committed test
+  `make_region_postprocess_fixtures.py`, `make_edit_model_fixtures.py`) — building committed test
   fixtures: the one test font of `ms-text-render`, the golden text-detector postprocess
   fixtures of `ms-text-detect` recorded from the Python backend, the Baberu OCR
   parity fixtures of `ms-onnx` recorded from Pillow and the upstream reference loop, and
   the region post-processing parity fixtures of `ms-region-postprocess` recorded from the
-  former Python `region_imaging.py`. Run by hand only when a fixture's contract changes.
+  former Python `region_imaging.py`, and the conformance fixtures of the Fibo 2.0 Edit and Qwen
+  Image 2.1 ports recorded from the reference diffusers and transformers classes. Run by hand only
+  when a fixture's contract changes.
 - **large-model calibration** (`large_model_calibration/`) — measuring the backend's
-  large-model manager on a real GPU (FLUX.3 / FLUX.2 runs under the real manager) and
+  large-model manager on a real GPU (FLUX.3 / FLUX.2 / Fibo / Qwen Image runs under the real manager) and
   fitting / judging its cost tables `modules/ai_backend/runtime/large_models/calibration/`.
   Run by hand when a device class is (re)calibrated.
 - **`run-dev/`** — the source-run entry point (update from git, provision Rust,
@@ -87,8 +89,8 @@ detection cannot be fooled by punctuation inside strings or comments.
   `rustup` and `cargo`, but must never import or be imported by anything in
   `src/`. See its own `MODULE_README.md`.
 - `large_model_calibration/`: run as a directory
-  (`venv/bin/python tools/large_model_calibration {flux3,flux2,fit,check} ...`). Drives the
-  real FLUX services under the real `LargeModelManager`, records every manager step
+  (`venv/bin/python tools/large_model_calibration {flux3,flux2,fibo2,qwen_image21,fit,check} ...`).
+  Drives the real model services under the real `LargeModelManager`, records every manager step
   (device and in-step host peaks, placements, phase work) into a report OUTSIDE the
   repository, fits `calibration/<device_class>.json` from reports (`fit`) and judges
   forecasts against measurements (`check`). Needs the backend's torch stack and a GPU;
@@ -225,7 +227,19 @@ detection cannot be fooled by punctuation inside strings or comments.
   contract, `2` = git or the revision is unavailable. Output is byte-deterministic; the
   docstring documents the patches and the jitter rule.
 
+- `make_edit_model_fixtures.py`: records the conformance JSON files under
+  `modules/ai_backend/inpaint/fibo2_edit/fixtures/` and `inpaint/qwen_image21/fixtures/` by running
+  the REFERENCE classes of diffusers 0.42.1 and transformers 5.x on tiny seeded models; no weight of a
+  real model is read or stored. The project venv pins older releases, so it runs only in an isolated
+  scratch venv and its version gate refuses any other (commands in the docstring). It imports no
+  project code, reads nothing from the repository, makes no network call and writes only the files of
+  its `FIXTURES` table, each under `MAX_FIXTURE_BYTES`. The docstring documents the schema, the case
+  list and the two places the tiny models differ from the real configs. The recorded `*_headers.json`
+  of the same directories come from real files, not from this script.
+
 ## Editing map
+- To add or change a Fibo or Qwen Image conformance case, edit `make_edit_model_fixtures.py`, rerun
+  it in its scratch venv, and rerun the ports' `test_dit.py`, `test_text_encoder.py`, `test_vae.py`.
 - To add or change a region post-processing fixture case, edit `build_cases()` in
   `make_region_postprocess_fixtures.py`, rerun it, and update
   `crates/ms-region-postprocess/fixtures/README.md` (case table / layout).

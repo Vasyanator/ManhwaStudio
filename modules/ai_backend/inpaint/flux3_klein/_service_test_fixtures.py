@@ -47,10 +47,11 @@ from ...runtime.large_models.cost_tables import load_tables
 from ...runtime.large_models.manager import LargeModelManager, MemoryLimitsStore
 from ...runtime.memory_budget import DeviceBudget, HostBudget
 from ...runtime.residency.arbiter import ResidencyArbiter
-from . import autoencoder, loading, quant, service, text_encoder
+from ..edit_engine import flux2_autoencoder as autoencoder
+from ..edit_engine.phases import Phase
+from . import loading, quant, service, text_encoder
 from .config import WeightFormat
 from .params import EncoderMode, Fp8Compute
-from .phases import Phase
 from .test_config import OFFICIAL_CONFIG
 
 #: Tiny token widths so the real packing/sampling code runs instantly.

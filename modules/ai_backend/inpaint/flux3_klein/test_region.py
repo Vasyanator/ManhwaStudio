@@ -37,10 +37,11 @@ from PIL import Image
 from ...runtime import safetensors_stream
 from ...runtime.large_models import moves
 from ...runtime.large_models.loader import LoadProgress
+from ..edit_engine import region_host
+from ..edit_engine.phases import Phase
 from . import region, service
 from ._service_test_fixtures import ServiceRig
 from .config import WeightFormat
-from .phases import Phase
 
 SIZE = 128
 
@@ -97,6 +98,20 @@ class RegionTests(unittest.TestCase):
         self.assertFalse(answer["degraded"])
         self.assertIsNone(answer["degrade_reason"])
 
+    def test_the_answer_names_the_encoder_build_that_ran(self) -> None:
+        """`applied.encoder_mode` is the build after the presence rule: the region is reference #0, the references switch needs a user reference."""
+        cases = (
+            ({"region_to_encoder": True}, (), "vl_refs"),
+            ({"references_to_encoder": True}, (), "text"),
+            ({"references_to_encoder": True}, (_png(self.region, "RGB"),), "vl_refs"),
+            ({"region_to_encoder": False, "references_to_encoder": False}, (_png(self.region, "RGB"),), "text"),
+        )
+        for switches, references, mode in cases:
+            with self.subTest(switches=switches, references=len(references)):
+                answer = self._edit(references=references, **switches)
+                self.assertEqual(answer["applied"]["encoder_mode"], mode)
+        self.assertEqual([kind for kind, _device in self.rig.encode_calls], ["vl", "text", "vl", "text"])
+
     def test_whole_region_needs_a_solid_mask_and_regenerates_everything(self) -> None:
         with self.assertRaises(ValueError):
             self._edit(whole_region=True)
@@ -143,7 +158,7 @@ class RegionTests(unittest.TestCase):
                 frames.append((phase, step, total, stage))
 
         self._edit(progress=progress)
-        stages = region.progress_stages()
+        stages = region_host.progress_stages()
         self.assertEqual(frames[0], ("load", 0, len(stages) - 1, "prepare"))
         load_stages = [stage for phase, _, _, stage in frames if phase == "load"]
         self.assertEqual(load_stages, [stage for stage in stages if stage != Phase.DENOISE.value])
@@ -244,7 +259,7 @@ class PromptCacheFrameTests(unittest.TestCase):
         answer = region.build_prompt_cache(fake, {"prompt": "x"}, name="n", progress_callback=callback)  # type: ignore[arg-type]
         self.assertEqual(answer, {"ok": True})
         self.assertEqual(fake.args, ({"prompt": "x"}, "n", True))
-        stages = region.progress_stages()
+        stages = region_host.progress_stages()
         self.assertEqual(frames, [("load", stages.index(stage), len(stages) - 1, stage) for stage in ("prepare", "encoder_load", "encode", "encoder_release")])
         with self.assertRaises(service.Flux3Canceled):
             region.build_prompt_cache(fake, {}, should_cancel=lambda: True)  # type: ignore[arg-type]
@@ -314,7 +329,7 @@ class DiskReadProgressTests(unittest.TestCase):
 
     def test_a_cold_run_reads_every_component_as_one_labelled_stream(self) -> None:
         reads, steps = self._edit()
-        stages = region.progress_stages()
+        stages = region_host.progress_stages()
         by_component: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for frame in reads:
             by_component[frame["file_component"]].append(frame)
@@ -339,7 +354,7 @@ class DiskReadProgressTests(unittest.TestCase):
         # The first run under VRAM «Минимум» x RAM «Минимум» drops what it does not
         # use; the second re-reads the DiT units on entering the denoise (`reread`).
         self._edit(vram_step="min", ram_step="min")
-        with patch.object(region, "file_label", wraps=region.file_label) as labels:
+        with patch.object(region_host, "file_label", wraps=region_host.file_label) as labels:
             reads, _ = self._edit(vram_step="min", ram_step="min")
         rereads = [call.args[0] for call in labels.call_args_list if call.args[0].reread]
         self.assertTrue(rereads, "the run re-read units from disk")
@@ -354,17 +369,17 @@ class DiskReadProgressTests(unittest.TestCase):
         self.assertIsNone(generate.call_args.kwargs["load_progress"])
 
     def test_component_ids_and_labels(self) -> None:
-        self.assertEqual([region.file_component_id(name) for name in ("dit", "encoder", "ae", "other")], ["transformer", "text_encoder", "vae", "other"])
+        self.assertEqual([region_host.file_component_id(name) for name in ("dit", "encoder", "ae", "other")], ["transformer", "text_encoder", "vae", "other"])
 
         def frame(*files: str, current: str | None = None) -> LoadProgress:
             paths = tuple(Path(name) for name in files)
             return LoadProgress(component="encoder", file=Path(current) if current else (paths[0] if paths else None), files=paths, done_bytes=0, total_bytes=0, reread=False)
 
-        self.assertEqual(region.file_label(frame("/m/variants/fp8r/model.safetensors")), "model.safetensors")
+        self.assertEqual(region_host.file_label(frame("/m/variants/fp8r/model.safetensors")), "model.safetensors")
         # Sharded in one folder: the folder, so the label does not change mid-bar.
-        self.assertEqual(region.file_label(frame("/m/text_encoder/a.safetensors", "/m/text_encoder/b.safetensors", current="/m/text_encoder/b.safetensors")), "text_encoder")
-        self.assertEqual(region.file_label(frame("/m/x/a.safetensors", "/m/y/b.safetensors", current="/m/y/b.safetensors")), "b.safetensors")
-        self.assertEqual(region.file_label(frame()), "")
+        self.assertEqual(region_host.file_label(frame("/m/text_encoder/a.safetensors", "/m/text_encoder/b.safetensors", current="/m/text_encoder/b.safetensors")), "text_encoder")
+        self.assertEqual(region_host.file_label(frame("/m/x/a.safetensors", "/m/y/b.safetensors", current="/m/y/b.safetensors")), "b.safetensors")
+        self.assertEqual(region_host.file_label(frame()), "")
 
 
 if __name__ == "__main__":

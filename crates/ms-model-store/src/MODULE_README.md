@@ -60,6 +60,12 @@ whoever started it, and dropping a controller leaves the job running. A screen w
 ## Contracts and invariants
 - The GUI thread never stats a file or touches the network here: `poll` drains a channel and
   reads a mutex slot; status probes, jobs and access checks run on worker threads.
+- A panel prices what travels: `remaining_bytes` subtracts what a status answer says is on disk and
+  what `ms_sysprobe::ai_models::seed::reusable_bytes` says a catalog twin provides; the status
+  worker reads that figure beside each probe. A spec with nothing left to transfer has no access
+  line and no access check, in the panel or in the job: a repository cannot refuse what does not
+  travel. `download_label_for_statuses` gets no such figure: its caption names the same button with
+  the size before reuse.
 - One job at a time per process, no queue; a second bundle's block shows it as `OtherDownload`
   (also a delete of the shown bundle, which has no state of its own), and a second `start` gets
   `StartError::Busy` naming what runs. A start refused for a job the view had not seen yet leaves

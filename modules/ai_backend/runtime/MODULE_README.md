@@ -20,9 +20,12 @@ once at backend startup, the second is applied per weight transfer by the Torch 
 `gguf_stream.py` builds on `safetensors_stream.py` (stdlib, `gguf.constants` lazily) and
 `tensor_container.py` on both; `memory_probe.py` depends only on `torch_support.py`. They are the
 shared, model-agnostic checkpoint/memory utilities model packages build on (first consumer:
-`inpaint/flux2_klein/`). `qwen3_gguf.py` (stdlib; gguf, transformers and accelerate lazily) is the
-one family-specific piece: the Qwen3 GGUF name bridge shared by the services whose text encoder is
-a Qwen3 decoder stack.
+`inpaint/flux2_klein/`). `qwen3_gguf.py` (stdlib; gguf, transformers and accelerate lazily) and
+`qwen3vl_encoder.py` (on `qwen3_gguf.py` and `tensor_container.py`; torch, transformers and
+accelerate lazily) are the family-specific pieces: the Qwen3 GGUF name bridge shared by the
+services whose text encoder is a Qwen3 decoder stack, and the build of a truncated Qwen3-VL.
+`qwen3vl_mmproj.py` builds on those two (`gguf_layers.py` and `qwen3vl_patch_conv.py` lazily, both
+import torch at module top) and adds the vision tower of an mmproj GGUF.
 
 The only outbound dependency of this package is `rocm_runtime._resolve_cache_root()`, which lazily
 imports `..engines.paddle_onnx` to reuse the ONNX model-root resolution and falls back to
@@ -189,6 +192,25 @@ a ROCm startup tweak from pulling cv2/onnxruntime into a Torch-only install.
   `test_qwen3_gguf.py`: the name map, the refusals, the architecture check, the Qwen3-VL key-set
   equality, and an opt-in header-only check of the real files under `<side_models>` (or
   `MS_QWEN3_GGUF_FILES`).
+- `qwen3vl_encoder.py`: the one owner of building a truncated Qwen3-VL text encoder —
+  `truncated_config`, `build_meta` (`EncoderBuild` TEXT / VL), the export's layout (`text_key_map`,
+  `vl_key_map`, `shard_files`), `config.json`'s two objects (`text_config_json`,
+  `vision_config_json`), the GGUF of the text half (`gguf_text_mismatches`,
+  `require_gguf_text_half`, `swap_gguf_text_layers`, `build_gguf_text_meta`), `forward_hidden_states`, `forward_raw_last_layer` (the one layer, nothing collected; pixels optional) and `RawLastLayer` (the input of
+  the language model's final `norm`: `hidden_states[-1]` is normed), both on either build
+  through `language_model_of`. Torch-free at
+  import. `test_qwen3vl_encoder.py`: the import, the tiny meta builds, the maps, every refusal with
+  the caller's strings, the forward contract, the TEXT build as the VL build's twin on a text-only
+  prompt.
+- `qwen3vl_mmproj.py`: the VL encoder over two GGUF files, a `qwen3vl` text half plus an mmproj
+  (architecture `clip`) tower — `is_mmproj_name`, `mmproj_state_key` (hand table, the `gguf` package
+  does not name these tensors), `vl_gguf_state_key`, `mmproj_mismatches`, `require_mmproj`,
+  `build_vl_gguf_meta`. Torch-free at import. `qwen3vl_patch_conv.py`: `SplitPatchConv` +
+  `swap_patch_conv`, the patch `Conv3d` as one parameter per file slice; imports torch at top,
+  so a torch-free module takes it lazily. `test_qwen3vl_mmproj.py`: the name table against the real
+  tower over `fixtures/qwen3vl_mmproj_headers.json` (4B, 8B), every refusal, the convolution against
+  `Conv3d`, the forward against the bf16 twin, and with `MS_FIBO_QWEN_DIR` (`side_models`) the real
+  files, every 4B tensor against the bf16 shards.
 - `encoder_truncation.py`: `keep_layers_for_hidden_states` — how many decoder layers a text
   encoder keeps when a pipeline reads only some hidden states (`max(indices) + 1`, and why the
   `+ 1` is exact).
@@ -447,6 +469,17 @@ a ROCm startup tweak from pulling cv2/onnxruntime into a Torch-only install.
   nothing of any service: which `general.architecture` ids a service accepts (`accepted`), the
   service name its refusals print (`owner`) and the logger its error records go to (`logger`)
   are the caller's. It has no patch point: callers and tests call its functions directly.
+- **An mmproj fills `Qwen3VLModel`'s `visual.*` one tensor per state key.** The large-model inventory
+  refuses N:1, so the two temporal slices of the patch convolution stay two parameters
+  (`.weight` = temporal 0, `.weight.1` = temporal 1, read off the real 4B file); the loader is
+  not widened. Only plain files are accepted (mmproj-BF16: BF16 rows bit-equal to the bf16 export,
+  F32 rows its exact widening, cast back by the encoder component); a block-quantized mmproj is
+  refused. The deepstack blocks are per model (4B 5, 11, 17; 8B 8, 16, 24): the table holds both
+  sets and `mmproj_mismatches` refuses a config that puts one in another slot.
+- **`qwen3vl_encoder` builds, the model's package decides.** It owns how a truncated Qwen3-VL is
+  built, checked and run; the kept layer count, the tokenization, what happens to the hidden states
+  and every refusal's prefix (`owner`, `service`, `field`, `logger`) are the caller's. A service's
+  text-encoder module binds these parameters once and stays the patch point of its own tests.
 
 ## Editing map
 - To change which packages import one at a time, edit `GUARDED_ROOTS` in `import_guard.py` and
@@ -499,5 +532,11 @@ a ROCm startup tweak from pulling cv2/onnxruntime into a Torch-only install.
   foreign / incomplete encoder file or architecture, edit `qwen3_gguf.py` and
   `test_qwen3_gguf.py`, then re-run `inpaint/flux2_klein/` (its characterization tests pin the
   FLUX.2 wording) and `inpaint/flux3_klein/`.
+- To change how a Qwen3-VL encoder is built, what its GGUF must satisfy or the hidden-state count
+  contract, edit `qwen3vl_encoder.py` and `test_qwen3vl_encoder.py`, then re-run
+  `inpaint/flux3_klein/` (`test_refactor_goldens.py` pins the wording and the bytes).
+- To accept another mmproj (a new tower's deepstack blocks, a renamed tensor), edit the tables in
+  `qwen3vl_mmproj.py`, record its header in `fixtures/qwen3vl_mmproj_headers.json` and extend
+  `test_qwen3vl_mmproj.py`.
 - To wire a new Torch service onto the GPU, do not edit this package: pick the
   `move_module_to` / `patched_module_to` form described above from the service side.
