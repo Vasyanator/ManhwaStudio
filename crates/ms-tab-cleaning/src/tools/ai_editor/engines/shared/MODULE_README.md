@@ -2,8 +2,9 @@
 
 ## Purpose
 The model-agnostic building blocks the LARGE-model engines of the «ИИ-редактор области» share
-(FLUX.2 klein and FLUX.3 klein; both use the prompt library and can run on PyTorch or on
-Stable-Diffusion.cpp). Each lives here so every large-model engine composes it
+(FLUX.2 klein and the reference-edit engine — FLUX.3 klein, Fibo 2.0 Edit Turbo, Qwen Image 2.1
+Turbo; they use the prompt library where their model has one and run on PyTorch or, where offered,
+on Stable-Diffusion.cpp). Each lives here so every large-model engine composes it
 instead of copying it. An engine adds only what is its own: its
 request headers, its settings document and migrations, its staleness rules, its sentences.
 
@@ -19,8 +20,7 @@ engine (flux2_klein/, reference_edit/)
                          gated_button
   -> (re-export)         read_settings_file, write_settings_json, SettingsSaver — owned by
                          region_edit_v2::engine_settings_file
-  -> region_mask         mask_for_run
-  -> postprocess_section draw_postprocess_section (the «Постобработка» chrome, bottom-docked)
+  -> (re-export)         mask_for_run — owned by region_edit_v2::engine
   -> prompt_library      PromptLibraryListing / Text / Entry + parsers (protocol 23 EntryInfo),
                          find / derived_pick / track_uncached / apply_pick / sync_preset_name
   -> prompt_library_ui   draw_prompt_library_picker (SearchableComboBox, row «Нет» + presets)
@@ -67,13 +67,13 @@ forecast / caps / learned-floor half of «Память и скорость» is 
   `SaveGate`) are re-exported by `mod.rs` from their owner
   `../../../region_edit_v2/engine_settings_file.rs` (shared with the engines outside
   `engines/`); see `region_edit_v2/MODULE_README.md`.
-- `region_mask.rs`: `mask_for_run` — painted -> verbatim + `whole_region = false`; empty -> a
-  SOLID buffer + `whole_region = true`.
-- `postprocess_section.rs`: `draw_postprocess_section(ui, id, &mut PostprocessSettings) -> bool` —
-  `ms_widgets::panel_dock::elastic::bottom_aligned` around the region-editor section chrome
-  (collapsed by default, titled `ms_region_postprocess::section_title()`) around
-  `ms_region_postprocess::draw_postprocess_body`. For an engine whose runs answer raw pixels
-  (`AiEngine::postprocess_settings`); the host re-derives a pending result from what it edits.
+- `mask_for_run` (painted -> verbatim + `whole_region = false`; empty -> a SOLID buffer +
+  `whole_region = true`) is re-exported by `mod.rs` from its owner
+  `../../../region_edit_v2/engine.rs`.
+- The «Постобработка» section is NOT here: post-processing is the HOST's (one settings instance
+  per hosted tool, its own file and section: `region_edit_v2/postprocess_store.rs`,
+  `postprocess_section.rs`). An engine whose runs answer raw pixels says so with
+  `AiEngine::answers_raw` and never persists or draws feather / colour-match values.
 
 - `prompt_library.rs`: the model-agnostic half of a model's prompt-cache LIBRARY (GUI-free): the
   `EntryInfo` / `.prompt_cache.list` shapes and their tolerant parsers (every field optional; a
@@ -191,11 +191,9 @@ forecast / caps / learned-floor half of «Память и скорость» is 
   The value still owed at teardown is written synchronously by the studio teardown
   (`AiEngine::flush_settings_blocking` -> `SettingsSaver::flush_blocking`); every engine with a
   saver implements that hook.
-- **The «Постобработка» section is the LAST thing of the scrolled body**, drawn directly in the
-  `Ui` the host hands `draw_parameters` (a `push_id` child is fine), never in a nested
-  `ScrollArea` or a pinned section: `bottom_aligned` measures the free room against that `Ui`.
-  Its `id` is stable and never localized. The body, defaults and ranges belong to
-  `ms-region-postprocess`; never copy a dial into an engine.
+- **No engine draws or persists post-process values**: the host's «Постобработка» section
+  follows `draw_parameters` in the same scrolled body; its body, defaults and ranges belong to
+  `ms-region-postprocess`. Never copy a dial into an engine.
 - **The prompt library renders the backend's selection, never re-derives it.** Which entry a run
   uses is `selected` / `prompt_cache_entry`; this side only matches the typed text to a preset.
   The picker's selection is DERIVED from the prompt field every frame and never stored; choosing a
@@ -232,8 +230,9 @@ forecast / caps / learned-floor half of «Память и скорость» is 
   `ms_model_store::hf_token_row` (`crates/ms-model-store/src/hf_token_row.rs`).
 - To change the quarantine naming, the temp naming, the save debounce or backoff, or the
   teardown flush: `../../../region_edit_v2/engine_settings_file.rs`.
-- To change where the «Постобработка» section sits or its chrome: `postprocess_section.rs`; its
-  dials and texts: `ms-region-postprocess` (`ui.rs`).
+- To change where the «Постобработка» section sits or its chrome: the host
+  (`region_edit_v2/postprocess_section.rs`); its dials and texts: `ms-region-postprocess`
+  (`ui.rs`). The working-mode rule `mask_for_run`: `region_edit_v2/engine.rs`.
 - To change how a library listing is read, what the typed text matches or what «Нет» keeps:
   `prompt_library.rs`; how the picker looks: `prompt_library_ui.rs` and the
   `cleaning.tools.prompt_library.*` keys.

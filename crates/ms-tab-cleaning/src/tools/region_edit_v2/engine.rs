@@ -26,6 +26,8 @@ Key functions:
 - `composite_marks_over()`: the straight-alpha "over" of the marks layer onto a region (pure)
 - `violation_text()`: the localized sentence for one `SizeViolation`
 - `region_size_refusal()`: the run-path re-check of an engine's `FrameConstraints`
+- `mask_for_run()`: the working-mode rule of a raw-answer engine whose mask means "you MAY
+  change what is under it": the L8 mask a run uses and its `whole_region` flag
 
 Notes:
 An engine never sees `CanvasView`, `ProjectData`, the frame or an `egui::Context` outside
@@ -36,9 +38,10 @@ Failed. The host decides only WHERE it is drawn: the panel has three sections �
 `draw_progress` pinned at the top, `draw_parameters` in the scroll, and the host's actions
 followed by the engine's `draw_run_options` pinned at the bottom (§13.3 amendment). A run's answer is
 PIXELS (D12), in one of two forms: FINAL pixels (`EnginePoll::Done`), or the RAW model output plus
-the run facts the host needs to finish it (`EnginePoll::DoneRaw`, for an engine that answers
-`postprocess_settings()`); the host then owns the post-process and re-derives the shown result
-whenever those live settings change (§13.3 raw-result amendment).
+the run facts the host needs to finish it (`EnginePoll::DoneRaw`, for an engine whose
+`answers_raw()` is `true`); the host then owns the post-process — its settings included, one
+instance per hosted tool whichever engine ran — and re-derives the shown result whenever those
+live settings change (§13.3 raw-result amendment).
 The marks layer is the user's colour annotation over the region (arrows, outlines); the HOST
 decides how it travels — composited into the region, as a separate reference image or as a
 transparent layer — from the engine's `marks_support()`, so an engine only ever reads
@@ -48,7 +51,6 @@ transparent layer — from the engine's `marks_support()`, so an engine only eve
 use super::geometry::{FrameConstraints, SizeViolation, check_size};
 use ms_canvas::OverlayRectPx;
 use super::variants::{DEFAULT_VARIANT_COUNT, MAX_VARIANT_COUNT};
-use ms_region_postprocess::PostprocessSettings;
 use eframe::egui;
 use ms_widgets::{AiCaps, AiRequirement, WheelSpinBox};
 
@@ -248,18 +250,18 @@ pub(super) fn composite_marks_over(region: &egui::ColorImage, marks: &[u8]) -> O
     Some(egui::ColorImage::new(region.size, pixels))
 }
 
-/// The RAW answer of a run whose post-process the HOST owns ([`AiEngine::postprocess_settings`]
-/// answers `Some`), plus the run facts that post-process needs and only the engine knows.
+/// The RAW answer of a run whose post-process the HOST owns ([`AiEngine::answers_raw`] is
+/// `true`), plus the run facts that post-process needs and only the engine knows.
 ///
 /// The host keeps it, with the unmarked region it loaded, until the result is applied or
-/// cancelled, and re-derives the shown result from it whenever the live settings change
+/// cancelled, and re-derives the shown result from it whenever the host's live settings change
 /// (`ms_region_postprocess::RegionPostprocessor`): outside `mask` the result is the unmarked
 /// region, inside it the colour-matched, feathered model output.
 #[derive(Clone)]
 pub struct RawRegionResult {
     /// The raw model output, exactly `rect_px` in size and opaque.
     pub image: egui::ColorImage,
-    /// The L8 mask the run used (`shared::mask_for_run`'s output: the painted layer verbatim,
+    /// The L8 mask the run used ([`mask_for_run`]'s output: the painted layer verbatim,
     /// or a solid buffer in whole-region mode), `rect_px.w * rect_px.h` bytes, nonzero = the
     /// pixel may change.
     pub mask: Vec<u8>,
@@ -290,7 +292,7 @@ impl std::fmt::Debug for RawRegionResult {
 /// dropped the run by the time it returns one, and the next poll answers `Idle`. `Done` and
 /// `DoneRaw` carry an image of exactly the requested `rect_px` — the host refuses any other size
 /// rather than rescaling it (D7). An engine answers `DoneRaw` exactly when its
-/// [`AiEngine::postprocess_settings`] is `Some`, and `Done` otherwise; the host refuses the other
+/// [`AiEngine::answers_raw`] is `true`, and `Done` otherwise; the host refuses the other
 /// pairing as a contract violation.
 #[derive(Debug, Clone)]
 pub enum EnginePoll {
@@ -447,16 +449,16 @@ pub trait AiEngine: Send {
         MarksSupport::OVERLAY_ONLY
     }
 
-    /// The live post-process settings of an engine whose runs answer [`EnginePoll::DoneRaw`];
-    /// `None` (the default) = its runs answer final pixels through [`EnginePoll::Done`].
+    /// Whether every run of this engine answers [`EnginePoll::DoneRaw`], which the HOST finishes
+    /// with its own «Постобработка» settings (one instance per hosted tool, whichever engine
+    /// produced the answer); `false` (the default) = its runs answer final pixels through
+    /// [`EnginePoll::Done`].
     ///
-    /// Re-read by the host EVERY frame, like `constraints()`: the user edits them in the
-    /// engine's own panel while a result is pending, and the host re-derives that result from
-    /// the kept raw answer without a new run. Must stay cheap and return already-`normalized()`
-    /// values. Whether it is `Some` must not change during a run: the host decides at hand-off
-    /// what to keep for the answer.
-    fn postprocess_settings(&self) -> Option<PostprocessSettings> {
-        None
+    /// Read at hand-off, where it is frozen for the run (what the host keeps for the answer),
+    /// and per frame (the variant budget, whether the «Постобработка» section is shown), so it
+    /// must stay cheap. It must not change during a run.
+    fn answers_raw(&self) -> bool {
+        false
     }
 
     /// How many variants one «Обработать» runs, one after another. Default: `1`. The host reads
@@ -562,9 +564,41 @@ pub(in crate::tools) fn region_size_refusal(
     Some(violation_text(violation).to_string())
 }
 
+/// The L8 mask a run actually puts on the wire, region-sized either way, together with the
+/// `whole_region` flag that must accompany it.
+///
+/// The ONE place the working mode of an engine whose mask means "you MAY change what is under
+/// it" is decided, and it is DERIVED, never chosen: an empty `painted` layer means "edit the
+/// whole region", anything painted means "edit only what is under it". A single painted pixel
+/// is already a mask — the threshold is "any byte above zero" and nothing softer, so a stray dot
+/// cannot be mistaken for an empty layer.
+///
+/// `painted` is the host's mask layer, exactly `w * h` bytes. In the whole-region case the model
+/// may change every pixel and a backend proves that by REQUIRING a solid mask alongside the flag,
+/// so a fresh all-`255` buffer is built here rather than the host's layer being overwritten — the
+/// host's `MaskStack` is never written to by an engine at all, which is what keeps the user's
+/// painting theirs. The pair is also what [`RawRegionResult::mask`] / `whole_region` carry.
+#[must_use]
+pub(in crate::tools) fn mask_for_run(painted: &[u8]) -> (Vec<u8>, bool) {
+    if painted.iter().any(|value| *value > 0) {
+        (painted.to_vec(), false)
+    } else {
+        (vec![255u8; painted.len()], true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_painted_mask_travels_verbatim_and_an_empty_one_becomes_solid() {
+        let mut painted = vec![0u8; 16];
+        painted[5] = 1;
+        assert_eq!(mask_for_run(&painted), (painted.clone(), false), "one painted byte is a mask");
+        assert_eq!(mask_for_run(&[0u8; 16]), (vec![255u8; 16], true), "nothing painted: the whole region");
+        assert_eq!(mask_for_run(&[]), (Vec::new(), true), "an empty layer keeps its (zero) size");
+    }
 
     /// The constructor cannot build an empty set nor a preferred mode outside it, and `with`
     /// only ever adds.

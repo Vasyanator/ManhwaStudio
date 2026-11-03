@@ -72,8 +72,8 @@ offered; on sd.cpp the PyTorch-only blocks below are hidden and «Stable-Diffusi
 «Кэшировать» / «Переименовать», the one compact line about its cache state, and two toggles
 that unfold the translator and the prompt library: the shared preset picker, «Экспорт»,
 «Импорт») -> «Сила изменения» -> the READINESS line -> three sibling collapsible sections,
-«Установка модели» / «Память и скорость» / «Для экспертов» -> the mask note -> the shared
-«Постобработка» section (`../shared/postprocess_section.rs`), docked at the bottom.
+«Установка модели» / «Память и скорость» / «Для экспертов» -> the mask note. The host draws
+its own «Постобработка» section under this body (`region_edit_v2/postprocess_section.rs`).
 Everything a user touches per edit is above the folds; everything set once per machine is
 inside them. There is no wrapper section around the whole body and no section nested in
 another. «Установка модели» is the only one built from `CollapsingState` rather than
@@ -282,9 +282,9 @@ Contracts:
   `EnginePoll::DoneRaw` carries a `RawRegionResult` — the decode, exactly the frame
   rectangle, the mask the run used, the latent mask as the colour-match sample mask and
   `whole_region`. The HOST post-processes it (composite onto the unmarked region, feather,
-  colour match) with `AiEngine::postprocess_settings`, i.e. this engine's persisted
-  «Постобработка» values (`Flux2KleinSettings::postprocess`, flattened into the settings
-  file under the keys it always had), re-deriving a pending result whenever they change.
+  colour match) with its OWN «Постобработка» settings (one per hosted tool, its own file;
+  this engine answers `AiEngine::answers_raw` = `true` and persists none of them),
+  re-deriving a pending result whenever they change.
   Merging it into the clean overlay is the HOST's job too; this module never writes
   `CleanOverlaysModel` storage and never touches `CanvasView`.
 - The model is distilled: 4 steps and `guidance_scale = 1.0` are the defaults and
@@ -298,9 +298,9 @@ Contracts:
 */
 use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count};
 use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count, pinned_variant_seed};
-// The host-side post-process: its persisted settings (flattened into this engine's document)
-// and the latent-mask dilation the run worker applies before the mask goes on the wire.
-use ms_region_postprocess::{PostprocessSettings, dilate_ellipse};
+// The latent-mask dilation the run worker applies before the mask goes on the wire (the one
+// owner of the cv2-exact ellipse; the post-process itself is the host's).
+use ms_region_postprocess::dilate_ellipse;
 use ms_backend_ipc as backend_ipc;
 use ms_canvas::OverlayRectPx;
 use ms_config as config;
@@ -402,7 +402,7 @@ const FLUX2_GUIDANCE_MAX: f32 = 10.0;
 const FLUX2_STRENGTH_MIN: f32 = 0.25;
 const FLUX2_STRENGTH_MAX: f32 = 1.0;
 /// Largest growth of the painted mask contour into the latent mask, pixels
-/// (`mask_dilate_px`). The feather and colour-match ranges are `ms_region_postprocess`'s.
+/// (`mask_dilate_px`).
 const FLUX2_DILATE_MAX: u32 = 64;
 
 /// Preview tint of the engine's single mask layer, i.e. of the edit-permission area.

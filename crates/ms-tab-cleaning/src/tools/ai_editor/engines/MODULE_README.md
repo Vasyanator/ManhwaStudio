@@ -157,7 +157,7 @@ functions with unit tests, not conditionals inside the drawing code.
   (`catalog_gated_repos_missing`, `catalog_bundle_missing`, `catalog_job_running`,
   `catalog_switch_block_reason`); the settings-file rules re-exported from `region_edit_v2::engine_settings_file`
   (`read_settings_file` quarantines a damaged file, `SettingsSaver` debounces, retries with
-  backoff and flushes at teardown); `mask_for_run`; the Stable-Diffusion.cpp runtime pieces
+  backoff and flushes at teardown); `mask_for_run` (re-exported from `region_edit_v2::engine`); the Stable-Diffusion.cpp runtime pieces
   (`SdCppRunOptions`, `SdCppRunJob`, the runtime switch, readiness line, options and unload
   widgets). Nothing there names a model. Own `MODULE_README.md`.
 - `lama/`: the «Lama» engine — a DIRECTORY for the same reason `flux2_klein/` is one, and the source
@@ -233,7 +233,7 @@ functions with unit tests, not conditionals inside the drawing code.
   download) INVALIDATE the held answer (`Flux2KleinEngine::invalidate_forecast`).
 - FLUX.2 klein's `whole_region` is a WORKING MODE that is DERIVED FROM THE PAINTED MASK and is not a
   setting: there is no switch, no persisted field and no `MemoryPresetValues` entry for it, and
-  `mask_for_run` (`shared/region_mask.rs`) is the ONLY place the decision is made — it returns the wire buffer and the flag
+  `mask_for_run` (`region_edit_v2/engine.rs`, re-exported through `shared`) is the ONLY place the decision is made — it returns the wire buffer and the flag
   together, so the two can never disagree. An empty layer means "edit the whole region" and yields a
   SOLID mask (every byte `255`) with `whole_region = true`, because the backend refuses that flag
   unless the mask really is uniform; anything painted means "edit only what is under it" and travels

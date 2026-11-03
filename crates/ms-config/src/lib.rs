@@ -877,6 +877,22 @@ pub fn ai_api_edit_settings_path() -> PathBuf {
     data_dir().join("ai_api_edit_settings.json")
 }
 
+/// The «Постобработка» settings (feather and colour match of a raw region-edit answer) of the
+/// «ИИ-редактор области» tool: ONE file for the whole tool, whichever engine produced the result
+/// (the region-edit host owns them, `region_edit_v2::postprocess_store` in `ms-tab-cleaning`).
+/// Kept out of `user_config.json` for the same reason as the engine files above.
+#[must_use]
+pub fn ai_editor_postprocess_settings_path() -> PathBuf {
+    data_dir().join("ai_editor_postprocess_settings.json")
+}
+
+/// The «Постобработка» settings of the «ИИ редактирование (API)» tool, separate from the
+/// «ИИ-редактор области» ones (each hosted tool has its own), for the same reasons.
+#[must_use]
+pub fn ai_api_edit_postprocess_settings_path() -> PathBuf {
+    data_dir().join("ai_api_edit_postprocess_settings.json")
+}
+
 /// Root of the reusable watermark LIBRARY: one self-contained directory per entry
 /// (metadata JSON, the `c`/`s` planes, the correlation template and the calibration
 /// crops that produced it).
@@ -3501,6 +3517,20 @@ mod tests {
         assert_ne!(fibo2_edit_dir(), qwen_image21_dir());
         assert_ne!(fibo2_edit_settings_path(), qwen_image21_settings_path());
         assert_ne!(fibo2_edit_dir(), flux3_klein_dir());
+    }
+
+    /// The two hosted tools' «Постобработка» files are frozen, distinct from each other and from
+    /// every engine settings file they migrate from.
+    #[test]
+    fn the_postprocess_settings_paths_are_frozen_and_distinct() {
+        assert!(ai_editor_postprocess_settings_path().ends_with("ai_editor_postprocess_settings.json"));
+        assert!(ai_api_edit_postprocess_settings_path().ends_with("ai_api_edit_postprocess_settings.json"));
+        let mut engine_files = vec![flux3_klein_settings_path(), fibo2_edit_settings_path(), qwen_image21_settings_path(), ai_api_edit_settings_path()];
+        engine_files.extend(Flux2Variant::all().into_iter().map(flux2_klein_settings_path));
+        for post in [ai_editor_postprocess_settings_path(), ai_api_edit_postprocess_settings_path()] {
+            assert!(!engine_files.contains(&post), "{} collides with an engine file", post.display());
+        }
+        assert_ne!(ai_editor_postprocess_settings_path(), ai_api_edit_postprocess_settings_path());
     }
 
     #[test]

@@ -13,9 +13,10 @@ Main responsibilities:
 - own `Flux2KleinSettings`, its defaults, its clamping (`normalized`) and the JSON
   body it puts on the wire (`params`, which also names the variant's shared prompt library,
   the precision order and — download mode only — the encoder source; the persisted «Нет»
-  stash `uncached_prompt` never travels); the «Постобработка» values are the shared
-  `ms_region_postprocess::PostprocessSettings`, embedded FLATTENED (`postprocess`) so the
-  file keeps its historic flat keys, and they never reach the wire (the host applies them);
+  stash `uncached_prompt` never travels); the «Постобработка» values are NOT this engine's:
+  the host owns them (`region_edit_v2::postprocess_store`), and the four flat keys an older
+  document carries are dropped on load like any unknown key, read once and read-only by the
+  host's migration;
 - own the dtype vocabulary and the persisted step ids (`step_choice`);
 - migrate a document written before the step axes existed (`legacy_memory_steps`,
   which owns the placement -> step-pair table; the backend refuses those fields);
@@ -455,13 +456,6 @@ pub(super) struct Flux2KleinSettings {
     /// the painted mask by it (an ellipse, on the run worker) into the LATENT mask the model
     /// sees. Ignored in a whole-region run, which has no contour to grow.
     pub(super) mask_dilate_px: u32,
-    /// «Постобработка»: feather and colour match, applied by the HOST to the raw run answer
-    /// (`AiEngine::postprocess_settings`), never sent to the backend. FLATTENED, so its keys
-    /// (`mask_feather_px`, `color_match`, `color_match_local_pct`, `color_match_scale_px`) are
-    /// the very top-level keys this document always had, at the same place; its own
-    /// `#[serde(default)]` reads every absent one as the shared default.
-    #[serde(flatten)]
-    pub(super) postprocess: PostprocessSettings,
     /// «Внимание только к маске»: the prompt acts only on the masked area, so the model
     /// cannot apply the instruction to a matching object OUTSIDE the mask.
     ///
@@ -533,8 +527,6 @@ impl Default for Flux2KleinSettings {
             // keeping it off the GPU leaves the video memory to the model that runs every step.
             encoder_on_cpu: true,
             mask_dilate_px: 16,
-            // The one owner of the post-processing defaults is `ms_region_postprocess`.
-            postprocess: PostprocessSettings::default(),
             // On: a prompt that may also act outside the mask can edit a matching object
             // the user never selected, and painting a mask says "only here".
             text_attention_in_mask: true,
@@ -621,7 +613,6 @@ impl Flux2KleinSettings {
             text_encoder_fp8: self.text_encoder_fp8 && !self.gguf_text_encoder_in_effect(),
             encoder_on_cpu: self.encoder_on_cpu,
             mask_dilate_px: self.mask_dilate_px.min(FLUX2_DILATE_MAX),
-            postprocess: self.postprocess.normalized(),
             text_attention_in_mask: self.text_attention_in_mask,
             variant_count: normalize_variant_count(self.variant_count),
             runtime: self.runtime().wire().to_string(),
@@ -1102,7 +1093,6 @@ mod tests {
         assert!((settings.strength - 1.0).abs() < f32::EPSILON);
         assert!(!settings.use_seed);
         assert_eq!(settings.mask_dilate_px, 16);
-        assert_eq!(settings.postprocess, PostprocessSettings::default(), "the shared post-processing defaults");
         assert_eq!(settings.step_choice(), StepChoice::default(), "«Авто» / «Авто»");
         // Quantizing the text encoder is never defaulted on.
         assert!(!settings.text_encoder_fp8);
@@ -1140,7 +1130,6 @@ mod tests {
             guidance_scale: f32::NAN,
             strength: 0.0,
             mask_dilate_px: 999,
-            postprocess: PostprocessSettings { mask_feather_px: 999, color_match: true, color_match_local_pct: 101, color_match_scale_px: 97 },
             vram_step: "turbo".to_string(),
             ram_step: " keep ".to_string(),
             dtype: "nonsense".to_string(),
@@ -1154,9 +1143,6 @@ mod tests {
         assert!((norm.guidance_scale - 1.0).abs() < f32::EPSILON);
         assert!((norm.strength - FLUX2_STRENGTH_MIN).abs() < f32::EPSILON);
         assert_eq!(norm.mask_dilate_px, FLUX2_DILATE_MAX);
-        // The post-processing ranges are `ms_region_postprocess`'s; `normalized()` delegates.
-        assert_eq!(norm.postprocess, settings.postprocess.normalized());
-        assert_eq!(norm.postprocess.mask_feather_px, ms_region_postprocess::FEATHER_MAX_PX);
         assert_eq!(norm.vram_step, "auto", "an unknown step id normalizes to «Авто»");
         assert_eq!(norm.ram_step, "keep", "a padded known id is kept");
         assert_eq!(norm.dtype, "bfloat16");
@@ -1405,12 +1391,13 @@ mod tests {
         assert!(!round.text_attention_in_mask, "an explicit `false` is kept");
     }
 
-    /// The post-processing values live in the flattened `postprocess` block, but the FILE keeps
-    /// the flat keys every older build wrote: an old document loads its values from them, a
-    /// document without them reads the shared defaults, and saving writes the same flat keys
-    /// (with the same values) back — no nested object, no renamed key.
+    /// A document written while the «Постобработка» values were this engine's (four flat keys)
+    /// still loads with every other value intact, and the next save writes it without them: the
+    /// host owns them now and adopted them read-only (`region_edit_v2::postprocess_store`). A
+    /// wrong type in one of those keys no longer damages the engine's document: the key is
+    /// unknown to it.
     #[test]
-    fn an_old_flat_post_processing_document_loads_its_values_and_saves_the_same_keys() {
+    fn a_document_with_the_legacy_post_keys_still_loads() {
         let old = json!({
             "prompt": "remove the text",
             "mask_dilate_px": 9,
@@ -1421,23 +1408,14 @@ mod tests {
         });
         let loaded = loaded_settings(&old);
         assert_eq!(loaded.mask_dilate_px, 9);
-        assert_eq!(
-            loaded.postprocess,
-            PostprocessSettings { mask_feather_px: 5, color_match: false, color_match_local_pct: 35, color_match_scale_px: 48 },
-            "every flat key lands in the flattened block"
-        );
+        assert_eq!(loaded.prompt, "remove the text");
         let written = serde_json::to_value(&loaded).expect("serialize");
         let object = written.as_object().expect("the settings serialize as an object");
-        assert!(object.get("postprocess").is_none(), "the block is flattened, never nested");
-        for key in ["mask_dilate_px", "mask_feather_px", "color_match", "color_match_local_pct", "color_match_scale_px"] {
-            assert_eq!(object.get(key), old.get(key), "`{key}` is written back flat with its value");
+        assert_eq!(object.get("mask_dilate_px"), Some(&json!(9)), "the engine's own key is written back");
+        for key in ["mask_feather_px", "color_match", "color_match_local_pct", "color_match_scale_px", "postprocess"] {
+            assert!(object.get(key).is_none(), "`{key}` is no engine setting any more");
         }
-        let without = loaded_settings(&json!({ "prompt": "remove the text" }));
-        assert_eq!(without.postprocess, PostprocessSettings::default(), "absent keys read the shared defaults");
-        let partial = loaded_settings(&json!({ "color_match": false }));
-        assert_eq!(partial.postprocess, PostprocessSettings { color_match: false, ..PostprocessSettings::default() }, "one key does not cost the others");
-        // A wrong type inside the flattened block is still a damaged document (moved aside).
-        assert!(settings_from_json(&json!({ "mask_feather_px": "wide" })).is_err());
+        assert!(settings_from_json(&json!({ "mask_feather_px": "wide" })).is_ok(), "an unknown key never damages the document");
     }
 
     /// «Энкодер на CPU» defaults ON — for a fresh document AND for one written before the
@@ -1756,8 +1734,10 @@ mod tests {
         // Every field the previous build persisted that is still a setting. A field that
         // disappears from this list silently drops a user setting on the next save. The five
         // retired memory-placement fields left it on purpose: they migrate into the two step
-        // axes once (`legacy_memory_steps`) and are written out without them.
-        const HISTORIC_KEYS: [&str; 21] = [
+        // axes once (`legacy_memory_steps`) and are written out without them. So did the
+        // «Постобработка» keys (`mask_feather_px`, `color_match` and the two local ones): the
+        // host owns them and adopts an older file's values once (`postprocess_store`).
+        const HISTORIC_KEYS: [&str; 19] = [
             "source_mode",
             "text_encoder_path",
             "uncensored_text_encoder",
@@ -1777,8 +1757,6 @@ mod tests {
             "vae_tiling",
             "text_encoder_fp8",
             "mask_dilate_px",
-            "mask_feather_px",
-            "color_match",
         ];
         let document =
             serde_json::to_value(Flux2KleinSettings::default()).expect("serialize the defaults");
@@ -1794,18 +1772,17 @@ mod tests {
         // Key order (`serde_json` without `preserve_order`). All are ADDITIVE: the variant
         // came with the second engine, «Внимание только к маске» with the pinned run
         // options, the two step axes with the large-model manager and «Энкодер на CPU» with
-        // the encoder placement, the two local colour-match values with the local match, the
-        // two weight formats with the GGUF quants (the encoder source stays the historic
+        // the encoder placement, the two weight formats with the GGUF quants (the encoder source stays the historic
         // `uncensored_text_encoder` bool, no new key), the «Нет» stash with the shared prompt
         // library, the runtime switch and the sd.cpp options with Stable-Diffusion.cpp; a
         // document without any of them still loads (`#[serde(default)]`). The runtime
         // `installed_formats` is never written (`serde(skip)`).
         assert_eq!(
             added,
-            ["color_match_local_pct", "color_match_scale_px", "encoder_on_cpu", "ram_step", "runtime", "sdcpp", "text_attention_in_mask", "text_encoder_format", "transformer_format", "uncached_prompt", "variant", "variant_count", "vram_step"],
-            "only the variant, the run option, the two step axes, the encoder placement, the local colour match, the two weight formats, the «Нет» stash, the runtime and the sd.cpp options were added"
+            ["encoder_on_cpu", "ram_step", "runtime", "sdcpp", "text_attention_in_mask", "text_encoder_format", "transformer_format", "uncached_prompt", "variant", "variant_count", "vram_step"],
+            "only the variant, the run option, the two step axes, the encoder placement, the two weight formats, the «Нет» stash, the runtime and the sd.cpp options were added"
         );
-        for retired in ["placement", "low_cpu_mem_usage", "vae_slicing", "unload_transformer_before_vae", "unload_text_encoder_after_encode"] {
+        for retired in ["placement", "low_cpu_mem_usage", "vae_slicing", "unload_transformer_before_vae", "unload_text_encoder_after_encode", "mask_feather_px", "color_match", "color_match_local_pct", "color_match_scale_px"] {
             assert!(!object.contains_key(retired), "the retired `{retired}` must not be written back");
         }
 

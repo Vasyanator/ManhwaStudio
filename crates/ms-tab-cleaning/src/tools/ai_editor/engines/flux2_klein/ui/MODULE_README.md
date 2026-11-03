@@ -17,8 +17,8 @@ cache line, the translator and library toggles; the library fold = the shared pr
 «Экспорт», «Импорт» and the outcome / migration lines)
 -> «Сила изменения» -> the READINESS line -> three SIBLING collapsible sections
 («Установка модели» / «Память и скорость» / «Для экспертов») -> the mask note
--> «Постобработка» (the shared `draw_postprocess_section`, LAST: it docks at the bottom)
 ```
+The host draws its «Постобработка» section under this body (`region_edit_v2`).
 
 On Stable-Diffusion.cpp the same order holds with the PyTorch-only parts left out: the prompt
 block without the cache row, line and library; «Сила изменения»; the sd.cpp readiness line
@@ -73,10 +73,9 @@ never work started from inside a widget closure.
   (`mask_dilate_px`) and the precision / VAE tiling / fp8-encoder switches; the fp8 switch is
   closed, showing its effective value (off) with the reason, while a GGUF encoder format is in
   effect (D8). The feather and the
-  colour match are NOT here: they are the host's post-process, drawn by the shared
-  «Постобработка» section (`../../shared/postprocess_section.rs`) over
-  `Flux2KleinSettings::postprocess`; its edits raise `Flux2PanelCtx::postprocess_changed` (a save,
-  no forecast question), never `settings_changed`. `advanced.rs` holds the panel's only gated non-button
+  colour match are NOT here: they are the host's post-process and its own «Постобработка»
+  section (`region_edit_v2/postprocess_section.rs`), outside this panel and this engine's
+  settings. `advanced.rs` holds the panel's only gated non-button
   control: `guidance_scale`, closed on a distilled checkpoint.
 - `mask_hint.rs`: the mask hint the body closes with. The progress bar is the shared
   `draw_stream_progress`, called from `draw_flux2_progress_section` in `mod.rs`.

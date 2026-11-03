@@ -3,8 +3,9 @@
 ## Purpose
 The cloud image-edit layer: send a region of a page (plus a prompt and an optional mask) to a
 hosted image model, or to the user's own OpenAI-compatible images server, and get back EXACTLY
-the region's size, changed only inside the mask. Consumer: the cleaning tab's API editing tool
-(through the region-edit host). It owns the provider / model catalogue, the size-rule data, the
+the region's size: the provider's own pixels, never composited here. Consumer: the cleaning tab's API editing tool
+(through the region-edit host, which composites the answer inside the painted mask with the
+shared «Постобработка», `ms-region-postprocess`). It owns the provider / model catalogue, the size-rule data, the
 size-exact pipeline and the HTTP request descriptions the adapters produce.
 
 ## Architecture
@@ -18,7 +19,7 @@ caller: k = cleaning geometry upscale_factor_for(W, H, frame_constraints(offer.r
        over crate::http::UreqTransport       (the shared transport: agents, caps, timeouts)
   -> pipeline::finish(request, prepared, bytes)
                                             bounded decode; size != (kW, kH) -> SizeMismatch;
-                                            downscale_box /k; composite_feathered; alpha 255; W x H
+                                            downscale_box /k; alpha 255; W x H (raw)
 ```
 `pipeline::run_image_edit` is the whole run on a worker thread: `KeyMissing` check, `prepare`,
 `adapters::protocol_for(shape)`, `executor::execute`, a cancel check (an answer that arrived
@@ -39,11 +40,10 @@ credential store only behind `keys.rs` / `key_state.rs`.
   `SizeParamStyle`, `max_extra_references` (sources at the rows and in
   `dev-docs/image_edit/references.md`), retirement dates, the deliberate-exclusion list (file
   header).
-- `request.rs`: `RgbaRegion` (validated), `ImageEditRequest`, `EndpointChoice`, `MaskBlend`,
+- `request.rs`: `RgbaRegion` (validated), `ImageEditRequest`, `EndpointChoice`,
   `ImageEditOutcome`, `ImageEditStage`, `CancelFlag`.
 - `codec.rs`: RGB PNG encode, reference PNG encode (RGBA only when translucent), native-mask
   PNG per `MaskPolarity`, bounded decode.
-- `composite.rs`: `composite_feathered`.
 - `pipeline.rs`: `prepare` / `finish`, endpoint resolution, `run_image_edit` (native run over
   the executor; `run_with` takes the transport so tests script it).
 - `executor.rs` (native, crate-private): `execute` drives the `EditProtocol` steps over the
@@ -87,10 +87,13 @@ credential store only behind `keys.rs` / `key_state.rs`.
   image's own `k` (replicate, all four channels) and sent AFTER the edited image in the
   adapter's list field; a single-image endpoint refuses it (`adapters::refuse_reference`). A
   nonzero count needs documented multi-image input for that exact model / endpoint AND a list
-  field in its adapter (a test submits every such offer). It never touches the composite.
-- **Composite.** alpha = `box_blur_u8(dilate_square(mask, dilate), feather)`; pixels farther
-  than `dilate + feather` from paint are bit-identical to the source; an empty mask (`None` or
-  all zero) means the whole region. Applied for every provider, mask-capable ones included.
+  field in its adapter (a test submits every such offer). It never changes the answer's
+  mapping back.
+- **No composite here.** `finish` returns the provider's pixels (box-downscaled by `k`, alpha
+  forced to 255) for EVERY provider, mask or not: outside the mask they may differ from the
+  source (a re-rendering provider drifts colours and line art). The mask only tells a
+  mask-capable provider what it may change; the caller owns the blend back (the cleaning host:
+  inward feather and colour match on the painted mask, an empty mask = the whole region).
 - **Sent image** is RGB PNG (alpha dropped: `OpenAI` reads image alpha as a mask). The native
   mask (`EditCall::mask`, 255 = editable) goes only to `Soft` / `Hard` offers when something
   is painted; `HardRequired` offers get a full mask when nothing is. Polarity is the adapter's
@@ -147,7 +150,7 @@ credential store only behind `keys.rs` / `key_state.rs`.
   adapter for the `ApiShape`; i18n only if a label is localized.
 - Add or correct a model / size rule: `catalog.rs` row (+ `size_rule.rs` constant with its
   source); keep `SizeEvidence` honest; update the pinned tests.
-- Change the size pipeline: `pipeline.rs` (with `codec.rs`, `composite.rs`).
+- Change the size pipeline: `pipeline.rs` (with `codec.rs`).
 - Add an API shape: `adapters/` (file + `protocol_for` arm); image-edit HTTP policy (timeouts,
   retries, polling, caps, which origin may get the key): `executor.rs`; the transport itself
   (agents, redirects, header forms, the origin comparison, log digest): `crate::http`; a provider host that may receive the key

@@ -19,7 +19,9 @@ Key structures:
 Key functions:
 - `RegionFrame::update()`: the whole per-frame pass, run from `CleaningTool::draw_overlay_ui`
 - `RegionFrame::set_constraints()`, `set_mask_layers()`, `set_allows_empty_mask()`: what a host
-  pushes into the frame when the active consumer changes, or when its parameters do (D16)
+  pushes into the frame when the active consumer changes, or when its parameters do (D16); an
+  equal layer count keeps the painted masks, the marks and the undo history (only the tints and
+  names change), another count re-creates the stack and is refused on a locked frame
 - `page_source_size()`: the source-pixel size of a page, i.e. the space `rect_px` lives in
 - `RegionFrame::drag_active()`: whether a gesture of the frame is in flight
 - `RegionFrame::replace_result_image()`, `set_result_settling()`: the host's live re-derivation of
@@ -30,7 +32,7 @@ Key functions:
   variants as the frame sees them: one row to draw, one result layer to show
 - `derive_lock()`, `derive_visual()`, `derive_buttons()`, `stroke_erases()`,
   `result_hidden()`, `chrome_hidden()`, `processing_scrim_shown()`, `keep_in_view_px()`,
-  `initial_marks_radius()`: the pure rules
+  `initial_marks_size()`, `marks_disc_center_px()`: the pure rules
 - `variant_row_layout()`, `variant_combo()`, `variant_label()`: the variant switcher, the two
   last ones shared with the dock panel
 - `fold_pending()`: queued panel requests, dropped when the frame no longer allows them
@@ -98,7 +100,8 @@ const BUTTONS_H: f32 = 24.0;
 /// Height of the variant switcher row, in screen points.
 const VARIANTS_H: f32 = 24.0;
 /// Width of the switcher's combo, in screen points: «Генерация #12: 1/8» and the English label
-/// fit with room for the arrow, and the three parts stay inside `CHROME_MIN_W`.
+/// fit with room for the arrow, and the three parts stay inside `CHROME_MIN_W`. A label carrying
+/// an engine name may not fit: `variant_combo` truncates it and shows it whole on hover.
 const VARIANT_COMBO_W: f32 = 240.0;
 /// Height of the status line below the button row, in screen points.
 const STATUS_H: f32 = 18.0;
@@ -179,22 +182,37 @@ pub enum PaintTarget {
 /// the preset palette the marks picker offers.
 const DEFAULT_MARKS_COLOR: Color32 = Color32::from_rgb(230, 30, 30);
 
-/// The marks brush radius the first switch to marks mode starts from: a quarter of the mask
-/// brush the user had, and never less than one pixel. Marks are thin annotations (arrows,
-/// outlines) drawn next to a mask that covers whole areas, so a brush 4x smaller is the useful
-/// default; afterwards each brush keeps its own radius.
+/// The marks brush SIZE (a diameter, see `RegionFrame::marks_brush`) the first switch to marks
+/// mode starts from: half the mask brush's RADIUS, and never less than one pixel. The mask
+/// disc is `2r + 1` px wide, so the marks stroke starts about a quarter of the mask stroke's
+/// width: marks are thin annotations (arrows, outlines) drawn next to a mask that covers whole
+/// areas. Afterwards each brush keeps its own value.
 #[must_use]
-fn initial_marks_radius(mask_radius: usize) -> usize {
-    (mask_radius / 4).max(1)
+fn initial_marks_size(mask_radius: usize) -> usize {
+    (mask_radius / 2).max(1)
 }
 
-/// A fresh marks brush starting at `initial_marks_radius` of `mask_brush`.
+/// A fresh marks brush starting at `initial_marks_size` of `mask_brush`.
 #[must_use]
 fn marks_brush_from(mask_brush: &MaskBrush) -> MaskBrush {
     let mut brush = MaskBrush::default();
     // The answer says whether the clamp changed anything; a fresh brush has nothing to compare.
-    brush.set_radius_px(initial_marks_radius(mask_brush.radius_px()));
+    brush.set_radius_px(initial_marks_size(mask_brush.radius_px()));
     brush
+}
+
+/// The centre, in continuous region-pixel coordinates (pixel `x` spans `x..x + 1`), of the
+/// marks dot `diameter` px wide that a stroke anchored at pixel `anchor` paints: the anchor
+/// pixel's centre for an odd diameter, its top-left corner for an even one (the rule of
+/// `layers::Disc::of_diameter`). The cursor ring is drawn there so it encloses exactly the
+/// pixels the next stamp will set.
+#[must_use]
+fn marks_disc_center_px(anchor: (i32, i32), diameter: usize) -> (f32, f32) {
+    let shift = if diameter.is_multiple_of(2) { 0.0 } else { 0.5 };
+    // The anchor comes from `scene_pointer_to_image_px`, which clamps into `0..size`, so the
+    // negative branch of the conversion cannot be taken; `0` keeps it total.
+    let coord = |v: i32| px_f32(usize::try_from(v).unwrap_or(0)) + shift;
+    (coord(anchor.0), coord(anchor.1))
 }
 
 /// A `cleaning.frame.marks_rect` rectangle in flight: both corners in region pixels, and whether
@@ -597,7 +615,10 @@ pub struct RegionFrame {
     /// The mask brush. Its radius is independent of the marks brush's.
     brush: MaskBrush,
     /// The marks brush, `None` until the first switch to `PaintTarget::Marks`, which creates it
-    /// at `initial_marks_radius` of the mask brush; it keeps its own radius from then on.
+    /// at `initial_marks_size` of the mask brush; it keeps its own value from then on. Its
+    /// `radius_px()` is read as a DIAMETER: the marks stroke and the Ctrl rectangle's walls are
+    /// exactly that many pixels wide (`MaskStack::paint_marks_segment`), while the mask brush's
+    /// value stays a radius like every other `MaskBrush`.
     marks_brush: Option<MaskBrush>,
     /// What a stroke paints into right now.
     paint_target: PaintTarget,
@@ -727,13 +748,31 @@ impl RegionFrame {
 
     /// Publishes the mask layers of the consumer that is active now (D16).
     ///
-    /// Re-creates the mask stack over the CURRENT geometry whenever the declaration differs, so
-    /// every layer ends up empty and the previews take the new tints. That destroys painted work,
-    /// which is why the call is REFUSED (logged, and otherwise a no-op) unless the frame is free:
-    /// a non-empty stack locks the frame, and D15 forbids a consumer switch under that lock for
-    /// this very reason. An identical declaration is a no-op and never disturbs the stack.
+    /// Three cases, by what the new declaration would do to painted work:
+    /// - identical: a no-op that never disturbs the stack;
+    /// - the SAME layer count: the layers keep their pixels, their counters, the active index,
+    ///   the marks and the whole undo history, and only take the new tints and names
+    ///   (`MaskStack::retint`). Nothing is destroyed, so it is allowed under any lock;
+    /// - another count: the stack is re-created over the CURRENT geometry, every layer empty.
+    ///   That destroys painted work, so it is REFUSED (logged, otherwise a no-op) unless the
+    ///   frame is free; the host's switch rule (D15, `RegionEditHost::engine_switch_refusal`)
+    ///   never asks for it on a locked frame.
     pub fn set_mask_layers(&mut self, layers: &[MaskLayerSpec]) {
         if self.layers == layers {
+            return;
+        }
+        if self.layers.len() == layers.len() {
+            if self.masks.retint(&layer_tints(layers)) {
+                self.layers = layers.to_vec();
+            } else {
+                // `layers` is always exactly as long as the stack has layers; restated here so
+                // a broken invariant is reported rather than leaving names and tints apart.
+                ms_log::runtime_log::log_error(format!(
+                    "[region-edit-v2] the mask stack has {} layer(s) but the frame declares {}; the new tints are refused",
+                    self.masks.layer_count(),
+                    self.layers.len()
+                ));
+            }
             return;
         }
         if !self.lock().is_free() {
@@ -965,8 +1004,8 @@ impl RegionFrame {
     }
 
     /// Switches what the brush paints into. The first switch to `Marks` creates the marks
-    /// brush at a quarter of the mask brush's radius (`initial_marks_radius`); later switches
-    /// keep both radii as the user left them. A gesture in flight is ended without commit.
+    /// brush at half the mask brush's radius, read as a diameter (`initial_marks_size`); later
+    /// switches keep both values as the user left them. A gesture in flight is ended without commit.
     pub fn set_paint_target(&mut self, target: PaintTarget) {
         if target == self.paint_target {
             return;
@@ -1615,7 +1654,8 @@ impl RegionFrame {
         };
         let from = self.last_paint_px.unwrap_or(to);
         let erase = stroke_erases(hit.action == input::FRAME_ERASE, self.erase);
-        let radius = self.active_brush().radius_px();
+        // A radius for the mask writer, a diameter for the marks writer (`marks_brush`).
+        let size = self.active_brush().radius_px();
         // One snapshot per stroke, taken before the first segment reaches the buffer, into the
         // one history both layers share.
         match self.paint_target {
@@ -1623,24 +1663,24 @@ impl RegionFrame {
                 if starting {
                     self.masks.push_undo();
                 }
-                self.masks.paint_segment(from, to, radius, erase);
+                self.masks.paint_segment(from, to, size, erase);
             }
             PaintTarget::Marks => {
                 if starting {
                     self.masks.push_marks_undo();
                 }
-                self.masks.paint_marks_segment(from, to, radius, self.marks_color, erase);
+                self.masks.paint_marks_segment(from, to, size, self.marks_color, erase);
             }
         }
         self.last_paint_px = Some(to);
         ui.ctx().request_repaint();
     }
 
-    /// Wall thickness of a marks rectangle, in region pixels: the marks brush's DIAMETER, so a
-    /// rectangle reads as a stroke of the same brush.
+    /// Wall thickness of a marks rectangle, in region pixels: the marks brush's size, which is
+    /// a diameter (`marks_brush`), so a wall is exactly as wide as a stroke of the same brush.
     #[must_use]
     fn marks_rect_thickness(&self) -> usize {
-        self.active_brush().radius_px().saturating_mul(2).max(1)
+        self.active_brush().radius_px().max(1)
     }
 
     /// Commits a released marks rectangle into the marks layer as ONE undo step.
@@ -1685,8 +1725,10 @@ impl RegionFrame {
     /// canvas view, and the frame's `Area` is not the canvas — a ring requested from that hook
     /// could therefore never appear over the one rectangle it belongs to.
     /// Nothing is drawn while a stroke could not reach the mask, so the ring never advertises
-    /// an edit the frame would refuse. The ring is the CURRENT brush's; in marks mode a thin
-    /// cross of the marks colour marks its centre.
+    /// an edit the frame would refuse. The ring is the CURRENT brush's: in mask mode
+    /// `MaskBrush`'s own radius ring at the pointer; in marks mode a ring of HALF the marks size
+    /// (a diameter, `marks_brush`) around the centre of the dot the next stamp will paint
+    /// (`marks_disc_center_px`), with a thin cross of the marks colour on that centre.
     fn paint_brush_cursor(&self, ui: &mut egui::Ui, body: &egui::Response, frame_screen: Rect, rect_px: OverlayRectPx) {
         if !self.mask_paintable() || self.painting_suppressed || !body.contains_pointer() {
             return;
@@ -1699,9 +1741,25 @@ impl RegionFrame {
         else {
             return;
         };
-        self.active_brush().draw_circle_cursor_on_image(ui, frame_screen, [rect_px.w, rect_px.h], pointer);
-        if self.paint_target == PaintTarget::Marks && frame_screen.contains(pointer) {
-            render::paint_crosshair(ui.painter(), pointer, self.marks_color);
+        let image_size = [rect_px.w, rect_px.h];
+        match self.paint_target {
+            PaintTarget::Mask => self.active_brush().draw_circle_cursor_on_image(ui, frame_screen, image_size, pointer),
+            PaintTarget::Marks => {
+                if !frame_screen.contains(pointer) || rect_px.w == 0 || rect_px.h == 0 {
+                    return;
+                }
+                let diameter = self.active_brush().radius_px().max(1);
+                // The same pointer -> pixel mapping the stroke uses, so the ring sits on the dot
+                // the stamp will actually paint.
+                let anchor = super::super::base::scene_pointer_to_image_px(pointer, frame_screen, image_size);
+                let (cx, cy) = marks_disc_center_px(anchor, diameter);
+                let scale = vec2(frame_screen.width() / px_f32(rect_px.w), frame_screen.height() / px_f32(rect_px.h));
+                let center = frame_screen.min + vec2(cx * scale.x, cy * scale.y);
+                let radius = px_f32(diameter) * 0.5 * (scale.x + scale.y) * 0.5;
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                render::paint_brush_ring(ui.painter(), center, radius);
+                render::paint_crosshair(ui.painter(), center, self.marks_color);
+            }
         }
     }
 
@@ -1862,21 +1920,43 @@ fn variant_row_layout(row: Rect) -> [Rect; 3] {
     [cell(left, BUTTONS_H), cell(combo_left, VARIANT_COMBO_W), cell(combo_left + VARIANT_COMBO_W + BUTTON_GAP, BUTTONS_H)]
 }
 
-/// The label of one variant: «Генерация #X: N/Y». Resolved per call, so it follows a language
-/// switch.
+/// The label of one variant: «Генерация #X: N/Y», or «Генерация #X: N/Y · <engine>» when
+/// `engine` names the engine that produced it (`VariantRow::engine_titles`: only while the held
+/// variants come from two or more engines). Resolved per call, so it follows a language switch.
 #[must_use]
-pub(super) fn variant_label(pos: VariantPos) -> String {
-    tf!("cleaning.region_frame.variant_label", generation = pos.generation, n = pos.n, of = pos.of)
+pub(super) fn variant_label(pos: VariantPos, engine: Option<&str>) -> String {
+    match engine {
+        Some(engine) => tf!("cleaning.region_frame.variant_engine_label", generation = pos.generation, n = pos.n, of = pos.of, engine = engine),
+        None => tf!("cleaning.region_frame.variant_label", generation = pos.generation, n = pos.n, of = pos.of),
+    }
+}
+
+/// The label of flat variant `index` of `row`, engine name included while the row carries them.
+#[must_use]
+fn row_variant_label(row: &VariantRow, index: usize) -> String {
+    let engine = row.engine_titles.as_ref().and_then(|titles| titles.get(index)).map(String::as_str);
+    row.order.pos(index).map_or_else(String::new, |pos| variant_label(pos, engine))
 }
 
 /// The variant combo, shared by the chrome row and the dock panel. Returns the pick when the
 /// user chose another variant. The wheel over it cycles the variants and wraps, as the arrows do.
 ///
+/// The selected text is TRUNCATED to the combo's width: with an engine name it may be longer
+/// than the frame's fixed `VARIANT_COMBO_W`, and egui's default would either wrap it onto a
+/// second line (a vertical layout, or the panel's wrapping row: `Ui::wrap_mode`,
+/// `egui-0.36.2/src/ui.rs:589-606`), growing the button out of its 24 pt row, or extend the
+/// button past its cell. `ComboBox::truncate` (`egui-0.36.2/src/containers/combo_box.rs:180`) lays
+/// the text out against the available width (`:350-358`) and elides it. The full label is the
+/// hover text while engine names are shown; the popup rows lay out unwrapped (`:411`), whole.
+///
 /// Its popup is a `Foreground` area of its own, so the frame's clip rect does not cut it
 /// (`egui-docs/06-overlays.md` §7).
 pub(super) fn variant_combo(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, row: &VariantRow) -> Option<VariantPick> {
     let mut flat = row.shown;
-    ms_widgets::WheelComboBox::from_id_salt(id_salt).width(width).show_index(ui, &mut flat, row.order.len(), |index| row.order.pos(index).map_or_else(String::new, variant_label));
+    let response = ms_widgets::WheelComboBox::from_id_salt(id_salt).width(width).truncate().show_index(ui, &mut flat, row.order.len(), |index| row_variant_label(row, index));
+    if row.engine_titles.is_some() {
+        response.on_hover_text(row_variant_label(row, row.shown));
+    }
     (flat != row.shown).then_some(VariantPick::At(flat))
 }
 
@@ -2117,9 +2197,9 @@ mod tests {
         use super::super::variants::{Variant, VariantStore};
         let image = Arc::new(egui::ColorImage::filled([2, 2], Color32::WHITE));
         let mut store = VariantStore::default();
-        store.push_generation(Variant::final_pixels(Arc::clone(&image)), 1);
-        store.push_generation(Variant::final_pixels(image), 1);
-        store.row().expect("two variants make a row")
+        store.push_generation(Variant::final_pixels(Arc::clone(&image), 0), 1);
+        store.push_generation(Variant::final_pixels(image, 0), 1);
+        store.row(|_| String::new()).expect("two variants make a row")
     }
 
     /// The row takes hitbox height exactly while it is drawn: with a result and a row.
@@ -2157,6 +2237,24 @@ mod tests {
             outcome = frame.update(ui.ctx(), &canvas, FrameHost { panel_rects: &[], page_count: 1, input });
         });
         assert_eq!(outcome.variant, None, "no row: nothing to pick from");
+    }
+
+    /// The engine name joins the label only when the caller passes one.
+    #[test]
+    fn variant_label_names_the_engine_only_when_given() {
+        // The text checks below read the PROCESS-GLOBAL catalog, which degrades to the bare key
+        // with none installed: install the reference one under the shared lock.
+        let _locale_guard = ms_config::locale_store::GLOBAL_LOCALE_LOCK.lock().expect("locale lock");
+        let en = ms_i18n::LocaleTag::parse("en").expect("en tag is valid");
+        ms_i18n::set_locale(&en).expect("en catalog installs");
+        let pos = VariantPos { generation: 2, n: 1, of: 3 };
+        assert_eq!(variant_label(pos, None), tf!("cleaning.region_frame.variant_label", generation = 2, n = 1, of = 3));
+        let named = variant_label(pos, Some("LaMa"));
+        assert_eq!(named, tf!("cleaning.region_frame.variant_engine_label", generation = 2, n = 1, of = 3, engine = "LaMa"));
+        assert!(named.contains("LaMa") && named.starts_with(&variant_label(pos, None)));
+        let row = VariantRow { order: two_variant_row().order, shown: 0, engine_titles: Some(vec!["A".to_string(), "B".to_string()]) };
+        assert!(row_variant_label(&row, 1).ends_with('B'), "a row's label names the engine of that very index");
+        assert_eq!(row_variant_label(&VariantRow { engine_titles: None, ..row }, 1), variant_label(VariantPos { generation: 2, n: 1, of: 1 }, None));
     }
 
     #[test]
@@ -2779,8 +2877,45 @@ mod tests {
         assert!(!frame.masks().is_empty(), "an unchanged declaration must keep the painted mask");
     }
 
+    /// An engine switch to the same layer count keeps everything the user made — the painted
+    /// mask, its undo, the marks with their undo and the marks brush — under any lock, and only
+    /// the tints and the layer names change.
+    #[test]
+    fn an_equal_count_declaration_retints_under_a_lock() {
+        let first = [MaskLayerSpec { tint: Color32::RED, label_key: "cleaning.region_frame.status.free" }];
+        let second = [MaskLayerSpec { tint: Color32::BLUE, label_key: "cleaning.region_frame.status.processing" }];
+        let mut frame = RegionFrame::new(free_constraints(), &first);
+        frame.masks.resize(8, 8);
+        frame.masks.push_undo();
+        frame.masks.paint_segment((1, 1), (2, 2), 1, false);
+        frame.masks.push_marks_undo();
+        frame.masks.paint_marks_segment((5, 5), (6, 6), 1, Color32::GREEN, false);
+        frame.set_paint_target(PaintTarget::Marks);
+        assert!(frame.active_brush_mut().set_radius_px(7));
+        assert_eq!(frame.lock(), FrameLock::MaskPainted);
+        let (mask, marks) = (frame.masks().bytes(0).to_vec(), frame.masks().marks_rgba().to_vec());
+
+        frame.set_mask_layers(&second);
+        assert_eq!(frame.layers, second, "the new declaration is published");
+        assert_eq!(frame.layer_label(0), t!("cleaning.region_frame.status.processing"), "the layer takes its new name");
+        assert_eq!((frame.masks().bytes(0), frame.masks().marks_rgba()), (&mask[..], &marks[..]), "the pixels stay");
+        assert_eq!((frame.paint_target(), frame.active_brush().radius_px()), (PaintTarget::Marks, 7), "so does the marks brush");
+        assert!(frame.masks_mut().undo(), "the marks step undoes");
+        assert!(frame.masks().marks_is_empty());
+        assert!(frame.masks_mut().undo(), "and so does the mask step");
+        assert!(frame.masks().is_empty());
+
+        // The same under a pending result: nothing there is the stack's to lose either.
+        frame.masks.paint_segment((1, 1), (2, 2), 1, false);
+        frame.set_result(Some(ResultLayer::new(egui::ColorImage::filled([8, 8], Color32::WHITE))));
+        assert_eq!(frame.lock(), FrameLock::ResultPending);
+        frame.set_mask_layers(&first);
+        assert_eq!(frame.layer_label(0), t!("cleaning.region_frame.status.free"));
+        assert!(!frame.masks().is_empty());
+    }
+
     /// D15's rule, enforced by the frame itself: a locked frame protects painted work even if a
-    /// caller asks for a layer switch anyway.
+    /// caller asks for a switch to ANOTHER layer count anyway.
     #[test]
     fn a_locked_frame_refuses_a_layer_switch() {
         let mut frame = RegionFrame::new(free_constraints(), &test_layers(&[Color32::RED]));
@@ -2851,15 +2986,26 @@ mod tests {
     // The marks brush
     // -----------------------------------------------------------------------------------
 
-    /// "By default, on switching, the marks brush is 4x smaller than the mask brush was" —
-    /// and never smaller than one pixel.
+    /// The first marks size is half the mask RADIUS, read as a diameter — a stroke about a
+    /// quarter as wide as the mask's `2r + 1` — and never smaller than one pixel.
     #[test]
-    fn the_marks_radius_starts_at_a_quarter_of_the_mask_radius() {
-        assert_eq!(initial_marks_radius(24), 6);
-        assert_eq!(initial_marks_radius(200), 50);
-        assert_eq!(initial_marks_radius(7), 1);
-        assert_eq!(initial_marks_radius(3), 1);
-        assert_eq!(initial_marks_radius(0), 1);
+    fn the_marks_size_starts_at_half_the_mask_radius() {
+        assert_eq!(initial_marks_size(24), 12);
+        assert_eq!(initial_marks_size(200), 100);
+        assert_eq!(initial_marks_size(7), 3);
+        assert_eq!(initial_marks_size(3), 1);
+        assert_eq!(initial_marks_size(1), 1);
+        assert_eq!(initial_marks_size(0), 1);
+    }
+
+    /// The marks cursor is centred on the dot the stamp paints: a pixel centre for an odd
+    /// size, the anchor's top-left corner for an even one.
+    #[test]
+    fn the_marks_cursor_centre_follows_the_dot() {
+        assert_eq!(marks_disc_center_px((8, 5), 1), (8.5, 5.5));
+        assert_eq!(marks_disc_center_px((8, 5), 3), (8.5, 5.5));
+        assert_eq!(marks_disc_center_px((8, 5), 2), (8.0, 5.0));
+        assert_eq!(marks_disc_center_px((8, 5), 4), (8.0, 5.0));
     }
 
     /// The first switch creates the marks brush from the mask brush; afterwards each brush
@@ -2869,7 +3015,7 @@ mod tests {
         let mut frame = RegionFrame::new(free_constraints(), &test_layers(&[Color32::RED]));
         frame.active_brush_mut().set_radius_px(40);
         frame.set_paint_target(PaintTarget::Marks);
-        assert_eq!(frame.active_brush_mut().radius_px(), 10, "a quarter of the mask brush");
+        assert_eq!(frame.active_brush_mut().radius_px(), 20, "half the mask brush's radius");
 
         frame.active_brush_mut().set_radius_px(3);
         frame.set_paint_target(PaintTarget::Mask);
@@ -2946,8 +3092,8 @@ mod tests {
         );
     }
 
-    /// Ctrl+drag in marks mode draws an UNFILLED rectangle of wall thickness = brush diameter,
-    /// committed on release as one undo step.
+    /// Ctrl+drag in marks mode draws an UNFILLED rectangle whose walls are exactly the marks
+    /// size thick (the size is a diameter), committed on release as one undo step.
     #[test]
     fn ctrl_drag_in_marks_mode_commits_a_hollow_rectangle() {
         let mut frame = RegionFrame::new(free_constraints(), &test_layers(&[Color32::RED]));
@@ -2965,8 +3111,10 @@ mod tests {
         };
         assert_eq!(px(10, 10), vec![0, 0, 255, 255], "the start corner");
         assert_eq!(px(60, 70), vec![0, 0, 255, 255], "the end corner");
-        assert_eq!(px(13, 40), vec![0, 0, 255, 255], "inside a 4 px wall");
-        assert_eq!(px(14, 40), vec![0, 0, 0, 0], "just past the wall");
+        assert_eq!(px(11, 40), vec![0, 0, 255, 255], "inside a 2 px wall");
+        assert_eq!(px(12, 40), vec![0, 0, 0, 0], "just past the wall");
+        assert_eq!(px(35, 11), vec![0, 0, 255, 255], "inside the 2 px top wall");
+        assert_eq!(px(35, 12), vec![0, 0, 0, 0], "just below the top wall");
         assert_eq!(px(35, 40), vec![0, 0, 0, 0], "the interior stays empty");
         assert_eq!(px(61, 40), vec![0, 0, 0, 0], "outside the rectangle");
 

@@ -565,7 +565,6 @@
   "cleaning.tools.area_editor.constraint_max_area": "Área hasta {area} px²",
   "cleaning.tools.area_editor.constraint_max_aspect": "Relación de aspecto hasta {aspect}:1",
   "cleaning.tools.area_editor.constraint_multiple": "Múltiplo de {multiple} px, lado más corto desde {min_side} px",
-  "cleaning.tools.area_editor.engine_locked_hint": "El marco está ocupado: los motores usan capas de máscara distintas, así que cambiar descartaría la máscara pintada. Aplica o cancela el resultado y borra la máscara primero.",
   "cleaning.tools.area_editor.error_apply_failed": "No se pudo escribir el resultado en la capa de limpieza de la página {page}.",
   "cleaning.tools.area_editor.error_no_engine": "No hay ningún motor de procesamiento disponible.",
   "cleaning.tools.area_editor.error_no_frame": "El marco todavía no está colocado en una página.",

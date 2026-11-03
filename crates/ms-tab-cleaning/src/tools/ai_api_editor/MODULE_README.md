@@ -6,7 +6,7 @@ The «ИИ редактирование (API)» cleaning tool: a `HostSpec` for 
 models (OpenAI, Gemini, FLUX, Qwen, resellers, the user's own OpenAI-compatible server) reached
 over their HTTP APIs through `ms_ai_api::image_edit`. Torch-free and backend-free: a run needs
 only the network and the provider's key. The frame, the mask, mask generation, the pending
-result and the apply path are the host's.
+result, its post-processing («Постобработка») and the apply path are the host's.
 
 ## Architecture
 ```
@@ -15,29 +15,38 @@ AI_API_EDITOR_SPEC.catalog = [CloudEditEngine]     (one engine: the host hides i
 
 CloudEditEngine (engine.rs)
   draw_parameters  draw_image_edit_picker (provider + Russia badge, endpoint, key block, model,
-                   offer notes) -> prompt -> blend -> size line -> billing/privacy
+                   offer notes) -> prompt -> size line -> billing/privacy
   draw_progress    run state: spinner + stage + cancel-billing note, or the last outcome
                    (pinned above the scrolled parameters by the host)
   constraints()    selection.offer() -> constraints::frame_constraints(rule)  (host re-reads per frame)
   marks_support()  offer.accepts_references() ? reference (preferred) + layer + overlay : overlay only
   run_block_reason decisions::run_block_reason(RunGate snapshot; a cancelled run still ending blocks)
-  start            geometry::upscale_factor_for -> k; worker::spawn_run(RunJob, CancelFlag)
+  start            geometry::upscale_factor_for -> k; run_masks(painted) = mask_for_run
+                   (run mask, whole_region) + the provider's mask (None when unpainted);
+                   worker::spawn_run(RunJob, CancelFlag)
   cancel           raise the flag, keep the run as `detached` until its worker ends
-  poll             settings load -> key slot + ImageEditKeyRunner::pump -> settings save -> detached drain -> run events
-worker.rs          read_key -> RgbaRegion (+ marks_reference) -> run_image_edit(&req, key, cancel, on_stage) -> ColorImage
+  poll             settings load -> key slot + ImageEditKeyRunner::pump -> settings save -> detached drain
+                   -> run events -> DoneRaw(RawRegionResult { image, mask, sample_mask: None, whole_region })
+worker.rs          read_key -> RgbaRegion (+ marks_reference) -> run_image_edit(&req, key, cancel, on_stage)
+                   -> the provider's pixels, uncomposited, region-sized -> ColorImage
+host               RunCapture + «Постобработка» (inward feather, colour match) inside the run mask
 ```
 
 ## Files and submodules
 - `mod.rs`: `AI_API_EDITOR_SPEC` (tool id `"ai_api_editor"`, title key
   `cleaning.tools.ai_api_editor.title`, id salts `cleaning_ai_api_editor_mask_generation_section` /
-  `cleaning_ai_api_editor_mask_source_picker`, log tag `[cleaning/ai_api_editor]`), `tool()`.
+  `cleaning_ai_api_editor_mask_source_picker`, log tag `[cleaning/ai_api_editor]`, «Постобработка»
+  store: file `ms_config::ai_api_edit_postprocess_settings_path`, section salt
+  `cleaning_ai_api_editor_postprocess`, no legacy file: the removed «Вклейка в страницу» dilate /
+  soften values are deliberately not carried over), `tool()`.
 - `engine.rs`: `CloudEditEngine` — state, `AiEngine`, the panel body, the per-frame polling of the
   settings, key-block and run workers.
 - `constraints.rs`: `frame_constraints(&ImageSizeRule) -> FrameConstraints`, a field-for-field copy.
 - `decisions.rs`: `RunGate` and the pure `run_block_reason` (order pinned by a test).
 - `settings.rs`: `ApiEditSettings` in `ms_config::ai_api_edit_settings_path()` — selected provider,
-  per-provider `{model_id, endpoint}`, prompt, dilate, feather; load/save on workers; the test
-  persistence latch.
+  per-provider `{model_id, endpoint}`, prompt, variant count; load/save on workers; the test
+  persistence latch. An older document's `dilate_px` / `feather_px` are ignored and dropped by
+  the next save.
 - `worker.rs`: `RunJob`, `WorkerEvent`, `spawn_run`, `marks_reference` — one run per
   `ms_thread` worker.
 
@@ -57,6 +66,17 @@ worker.rs          read_key -> RgbaRegion (+ marks_reference) -> run_image_edit(
   reference raster runs on the worker, the PNG encoding in the pipeline.
 - **The mask means "may change here"** (stated in the panel); `allows_empty_mask` is always true
   and an empty mask means the whole region. One mask layer, constant.
+- **Raw answer, host post-processing.** `answers_raw()` is `true`: `ms_ai_api::image_edit::finish`
+  returns the provider's pixels at exactly the region size (alpha 255) without compositing, and
+  the engine answers `DoneRaw` with the run mask of `mask_for_run` (the painted layer, or solid
+  with `whole_region` when nothing is painted) and no sample mask. The host composites the raw
+  answer with the shared «Постобработка» (inward feather, colour match; empty mask = whole
+  region, edge-band colour reference), so outside the painted mask the page stays as loaded
+  even though a provider re-renders the whole frame; the section and its settings are the
+  host's, one per tool. Marks: in overlay mode the host keeps the marked region it sent as the
+  colour reference (`RunCapture`); reference / layer modes leave the region unchanged. A mark
+  INSIDE the painted mask that the provider returned untouched survives (same as every raw
+  engine; outside the mask the composite drops it).
 - **No blocking work on the GUI thread.** Settings IO, every credential-store operation (key check,
   save, delete through `ImageEditKeyRunner`; the run's key read in `worker.rs`) and the run itself
   are on workers. Key-block clicks are queued in the panel and pumped in `poll`, because the panel
@@ -81,8 +101,8 @@ worker.rs          read_key -> RgbaRegion (+ marks_reference) -> run_image_edit(
   latch is armed by the test-only door `suppress_settings_persistence_for_tests` (re-exported at
   the crate root behind the `test-support` feature for other crates' tests that build the tab).
   The tests never `poll` the engine, so they never touch the credential store either.
-- **Frozen values**: the spec's id salts and `PICKER_ID_SALT` / `PROMPT_ID_SALT` /
-  `BLEND_SECTION_ID_SALT` key stored egui state and must stay distinct from `ai_editor`'s.
+- **Frozen values**: the spec's id salts and `PICKER_ID_SALT` / `PROMPT_ID_SALT` key stored egui
+  state and must stay distinct from `ai_editor`'s.
 
 ## Editing map
 - To change the tool's id, title, salts or log tag: `AI_API_EDITOR_SPEC` in `mod.rs`.

@@ -29,7 +29,7 @@ The key is never printed.
 #![cfg(not(target_arch = "wasm32"))]
 
 use ms_ai_api::image_edit::codec::encode_rgb_png;
-use ms_ai_api::image_edit::{CancelFlag, EndpointChoice, ImageEditProvider, ImageEditRequest, MaskBlend, RgbaRegion, lookup, run_image_edit};
+use ms_ai_api::image_edit::{CancelFlag, EndpointChoice, ImageEditProvider, ImageEditRequest, RgbaRegion, lookup, run_image_edit};
 
 const PROVIDER_ENV: &str = "MS_IMAGE_EDIT_LIVE_PROVIDER";
 const KEY_ENV: &str = "MS_IMAGE_EDIT_LIVE_KEY";
@@ -61,7 +61,7 @@ fn live_provider_returns_exactly_the_source_size() {
         Err(_) => offer.rule.sizes.first().map_or((DEFAULT_SIDE, DEFAULT_SIDE), |&(w, h)| (w / u32::from(upscale), h / u32::from(upscale))),
     };
     let (image, mask) = test_scene(width, height);
-    let request = ImageEditRequest { provider, model_id: model.clone(), endpoint, prompt: "Fill the white square with a solid red circle. Keep everything else unchanged.".to_string(), image, reference: None, mask: Some(mask), blend: MaskBlend::default(), upscale };
+    let request = ImageEditRequest { provider, model_id: model.clone(), endpoint, prompt: "Fill the white square with a solid red circle. Keep everything else unchanged.".to_string(), image, reference: None, mask: Some(mask), upscale };
     println!("live_image_edit: {provider_key} / {model}: {width}x{height}, k={upscale}");
     let outcome = run_image_edit(&request, &key, &CancelFlag::new(), |stage| println!("live_image_edit: stage {stage:?}")).unwrap_or_else(|error| panic!("run failed: {error:?} ({error})"));
     assert_eq!((outcome.image.width(), outcome.image.height()), (width, height), "the finished image must be the source size");

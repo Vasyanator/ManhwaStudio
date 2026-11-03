@@ -1,7 +1,8 @@
 # Module: crates/ms-region-postprocess
 
 ## Purpose
-The one owner of the FLUX.2 / FLUX.3 klein region post-processing: the persisted post settings
+The one owner of region-edit post-processing for every engine that answers raw pixels (FLUX.2 /
+FLUX.3 klein, Fibo, Qwen Image, the cloud image editor): the post settings
 (defaults, ranges, the effective rule), the cv2-exact elliptical mask dilation, the global and
 local colour match (against the ring around a painted mask, or the edge band of a whole-region
 run), the inward feather, the rounded composite, the cached re-derivation of a
@@ -23,13 +24,10 @@ Look-alike rules that are deliberately NOT routed here (each documents why at it
   not a contour, outer ring at 0 — the patch blend is pinned on that ramp, not on this feather;
 - the text renderer's `dilate_alpha_ellipse` (`ms-text-render` effects): grey-level, four
   per-side semi-axes, exact lattice inequality — a styling element, not cv2's;
-- the cloud editor's `composite_feathered` (`ms-ai-api` `image_edit`): an OUTWARD feather
-  (square dilation + box blur) — a provider re-renders the whole frame, so the paint must be
-  covered completely and the soft edge falls on source pixels.
 
 Layer: the `ms-studio-tab` line of `ARCHITECTURE.md` §2 (above `ms-raster`, `ms-widgets`,
-`ms-i18n`). Consumers: `ms-tab-cleaning` (the region-edit host and the FLUX engines); the cloud
-editor (`ms-ai-api::image_edit`) may use it later. It never depends on a tab crate, `ms-models`
+`ms-i18n`). Consumer: `ms-tab-cleaning` (the region-edit host, for both region-edit tools; the
+FLUX.2 engine also uses the dilation for its latent mask). It never depends on a tab crate, `ms-models`
 or `ms-ai-api`.
 
 ## Architecture
@@ -82,8 +80,9 @@ run's mode (`Ring` for a painted mask, `EdgeBand` for a whole-region run), fixed
   feather is applied INWARDS so the weight is 0 there anyway. Never replace it with a plain
   Gaussian feather. Tested on every fixture case.
 - **Field names of `PostprocessSettings` are persisted keys** (`mask_feather_px`,
-  `color_match`, `color_match_local_pct`, `color_match_scale_px`), embedded flattened in the
-  engines' settings; never rename. Defaults 12 / true / 60 / 24; ranges 0..=32, 0..=100, 8..=96.
+  `color_match`, `color_match_local_pct`, `color_match_scale_px`), stored flattened in each
+  region-edit tool's post settings file (and in the engines' legacy files it migrates from); never
+  rename. Defaults 12 / true / 60 / 24; ranges 0..=32, 0..=100, 8..=96.
 - **Effective rule** (`effective`): the local match runs only under the global one; the run's mode
   does not enter it (it picks the reference instead, `ColourReference`).
 - **Edge-band mode** (`ColourReference::EdgeBand`, a whole-region run): there is no ring outside a

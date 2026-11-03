@@ -389,7 +389,8 @@ so the id is what buys a real cancel rather than a detached answer (`flux2_klein
 - `ai_api_editor/`: the «ИИ редактирование (API)» tool — a `HostSpec` (`AI_API_EDITOR_SPEC`,
   built by `ai_api_editor_tool()`) whose catalog is ONE engine, «Облачные модели», over
   `ms_ai_api::image_edit` (hosted image-edit models: provider/model picker with its key block,
-  prompt, mask blend, size-exact run on a worker). Needs neither the backend nor Torch; the host
+  prompt, size-exact run on a worker answering raw pixels that the host's «Постобработка»
+  composites). Needs neither the backend nor Torch; the host
   hides its engine picker because the catalog has one entry. Own `MODULE_README.md`.
 
 ## Contracts and invariants

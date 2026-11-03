@@ -55,7 +55,7 @@ use super::size_rule::{
 /// How a model takes a pixel mask. Polarity and encoding are the adapter's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskSupport {
-    /// No mask parameter: only the local composite limits the change.
+    /// No mask parameter: only the caller's composite (the cleaning host's) limits the change.
     None,
     /// A mask is accepted as guidance (the model may not follow its exact shape).
     Soft,

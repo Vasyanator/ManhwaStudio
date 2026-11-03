@@ -3,9 +3,9 @@ File: cleaning/tools/ai_editor/engines/shared/mod.rs
 
 Purpose:
 The model-agnostic building blocks the LARGE-model engines of the «ИИ-редактор области» share
-(FLUX.2 klein and FLUX.3 klein): the streamed progress bar and its generation guard, the
-Hugging Face token controls with their drawing half, the mask -> working-mode rule, the
-bottom-docked «Постобработка» section, the prompt-cache library's parse / pick rules with its
+(FLUX.2 klein and the reference-edit engine: FLUX.3 klein, Fibo, Qwen Image): the streamed
+progress bar and its generation guard, the Hugging Face token controls with their drawing half,
+the prompt-cache library's parse / pick rules with its
 preset picker, the prompt-cache controller (gates, cache line, wire, jobs) with its drawing
 half, the model-catalog download decisions, and the Stable-Diffusion.cpp runtime pieces (run
 options, run job, runtime switch, readiness and options widgets). An engine composes these and adds only
@@ -22,8 +22,8 @@ Submodules (re-exported flat, so an engine writes `use super::shared::*;`):
   `SettingsProblem`) are NOT a submodule here: they are re-exported from their owner
   `region_edit_v2::engine_settings_file`, which every hosted engine (also the cloud
   «ИИ редактирование (API)» one outside `engines/`) uses.
-- `region_mask`: `mask_for_run`.
-- `postprocess_section`: `draw_postprocess_section`.
+- `mask_for_run` (the mask -> working-mode rule) is NOT a submodule here: it is re-exported
+  from its owner `region_edit_v2::engine`, which the host's other consumers use as well.
 - `prompt_library`: the `.prompt_cache.list` / `EntryInfo` shapes and parsers, the exact-text
   preset match, the «Нет» stash and the pick rule (GUI-free).
 - `prompt_library_ui`: `draw_prompt_library_picker` (the preset `SearchableComboBox`); not
@@ -52,12 +52,10 @@ ceiling: `pub(in crate::tools::ai_editor::engines)`.
 */
 
 mod catalog_download;
-mod postprocess_section;
 mod prompt_cache;
 mod prompt_cache_ui;
 mod prompt_library;
 mod prompt_library_ui;
-mod region_mask;
 mod sdcpp_options;
 // `ms-sdcpp` is empty on wasm (its `lib.rs` is `cfg(not(wasm32))`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -68,11 +66,9 @@ mod stream_progress_ui;
 
 pub(in crate::tools::ai_editor::engines) use catalog_download::*;
 pub(in crate::tools::ai_editor::engines) use ms_model_store::hf_token_row::*;
-pub(in crate::tools::ai_editor::engines) use postprocess_section::*;
 pub(in crate::tools::ai_editor::engines) use prompt_cache::*;
 pub(in crate::tools::ai_editor::engines) use prompt_cache_ui::*;
 pub(in crate::tools::ai_editor::engines) use prompt_library::*;
-pub(in crate::tools::ai_editor::engines) use region_mask::*;
 pub(in crate::tools::ai_editor::engines) use sdcpp_options::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::tools::ai_editor::engines) use sdcpp_run::*;
@@ -80,5 +76,6 @@ pub(in crate::tools::ai_editor::engines) use sdcpp_ui::*;
 // Owned by the host framework (shared with the engines outside `engines/`); re-exported so an
 // engine keeps writing `use super::shared::*;`.
 pub(in crate::tools::ai_editor::engines) use crate::tools::region_edit_v2::engine_settings_file::*;
+pub(in crate::tools::ai_editor::engines) use crate::tools::region_edit_v2::engine::mask_for_run;
 pub(in crate::tools::ai_editor::engines) use stream_progress::*;
 pub(in crate::tools::ai_editor::engines) use stream_progress_ui::*;

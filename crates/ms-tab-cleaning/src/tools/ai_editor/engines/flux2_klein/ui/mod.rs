@@ -17,8 +17,8 @@ Main responsibilities:
   «Кэшировать» / «Переименовать», the cache line, the two unfolding toggles; the library fold
   holds the shared preset picker, «Экспорт» and «Импорт» — all of it the shared prompt-cache
   block of `../../shared/prompt_cache_ui.rs`, fed with FLUX.2's context and notes), «Сила изменения», the readiness line, the three sibling
-  collapsible sections, the mask hint and, docked at the bottom, the shared
-  «Постобработка» section (`draw_postprocess_section`);
+  collapsible sections and, last, the mask hint (the host draws its «Постобработка» section
+  under the body);
 - draw the two PINNED parts the host places outside the panel's scroll: the progress with
   the run status (`draw_flux2_progress_section`, top) and the per-run option
   «Внимание только к маске» (`draw_flux2_run_options`, bottom);
@@ -176,9 +176,6 @@ pub(super) struct Flux2PanelCtx<'a> {
     pub(super) ai_backend_available: bool,
     /// Set when a control changed a persisted value (a save is owed, the forecast re-armed).
     pub(super) settings_changed: &'a mut bool,
-    /// Set when only a «Постобработка» value changed: a save is owed, but the forecast and
-    /// the catalog are not re-asked (`Flux2KleinEngine::note_postprocess_changed`).
-    pub(super) postprocess_changed: &'a mut bool,
     /// Set when only the «Нет» stash (`uncached_prompt`) moved: a save is owed, nothing else.
     pub(super) uncached_changed: &'a mut bool,
     /// Set when the component catalog should be re-queried.
@@ -238,7 +235,8 @@ pub(super) struct Flux2SdcppPanel<'a> {
 
 impl Flux2PanelCtx<'_> {
     /// Draws the scrolled «Редактор области» body for this engine: the prompt block, the
-    /// parameters, the note on what the mask means and, last, «Постобработка».
+    /// parameters and, last, the note on what the mask means (the host's «Постобработка»
+    /// section follows the body).
     ///
     /// No scroll area, no progress and no run button: the panel that hosts this body owns
     /// its scrolling, the progress is pinned above it (`draw_flux2_progress_section`), and
@@ -289,10 +287,6 @@ impl Flux2PanelCtx<'_> {
             }
         }
         draw_flux2_mask_hint(ui);
-        // LAST, by the shared section's contract: it docks at the bottom of the body's free
-        // room. The values are the host's live post-process (`AiEngine::postprocess_settings`),
-        // so an edit here re-derives a pending result without a new run.
-        *self.postprocess_changed |= draw_postprocess_section(ui, "cleaning_flux2_klein", &mut self.settings.postprocess);
     }
 
     /// Draws the PyTorch / Stable-Diffusion.cpp switch (the shared `draw_runtime_switch`), only

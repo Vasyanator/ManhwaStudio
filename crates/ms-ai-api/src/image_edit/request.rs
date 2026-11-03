@@ -3,17 +3,19 @@ File: crates/ms-ai-api/src/image_edit/request.rs
 
 Purpose:
 The inputs and outputs of one image-edit run: the validated RGBA region, the request (provider,
-model, endpoint choice, prompt, optional reference image, mask, blend, upscale factor), the finished outcome, the
+model, endpoint choice, prompt, optional reference image, mask, upscale factor), the finished outcome, the
 progress stages and the cancel flag shared with the worker.
 
 Key structures:
 - RgbaRegion (validated constructor)
-- ImageEditRequest, EndpointChoice, MaskBlend
+- ImageEditRequest, EndpointChoice
 - ImageEditOutcome, ImageEditStage, CancelFlag
 
 Notes:
 Pure and target-neutral. The mask convention is the cleaning tool's: one byte per pixel,
-nonzero = "may change here"; `None` or an all-zero mask means the whole region.
+nonzero = "may change here"; `None` or an all-zero mask means the whole region. The mask only
+tells the provider what it may change; the outcome is never composited here (the caller
+composites it inside its own mask).
 */
 
 use std::sync::Arc;
@@ -103,23 +105,6 @@ pub enum EndpointChoice {
     BaseUrl(String),
 }
 
-/// How the edited pixels are blended back inside the mask: the mask is dilated by
-/// `dilate_px`, then box-blurred by `feather_px` into the blend alpha. Pixels farther than
-/// `dilate_px + feather_px` from every painted pixel stay bit-identical to the source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MaskBlend {
-    /// Square dilation radius of the painted mask, in source pixels.
-    pub dilate_px: u32,
-    /// Box-blur radius of the dilated mask, in source pixels.
-    pub feather_px: u32,
-}
-
-impl Default for MaskBlend {
-    fn default() -> Self {
-        Self { dilate_px: 4, feather_px: 4 }
-    }
-}
-
 /// One image-edit run, as the cleaning tool hands it to the worker.
 #[derive(Debug, Clone)]
 pub struct ImageEditRequest {
@@ -135,13 +120,11 @@ pub struct ImageEditRequest {
     pub image: RgbaRegion,
     /// One optional reference image sent after the edited one (e.g. the user's marks), the
     /// source region's size, straight alpha kept. Only an offer with `max_extra_references > 0`
-    /// takes it (`ReferenceNotSupported` otherwise). It never affects the composite: the result
-    /// still changes only inside `mask`.
+    /// takes it (`ReferenceNotSupported` otherwise).
     pub reference: Option<RgbaRegion>,
     /// `width * height` bytes, nonzero = may change; `None` or all zero = the whole region.
+    /// Sent to the provider natively where its offer takes a mask; never used to composite.
     pub mask: Option<Vec<u8>>,
-    /// How the result is blended back.
-    pub blend: MaskBlend,
     /// The integer upscale `k` the caller chose (the cleaning frame's `upscale_factor_for`);
     /// `1..=offer.rule.max_upscale`. The pipeline never re-decides it.
     pub upscale: u8,
@@ -150,7 +133,8 @@ pub struct ImageEditRequest {
 /// A finished run.
 #[derive(Debug, Clone)]
 pub struct ImageEditOutcome {
-    /// The edited region: exactly the source size, alpha 255 everywhere.
+    /// The provider's answer at exactly the source size, alpha 255 everywhere, NOT composited
+    /// over the source (outside the mask it may differ from the source too).
     pub image: RgbaRegion,
     /// The upscale factor that was applied.
     pub upscale: u8,
@@ -169,7 +153,8 @@ pub enum ImageEditStage {
     Waiting { polls: u32 },
     /// Downloading the result.
     Downloading,
-    /// Decoding, downscaling and compositing.
+    /// Decoding and downscaling the answer (the name predates the move of the composite to
+    /// the caller; it is the stage right before the caller blends the answer in).
     Compositing,
 }
 

@@ -569,9 +569,8 @@ impl Flux2KleinEngine {
 
     /// Records a parameter change and re-arms the background answers it invalidated.
     ///
-    /// The memory forecast is re-armed as a whole, because any parameter can move it — any
-    /// but the «Постобработка» values, whose edits go through
-    /// [`Self::note_postprocess_changed`] instead. The
+    /// The memory forecast is re-armed as a whole, because any parameter can move it (the
+    /// «Постобработка» values are the host's, not this engine's settings). The
     /// `.status` catalog is re-asked only when the change moved the EFFECTIVE PATHS: the
     /// catalog is an answer about exactly those three paths, so a change that leaves them
     /// alone cannot make it stale — and arming unconditionally would fire an IPC per frame
@@ -581,7 +580,10 @@ impl Flux2KleinEngine {
     /// The one-off "the damaged file was moved aside" notice retires with the first edit;
     /// a blocked save keeps its line.
     pub(super) fn note_settings_changed(&mut self) {
-        self.note_postprocess_changed();
+        self.dirty = true;
+        if matches!(self.settings_problem, Some(SettingsProblem::MovedAside(_))) {
+            self.settings_problem = None;
+        }
         self.resources.arm();
         if flux2_status_paths_stale(
             &self.settings.effective_paths(),
@@ -589,18 +591,6 @@ impl Flux2KleinEngine {
             self.status_query_paths.as_ref(),
         ) {
             self.status_wanted = true;
-        }
-    }
-
-    /// Records a change of the «Постобработка» values ONLY: a save is owed and the one-off
-    /// "moved aside" notice retires, but neither the forecast nor `.status` is re-armed —
-    /// post-processing runs in the host after the run and is no part of either question
-    /// (`to_profiles_params` leaves those keys out), and a dragged dial changes it on every
-    /// frame. Any other change goes through [`Self::note_settings_changed`].
-    pub(super) fn note_postprocess_changed(&mut self) {
-        self.dirty = true;
-        if matches!(self.settings_problem, Some(SettingsProblem::MovedAside(_))) {
-            self.settings_problem = None;
         }
     }
 
@@ -1128,17 +1118,14 @@ impl AiEngine for Flux2KleinEngine {
         MarksSupport::new(MarksMode::SeparateReference).with(MarksMode::OverlayOnRegion)
     }
 
-    /// Always `Some`: every run answers RAW pixels (`EnginePoll::DoneRaw`), and the host
-    /// finishes them with these values — the in-memory settings, so an edit in «Постобработка»
-    /// re-derives a pending result on the next frame, before (and whether or not) the file is
-    /// saved. The in-memory settings exist from construction, before the file load lands.
-    fn postprocess_settings(&self) -> Option<PostprocessSettings> {
-        Some(self.settings.postprocess.normalized())
+    /// Always `true`: every run answers RAW pixels (`EnginePoll::DoneRaw`), and the host
+    /// finishes them with its own «Постобработка» settings.
+    fn answers_raw(&self) -> bool {
+        true
     }
 
     fn draw_parameters(&mut self, ui: &mut egui::Ui) {
         let mut settings_changed = false;
-        let mut postprocess_changed = false;
         let mut want_status = false;
         let mut want_forecast = false;
         let mut resources_actions: Vec<ResourcesAction> = Vec::new();
@@ -1238,7 +1225,6 @@ impl AiEngine for Flux2KleinEngine {
                 encoder_format_notice,
                 ai_backend_available: *ai_backend_available,
                 settings_changed: &mut settings_changed,
-                postprocess_changed: &mut postprocess_changed,
                 uncached_changed: &mut uncached_changed,
                 want_status: &mut want_status,
                 want_forecast: &mut want_forecast,
@@ -1277,8 +1263,6 @@ impl AiEngine for Flux2KleinEngine {
 
         if settings_changed {
             self.note_settings_changed();
-        } else if postprocess_changed {
-            self.note_postprocess_changed();
         } else if uncached_changed {
             // Only the «Нет» stash moved (it follows the typed text): a save, nothing else.
             self.dirty = true;
@@ -1547,8 +1531,8 @@ impl AiEngine for Flux2KleinEngine {
                 ctx.request_repaint();
                 EnginePoll::Running
             }
-            // RAW pixels: the host composites, feathers and colour-matches them with the live
-            // `postprocess_settings()` (protocol 17 moved all of that out of the backend).
+            // RAW pixels: the host composites, feathers and colour-matches them with its own
+            // live «Постобработка» settings (protocol 17 moved all of that out of the backend).
             Flux2RunPoll::Done(raw) => EnginePoll::DoneRaw(raw),
             Flux2RunPoll::Failed(err) => EnginePoll::Failed(err),
         }
@@ -1992,32 +1976,6 @@ mod tests {
         assert_eq!(engine.saver.failures, 0);
     }
 
-    /// A «Постобработка» edit owes a save but re-arms neither the forecast nor the catalog
-    /// (they do not depend on it, and a dragged dial changes it every frame); any other edit
-    /// still re-arms the forecast.
-    #[test]
-    fn a_postprocess_only_change_does_not_re_arm_the_forecast() {
-        let mut engine = Flux2KleinEngine {
-            settings: runnable_settings(),
-            settings_loaded: true,
-            status_paths: Some(runnable_settings().effective_paths()),
-            status_wanted: false,
-            settings_problem: Some(SettingsProblem::MovedAside(PathBuf::from("/tmp/x.malformed-1.json"))),
-            ..Flux2KleinEngine::default()
-        };
-        engine.resources.wanted = false;
-        engine.settings.postprocess.mask_feather_px += 1;
-        engine.note_postprocess_changed();
-        assert!(engine.dirty, "a save is owed");
-        assert!(!engine.resources.wanted, "the forecast is not re-asked");
-        assert!(!engine.status_wanted, "nor the catalog");
-        assert!(engine.settings_problem.is_none(), "the one-off notice retires like on any edit");
-
-        engine.settings.steps += 1;
-        engine.note_settings_changed();
-        assert!(engine.resources.wanted, "a forecast parameter re-arms it");
-    }
-
     /// The moved-aside notice is a one-off: the first edit retires it.
     #[test]
     fn the_moved_aside_notice_retires_with_the_first_edit() {
@@ -2239,8 +2197,6 @@ mod tests {
         // Every parameter the panel offers, at a value away from its default: none of
         // them may turn the empty-mask answer back into a refusal.
         engine.settings.mask_dilate_px = 0;
-        engine.settings.postprocess.mask_feather_px = 0;
-        engine.settings.postprocess.color_match = false;
         engine.settings.set_step_choice(StepChoice { vram: VramStep::Min, ram: RamStep::Min });
         assert!(engine.allows_empty_mask(), "no parameter may gate the empty-mask rule");
 

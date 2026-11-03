@@ -44,14 +44,14 @@ host frame + painted mask (+ marks reference) + session references
   -> run_ref_edit (worker, streaming, generation-guarded bar, stage ids)
   -> parse_flux3_run_answer (strict image_len, exact size, echoed seed)
   -> AiEngine::poll -> EnginePoll::DoneRaw(raw region, mask, whole_region)
-  -> host: ms_region_postprocess with AiEngine::postprocess_settings (re-read every frame)
+  -> host: ms_region_postprocess with the host's own «Постобработка» settings (live)
 ```
 
 How the model edits a region (backend `inpaint/flux3_klein/region.py`): FLUX.3 has no mask
 input, so the REGION is reference #0 and the output is the region's size; the painted mask is
 permission to change: the backend only validates it and answers the RAW region (protocol 17), and
 the HOST composites it inside the mask (feather + colour match, `ms_region_postprocess`, the
-engine's persisted «Постобработка» settings), so everything outside stays byte-identical and a
+host's own «Постобработка» settings), so everything outside stays byte-identical and a
 settings change re-derives a pending result without a new run; an EMPTY mask is the
 whole-region mode (`mask_for_run`), colour-matched against the region's edge band instead of a
 ring. User references
@@ -126,8 +126,7 @@ readiness line; the encoder weights may be absent) — the backend then never ac
 encoder, and its forecast (`profiles.encoder`) leaves the encoder out unless it is resident.
 
 ## Files and submodules
-- `mod.rs`: root — wiring and the two call timeouts. Feather and colour-match ranges are
-  `ms_region_postprocess`'s.
+- `mod.rs`: root — wiring and the two call timeouts.
 - `descriptor.rs`: `EngineDescriptor` (identity, settings file and its writer, package dir, methods,
   `frame`, `StepPolicy`, reference limit, default prompt, mask tint, formats, catalog seams,
   `extra_params`, capabilities, `EngineTexts`), `FormatChoice`, the capability types.
@@ -151,9 +150,8 @@ encoder, and its forecast (`profiles.encoder`) leaves the encoder out unless it 
   wire sends no image to the encoder), `runtime()` / `run_dit_format()` / `ref_edit_closest_offered()` (the
   runtime and the DiT format it loads), the persisted `sdcpp: SdCppRunOptions` (never sent), `effective_root()` (THE package root of both modes), `to_params()`
   (the shared keys, `steps` of a range, the library's two keys, the descriptor's `extra_params`:
-  the «через энкодер» switches of a model that has them: for FLUX.3 exactly the backend's 19 `FIELDS`), `package_path()`, the flattened `postprocess: PostprocessSettings`
-  and the «Нет» stash `uncached_prompt` (both persisted, never sent), the settings-file
-  load/save.
+  the «через энкодер» switches of a model that has them: for FLUX.3 exactly the backend's 19 `FIELDS`), `package_path()`, the «Нет» stash `uncached_prompt` (persisted, never sent), the
+  settings-file load/save.
 - `sdcpp_files.rs`: the sd.cpp `ModelFiles` of the selection (`ref_edit_sdcpp_model_files`, pure;
   `resolve_flux3_sdcpp_files`, worker: header validation), the key an answer counts for
   (`ref_edit_sdcpp_files_key`) and the state the panel and the gate read (`RefEditSdcppFilesState`).
@@ -189,7 +187,7 @@ encoder, and its forecast (`profiles.encoder`) leaves the encoder out unless it 
 - **`normalized(desc).to_params(desc, ..)` is the only wire value.** An unknown key is refused by the
   backend by name, so the key set is pinned by a test; `fp8_compute` travels as chosen only for
   fp8r; `encoder_on_cpu` (default on, also for an old file) travels in the run, the status and the
-  forecast. The «Постобработка» settings never travel (the backend refuses their keys).
+  forecast. No «Постобработка» key ever travels (the backend refuses them; they are the host's).
 - **Every format candidate travels, in both modes** (D7): `dit_formats` is the full DiT order
   (`Flux3DitFormat::all`), natives without a path, GGUF ids with `package_path(root, catalog
   relative path)`; `text_encoder_formats` the GGUF encoders. The ids and the paths are Rust's;
@@ -209,10 +207,11 @@ encoder, and its forecast (`profiles.encoder`) leaves the encoder out unless it 
   GGUF encoders carry their mmproj and keep them open.
 - **Post-processing is the host's**: every run answers `EnginePoll::DoneRaw` with the raw
   region, the mask the run sent and `whole_region` (`sample_mask: None`: FLUX.3 has no separate
-  latent mask), and `postprocess_settings()` is `Some(settings.postprocess.normalized())` for
-  the engine's whole life. The four persisted keys (`mask_feather_px`, `color_match`,
-  `color_match_local_pct`, `color_match_scale_px`) are flattened, so an older file keeps its
-  values and the saved key set is unchanged (pinned by a test).
+  latent mask), and `answers_raw()` is `true` for the engine's whole life. The «Постобработка»
+  settings are the HOST's (`region_edit_v2::postprocess_store`): an older file's four keys
+  (`mask_feather_px`, `color_match`, `color_match_local_pct`, `color_match_scale_px`) are dropped
+  on load and not written back (pinned by `a_document_with_the_legacy_post_keys_still_loads`); the
+  host read them once, read-only, to adopt the user's values.
 - **A cached prompt waives the encoder only with `Some(true)` in TEXT mode**: the `.status`
   cache half counts only for the root AND the prompt it was asked about (`prompt_cache_state`);
   `None` waives nothing, an image in the encoder never. The DiT and the AE are never waived.
@@ -254,8 +253,7 @@ encoder, and its forecast (`profiles.encoder`) leaves the encoder out unless it 
   never read or sent; FLUX.3's bytes are pinned by `the_default_document_bytes_are_pinned` and
   `the_params_bytes_are_pinned_for_each_selection`.
 - **Panel salts derive from the stem** (`EngineDescriptor::salt`): byte-equal to the former
-  literals for FLUX.3, pinned by `the_id_salts_are_pinned`; `salt_stem` stays a `&'static str`
-  because the shared «Постобработка» section keeps it as an id.
+  literals for FLUX.3, pinned by `the_id_salts_are_pinned`.
 
 ## Editing map
 - A new model: a file in `models/` with its `EngineDescriptor` static, one line in `models/mod.rs`,
@@ -264,7 +262,8 @@ encoder, and its forecast (`profiles.encoder`) leaves the encoder out unless it 
   `params` keys: `extra_params`. Keep the answer's envelope: the parser requires
   `applied.fp8_compute` and `applied.ae_dtype` of every model.
 - A persisted parameter: `settings.rs`, then the `ui/` file that draws it. Feather / colour
-  match: `ms_region_postprocess` (settings, ranges, body UI) and `../shared/postprocess_section.rs`.
+  match: `ms_region_postprocess` (settings, ranges, body UI) and the host
+  (`region_edit_v2/postprocess_store.rs`, `postprocess_section.rs`), never here.
 - What a line or refusal SAYS: `decisions.rs` + its test; what `.status` MEANS: `status.rs`.
 - The Stable-Diffusion.cpp files: `sdcpp_files.rs`; its run and request: `engine/sdcpp.rs`.
 - A request or response shape: `wire.rs` (and `to_params` in `settings.rs`) — a protocol
@@ -287,5 +286,5 @@ encoder, and its forecast (`profiles.encoder`) leaves the encoder out unless it 
   the texts bound in `models/flux3.rs`, the expert switches behind its capabilities and the
   reason the «через энкодер» switches are closed with its GGUF encoder (`vl_refs_gguf_disabled_hint`);
   `cleaning.tools.fibo2_edit.*` and `.qwen_image21.*` hold those two models' own (a test refuses the
-  word FLUX there too, except the real file name `vae/flux2-vae.safetensors`). A new key also goes into `test_support.rs`'s key lists (the shared «Постобработка» keys are
-  `POSTPROCESS_KEYS`; the prompt library's are the shared `cleaning.tools.prompt_library.*`).
+  word FLUX there too, except the real file name `vae/flux2-vae.safetensors`). A new key also goes into `test_support.rs`'s key lists (the prompt library's are the shared
+  `cleaning.tools.prompt_library.*`).

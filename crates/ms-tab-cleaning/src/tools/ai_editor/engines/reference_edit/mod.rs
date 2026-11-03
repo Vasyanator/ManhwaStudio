@@ -26,7 +26,7 @@ and takes no extra reference):
   reference (`RunMarks::Reference`) is appended last as one more of them.
 - The painted mask is "permission to change". The backend validates it and answers the RAW
   generated region (`EnginePoll::DoneRaw`); the HOST composites it inside the mask (feather +
-  colour match, `ms_region_postprocess`, live settings from `postprocess_settings()`), so
+  colour match, `ms_region_postprocess`, with the host's own live «Постобработка» settings), so
   everything outside stays byte-identical. An EMPTY mask is the whole-region mode, derived by
   the shared `mask_for_run`, exactly as for FLUX.2.
 - The size rule is the descriptor's `frame`, declared through `constraints()` and decided by
@@ -83,8 +83,6 @@ backend downloads nothing.
 */
 use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count, region_size_refusal};
 use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count, pinned_variant_seed};
-// The post-process settings the host applies to a raw run answer (one owner of defaults, ranges, UI).
-use ms_region_postprocess::PostprocessSettings;
 use ms_backend_ipc as backend_ipc;
 use ms_canvas::OverlayRectPx;
 use ms_config as config;

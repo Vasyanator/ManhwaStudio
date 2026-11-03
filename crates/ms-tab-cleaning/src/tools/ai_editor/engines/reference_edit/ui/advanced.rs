@@ -9,8 +9,8 @@ Stable-Diffusion.cpp only «Ограничить референсы» is drawn (
 itself there); the two PyTorch switches are hidden, their stored values kept. Which images the
 text encoder sees is not here: the «через энкодер» switches sit under the prompt (`mod.rs`,
 `draw_encoder_images`). The composite's feather and colour match are not here:
-they are the shared «Постобработка» section (`../../shared/postprocess_section.rs`) drawn last
-in the body by `mod.rs`.
+they are the host's «Постобработка» section (`region_edit_v2/postprocess_section.rs`), drawn
+under the engine's body.
 
 Key functions:
 - `draw_advanced_section()`

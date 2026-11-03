@@ -6,11 +6,12 @@ The «ИИ редактирование (API)» cleaning tool: a `HostSpec` for 
 (`../region_edit_v2/host.rs`) whose catalog is ONE engine, «Облачные модели» — hosted image-edit
 models reached over their HTTP APIs through `ms_ai_api::image_edit`. The host owns the frame,
 the run and mask-generation pipelines, the apply path and both panel bodies; this module says
-which tool it is, and its engine owns the provider/model choice, the prompt, the mask blend,
-the key block and the cloud run.
+which tool it is, and its engine owns the provider/model choice, the prompt, the key block and
+the cloud run. The engine answers RAW pixels; the host's «Постобработка» composites them.
 
 Key structures:
-- `AI_API_EDITOR_SPEC`: the tool's id, title, egui id salts, log tag and catalog
+- `AI_API_EDITOR_SPEC`: the tool's id, title, egui id salts, log tag, catalog and «Постобработка»
+  settings file (no legacy file: the cloud engine never had post-process settings)
 
 Key functions:
 - `tool()`: builds the tool, as the cleaning tab registers it
@@ -19,7 +20,7 @@ Submodules:
 - `engine`: `CloudEditEngine`, the one hosted engine (state, `AiEngine`, panel, polling)
 - `constraints`: the selected offer's `ImageSizeRule` mapped onto `FrameConstraints`
 - `decisions`: the pure run gate
-- `settings`: the persisted selection, prompt and blend, and their file IO
+- `settings`: the persisted selection, prompt and variant count, and their file IO
 - `worker`: one run on a worker thread (key read, `run_image_edit`, result conversion)
 
 Notes:
@@ -39,6 +40,7 @@ pub use settings::suppress_settings_persistence_for_tests;
 
 use super::region_edit_v2::engine::AiEngine;
 use super::region_edit_v2::host::{HostSpec, RegionEditHost};
+use super::region_edit_v2::postprocess_store::PostprocessStoreSpec;
 
 /// The «ИИ редактирование (API)» tool as the generic host sees it.
 static AI_API_EDITOR_SPEC: HostSpec = HostSpec {
@@ -48,6 +50,12 @@ static AI_API_EDITOR_SPEC: HostSpec = HostSpec {
     mask_generation_section_salt: "cleaning_ai_api_editor_mask_generation_section",
     mask_source_picker_salt: "cleaning_ai_api_editor_mask_source_picker",
     catalog: cloud_catalog,
+    postprocess: PostprocessStoreSpec {
+        path: ms_config::ai_api_edit_postprocess_settings_path,
+        legacy_paths: Vec::new,
+        section_salt: "cleaning_ai_api_editor_postprocess",
+        log_label: "cloud image edit (API)",
+    },
 };
 
 /// The tool's localized name; a function because `t!` takes only a literal key.
@@ -86,6 +94,7 @@ mod tests {
         assert_eq!(engine.id(), "cloud_edit");
         assert!(!engine.requires_torch());
         assert!(engine.allows_empty_mask(), "an empty mask means the whole region");
+        assert!(engine.answers_raw(), "the host composites the cloud answer with its «Постобработка»");
         assert!(engine.switch_block_reason().is_none());
         let layers = engine.mask_layers();
         assert_eq!(layers.len(), 1);
@@ -104,5 +113,7 @@ mod tests {
         assert_ne!(AI_API_EDITOR_SPEC.tool_id, "ai_editor");
         assert_ne!(AI_API_EDITOR_SPEC.mask_generation_section_salt, "cleaning_ai_editor_mask_generation_section");
         assert_ne!(AI_API_EDITOR_SPEC.mask_source_picker_salt, "cleaning_ai_editor_mask_source_picker");
+        assert_ne!(AI_API_EDITOR_SPEC.postprocess.section_salt, "cleaning_ai_editor_postprocess");
+        assert_ne!((AI_API_EDITOR_SPEC.postprocess.path)(), ms_config::ai_editor_postprocess_settings_path());
     }
 }

@@ -26,6 +26,8 @@ Key structures:
 Key functions:
 - `MaskStack::paint_segment`, `set_active_from_alpha`, `fill_enclosed_in_active`, `clear_all`,
   `push_undo`, `undo`
+- `MaskStack::retint`: new layer colours over the same pixels, marks and undo (an equal-count
+  engine switch)
 - `MaskStack::paint_marks_segment`, `paint_marks_boxes`, `push_marks_undo`, `marks_rgba`
 - `hollow_rect_boxes()`: the pixel boxes of an unfilled rectangle (pure)
 - `MaskStack::ensure_textures`, `MaskStack::draw_marks`, `MaskStack::draw_masks`
@@ -35,11 +37,13 @@ Key functions:
 Notes:
 Modelled on `Flux2SessionState` (`tools/ai_editor/engines/flux2_klein/session.rs`), with N mask
 layers where that type has one.
-Brush radius policy is deliberately NOT here: the frame owns its `ms_tools::MaskBrush`es and hands
-`radius_px()` to the paint calls, so this file adds no fourth copy of the radius handling. The
-disc and the segment walk are ONE rasterizer (`visit_disc`, `for_each_stamp`) shared by the mask
-and the marks writers; `ms_tools`' colour-image brush is not reused because it stamps at a coarser
-cadence and reports no dirty box.
+Brush size policy is deliberately NOT here: the frame owns its `ms_tools::MaskBrush`es and hands
+`radius_px()` to the paint calls, so this file adds no fourth copy of the size handling. The two
+writers read that value differently: the mask writer as a RADIUS (`MaskBrush`'s own disc, `2r + 1`
+px across), the marks writer as a DIAMETER (a stroke exactly that many px wide). The disc and the
+segment walk are still ONE rasterizer (`Disc`, `visit_disc`, `for_each_stamp`) shared by both;
+only the `Disc` they build differs. `ms_tools`' colour-image brush is not reused because it stamps
+at a coarser cadence and reports no dirty box.
 Design and the decisions behind it: `dev-docs/region_edit_v2_plan.md`.
 */
 
@@ -164,19 +168,19 @@ impl MaskLayer {
         self.mark_dirty(0, 0, w, h);
     }
 
-    /// Writes `value` into every pixel within `radius` of `(cx, cy)`.
+    /// Writes `value` into every pixel `disc` anchored at `(cx, cy)` covers (`visit_disc`).
     ///
-    /// `cx`, `cy` and `radius` are `i64` because the pointer may sit far outside the mask and the
-    /// caller interpolates along a segment; keeping the centre in a wide type means the scan box
-    /// below can be clamped without any wrapping arithmetic.
-    fn stamp_disc(&mut self, w: usize, h: usize, cx: i64, cy: i64, radius: i64, value: u8) {
+    /// `cx` and `cy` are `i64` because the pointer may sit far outside the mask and the caller
+    /// interpolates along a segment; keeping the centre in a wide type means the scan box can be
+    /// clamped without any wrapping arithmetic.
+    fn stamp_disc(&mut self, w: usize, h: usize, cx: i64, cy: i64, disc: Disc, value: u8) {
         let color = if value == 0 {
             Color32::TRANSPARENT
         } else {
             self.set_color
         };
         let (bytes, set_px, preview) = (&mut self.bytes, &mut self.set_px, &mut self.preview.pixels);
-        let changed = visit_disc(w, h, cx, cy, radius, |idx| {
+        let changed = visit_disc(w, h, cx, cy, disc, |idx| {
             if bytes[idx] == value {
                 return false;
             }
@@ -199,7 +203,8 @@ impl MaskLayer {
     /// Rebuilds the whole preview from `bytes` and marks it for upload.
     ///
     /// Used by undo: deriving the preview from the restored buffer is what makes the two provably
-    /// consistent, and is why a snapshot stores 1 byte per pixel instead of the preview's 4.
+    /// consistent, and is why a snapshot stores 1 byte per pixel instead of the preview's 4. Used
+    /// by `MaskStack::retint` for the same reason: a new colour is a preview change only.
     fn rebuild_preview(&mut self, w: usize, h: usize) {
         let color = self.set_color;
         for (pixel, byte) in self.preview.pixels.iter_mut().zip(self.bytes.iter()) {
@@ -273,41 +278,93 @@ fn grow_dirty(dirty: &mut Option<DirtyBox>, (x0, y0, x1, y1): DirtyBox) {
     });
 }
 
-/// Calls `visit(idx)` for every pixel of a `w * h` buffer within `radius` of `(cx, cy)`
-/// (`dx² + dy² <= r²`) and returns the clamped scan box when any call answered `true` ("this
-/// pixel changed"), `None` otherwise.
+/// The pixel set one brush stamp covers around its anchor pixel `(cx, cy)`, in DOUBLED
+/// coordinates so a centre on a pixel corner stays integer: pixel `(cx + dx, cy + dy)` is in
+/// the disc when `(2dx + offset)² + (2dy + offset)² <= span_sq`, and only pixels with
+/// `-before <= dx, dy <= after` can be.
 ///
-/// The ONE disc rasterizer of this file, shared by the mask and the marks writers. `cx`, `cy`
-/// and `radius` are `i64` because the pointer may sit far outside the buffer and the caller
-/// interpolates along a segment; keeping the centre in a wide type means the scan box can be
-/// clamped without any wrapping arithmetic. `idx` is always `< w * h`.
-fn visit_disc(w: usize, h: usize, cx: i64, cy: i64, radius: i64, mut visit: impl FnMut(usize) -> bool) -> Option<DirtyBox> {
-    if w == 0 || h == 0 || radius <= 0 {
+/// Two brushes share it with different meanings of their size value:
+/// - `of_radius(r)` (the MASK brush, `ms_tools::MaskBrush`'s rule): centre on the anchor
+///   pixel's centre, `dx² + dy² <= r²`, so `2r + 1` pixels across;
+/// - `of_diameter(d)` (the MARKS brush): exactly `d` pixels across. An odd `d` is centred on
+///   the anchor pixel's centre; an even `d` on the anchor pixel's TOP-LEFT corner, covering
+///   `cx - d/2 ..= cx + d/2 - 1`. The anchor comes from a ROUNDED pointer position, so that
+///   corner is the pixel corner nearest the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Disc {
+    before: i64,
+    after: i64,
+    offset: i64,
+    span_sq: i64,
+}
+
+impl Disc {
+    /// The mask brush's disc of `radius` over a `w * h` buffer: `0` is treated as `1`, and a
+    /// radius wider than the buffer's longest side is capped to it. The cap only bounds the scan;
+    /// note that such a capped disc anchored at a corner does not reach the opposite corner
+    /// (it is a disc, not a square), so for radii past the longest side the mask can differ
+    /// from `MaskBrush`'s uncapped one.
+    fn of_radius(radius: usize, w: usize, h: usize) -> Self {
+        let r = index_to_i64(radius.clamp(1, w.max(h).max(1)));
+        let span = r.saturating_mul(2);
+        Self { before: r, after: r, offset: 0, span_sq: span.saturating_mul(span) }
+    }
+
+    /// The marks brush's disc `diameter` pixels across over a `w * h` buffer: `0` is treated as
+    /// `1`, and a diameter past three times the buffer's longest side `L` is capped there. Such
+    /// a disc has a radius of at least `1.5 L > sqrt(2) L`, so from any anchor inside the buffer
+    /// it covers the whole buffer either way and the cap changes nothing painted from there.
+    fn of_diameter(diameter: usize, w: usize, h: usize) -> Self {
+        let d = index_to_i64(diameter.clamp(1, w.max(h).max(1).saturating_mul(3)));
+        // Even: the centre is a pixel corner, half a pixel off every pixel centre, which the
+        // doubled coordinates express as an offset of one.
+        let offset = if d % 2 == 0 { 1 } else { 0 };
+        Self { before: d / 2, after: (d - 1) / 2, offset, span_sq: d.saturating_mul(d) }
+    }
+
+    /// The largest distance, in pixels along one axis, from the anchor to a covered pixel.
+    fn reach(self) -> i64 {
+        self.before.max(self.after)
+    }
+}
+
+/// Calls `visit(idx)` for every pixel of a `w * h` buffer that `disc` anchored at `(cx, cy)`
+/// covers and returns the clamped scan box when any call answered `true` ("this pixel
+/// changed"), `None` otherwise.
+///
+/// The ONE disc rasterizer of this file, shared by the mask and the marks writers. `cx` and `cy`
+/// are `i64` because the pointer may sit far outside the buffer and the caller interpolates
+/// along a segment; keeping the centre in a wide type means the scan box can be clamped without
+/// any wrapping arithmetic. `idx` is always `< w * h`.
+fn visit_disc(w: usize, h: usize, cx: i64, cy: i64, disc: Disc, mut visit: impl FnMut(usize) -> bool) -> Option<DirtyBox> {
+    if w == 0 || h == 0 || disc.span_sq <= 0 {
         return None;
     }
     // Clamp the scan box into the buffer FIRST: every index below is then plain `usize`
     // arithmetic that provably cannot leave the buffer.
-    let x0 = clamp_to_index(cx.saturating_sub(radius), w);
-    let y0 = clamp_to_index(cy.saturating_sub(radius), h);
-    let x1 = clamp_to_index(cx.saturating_add(radius).saturating_add(1), w);
-    let y1 = clamp_to_index(cy.saturating_add(radius).saturating_add(1), h);
+    let x0 = clamp_to_index(cx.saturating_sub(disc.before), w);
+    let y0 = clamp_to_index(cy.saturating_sub(disc.before), h);
+    let x1 = clamp_to_index(cx.saturating_add(disc.after).saturating_add(1), w);
+    let y1 = clamp_to_index(cy.saturating_add(disc.after).saturating_add(1), h);
     if x0 >= x1 || y0 >= y1 {
         return None;
     }
-    let radius_sq = radius.saturating_mul(radius);
+    // Doubled offset of a pixel from the disc centre along one axis.
+    let doubled = |d: i64| d.saturating_mul(2).saturating_add(disc.offset);
     let x_base = index_to_i64(x0);
     let mut changed = false;
     for y in y0..y1 {
-        let dy = index_to_i64(y) - cy;
-        let dy_sq = dy.saturating_mul(dy);
-        if dy_sq > radius_sq {
+        let ey = doubled(index_to_i64(y) - cy);
+        let ey_sq = ey.saturating_mul(ey);
+        if ey_sq > disc.span_sq {
             continue;
         }
         let row = y * w;
         // `dx` is carried alongside `x` so the inner loop needs no per-pixel index-to-integer
         // conversion; the zip keeps the two exactly in step.
         for (dx, x) in (x_base - cx..).zip(x0..x1) {
-            if dx.saturating_mul(dx) + dy_sq > radius_sq {
+            let ex = doubled(dx);
+            if ex.saturating_mul(ex).saturating_add(ey_sq) > disc.span_sq {
                 continue;
             }
             changed |= visit(row + x);
@@ -317,22 +374,20 @@ fn visit_disc(w: usize, h: usize, cx: i64, cy: i64, radius: i64, mut visit: impl
 }
 
 /// Walks one brush segment from `from` to `to` over a `w * h` buffer and calls
-/// `stamp(cx, cy, radius)` once per disc that can reach it.
+/// `stamp(cx, cy)` once per anchor whose `disc` can reach it.
 ///
-/// The ONE segment walk of this file, shared by the mask and the marks writers. `radius` is the
-/// brush's; `0` is treated as `1`, and one wider than the buffer's longest side is capped to it,
-/// which covers the buffer entirely and so does not change what gets painted. One stamp per pixel
-/// of the longer axis: consecutive discs then always overlap, so no gaps appear however fast the
-/// pointer moves; `stamp_window` drops only stamps that cannot reach the buffer.
-fn for_each_stamp(from: (i32, i32), to: (i32, i32), radius: usize, w: usize, h: usize, mut stamp: impl FnMut(i64, i64, i64)) {
+/// The ONE segment walk of this file, shared by the mask and the marks writers; only the
+/// `disc` (built by `Disc::of_radius` / `of_diameter`) differs between them. One stamp per
+/// pixel of the longer axis: consecutive discs then always overlap, so no gaps appear however
+/// fast the pointer moves; `stamp_window` drops only stamps that cannot reach the buffer.
+fn for_each_stamp(from: (i32, i32), to: (i32, i32), disc: Disc, w: usize, h: usize, mut stamp: impl FnMut(i64, i64)) {
     if w == 0 || h == 0 {
         return;
     }
-    let radius = index_to_i64(radius.clamp(1, w.max(h).max(1)));
     let (fx, fy) = (i64::from(from.0), i64::from(from.1));
     let (dx, dy) = (i64::from(to.0) - fx, i64::from(to.1) - fy);
     let steps = dx.abs().max(dy.abs());
-    let Some((first, last)) = stamp_window((fx, fy), (dx, dy), steps, radius, w, h) else {
+    let Some((first, last)) = stamp_window((fx, fy), (dx, dy), steps, disc.reach(), w, h) else {
         return;
     };
     for step in first..=last {
@@ -341,7 +396,7 @@ fn for_each_stamp(from: (i32, i32), to: (i32, i32), radius: usize, w: usize, h: 
         } else {
             (fx + interpolate(dx, step, steps), fy + interpolate(dy, step, steps))
         };
-        stamp(cx, cy, radius);
+        stamp(cx, cy);
     }
 }
 
@@ -493,9 +548,9 @@ impl MarksLayer {
         true
     }
 
-    /// Writes `value` into every pixel within `radius` of `(cx, cy)` (`visit_disc`).
-    fn stamp_disc(&mut self, w: usize, h: usize, cx: i64, cy: i64, radius: i64, value: [u8; 4]) {
-        if let Some(changed) = visit_disc(w, h, cx, cy, radius, |idx| self.put(idx, value)) {
+    /// Writes `value` into every pixel `disc` anchored at `(cx, cy)` covers (`visit_disc`).
+    fn stamp_disc(&mut self, w: usize, h: usize, cx: i64, cy: i64, disc: Disc, value: [u8; 4]) {
+        if let Some(changed) = visit_disc(w, h, cx, cy, disc, |idx| self.put(idx, value)) {
             grow_dirty(&mut self.dirty, changed);
         }
     }
@@ -560,7 +615,7 @@ fn interpolate(delta: i64, step: i64, steps: i64) -> i64 {
 /// The inclusive range of stamp indices whose disc can still reach a `w * h` mask, or `None` when
 /// no stamp of the segment can.
 ///
-/// A stamp whose centre is further than `radius` outside the mask clips away pixel-for-pixel, so
+/// A stamp whose anchor is further than `reach` (`Disc::reach`) outside the mask clips away pixel-for-pixel, so
 /// narrowing the loop to this window cannot change what gets painted. It exists because the loop is
 /// otherwise proportional to the segment's length in mask pixels, and a segment spanning the whole
 /// `i32` range would step through billions of no-ops on the GUI thread.
@@ -568,15 +623,15 @@ fn stamp_window(
     from: (i64, i64),
     delta: (i64, i64),
     steps: i64,
-    radius: i64,
+    reach: i64,
     w: usize,
     h: usize,
 ) -> Option<(i64, i64)> {
     if steps <= 0 {
         return Some((0, 0));
     }
-    let (x0, x1) = axis_window(from.0, delta.0, steps, -radius, index_to_i64(w) - 1 + radius)?;
-    let (y0, y1) = axis_window(from.1, delta.1, steps, -radius, index_to_i64(h) - 1 + radius)?;
+    let (x0, x1) = axis_window(from.0, delta.0, steps, -reach, index_to_i64(w) - 1 + reach)?;
+    let (y0, y1) = axis_window(from.1, delta.1, steps, -reach, index_to_i64(h) - 1 + reach)?;
     let first = x0.max(y0);
     let last = x1.min(y1);
     (first <= last).then_some((first, last))
@@ -726,6 +781,26 @@ impl MaskStack {
         }
     }
 
+    /// Gives layer `i` the preview colour of `tints[i]` and recolours its preview from its bytes;
+    /// returns whether it did.
+    ///
+    /// Nothing but the colour changes: every buffer, set-pixel counter, the active index, the
+    /// marks layer and the whole undo history stay (a snapshot holds bytes, never a colour), so
+    /// an engine switch between two engines with the same layer count keeps the user's work.
+    /// A `tints` of another length than the stack's layer count is REFUSED, changing nothing:
+    /// layer `i` would otherwise take the colour of a different layer's meaning.
+    pub fn retint(&mut self, tints: &[Color32]) -> bool {
+        if tints.len() != self.layers.len() {
+            return false;
+        }
+        let (w, h) = (self.w, self.h);
+        for (layer, tint) in self.layers.iter_mut().zip(tints) {
+            layer.set_color = preview_color(*tint);
+            layer.rebuild_preview(w, h);
+        }
+        true
+    }
+
     /// Re-sizes the stack to `w * h` and CLEARS every layer and the marks, along with the undo
     /// history.
     ///
@@ -789,9 +864,11 @@ impl MaskStack {
     }
 
     /// Paints one brush segment from `from` to `to` into the MARKS layer with `color`, or
-    /// erases it to transparent. Same coordinates, radius rule and stamping as `paint_segment`;
-    /// a pixel is REPLACED by the colour (straight alpha), never blended.
-    pub fn paint_marks_segment(&mut self, from: (i32, i32), to: (i32, i32), radius: usize, color: Color32, erase: bool) {
+    /// erases it to transparent. Same coordinates and segment walk as `paint_segment`, but the
+    /// brush value is a DIAMETER: the stroke is exactly `diameter` pixels wide (`0` is treated
+    /// as `1`; `Disc::of_diameter` says where an even width is centred). A pixel is REPLACED by
+    /// the colour (straight alpha), never blended.
+    pub fn paint_marks_segment(&mut self, from: (i32, i32), to: (i32, i32), diameter: usize, color: Color32, erase: bool) {
         let (w, h) = (self.w, self.h);
         let value = if erase { [0; 4] } else { straight_rgba(color) };
         if value[3] == 0 && self.marks.rgba.is_empty() {
@@ -800,7 +877,8 @@ impl MaskStack {
         }
         self.marks.ensure_allocated(w, h);
         let marks = &mut self.marks;
-        for_each_stamp(from, to, radius, w, h, |cx, cy, r| marks.stamp_disc(w, h, cx, cy, r, value));
+        let disc = Disc::of_diameter(diameter, w, h);
+        for_each_stamp(from, to, disc, w, h, |cx, cy| marks.stamp_disc(w, h, cx, cy, disc, value));
     }
 
     /// Fills the half-open `boxes` of the MARKS layer with `color`, or erases them to
@@ -859,9 +937,9 @@ impl MaskStack {
     /// Paints one brush segment from `from` to `to` into the ACTIVE layer, writing `255` (paint) or
     /// `0` (erase). Coordinates are mask pixels and may lie outside the mask; the stroke is clipped.
     ///
-    /// `radius` comes from the frame's `MaskBrush` — this type owns no radius policy. A radius of
-    /// `0` is treated as `1`, and one wider than the mask's longest side is capped to it, which
-    /// covers the mask entirely and so does not change the painted result.
+    /// `radius` comes from the frame's `MaskBrush` — this type owns no radius policy — and is a
+    /// RADIUS (`Disc::of_radius`: `2r + 1` pixels across, `0` treated as `1`, capped to the
+    /// mask's longest side).
     ///
     /// Cost is proportional to the segment's length in mask pixels; a segment whose bounding box
     /// misses the mask entirely costs nothing.
@@ -871,7 +949,8 @@ impl MaskStack {
             return;
         };
         let value = if erase { 0u8 } else { 255u8 };
-        for_each_stamp(from, to, radius, w, h, |cx, cy, r| layer.stamp_disc(w, h, cx, cy, r, value));
+        let disc = Disc::of_radius(radius, w, h);
+        for_each_stamp(from, to, disc, w, h, |cx, cy| layer.stamp_disc(w, h, cx, cy, disc, value));
     }
 
     /// Replaces the ACTIVE layer with `alpha` — one byte per pixel, row-major, non-zero meaning
@@ -1272,6 +1351,47 @@ mod tests {
     /// Brute-force set-pixel count, the reference the O(1) counter is checked against.
     fn count_set(bytes: &[u8]) -> usize {
         bytes.iter().filter(|byte| **byte != 0).count()
+    }
+
+    /// A retint is a colour change only: the bytes, the counters, the active layer, the marks
+    /// and every undo step survive it, and the previews take the new colours.
+    #[test]
+    fn retint_keeps_pixels_undo_and_marks() {
+        let mut stack = stack(6, 4);
+        stack.set_active(1);
+        stack.push_undo();
+        fill_layer(&mut stack, 1);
+        stack.push_marks_undo();
+        stack.paint_marks_segment((1, 1), (3, 1), 1, Color32::GREEN, false);
+        let (bytes, set_px, marks) = (stack.bytes(1).to_vec(), stack.layer_set_px(1), stack.marks_rgba().to_vec());
+        let undo_steps = stack.undo.len();
+        assert!(undo_steps >= 2 && stack.marks_set_px() > 0);
+
+        let (new_a, new_b) = (Color32::from_rgb(10, 20, 30), Color32::from_rgb(40, 50, 60));
+        assert!(stack.retint(&[new_a, new_b]));
+
+        assert_eq!((stack.bytes(1), stack.layer_set_px(1), stack.active()), (&bytes[..], set_px, 1));
+        assert_eq!((stack.marks_rgba(), stack.undo.len()), (&marks[..], undo_steps), "the marks and the history stay");
+        assert_eq!(stack.layers[1].set_color, preview_color(new_b));
+        assert!(stack.layers[1].preview.pixels.iter().all(|pixel| *pixel == preview_color(new_b)), "the preview follows the bytes in the new colour");
+        assert_eq!(stack.layers[0].set_color, preview_color(new_a));
+        assert!(stack.undo(), "the marks step still undoes");
+        assert!(stack.marks_is_empty());
+        assert!(stack.undo(), "and so does the mask step");
+        assert_eq!(stack.layer_set_px(1), 0);
+        assert!(stack.layers[1].preview.pixels.iter().all(|pixel| *pixel == Color32::TRANSPARENT));
+    }
+
+    /// A tint list of another length is refused and changes nothing.
+    #[test]
+    fn retint_refuses_a_count_mismatch() {
+        let mut stack = stack(4, 4);
+        fill_layer(&mut stack, 0);
+        let painted = stack.layer_set_px(0);
+        assert!(!stack.retint(&[Color32::WHITE]));
+        assert!(!stack.retint(&[Color32::WHITE, Color32::WHITE, Color32::WHITE]));
+        assert_eq!(stack.layer_set_px(0), painted);
+        assert_eq!((stack.layers[0].set_color, stack.layers[1].set_color), (preview_color(TINT_A), preview_color(TINT_B)));
     }
 
     /// A generated mask lands in the ACTIVE layer only, keeps its non-square stride, is
@@ -1875,18 +1995,75 @@ mod tests {
         assert_counters_exact(&stack);
     }
 
-    /// The same disc and the same segment walk as the mask brush: a marks stroke covers exactly
-    /// the pixels a mask stroke of the same geometry covers.
+    /// The marked pixels of a `w`-wide stack as `(x, y)` pairs, row-major.
+    fn marked_pixels(stack: &MaskStack, w: usize) -> Vec<(usize, usize)> {
+        (0..stack.marks_rgba().len() / 4)
+            .filter(|idx| mark_at(stack, *idx)[3] != 0)
+            .map(|idx| (idx % w, idx / w))
+            .collect()
+    }
+
+    /// A marks dot of size `d` is exactly `d` pixels across — never the `2d + 1` of a radius,
+    /// and never a plus: 1 -> one pixel, 2 -> 2x2, 3 -> 3x3, 4 -> 4x4 minus its corners. An even
+    /// dot sits up-left of its anchor (`cx - d/2 ..= cx + d/2 - 1`).
     #[test]
-    fn a_marks_stroke_covers_the_same_pixels_as_a_mask_stroke() {
-        for (from, to, radius) in [((30, 30), (30, 30), 5usize), ((3, 50), (60, 10), 4), ((-20, 10), (90, 40), 9)] {
-            let mut stack = stack(64, 64);
-            stack.paint_segment(from, to, radius, false);
-            stack.paint_marks_segment(from, to, radius, MARK_RED, false);
-            for (idx, byte) in stack.bytes(0).iter().enumerate() {
-                assert_eq!(*byte != 0, mark_at(&stack, idx)[3] != 0, "{from:?}->{to:?} r{radius}: pixel {idx}");
+    fn a_marks_dot_is_exactly_its_diameter_wide() {
+        let square = |lo: usize, hi: usize| -> Vec<(usize, usize)> { (lo..=hi).flat_map(|y| (lo..=hi).map(move |x| (x, y))).collect() };
+        let mut four = square(6, 9);
+        four.retain(|p| ![(6, 6), (9, 6), (6, 9), (9, 9)].contains(p));
+        let cases: [(usize, Vec<(usize, usize)>); 4] = [(1, vec![(8, 8)]), (2, square(7, 8)), (3, square(7, 9)), (4, four)];
+        for (d, expected) in cases {
+            let mut stack = stack(16, 16);
+            stack.paint_marks_segment((8, 8), (8, 8), d, MARK_RED, false);
+            assert_eq!(marked_pixels(&stack, 16), expected, "dot of size {d}");
+            assert_marks_consistent(&stack);
+        }
+    }
+
+    /// A horizontal marks stroke of size `d` is exactly `d` pixels tall along its whole length,
+    /// and its caps reach the same `d`-wide span as a dot.
+    #[test]
+    fn a_horizontal_marks_stroke_is_exactly_its_diameter_wide() {
+        for d in 1..=4usize {
+            let mut stack = stack(48, 32);
+            stack.paint_marks_segment((10, 16), (40, 16), d, MARK_RED, false);
+            let (top, bottom) = (16 - d / 2, 16 + (d - 1) / 2);
+            for x in 0..48 {
+                let column: Vec<usize> = (0..32).filter(|y| mark_at(&stack, y * 48 + x)[3] != 0).collect();
+                if (10..=40).contains(&x) {
+                    assert_eq!(column, (top..=bottom).collect::<Vec<_>>(), "size {d}, column {x}");
+                } else if x + d / 2 < 10 || x > 40 + (d - 1) / 2 {
+                    assert!(column.is_empty(), "size {d}: column {x} lies past the caps");
+                }
             }
             assert_marks_consistent(&stack);
+        }
+    }
+
+    /// The mask writer is untouched by the marks' diameter rule: a mask stroke is still the
+    /// union of RADIUS discs (`dx² + dy² <= r²`) at the anchors `from + delta * step / steps`,
+    /// one per step of the longer axis — checked against that rule brute-forced per pixel,
+    /// including segments that start and end outside the mask.
+    #[test]
+    fn a_mask_stroke_is_still_the_union_of_radius_discs() {
+        for (from, to, radius) in [((30, 30), (30, 30), 5usize), ((3, 50), (60, 10), 4), ((-20, 10), (90, 40), 9), ((10, 10), (11, 40), 1), ((63, 0), (0, 63), 2)] {
+            let mut stack = stack(64, 64);
+            stack.paint_segment(from, to, radius, false);
+            let (fx, fy) = (i64::from(from.0), i64::from(from.1));
+            let (dx, dy) = (i64::from(to.0) - fx, i64::from(to.1) - fy);
+            let steps = dx.abs().max(dy.abs());
+            let anchors: Vec<(i64, i64)> = (0..=steps)
+                .map(|step| if steps == 0 { (fx, fy) } else { (fx + dx * step / steps, fy + dy * step / steps) })
+                .collect();
+            let r = index_to_i64(radius);
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let (px, py) = (index_to_i64(x), index_to_i64(y));
+                    let inside = anchors.iter().any(|(cx, cy)| (px - cx) * (px - cx) + (py - cy) * (py - cy) <= r * r);
+                    assert_eq!(stack.bytes(0)[y * 64 + x] == 255, inside, "{from:?}->{to:?} r{radius}: pixel ({x}, {y})");
+                }
+            }
+            assert_counters_exact(&stack);
         }
     }
 

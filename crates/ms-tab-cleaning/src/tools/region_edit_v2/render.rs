@@ -18,7 +18,8 @@ Key functions:
 - `paint_row_background()`, `paint_status_text()`, `paint_size_text()`: the two rows below it
   (the status line on the left, the frame size in pixels right-aligned in the same row)
 - `paint_offscreen_arrow()`: the "the frame is over there" indicator of a locked frame
-- `paint_crosshair()`: the marks brush's centre cross, drawn inside its ring
+- `paint_brush_ring()`, `paint_crosshair()`: the marks brush's cursor ring (its size is a
+  diameter, so the ring is half of it) and the centre cross drawn inside it
 - `paint_marks_rect_preview()`: the live preview of a Ctrl+drag marks rectangle
 
 Notes:
@@ -257,9 +258,17 @@ pub(super) fn layer_chip_rect(strip: Rect, index: usize, count: usize) -> Rect {
     Rect::from_min_size(pos2(right - side, strip.top() + 2.0), vec2(side, side))
 }
 
+/// Paints the marks brush's ring of `radius` screen points around `center`: the same
+/// white-over-black double ring `MaskBrush::draw_circle_cursor_on_image` draws for a radius
+/// brush, so both brushes look alike while the marks ring follows the marks size (a diameter).
+pub(super) fn paint_brush_ring(painter: &Painter, center: Pos2, radius: f32) {
+    painter.circle_stroke(center, radius.max(0.5), Stroke::new(2.0, Color32::WHITE));
+    painter.circle_stroke(center, (radius - 1.0).max(0.5), Stroke::new(1.0, Color32::BLACK));
+}
+
 /// Paints a thin cross of `color` centred on `center` — the marks brush's centre mark, drawn
-/// INSIDE the ring `MaskBrush` paints, so a mark lands exactly where the user aims even with a
-/// large brush.
+/// INSIDE its ring (`paint_brush_ring`), so a mark lands exactly where the user aims even with
+/// a large brush.
 pub(super) fn paint_crosshair(painter: &Painter, center: Pos2, color: Color32) {
     let stroke = Stroke::new(CROSSHAIR_STROKE_W, color);
     painter.line_segment([center - vec2(CROSSHAIR_HALF_LEN, 0.0), center + vec2(CROSSHAIR_HALF_LEN, 0.0)], stroke);

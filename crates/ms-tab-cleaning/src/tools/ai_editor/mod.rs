@@ -8,7 +8,8 @@ host owns the frame, the run and mask-generation pipelines, the apply path and b
 bodies; this module only says which tool it is and which engines it hosts.
 
 Key structures:
-- `AI_EDITOR_SPEC`: the tool's id, title, egui id salts, log tag and catalog
+- `AI_EDITOR_SPEC`: the tool's id, title, egui id salts, log tag, catalog and «Постобработка»
+  settings file (with the legacy engine files it adopts once, `ai_editor_postprocess_legacy_paths`)
 
 Key functions:
 - `tool()`: builds the tool, as the cleaning tab registers it
@@ -18,9 +19,10 @@ Submodules:
 - `large_model_resources`: the two-axis memory widget the large-model engines draw
 
 Notes:
-The spec values are frozen: the two id salts key egui's stored widget state (the folded
-mask-generation section and its source popup), so changing one silently resets that state for
-every user. Design: `dev-docs/region_edit_v2_plan.md` (§13).
+The spec values are frozen: the id salts key egui's stored widget state (the folded
+mask-generation section and its source popup, the folded «Постобработка» section), so changing
+one silently resets that state for every user, and the post-process path is the user's file.
+Design: `dev-docs/region_edit_v2_plan.md` (§13).
 */
 
 mod engines;
@@ -28,6 +30,9 @@ mod engines;
 mod large_model_resources;
 
 use super::region_edit_v2::host::{HostSpec, RegionEditHost};
+use super::region_edit_v2::postprocess_store::PostprocessStoreSpec;
+use ms_config::Flux2Variant;
+use std::path::PathBuf;
 
 /// The «ИИ-редактор области» tool as the generic host sees it.
 static AI_EDITOR_SPEC: HostSpec = HostSpec {
@@ -37,7 +42,21 @@ static AI_EDITOR_SPEC: HostSpec = HostSpec {
     mask_generation_section_salt: "cleaning_ai_editor_mask_generation_section",
     mask_source_picker_salt: "cleaning_ai_editor_mask_source_picker",
     catalog: engines::all_engines,
+    postprocess: PostprocessStoreSpec {
+        path: ms_config::ai_editor_postprocess_settings_path,
+        legacy_paths: ai_editor_postprocess_legacy_paths,
+        section_salt: "cleaning_ai_editor_postprocess",
+        log_label: "AI region editor",
+    },
 };
+
+/// The engine files that held the «Постобработка» values before the host owned them, in the
+/// CATALOG order (`engines::all_engines`): the first one the user tuned is adopted once.
+fn ai_editor_postprocess_legacy_paths() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Flux2Variant::all().into_iter().map(ms_config::flux2_klein_settings_path).collect();
+    paths.extend([ms_config::flux3_klein_settings_path(), ms_config::fibo2_edit_settings_path(), ms_config::qwen_image21_settings_path()]);
+    paths
+}
 
 /// The tool's localized name; a function because `t!` takes only a literal key.
 fn ai_editor_title() -> &'static str {
@@ -86,6 +105,31 @@ mod tests {
                     layer.label_key
                 );
             }
+        }
+    }
+
+    /// The migration adopts the FIRST tuned legacy file, so its order is the picker's: every
+    /// raw-answer engine of the catalog, in catalog order, one file each.
+    #[test]
+    fn the_legacy_post_files_follow_the_catalog() {
+        let legacy = ai_editor_postprocess_legacy_paths();
+        assert_eq!(legacy.len(), 5);
+        assert_eq!(legacy[0], ms_config::flux2_klein_settings_path(Flux2Variant::Klein9B));
+        assert_eq!(legacy[1], ms_config::flux2_klein_settings_path(Flux2Variant::Klein4B));
+        assert_eq!(legacy[2..], [ms_config::flux3_klein_settings_path(), ms_config::fibo2_edit_settings_path(), ms_config::qwen_image21_settings_path()]);
+        let raw_engines = (AI_EDITOR_SPEC.catalog)().iter().filter(|engine| engine.answers_raw()).count();
+        assert_eq!(raw_engines, legacy.len(), "every raw-answer engine had its own post-process values");
+    }
+
+    /// The host's switch rule keeps the painted mask, the marks and their undo across a switch
+    /// exactly when both engines declare the same number of mask layers. Every engine of this
+    /// catalog declares one today, so every switch it offers keeps that work; an engine with
+    /// another count would make some switches refuse on a frame that holds work, which this test
+    /// makes a deliberate decision.
+    #[test]
+    fn every_catalog_engine_declares_one_mask_layer() {
+        for engine in &(AI_EDITOR_SPEC.catalog)() {
+            assert_eq!(engine.mask_layers().len(), 1, "engine {} declares another layer count", engine.id());
         }
     }
 

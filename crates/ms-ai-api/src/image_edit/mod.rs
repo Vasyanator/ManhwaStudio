@@ -3,8 +3,8 @@ File: crates/ms-ai-api/src/image_edit/mod.rs
 
 Purpose:
 Public surface of the cloud image-edit layer: edit a region of a page with a hosted model
-(or the user's own OpenAI-compatible server) and get back EXACTLY the region's size, changed
-only inside the user's mask.
+(or the user's own OpenAI-compatible server) and get back EXACTLY the region's size: the
+provider's pixels, not composited (the caller blends them back inside its own mask).
 
 Modules:
 - `provider`  : `ImageEditProvider` catalogue (frozen ids), API shape, endpoint, key slot,
@@ -13,9 +13,8 @@ Modules:
                 `SizeEvidence`, the named rules and Gemini size tables.
 - `catalog`   : `ModelOffer` per provider (`offers`, `lookup`), mask support, size parameter
                 style, retirement dates, deliberate exclusions.
-- `request`   : `RgbaRegion`, `ImageEditRequest`, `MaskBlend`, outcome, stages, `CancelFlag`.
+- `request`   : `RgbaRegion`, `ImageEditRequest`, outcome, stages, `CancelFlag`.
 - `codec`     : PNG encode of the sent image / native mask (polarity), bounded decode.
-- `composite` : the feathered composite inside the mask.
 - `pipeline`  : pure `prepare` / `finish` around the HTTP exchange (the owner of size) and
                 `run_image_edit`, the whole run (native; wasm stub).
 - `protocol`  : `EditProtocol` (pure adapters); re-exports the HTTP request / response
@@ -40,7 +39,6 @@ only `keys` and `key_state` touch the credential store (blocking: worker threads
 
 pub mod catalog;
 pub mod codec;
-pub mod composite;
 pub mod error;
 pub mod multipart;
 pub mod pipeline;
@@ -53,7 +51,7 @@ pub use catalog::{MaskSupport, ModelOffer, SizeParamStyle, all_offers, lookup, o
 pub use error::ImageEditError;
 pub use pipeline::{PreparedCall, finish, prepare};
 pub use provider::{ApiShape, EndpointKind, EndpointRegion, ImageEditProvider, ProviderInfo, ProviderKeySlot, RussiaAccess, RussiaNote, RussiaStatus};
-pub use request::{CancelFlag, EndpointChoice, ImageEditOutcome, ImageEditRequest, ImageEditStage, MaskBlend, RgbaRegion};
+pub use request::{CancelFlag, EndpointChoice, ImageEditOutcome, ImageEditRequest, ImageEditStage, RgbaRegion};
 pub use size_rule::{AspectTierEntry, ImageAspectLimit, ImageSizeRule, SizeEvidence};
 
 // The key block's state and the picker widget (provider, endpoint, key, model, notes).

@@ -178,8 +178,8 @@ pub(super) struct EngineTexts {
 pub(in crate::tools::ai_editor::engines) struct EngineDescriptor {
     /// The stable engine id: a widget-id stem and a log token, never shown.
     pub(super) id: &'static str,
-    /// `cleaning_<id>`, spelled out because the shared «Постобработка» section keeps its id as a
-    /// `&'static str`. Every widget salt of the panel derives from it ([`Self::salt`]).
+    /// `cleaning_<id>`, spelled out so the salts read as literals (pinned by tests). Every widget
+    /// salt of the panel derives from it ([`Self::salt`]).
     pub(super) salt_stem: &'static str,
     /// The engine's name in log lines (a log token, never shown to the user).
     pub(super) log_label: &'static str,

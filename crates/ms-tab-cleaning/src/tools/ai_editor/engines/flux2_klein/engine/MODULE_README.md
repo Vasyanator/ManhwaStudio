@@ -81,9 +81,9 @@ poll_x()   -> try_recv, apply the outcome, clear the Receiver
   every frame), `poll` wakes the GUI per `saver.wake_after(now)`, and a value still owed when
   the engine is dropped is flushed by the saver on a worker. `poll_and_maybe_save(now)` takes
   the clock, so tests drive the quiet time explicitly.
-- **A «Постобработка» edit is not a forecast question**: the panel reports it separately
-  (`Flux2PanelCtx::postprocess_changed`) and `note_postprocess_changed` only owes a save;
-  every other edit goes through `note_settings_changed`, which also re-arms the forecast.
+- **Every panel edit goes through `note_settings_changed`**, which owes a save, retires a
+  moved-aside notice and re-arms the forecast (the «Нет» stash alone only owes a save). The
+  «Постобработка» values are the host's and never reach this engine.
 - **A blocked settings file is never written** (`settings_save_blocked`): the edits stay in
   memory and `poll_and_maybe_save` returns early. A MIGRATED load is marked dirty, so the
   file is rewritten once without the retired placement fields.
@@ -115,8 +115,8 @@ poll_x()   -> try_recv, apply the outcome, clear the Receiver
 
 ## Editing map
 - To change what the host sees — the sections, the mask layer, the size constraints, the
-  accepted marks modes, what a run answers with (`DoneRaw`) and the live post-process
-  settings (`postprocess_settings`) — see `impl AiEngine` in `mod.rs`; to change
+  accepted marks modes and what a run answers with (`DoneRaw`, `answers_raw`) — see
+  `impl AiEngine` in `mod.rs`; to change
   what a run request is validated and turned into, see `Flux2KleinEngine::run_input`.
 - To change when the catalog, the forecast or the library listing is re-queried, see
   `poll_and_maybe_query_*`, `invalidate_forecast` and `note_settings_changed` in `mod.rs`;

@@ -6,8 +6,9 @@ The single owner of size on the API side: the pure halves of an image-edit run a
 HTTP exchange. `prepare` validates the request, applies the caller's integer upscale `k`,
 encodes the image, the optional reference (same `k`, alpha kept) and the native mask and
 resolves the endpoint; `finish` decodes the
-provider's answer, demands exactly `(k * W, k * H)`, box-downscales by `k`, composites inside
-the feathered mask and returns exactly `W x H` with alpha 255.
+provider's answer, demands exactly `(k * W, k * H)`, box-downscales by `k` and returns the
+provider's pixels at exactly `W x H` with alpha 255. Nothing is composited here: the caller
+(the cleaning host's «Постобработка») blends the answer back inside its own mask.
 
 Key structures:
 - PreparedCall
@@ -30,7 +31,6 @@ only to the opt-in trace log.
 
 use super::catalog::{MaskSupport, ModelOffer, SizeParamStyle};
 use super::codec::{decode_rgba, encode_reference_png, encode_rgb_png};
-use super::composite::composite_feathered;
 use super::error::ImageEditError;
 use super::protocol::EditCall;
 use super::provider::EndpointKind;
@@ -153,8 +153,10 @@ pub fn prepare(request: &ImageEditRequest, offer: &ModelOffer) -> Result<Prepare
     Ok(PreparedCall { call, upscale: k, source_size: (width, height) })
 }
 
-/// Maps the provider's image `bytes` back onto the source region (steps 6-9 of the run:
-/// decode and size check, downscale, composite, finish).
+/// Maps the provider's image `bytes` back to the source region's size (steps 6-9 of the run:
+/// decode and size check, downscale, opaque alpha, finish). The answer is the provider's pixels, alpha forced
+/// to 255, and is NOT composited over the source: the caller composites it inside its own mask
+/// (`request.mask` only decides what the provider is told it may change).
 ///
 /// # Errors
 /// - `Decode` when the bytes are not a decodable image within the decoder limits.
@@ -173,11 +175,15 @@ pub fn finish(request: &ImageEditRequest, prepared: &PreparedCall, bytes: &[u8])
         return Err(ImageEditError::SizeMismatch { expected, got: (got_width, got_height) });
     }
     let raster = |error: ms_raster::RasterError| ImageEditError::ShapeMismatch { detail: error.to_string() };
-    let edited = ms_raster::downscale_box(&edited, to_usize(got_width)?, to_usize(got_height)?, 4, usize::from(prepared.upscale)).map_err(raster)?;
-    let composited = composite_feathered(source, &edited, request.mask.as_deref(), request.blend)?;
+    let mut edited = ms_raster::downscale_box(&edited, to_usize(got_width)?, to_usize(got_height)?, 4, usize::from(prepared.upscale)).map_err(raster)?;
+    // A provider may answer with an alpha channel (a PNG with transparency); the outcome is
+    // documented opaque, so its alpha is dropped rather than handed on.
+    for pixel in edited.as_chunks_mut::<4>().0 {
+        pixel[3] = u8::MAX;
+    }
     // The region is rebuilt at the source size, so a wrong buffer length is the only way the
     // finished image could disagree with it.
-    let finished = RgbaRegion::new(source_size.0, source_size.1, composited).map_err(|error| ImageEditError::SizeContractViolated { expected: source_size, detail: error.to_string() })?;
+    let finished = RgbaRegion::new(source_size.0, source_size.1, edited).map_err(|error| ImageEditError::SizeContractViolated { expected: source_size, detail: error.to_string() })?;
     Ok(ImageEditOutcome { image: finished, upscale: prepared.upscale, sent_size: expected })
 }
 
@@ -303,7 +309,7 @@ mod tests {
     use crate::image_edit::codec::{decode_rgba, encode_rgb_png};
     use crate::image_edit::error::ImageEditError;
     use crate::image_edit::provider::ImageEditProvider;
-    use crate::image_edit::request::{EndpointChoice, ImageEditRequest, MaskBlend, RgbaRegion};
+    use crate::image_edit::request::{EndpointChoice, ImageEditRequest, RgbaRegion};
 
     const W: u32 = 24;
     const H: u32 = 10;
@@ -327,7 +333,7 @@ mod tests {
     }
 
     fn request(provider: ImageEditProvider, model_id: &str, mask: Option<Vec<u8>>, upscale: u8) -> ImageEditRequest {
-        ImageEditRequest { provider, model_id: model_id.to_string(), endpoint: EndpointChoice::Default, prompt: "remove the text".to_string(), image: pattern(W, H), reference: None, mask, blend: MaskBlend { dilate_px: 2, feather_px: 1 }, upscale }
+        ImageEditRequest { provider, model_id: model_id.to_string(), endpoint: EndpointChoice::Default, prompt: "remove the text".to_string(), image: pattern(W, H), reference: None, mask, upscale }
     }
 
     fn prepared(request: &ImageEditRequest, offer: &ModelOffer) -> PreparedCall {
@@ -339,12 +345,6 @@ mod tests {
         let (width, height, rgba) = decode_rgba(call_png).unwrap_or_else(|error| panic!("{error:?}"));
         let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|pixel| [255 - pixel[0], 255 - pixel[1], 255 - pixel[2]]).collect();
         encode_rgb_png(&rgb, width, height).unwrap_or_else(|error| panic!("{error:?}"))
-    }
-
-    fn pixel(region: &RgbaRegion, x: u32, y: u32) -> [u8; 4] {
-        let index = usize::try_from((y * region.width() + x) * 4).unwrap_or(0);
-        let p = &region.pixels()[index..index + 4];
-        [p[0], p[1], p[2], p[3]]
     }
 
     #[test]
@@ -360,50 +360,35 @@ mod tests {
         }
     }
 
+    /// `finish` hands back the provider's own pixels at the source size, mask or no mask: nothing
+    /// is composited (the caller does that inside its mask), and a translucent source or a
+    /// translucent answer still comes back opaque.
     #[test]
-    fn pixels_outside_the_mask_reach_are_the_source_for_k_1_and_2() {
-        let mut mask = vec![0u8; usize::try_from(W * H).unwrap_or(0)];
-        let painted = (5u32, 4u32);
-        mask[usize::try_from(painted.1 * W + painted.0).unwrap_or(0)] = 9;
+    fn the_answer_is_the_providers_pixels_at_the_source_size_with_alpha_255() {
+        let translucent: Vec<u8> = pattern(W, H).pixels().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2], 40]).collect();
+        let image = RgbaRegion::new(W, H, translucent).unwrap_or_else(|error| panic!("{error:?}"));
+        let mut painted = vec![0u8; usize::try_from(W * H).unwrap_or(0)];
+        painted[usize::try_from(4 * W + 5).unwrap_or(0)] = 9;
         for k in [1u8, 2] {
-            let offer = offer(ImageEditProvider::OpenAi, "gpt-image-2");
-            let request = request(ImageEditProvider::OpenAi, "gpt-image-2", Some(mask.clone()), k);
-            let prepared = prepared(&request, offer);
-            let outcome = finish(&request, &prepared, &invert_provider(&prepared.call.image_png)).unwrap_or_else(|error| panic!("k={k}: {error:?}"));
-            let reach = request.blend.dilate_px + request.blend.feather_px;
-            for y in 0..H {
-                for x in 0..W {
-                    let source = pixel(&request.image, x, y);
-                    let got = pixel(&outcome.image, x, y);
-                    assert_eq!(got[3], 255);
-                    if x.abs_diff(painted.0) > reach || y.abs_diff(painted.1) > reach {
-                        assert_eq!(got, source, "k={k} ({x},{y}) outside the reach must be untouched");
-                    }
+            for mask in [None, Some(vec![0u8; painted.len()]), Some(painted.clone())] {
+                let offer = offer(ImageEditProvider::OpenAi, "gpt-image-2");
+                let mut request = request(ImageEditProvider::OpenAi, "gpt-image-2", mask, k);
+                request.image = image.clone();
+                let prepared = prepared(&request, offer);
+                let outcome = finish(&request, &prepared, &invert_provider(&prepared.call.image_png)).unwrap_or_else(|error| panic!("k={k}: {error:?}"));
+                assert_eq!((outcome.image.width(), outcome.image.height()), (W, H), "k={k}");
+                for (got, source) in outcome.image.pixels().as_chunks::<4>().0.iter().zip(image.pixels().as_chunks::<4>().0) {
+                    assert_eq!(*got, [255 - source[0], 255 - source[1], 255 - source[2], 255], "k={k}: every pixel is the provider's");
                 }
             }
-            // The painted pixel itself takes the edit exactly (dilate >= feather).
-            let source = pixel(&request.image, painted.0, painted.1);
-            assert_eq!(pixel(&outcome.image, painted.0, painted.1), [255 - source[0], 255 - source[1], 255 - source[2], 255], "k={k}");
         }
-    }
-
-    #[test]
-    fn empty_mask_replaces_the_whole_region_with_alpha_255() {
-        let mut image = pattern(W, H);
-        // A translucent source must still come back opaque.
-        let pixels: Vec<u8> = image.pixels().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2], 40]).collect();
-        image = RgbaRegion::new(W, H, pixels).unwrap_or_else(|error| panic!("{error:?}"));
-        for mask in [None, Some(vec![0u8; usize::try_from(W * H).unwrap_or(0)])] {
-            let offer = offer(ImageEditProvider::OpenAi, "gpt-image-2");
-            let mut request = request(ImageEditProvider::OpenAi, "gpt-image-2", mask, 2);
-            request.image = image.clone();
-            let prepared = prepared(&request, offer);
-            assert!(prepared.call.mask.is_none(), "an unpainted Soft mask is not sent");
-            let outcome = finish(&request, &prepared, &invert_provider(&prepared.call.image_png)).unwrap_or_else(|error| panic!("{error:?}"));
-            for (got, source) in outcome.image.pixels().as_chunks::<4>().0.iter().zip(image.pixels().as_chunks::<4>().0) {
-                assert_eq!(*got, [255 - source[0], 255 - source[1], 255 - source[2], 255]);
-            }
-        }
+        // A provider answering with transparency still yields an opaque outcome.
+        let request = request(ImageEditProvider::OpenAi, "gpt-image-2", None, 1);
+        let prepared = prepared(&request, offer(ImageEditProvider::OpenAi, "gpt-image-2"));
+        let rgba: Vec<u8> = request.image.pixels().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2], 3]).collect();
+        let png = crate::image_edit::codec::encode_reference_png(&rgba, W, H).unwrap_or_else(|error| panic!("{error:?}"));
+        let outcome = finish(&request, &prepared, &png).unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(outcome.image, request.image, "the RGB survives, the alpha is forced to 255");
     }
 
     #[test]
@@ -460,7 +445,7 @@ mod tests {
     }
 
     // The reference is upscaled by the image's own `k` (replicate), keeps its alpha, travels
-    // after the image, and never changes the composite.
+    // after the image, and never changes the answer.
     #[test]
     fn a_reference_is_scaled_like_the_image_and_keeps_its_alpha() {
         let offer = offer(ImageEditProvider::OpenAi, "gpt-image-2");
@@ -475,7 +460,7 @@ mod tests {
             assert_eq!((width, height), (prepared.call.width, prepared.call.height));
             let expected = ms_raster::upscale_replicate(reference.pixels(), usize::try_from(W).unwrap_or(0), usize::try_from(H).unwrap_or(0), 4, usize::from(k)).unwrap_or_else(|error| panic!("{error:?}"));
             assert_eq!(rgba, expected, "k={k}");
-            // The composite ignores the reference: an identity provider round-trips exactly.
+            // The answer ignores the reference: an identity provider round-trips exactly.
             let outcome = finish(&request, &prepared, &prepared.call.image_png).unwrap_or_else(|error| panic!("{error:?}"));
             assert_eq!(outcome.image, request.image);
         }

@@ -83,3 +83,5 @@ mod ai_api_editor;
 pub(crate) use ai_api_editor::tool as ai_api_editor_tool;
 #[cfg(any(test, feature = "test-support"))]
 pub use ai_api_editor::suppress_settings_persistence_for_tests as suppress_ai_api_editor_settings_persistence_for_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub use region_edit_v2::postprocess_store::suppress_postprocess_persistence_for_tests as suppress_region_edit_postprocess_persistence_for_tests;

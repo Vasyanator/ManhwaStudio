@@ -21,8 +21,8 @@ settings-file notice -> runtime switch (PyTorch / Stable-Diffusion.cpp)
 -> the licence note of a model that has one -> «Установка модели» (install.rs) -> «Память и скорость» (shared widget + encoder rows)
 -> «Для экспертов»
    (advanced.rs) -> the mask note
--> «Постобработка» (shared `draw_postprocess_section`, LAST, bottom-docked, collapsed)
 ```
+The host draws its «Постобработка» section under this body (`region_edit_v2`).
 
 What is touched per edit is never folded; what is set once per machine always is; no section
 nests another. A capability the descriptor lacks removes its block: no library -> the prompt field
@@ -50,8 +50,7 @@ options (`draw_sdcpp_options`) instead of «Память и скорость», 
   shared widget with the DiT format rows and «Энкодер на CPU», then the shared encoder format
   rows; a picked encoder row goes through `ref_edit_apply_encoder_pick`, known wire ids only, and
   raises `settings_changed`), and the
-  catalog test over every `cleaning.tools.reference_edit.*` and `.flux3_klein.*` key and the shared section's
-  `cleaning.region_postprocess.*` keys (en and ru).
+  catalog test over every `cleaning.tools.reference_edit.*` and `.flux3_klein.*` key (en and ru).
 - `install.rs`: the licence note (`draw_licence_note`: the descriptor's `LicenceNote` as a small
   line and a link, drawn above the fold so it stays visible with the section folded and in either
   source mode) and «Установка модели» — the two format pickers («Формат весов», «Веса текстового
@@ -65,9 +64,8 @@ options (`draw_sdcpp_options`) instead of «Память и скорость», 
   (`install_verdict`) unless the user already moved the fold.
 - `advanced.rs`: «Для экспертов» — «Автоэнкодер в bfloat16», the fp8 path (drawn for
   fp8r only) and «Ограничить референсы» (the only one drawn on sd.cpp). Feather and colour
-  match are the shared «Постобработка» section (`../../shared/postprocess_section.rs`, body owned
-  by `ms_region_postprocess`), drawn last by `mod.rs` under the stable id `desc.salt_stem`; its edits raise
-  `RefEditPanelIntents::postprocess_changed` (a save, no forecast question), never `settings_changed`.
+  match are not this panel's: they are the host's «Постобработка» section
+  (`region_edit_v2/postprocess_section.rs`, body owned by `ms_region_postprocess`).
 
 ## Contracts and invariants
 - **No literals**: every text is a `cleaning.tools.reference_edit.*` key or the descriptor's
@@ -76,7 +74,7 @@ options (`draw_sdcpp_options`) instead of «Память и скорость», 
   without a vision file) (shared parts use
   `cleaning.tools.prompt_library.*` (the prompt library),
   `cleaning.tools.hf_download.*`, `translation.ocr_model.*` (the catalog block), `large_models.*`,
-  `cleaning.common.*`, `cleaning.region_postprocess.*`); the quant tokens and the ✓ glyph are
+  `cleaning.common.*`); the quant tokens and the ✓ glyph are
   technical literals (`dev-docs/i18n_exclusions.md`); glyph buttons carry
   their meaning on hover. Localized collapsibles and the mode buttons carry stable salts; the
   whole body sits under `push_id(desc.id)`; every salt derives from `EngineDescriptor::salt`.
@@ -94,4 +92,5 @@ options (`draw_sdcpp_options`) instead of «Память и скорость», 
 ## Editing map
 - Order or content of the body: `mod.rs`; installation and download: `install.rs`; expert
   switches: `advanced.rs`; what a line says: `../decisions.rs`.
-- Feather / colour-match controls: `ms_region_postprocess::draw_postprocess_body` (never here).
+- Feather / colour-match controls: the host's `region_edit_v2/postprocess_section.rs` over
+  `ms_region_postprocess::draw_postprocess_body` (never here).

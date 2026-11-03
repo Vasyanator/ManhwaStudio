@@ -8,8 +8,9 @@ strip: eight resize handles, a drag strip above it, a colour marks layer, N mask
 inside it, and a button row plus a status line below it (the frame size in pixels, e.g. `512x512`, right-aligned in the same row; the status text is elided before it), with a generation-variant switcher between the two while the host holds several results. The host (`RegionEditHost`) turns that
 frame plus a catalog of AI engines (`AiEngine`) into a whole `CleaningTool`: it loads the source
 region, runs the selected engine, fills a mask layer from a backend detector and merges a result
-into the clean overlay. A consumer tool is only a `HostSpec` — id, title, egui id salts, log tag
-and engine catalog — beside this directory (`../ai_editor/` and `../ai_api_editor/`).
+into the clean overlay. A consumer tool is only a `HostSpec` — id, title, egui id salts, log tag,
+engine catalog and its «Постобработка» settings file (`PostprocessStoreSpec`) — beside this
+directory (`../ai_editor/` and `../ai_api_editor/`).
 Design and the decisions behind every rule here: `dev-docs/region_edit_v2_plan.md`.
 
 ## Architecture
@@ -28,6 +29,8 @@ engine_settings_file.rs  engine helper   an engine's settings file: read/quarant
 host.rs            the tool        HostSpec, RegionEditHost: run, mask generation, apply, tests
 host_panels.rs     the panels      the host's compact panel and its half of the main panel
 postprocess.rs     host helper     a raw answer's capture and its latest-wins post-process worker
+postprocess_store.rs   host helper the tool's ONE live «Постобработка» settings, their file, the legacy migration
+postprocess_section.rs host panel  the «Постобработка» section under the engine's parameters, its attention (open, scroll, flash)
 variants.rs        host helper     the generation variants: store, step model, run sequence, count and seed rules, budget, action resolver
 ```
 
@@ -67,8 +70,9 @@ that owns the context, the canvas and the project at once:
   preview, partial texture upload; the straight-alpha RGBA marks layer; ONE per-stroke undo
   history over both), `hollow_rect_boxes` (the pixel boxes of a marks rectangle) and
   `ResultLayer` with `Lineage` / `ResultPatch` (a patch upload is trusted only within one
-  lineage, after the texture exists, and only when it fits). The disc and the segment walk are one rasterizer shared by masks and marks. No
-  brush radius policy lives here.
+  lineage, after the texture exists, and only when it fits). The disc and the segment walk are one rasterizer shared by masks and marks;
+  only the `Disc` differs (masks: a radius disc, `2r + 1` px wide like `MaskBrush`; marks: a
+  diameter disc, exactly the size wide). No brush size policy lives here.
 - `input.rs`: `HandleKind`, the handle hit rects and arcs, and `moved_rect_px` /
   `resized_rect_px`. Every drag is measured from an anchor captured on `drag_started`, never
   accumulated per frame.
@@ -81,7 +85,10 @@ that owns the context, the canvas and the project at once:
   `MaskLayerSpec` re-exported from `layers`, `MarksMode` / `MarksSupport` / `RunMarks`,
   `RunOptionsCtx` and the pure `composite_marks_over`), plus `violation_text` — the ONE mapping from a
   `SizeViolation` to its sentence — and `region_size_refusal`, the engines' run-path size
-  re-check built on it. Mask generation is deliberately ABSENT from the trait: it is the host's.
+  re-check built on it, and `mask_for_run` — the ONE working-mode rule of an engine whose mask
+  means "you MAY change what is under it" (painted -> verbatim; empty -> a solid mask and
+  `whole_region`), re-exported to the local engines through `ai_editor/engines/shared`. Mask
+  generation is deliberately ABSENT from the trait: it is the host's.
 - `engine_settings.rs`: pure, engine-agnostic helpers for an engine's own settings file —
   `settings_save_due(dirty, settings_loaded, save_in_flight)`, the ONE save gate every engine's
   `poll` saver consults. Each engine still owns its document, path and IO; add a rule here only
@@ -117,6 +124,24 @@ that owns the context, the canvas and the project at once:
   host never polls on a timer. It logs the first derivation at INFO, later ones to the trace log
   (`ms_log::trace_log!`), failures as warnings; `PostprocessFailure` is its technical error.
   Split from `host.rs` for size; only the host uses it.
+- `postprocess_store.rs`: `PostprocessStoreSpec` (what a consumer declares: its file, the legacy
+  engine files adopted once, the section's frozen salt, a log label) and `PostprocessStore`, the
+  tool's ONE live `PostprocessSettings` — every raw variant follows it, whichever engine produced
+  it. The load runs on a worker through `read_settings_file` (damaged -> moved aside, unreadable
+  -> saving blocked); a MISSING file adopts the first legacy file whose post-process keys,
+  normalized, differ from the defaults (`adopt_legacy`, read-only: a legacy file is never moved,
+  quarantined or written) and the host's file is written at once (`write_back`, also after a
+  move-aside), so the migration runs once. Saving is the shared `SettingsSaver` over
+  `PostprocessDocument` (the frozen keys flattened, a `version`, the path serde-skipped because
+  the saver's write is a bare `fn`); an edit made before the load landed wins and is written to
+  the resolved path. Never written in a test process (`cfg!(test)` OR the sticky latch armed by
+  `suppress_postprocess_persistence_for_tests`, re-exported by the crate root).
+- `postprocess_section.rs`: `draw_postprocess_section` (the region-editor section chrome via
+  `RegionEditToolBase::draw_region_editor_collapsible_section_with`, the store's notice line,
+  the body `ms_region_postprocess::draw_postprocess_body`, inside `elastic::bottom_aligned`,
+  collapsed by default) and `RegionEditHost::draw_postprocess`, which hands an edit to the store;
+  `PostprocessAttention` (GUI-free state machine, unit-tested) with the pure `flash_intensity`
+  curve, driven one step per drawn frame by `draw_postprocess_section`.
 - `host_panels.rs`: `impl RegionEditHost` panel bodies — engine picker, brush, layer picker, mask
   generation, mask actions and summary, and the host actions under the engine's parameters. Split
   from `host.rs` for size only; the fields it reads are `pub(super)` for that reason.
@@ -246,9 +271,11 @@ that owns the context, the canvas and the project at once:
   every frame because a consumer may derive either from one of its own parameters.
   `set_constraints` only re-validates: a rectangle the new consumer refuses
   turns the frame red and blocks «Обработать» rather than being snapped, because the user placed
-  that rectangle by hand. `set_mask_layers` RE-CREATES the stack whenever the declaration
-  differs, so it is refused (logged, no-op) unless the frame is free — the same protection the
-  lock gives painted work everywhere else. `set_allows_empty_mask` relaxes the non-empty-mask
+  that rectangle by hand. `set_mask_layers` with the SAME layer count only re-tints the layers
+  and renames them (`MaskStack::retint`): pixels, counters, active layer, marks and the undo
+  history stay, under any lock. Another count RE-CREATES the stack, so it is refused (logged,
+  no-op) unless the frame is free — the same protection the lock gives painted work everywhere
+  else. `set_allows_empty_mask` relaxes the non-empty-mask
   requirement of «Обработать» and NOTHING else: the size check and the lock still apply.
 - **The frame applies nothing.** `update` borrows the canvas SHARED and reports intent through
   `FrameOutcome`; the tool performs it with `&mut CanvasView`, and must refuse a result whose
@@ -292,11 +319,14 @@ that owns the context, the canvas and the project at once:
   (`is_blank` is the lock signal, `is_empty` stays masks-only) but never enable «Обработать»;
   «Стереть маску» clears both. «Сравнить» still hides only the result.
 - **Two brushes, one policy.** The mask brush and the marks brush are both `MaskBrush`es with
-  separate radii; the first switch to marks creates the marks brush at `max(1, mask / 4)`. The
-  slider and the shared `brush.*` actions (the host's `apply_input`) act on the ACTIVE brush
-  through `active_brush_mut`.
+  separate values; the first switch to marks creates the marks brush at `max(1, mask / 2)`. The
+  mask brush's value is a RADIUS (like every `MaskBrush` user); the marks brush's value is read
+  as a DIAMETER: a marks stroke and a rectangle wall are exactly that many pixels wide, and the
+  marks cursor ring is half of it, centred on the dot the next stamp paints. The slider and the
+  shared `brush.*` actions (the host's `apply_input`) act on the ACTIVE brush through
+  `active_brush_mut`.
 - **`cleaning.frame.marks_rect` (Ctrl+drag by default) over the body in marks mode** draws an
-  unfilled rectangle (walls of the brush diameter, inside the dragged rect, clamped to the frame;
+  unfilled rectangle (walls exactly the marks size thick, inside the dragged rect, clamped to the frame;
   a drag along one axis is a line of that thickness; live preview drawn where the result lands,
   between the marks and the masks; one undo step on release; a release where it started commits
   nothing; the erase mode held at the press erases). In mask mode the gesture paints nothing.
@@ -347,13 +377,22 @@ that owns the context, the canvas and the project at once:
   frame — the rectangle stays unsettable from production code, which is what keeps every
   placement inside the pass with its constraints and its clamp.
 - To change what a consumer may declare about a layer, or how a consumer switch re-shapes the
-  frame: `MaskLayerSpec` in `layers.rs` and the three setters in `frame.rs`.
+  frame: `MaskLayerSpec` in `layers.rs` and the three setters in `frame.rs`. To change WHEN an
+  engine switch is allowed: `switch_refusal` / `engine_switch_refusal` in `host.rs` only (the
+  picker in `host_panels.rs` and `select_engine` both read it).
 - To add an AI tool, add a directory beside this one holding a `static HostSpec` (unique
-  `tool_id`, its own title key, its own pair of id salts, its own log tag) and an engine catalog,
+  `tool_id`, its own title key, its own pair of id salts, its own log tag, its own
+  `PostprocessStoreSpec` — file, legacy files, section salt) and an engine catalog,
   expose `RegionEditHost::new(&SPEC)` and register it in `../../tab.rs`; do not add tool-specific
   state here. The worked examples are `../ai_editor/` (four local engines) and `../ai_api_editor/` (one cloud engine).
 - To build a region tool that is NOT an engine host, drive `RegionFrame` from its own
   `CleaningTool::draw_overlay_ui`, as `host.rs` does.
+- To change the post-process settings' file, migration or saving: `postprocess_store.rs`; the
+  section's chrome or placement: `postprocess_section.rs`, and when it is shown:
+  `postprocess_section_shown` in `host.rs`; its dials and texts: `ms-region-postprocess`. The
+  "look here" after a generation: `PostprocessAttention` / `flash_intensity` in
+  `postprocess_section.rs` (timing, scroll, flash), armed in `land_variant` and cleared in
+  `discard_results` (`host.rs`); its colour is `ms_theme::status::ATTENTION_FLASH_FILL`.
 - To change the host's run path: `start_run`, `poll_region_load`, `hand_region_to_engine`,
   `poll_engine`, `accept_result` in `host.rs` — in that order, they are one pipeline. A raw
   answer continues in `accept_raw_result`, `request_postprocess` and `poll_postprocess`; the worker, its generations
@@ -380,7 +419,8 @@ The host also decides WHERE the engine's parts are drawn (§13.3 pinned-panel am
 CleaningTool::draw_ui           compact panel: engine picker, mask/marks switch, brush and marks
                                 colour, mask layer, mask generation, mask actions, marks mode
 CleaningTool::draw_main_panel_top     «Редактор области», pinned top: engine.draw_progress
-CleaningTool::draw_main_panel         «Редактор области», scrolled: engine.draw_parameters
+CleaningTool::draw_main_panel         «Редактор области», scrolled: engine.draw_parameters, then
+                                      (LAST, bottom-docked) the host's «Постобработка» while shown
 CleaningTool::draw_main_panel_bottom  «Редактор области», pinned bottom: host actions
                                       (draw_host_actions), then engine.draw_run_options(RunOptionsCtx)
 CleaningTool::draw_overlay_ui   the per-frame pass (order below), the run, the generation, the apply;
@@ -391,6 +431,8 @@ CleaningTool::apply_input       the shared brush actions on the active brush, th
 
 `draw_overlay_ui` is the whole per-frame pass and its ORDER is load-bearing:
 
+0. `PostprocessStore::poll`: a landed settings load is applied and the saver runs (the GUI is
+   woken per its deadline), so the request below sees this frame's settings;
 1. `push_engine_rules`, `push_variant_budget`, `request_postprocess`, `set_variant_row`: read `allows_empty_mask()` and `constraints()` back from the engine into
    the frame and `marks_support()` into the marks mode — the engine may derive any of them from
    a parameter the user changed in this same frame's panel body, which ran earlier inside
@@ -446,14 +488,15 @@ Host contracts:
   the marks never count; `RunOptionsCtx::marks_reference` is "marks drawn AND the mode in force
   is «Отдельный референс»", i.e. exactly when `prepare_run_marks` would build a
   `RunMarks::Reference` (an engine whose forecast counts references uses it).
-- **Only the spec differs between hosted tools.** `tool_id`, `title`, `log_tag`, both id salts and
-  `catalog` come from the `HostSpec`; a salt must be unique per tool (two tools sharing one share
+- **Only the spec differs between hosted tools.** `tool_id`, `title`, `log_tag`, both id salts,
+  `catalog` and `postprocess` (the «Постобработка» file, its legacy files and its section salt)
+  come from the `HostSpec`; a salt (and a post-process file) must be unique per tool (two tools sharing one share
   stored widget state) and frozen once shipped (changing it resets that state).
 - **What is pushed when.** Mask layers reach the frame on construction (engine 0) and on
   `select_engine` ONLY; `constraints()` and `allows_empty_mask()` are re-read every frame (pass
   step 1, `push_engine_rules`; also on construction and `select_engine`); the backend/Torch flags
   and the rectangle are pushed every frame (step 3). Re-pushing mask layers per frame would be
-  wrong: `set_mask_layers` refuses and logs on a locked frame. A per-frame constraint push is
+  wrong: a declaration of another count is refused and logged on a locked frame. A per-frame constraint push is
   free because `set_constraints` only re-validates.
 - **The host owns the marks mode and packages the marks.** `select_engine` sets the new engine's
   preferred mode; the per-frame re-read moves a mode the engine stopped supporting to its
@@ -470,7 +513,7 @@ Host contracts:
   never reach the clean overlay through «Применить». A pixel the engine changed is the engine's
   answer and is kept. The other two modes never put marks into the region at all.
 - **A run's answer is pixels, final or raw (D12 amended, plan §13.3).** An engine whose
-  `postprocess_settings()` is `Some` answers `EnginePoll::DoneRaw(RawRegionResult { image, mask,
+  `answers_raw()` is `true` answers `EnginePoll::DoneRaw(RawRegionResult { image, mask,
   sample_mask, whole_region })` — the RAW model output plus the run facts only the engine knows —
   and every other engine answers `Done` with final pixels. Whether the run is raw is decided at
   hand-off (`hand_region_to_engine` keeps a `RunCapture` instead of a `MarksRestore`); the other
@@ -480,8 +523,8 @@ Host contracts:
   into it), the colour-match REFERENCE is the region the model was sent, measured on the ring
   around the run mask — or, for a `whole_region` run, on the region's edge band
   (`ms_region_postprocess::ColourReference`, chosen in `postprocess.rs`). The shown variant is
-  re-derived from its kept raw answer whenever the engine's live settings change (re-read every
-  frame, like `constraints()`); the first derivation runs while the frame is still `Processing`
+  re-derived from its kept raw answer whenever the HOST's live settings change
+  (`PostprocessStore`, re-read every frame); the first derivation runs while the frame is still `Processing`
   and creates the variant, later ones replace the shown pixels in place
   (`ResultLayer::replace_image`): a re-derivation of the SAME variant (`Lineage`: the host's
   `raw_lineage` id) uploads only the mask's bounding box (`TextureHandle::set_partial`), since
@@ -491,6 +534,25 @@ Host contracts:
   `cancel_run`, `apply_result` and `deactivate` drop the capture and the worker. A failed
   derivation is logged with its detail and shown as `error_postprocess`: on a landing it releases
   the frame with nothing added, on a stored variant it leaves that variant final.
+- **The post-process settings are the HOST's, one instance per hosted tool.** No engine
+  persists, draws or publishes them; an engine only says whether it answers raw
+  (`AiEngine::answers_raw`, read at hand-off and per frame). Every raw variant follows the one
+  live value whichever engine produced it, also after a switch to a final-pixel engine, so
+  `Variant::stale(live)` always has a value to compare with. The section is drawn while
+  `postprocess_section_shown`: the selected engine answers raw, or the shown variant is raw.
+  Each tool has its own file (`ms_config::ai_editor_postprocess_settings_path`,
+  `ai_api_edit_postprocess_settings_path`) and its own frozen section salt.
+- **After a generation the section calls for attention, once.** The first variant of a generation
+  that lands RAW arms `RegionEditHost::postprocess_attention` (a later variant of the same
+  generation does not; final pixels never do). Nothing happens until the section is DRAWN (a
+  hidden dock tab or a collapsed dock panel just leaves it armed; the dock panel is never forced
+  open); that frame starts the clock and opens the section ONCE (`CollapsingHeader::open` stores
+  the state, so a user who closes it again is not fought), the dock body scrolls the section's top
+  into view while it opens plus one settle frame (the bottom-docked body lags its height by a
+  frame) and stops for good when the user starts closing it, and two yellow pulses are painted
+  behind the section within `ATTENTION` (3 s). Repaints are requested only while it runs. It is
+  cleared with the variants (`discard_results`: cancel, apply, deactivate), NOT by an engine
+  switch: the section is the host's.
 - **A frame holds many results, one at a time on screen (`variants.rs`).** A repeated «Обработать»
   keeps what is pending and adds a generation; it is jumped to when it lands, and the number is
   its index + 1, so a failed or cancelled run consumes none. Nothing but `clear` removes a
@@ -541,10 +603,30 @@ Host contracts:
 - **The engine picker exists only for a choice.** A one-engine catalog draws no picker (and no
   separator after it): `engine_picker_shown` in `host_panels.rs`, the one rule; the empty-catalog
   error line is still drawn.
-- **The engine picker is disabled while the frame is locked (D15)** — a switch re-creates the
-  mask stack — and while the SELECTED engine's `switch_block_reason()` stands (work no frame
-  state describes, e.g. a model job on that engine's bundle). The frame lock is tested first and keeps its wording;
-  `select_engine` refuses on the same answers, so the control and the action cannot drift apart.
+- **One engine-switch rule (D15): `RegionEditHost::engine_switch_refusal`**, over the pure
+  table `switch_refusal`, read by EVERY picker button (each enabled on its own answer, the
+  refusal as its disabled tooltip) and by `select_engine` (refuses and logs), so the control and
+  the action cannot drift apart. In order: `Processing` refuses (a run, a sequence gap, a landing
+  derivation, a mask generation or its load — only the selected engine is polled and cancelled,
+  so a switch would strand that work; `engine_switch_busy_hint`); then the SELECTED engine's
+  `switch_block_reason()` (work no frame state describes, e.g. a model job on its bundle); then,
+  on a frame that is not `Free`, a target declaring ANOTHER mask-layer count
+  (`engine_switch_layers_hint`). Everything else is allowed, `ResultPending` included. An
+  equal-count switch keeps the mask layers, their undo, the marks layer with its undo and the
+  marks brush (`set_mask_layers` re-tints); the marks MODE moves to the new engine's preferred
+  one (every `MarksSupport` holds at least its preferred mode, so drawn marks always have a way
+  to travel and are never dropped). Every catalog engine declares one layer today
+  (`../ai_editor/` `every_catalog_engine_declares_one_mask_layer` pins it), so the
+  count branch is reached only by a future multi-layer engine.
+- **Variants survive a switch and record their engine.** The held variants, the worker on the
+  shown one and the host's post-process settings are untouched by a switch; a later
+  «Обработать» of the new engine adds its generation to the same store. `Variant` keeps the
+  catalog index of the engine whose run produced it (`RunSequence::engine`, frozen at the press;
+  a switch cannot happen mid-run). `VariantStore::row` carries `engine_titles` only while the
+  held variants come from two or more engines, and the switcher label then reads «Генерация #X:
+  N/Y · <engine>» (`variant_engine_label`); with one engine it stays «Генерация #X: N/Y». The
+  combo TRUNCATES its selected text to its fixed width (egui would wrap or extend it) and shows
+  the full label on hover while names are shown.
 - **A switch never resizes the frame.** A rectangle the new engine refuses turns red, blocks
   «Обработать» and gets its requirements spelled out in the main panel (`constraint_lines`, one
   sentence per declared rule, plus the nearest legal size from `snap_size` when one exists).

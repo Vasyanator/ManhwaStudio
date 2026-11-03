@@ -16,9 +16,11 @@ Main responsibilities:
 - build the `params` of a run, a `.status`, a forecast and a `.prompt_cache.*` call
   (`to_params`: the keys every model shares, every offered format candidate with its absolute
   path under the root, the prompt-library id and the precision order of a model that has one,
-  and the descriptor's `extra_params`); the «Постобработка» settings (`postprocess`,
-  the shared `ms_region_postprocess::PostprocessSettings`) and the «Нет» stash
-  (`uncached_prompt`) are persisted here but never sent;
+  and the descriptor's `extra_params`); the «Нет» stash (`uncached_prompt`) is persisted here
+  but never sent. The «Постобработка» settings are NOT this engine's: they are the host's
+  (`region_edit_v2::postprocess_store`), and the four legacy keys an older document carries
+  (`mask_feather_px`, `color_match`, `color_match_local_pct`, `color_match_scale_px`) are
+  dropped on load like any unknown key and read once, read-only, by the host's migration;
 - own the «через энкодер» switches (`region_to_encoder`, `references_to_encoder`): their
   per-model defaults, the migration of FLUX.3's legacy `vl_refs` key (`settings_from_json`), the
   rule whether the selected encoder can see images at all (`encoder_images_allowed`) and whether a
@@ -213,13 +215,6 @@ pub(super) struct RefEditSettings {
     pub(super) fp8_compute: String,
     /// One of [`REF_EDIT_REFERENCE_CAP_SIDES`]; `0` = no cap.
     pub(super) reference_max_side: u32,
-    /// «Постобработка» — feather and colour match — that the HOST applies to the raw run answer
-    /// (`AiEngine::postprocess_settings`); never on the wire. Flattened, so its four keys
-    /// (`mask_feather_px`, `color_match`, `color_match_local_pct`, `color_match_scale_px`) stay
-    /// top-level in the file exactly as before they moved into the shared struct; an absent
-    /// key reads as the crate's default.
-    #[serde(flatten)]
-    pub(super) postprocess: PostprocessSettings,
     /// «Видеопамять»: the `VramStep` wire id; an unknown id reads as «Авто».
     pub(super) vram_step: String,
     /// «Оперативная память»: the `RamStep` wire id; an unknown id reads as «Авто».
@@ -266,7 +261,6 @@ impl RefEditSettings {
             ae_bf16: false,
             fp8_compute: RefEditFp8Compute::Auto.wire().to_string(),
             reference_max_side: 0,
-            postprocess: PostprocessSettings::default(),
             vram_step: VramStep::Auto.wire().to_string(),
             ram_step: RamStep::Auto.wire().to_string(),
             encoder_on_cpu: desc.encoder_on_cpu_default,
@@ -310,7 +304,6 @@ impl RefEditSettings {
             ae_bf16: self.ae_bf16,
             fp8_compute: RefEditFp8Compute::from_wire(&self.fp8_compute).wire().to_string(),
             reference_max_side: if REF_EDIT_REFERENCE_CAP_SIDES.contains(&self.reference_max_side) { self.reference_max_side } else { 0 },
-            postprocess: self.postprocess.normalized(),
             vram_step: choice.vram.wire().to_string(),
             ram_step: choice.ram.wire().to_string(),
             encoder_on_cpu: self.encoder_on_cpu,
@@ -644,7 +637,6 @@ mod tests {
         assert!(!settings.region_to_encoder && !settings.references_to_encoder && !settings.ae_bf16, "FLUX.3's reference behaviour: no image in the encoder");
         assert_eq!(settings.step_choice(), StepChoice { vram: VramStep::Auto, ram: RamStep::Auto });
         assert_eq!(settings.source_mode(), RefEditSourceMode::Download);
-        assert_eq!(settings.postprocess, PostprocessSettings::default(), "the crate owns the post-process defaults");
         assert!(!settings.prompt.trim().is_empty());
         assert_eq!(settings.normalized(&FLUX3), settings, "the defaults are already normal");
     }
@@ -656,7 +648,6 @@ mod tests {
         let loaded = settings_from_json(&json!({ "steps": 8, "prompt": "  ", "some_future_key": 1 }), &FLUX3).expect("loads");
         assert_eq!(loaded.steps, 8);
         assert!(loaded.encoder_on_cpu, "a document without the flag keeps the encoder on the CPU");
-        assert_eq!(loaded.postprocess, PostprocessSettings::default(), "a document without the post-process keys reads their defaults");
         assert_eq!(loaded.prompt, FLUX3.default_prompt);
         assert_eq!(loaded.format, "fp8r");
         assert_eq!(loaded.encoder_format(&FLUX3), flux3_encoder(Flux3EncoderFormat::Bf16), "a document without the encoder format describes the shards");
@@ -676,7 +667,6 @@ mod tests {
             steps: 500,
             fp8_compute: "magic".to_string(),
             reference_max_side: 333,
-            postprocess: PostprocessSettings { mask_feather_px: 99, color_match: false, color_match_local_pct: 101, color_match_scale_px: 97 },
             vram_step: "warp".to_string(),
             ram_step: "".to_string(),
             ..RefEditSettings::default()
@@ -690,11 +680,6 @@ mod tests {
         assert_eq!(wild.steps, FLUX3.steps.max);
         assert_eq!(wild.fp8_compute, "auto");
         assert_eq!(wild.reference_max_side, 0);
-        // The ranges are the crate's; `normalized()` delegates to it.
-        assert_eq!(
-            wild.postprocess,
-            PostprocessSettings { mask_feather_px: ms_region_postprocess::FEATHER_MAX_PX, color_match: false, color_match_local_pct: ms_region_postprocess::LOCAL_PCT_MAX, color_match_scale_px: ms_region_postprocess::SCALE_MAX_PX }
-        );
         assert_eq!((wild.vram_step.as_str(), wild.ram_step.as_str()), ("auto", "auto"));
         assert_eq!(RefEditSettings { steps: 0, ..RefEditSettings::default() }.normalized(&FLUX3).steps, FLUX3.steps.min);
     }
@@ -898,17 +883,18 @@ mod tests {
     /// A round trip through the file shape keeps every field, the optional seed included.
     #[test]
     fn the_document_round_trips() {
-        let settings = RefEditSettings { seed: Some(42), region_to_encoder: true, reference_max_side: 512, postprocess: PostprocessSettings { mask_feather_px: 3, color_match: false, color_match_local_pct: 0, color_match_scale_px: 96 }, ..RefEditSettings::default() };
+        let settings = RefEditSettings { seed: Some(42), region_to_encoder: true, reference_max_side: 512, ..RefEditSettings::default() };
         let text = serde_json::to_string(&settings).expect("serializes");
         let back = settings_from_json(&serde_json::from_str(&text).expect("json"), &FLUX3).expect("loads");
         assert_eq!(back, settings);
     }
 
-    /// A file written before the post-process settings moved into the shared struct (the four
-    /// keys flat at the top level) loads its values, and a save writes exactly the same key set
-    /// as that build did: the flattened struct changed the code, not the document.
+    /// A file written while the «Постобработка» values were this engine's (the four keys flat
+    /// at the top level) still loads with every other value, and a save writes the key set of
+    /// that build minus those four: the host owns them now and adopted them read-only
+    /// (`region_edit_v2::postprocess_store::adopt_legacy`).
     #[test]
-    fn an_old_document_keeps_its_post_process_values_and_its_key_set() {
+    fn a_document_with_the_legacy_post_keys_still_loads() {
         let old = json!({
             "source_mode": "manual", "model_root": "/m/flux3", "format": "bf16", "prompt": "edit", "steps": 8, "seed": 7,
             "vl_refs": true, "ae_bf16": false, "fp8_compute": "auto", "reference_max_side": 768,
@@ -916,7 +902,6 @@ mod tests {
             "vram_step": "auto", "ram_step": "auto", "encoder_on_cpu": false,
         });
         let loaded = settings_from_json(&old, &FLUX3).expect("loads");
-        assert_eq!(loaded.postprocess, PostprocessSettings { mask_feather_px: 5, color_match: false, color_match_local_pct: 30, color_match_scale_px: 40 });
         assert_eq!((loaded.steps, loaded.reference_max_side, loaded.seed), (8, 768, Some(7)));
         assert_eq!(loaded.dit_format(&FLUX3), flux3_dit(Flux3DitFormat::Bf16), "a native format id of an earlier build is read unchanged");
         assert_eq!(loaded.encoder_format(&FLUX3), flux3_encoder(Flux3EncoderFormat::Bf16), "no encoder format: the shards it described");
@@ -938,12 +923,17 @@ mod tests {
         assert_eq!((region, references), (Some(json!(true)), Some(json!(true))), "the legacy switch migrates");
         let mut old = old;
         assert_eq!(old.as_object_mut().expect("an object").remove("vl_refs"), Some(json!(true)));
+        // The legacy post-process keys are not written back: they are the host's now.
+        for key in ["mask_feather_px", "color_match", "color_match_local_pct", "color_match_scale_px"] {
+            assert!(saved.get(key).is_none(), "{key} is no engine setting any more");
+            assert!(old.as_object_mut().expect("an object").remove(key).is_some(), "the old document had {key}");
+        }
         let mut saved_keys: Vec<&str> = saved.as_object().expect("an object").keys().map(String::as_str).collect();
         saved_keys.sort_unstable();
         let mut old_keys: Vec<&str> = old.as_object().expect("an object").keys().map(String::as_str).collect();
         old_keys.sort_unstable();
         assert_eq!(saved_keys, old_keys);
-        assert_eq!(saved, old, "every value is written back where the old build read it");
+        assert_eq!(saved, old, "every other value is written back where the old build read it");
     }
 
     /// One persisted field of a FLUX.3 document: its key, a stored value every field differs from
@@ -957,7 +947,7 @@ mod tests {
     }
 
     /// Every persisted field, in file order: the document of a FLUX.3 user, field by field.
-    const DOCUMENT_FIELDS: [DocumentField; 23] = [
+    const DOCUMENT_FIELDS: [DocumentField; 19] = [
         DocumentField { key: "source_mode", stored: r#""manual""#, default: r#""download""#, wrong: "1" },
         DocumentField { key: "model_root", stored: r#""/home/u/flux3""#, default: r#""""#, wrong: "[]" },
         DocumentField { key: "format", stored: r#""nvfp4""#, default: r#""fp8r""#, wrong: "2" },
@@ -972,10 +962,6 @@ mod tests {
         DocumentField { key: "ae_bf16", stored: "true", default: "false", wrong: "1" },
         DocumentField { key: "fp8_compute", stored: r#""dequant""#, default: r#""auto""#, wrong: "0" },
         DocumentField { key: "reference_max_side", stored: "768", default: "0", wrong: "-5" },
-        DocumentField { key: "mask_feather_px", stored: "5", default: "12", wrong: r#""a""# },
-        DocumentField { key: "color_match", stored: "false", default: "true", wrong: "0" },
-        DocumentField { key: "color_match_local_pct", stored: "30", default: "60", wrong: "[]" },
-        DocumentField { key: "color_match_scale_px", stored: "40", default: "24", wrong: r#""a""# },
         DocumentField { key: "vram_step", stored: r#""half""#, default: r#""auto""#, wrong: "1" },
         DocumentField { key: "ram_step", stored: r#""run""#, default: r#""auto""#, wrong: "1" },
         DocumentField { key: "encoder_on_cpu", stored: "false", default: "true", wrong: "2" },
@@ -1041,7 +1027,7 @@ mod tests {
         assert_eq!(first_save_of(&stored_with("steps", "500")).expect("loads"), stored_with("steps", "500"), "a range is the wire's business, never the file's");
         assert_eq!(first_save_of(&stored_with("prompt", r#""   ""#)).expect("loads"), stored_with("prompt", DOCUMENT_FIELDS[4].default), "a blank prompt reads as the default");
         let partial_sdcpp = "{\n    \"vae_tiling\": true,\n    \"unknown_option\": 1\n  }";
-        let expected_sdcpp = DOCUMENT_FIELDS[22].default.replace("\"vae_tiling\": false", "\"vae_tiling\": true");
+        let expected_sdcpp = DOCUMENT_FIELDS[18].default.replace("\"vae_tiling\": false", "\"vae_tiling\": true");
         assert_eq!(first_save_of(&stored_with("sdcpp", partial_sdcpp)).expect("loads"), stored_with("sdcpp", &expected_sdcpp), "the sd.cpp object has its own defaults");
         assert_eq!(first_save_of("{}").expect("loads"), document_bytes(DOCUMENT_FIELDS.iter().map(|field| (field.key, field.default))), "an empty document is the defaults");
         assert!(first_save_of("[1, 2]").is_err(), "an array is no document");
@@ -1185,15 +1171,15 @@ mod tests {
             .replace("<ROOT>", &json_escaped(root))
     }
 
-    /// The bytes of a fresh settings file, in the struct's field order with the post-process
-    /// keys flattened at their place. A characterization golden: every later engine shares this
-    /// struct, and FLUX.3's document must not move by a byte.
+    /// The bytes of a fresh settings file, in the struct's field order. A characterization
+    /// golden: every later engine shares this struct, and FLUX.3's document must not move by a
+    /// byte (the four «Постобработка» keys left it deliberately: they are the host's now).
     #[test]
     fn the_default_document_bytes_are_pinned() {
         let text = serde_json::to_string(&RefEditSettings::default()).expect("serializes");
         assert_eq!(
             text,
-            r#"{"source_mode":"download","model_root":"","format":"fp8r","text_encoder_format":"bf16","prompt":"Remove any text and sound effects, and restore the background underneath them","uncached_prompt":"","steps":16,"seed":null,"variant_count":1,"region_to_encoder":false,"references_to_encoder":false,"ae_bf16":false,"fp8_compute":"auto","reference_max_side":0,"mask_feather_px":12,"color_match":true,"color_match_local_pct":60,"color_match_scale_px":24,"vram_step":"auto","ram_step":"auto","encoder_on_cpu":true,"runtime":"pytorch","sdcpp":{"text_encoder_on_cpu":true,"weights_in_ram":false,"vram_budget_gib":null,"vae_tiling":false,"flash_attention":"auto"}}"#
+            r#"{"source_mode":"download","model_root":"","format":"fp8r","text_encoder_format":"bf16","prompt":"Remove any text and sound effects, and restore the background underneath them","uncached_prompt":"","steps":16,"seed":null,"variant_count":1,"region_to_encoder":false,"references_to_encoder":false,"ae_bf16":false,"fp8_compute":"auto","reference_max_side":0,"vram_step":"auto","ram_step":"auto","encoder_on_cpu":true,"runtime":"pytorch","sdcpp":{"text_encoder_on_cpu":true,"weights_in_ram":false,"vram_budget_gib":null,"vae_tiling":false,"flash_attention":"auto"}}"#
         );
     }
 

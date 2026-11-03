@@ -4,15 +4,15 @@ File: ai_api_editor/engine.rs
 Purpose:
 `CloudEditEngine`, the one engine of «ИИ редактирование (API)»: hosted image-edit models
 reached through `ms_ai_api::image_edit`. It owns the provider/model selection and its key block,
-the prompt, the mask blend, the settings file, the run worker and its progress line; the host
-owns the frame, the mask, the pending result and the apply path.
+the prompt, the settings file, the run worker and its progress line; the host owns the frame,
+the mask, the pending result, its post-processing («Постобработка») and the apply path.
 
 Main responsibilities:
 - implement `AiEngine` — id, caption, section, the selected offer's size rule as the frame's
   constraints, the single "may change" mask layer, the marks forms the selected model takes,
-  the run gate, the run and the per-frame poll;
+  the run gate, the run and the per-frame poll, answering RAW pixels (`answers_raw`);
 - draw the «Редактор области» panel body: the mask meaning, the service picker
-  (`draw_image_edit_picker`), the prompt, the blend, the size line, the billing and privacy
+  (`draw_image_edit_picker`), the prompt, the size line, the billing and privacy
   notes; and, in the section the host pins above it, the run's progress and outcome
   (`draw_progress`);
 - drive the key block's single-flight worker (`ImageEditKeyRunner::pump`), the settings load
@@ -33,6 +33,12 @@ separate reference (preferred), a transparent layer, or drawn onto the region; a
 only the last. A run carrying separate marks for a model that takes none (the host's mode
 switch lags one frame behind a model switch) is refused with a localized message, never sent
 without them. The mask means "the model MAY change this"; an empty mask means the whole region.
+A run answers `EnginePoll::DoneRaw`: the provider's pixels at exactly the region size
+(`ms_ai_api::image_edit::finish` does not composite) with the run mask of
+`region_edit_v2::engine::mask_for_run` (`run_masks`), and the HOST composites them with its
+«Постобработка» — inward feather and colour match on the painted mask; an empty mask is the
+whole region (`whole_region`, edge-band colour reference). Outside the painted mask the page
+therefore stays as it was even though a cloud provider re-renders the whole frame.
 A cancelled run is detached and its HTTP call may still complete and be billed (the panel says
 so); dropping the engine cancels its run the same way (`Drop`). The detached run is KEPT
 (`detached`) until its worker ends, and a new run is refused meanwhile, so cancel-and-restart
@@ -43,18 +49,17 @@ the provider, model and error — never the key, never the prompt.
 
 use super::constraints::frame_constraints;
 use super::decisions::{RunGate, run_block_reason};
-use super::settings::{API_EDIT_LOG_LABEL, ApiEditSettings, BLEND_RADIUS_MAX_PX, load_api_edit_settings, save_api_edit_settings};
+use super::settings::{API_EDIT_LOG_LABEL, ApiEditSettings, load_api_edit_settings, save_api_edit_settings};
 use super::worker::{RunJob, WorkerEvent, spawn_run};
-use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RunMarks, RunOptionsCtx, draw_variant_count, region_size_refusal};
+use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count, mask_for_run, region_size_refusal};
 use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsSaver};
 use crate::tools::region_edit_v2::geometry::{FrameConstraints, upscale_factor_for};
 use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count};
-use ms_ai_api::image_edit::{CancelFlag, ImageEditKeyRunner, ImageEditKeySlot, ImageEditKeyState, ImageEditProvider, ImageEditSelection, ImageEditStage, MaskBlend, draw_image_edit_picker, key_slot};
+use ms_ai_api::image_edit::{CancelFlag, ImageEditKeyRunner, ImageEditKeySlot, ImageEditKeyState, ImageEditProvider, ImageEditSelection, ImageEditStage, draw_image_edit_picker, key_slot};
 use ms_ai_api::{AiApiNotice, KeyBlockActions};
 use ms_canvas::OverlayRectPx;
 use ms_thread as thread;
 use eframe::egui;
-use ms_widgets::WheelSlider;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 use web_time::Instant;
@@ -67,8 +72,6 @@ const LOG_TAG: &str = "[cleaning/ai_api_editor]";
 const PICKER_ID_SALT: &str = "cleaning_ai_api_editor_picker";
 /// `id_salt` of the prompt field.
 const PROMPT_ID_SALT: &str = "cleaning_ai_api_editor_prompt";
-/// `id_salt` of the collapsible blend section (its caption is localized).
-const BLEND_SECTION_ID_SALT: &str = "cleaning_ai_api_editor_blend";
 
 /// Rows of the prompt field.
 const PROMPT_ROWS: usize = 3;
@@ -97,6 +100,10 @@ struct RunInFlight {
     provider: ImageEditProvider,
     /// The model id the run was started with, for the same reason.
     model_id: String,
+    /// The run mask (`mask_for_run`): what the host composites the raw answer inside.
+    mask: Vec<u8>,
+    /// Nothing was painted: the whole region may change (edge-band colour reference).
+    whole_region: bool,
 }
 
 /// The engine's last outcome line under the parameters.
@@ -114,8 +121,6 @@ pub(super) struct CloudEditEngine {
     selection: ImageEditSelection,
     /// The edit instruction.
     prompt: String,
-    /// How the edit is blended back inside the mask.
-    blend: MaskBlend,
     /// «Вариантов за запуск», as the panel shows it.
     variant_count: u32,
     /// Channel of the initial settings load, `None` once it landed.
@@ -160,7 +165,6 @@ impl CloudEditEngine {
         let mut engine = Self {
             selection: defaults.selection(),
             prompt: defaults.prompt.clone(),
-            blend: defaults.blend(),
             variant_count: DEFAULT_VARIANT_COUNT,
             settings_rx: None,
             settings_loaded: false,
@@ -218,14 +222,13 @@ impl CloudEditEngine {
     fn apply_settings(&mut self, settings: &ApiEditSettings) {
         self.selection = settings.selection();
         self.prompt.clone_from(&settings.prompt);
-        self.blend = settings.blend();
         self.variant_count = settings.variant_count();
         self.key_slot_stale = true;
     }
 
     /// The document persisted to the settings file, captured from the live state.
     fn persisted(&self) -> ApiEditSettings {
-        ApiEditSettings::capture(&self.selection, &self.prompt, self.blend, self.variant_count)
+        ApiEditSettings::capture(&self.selection, &self.prompt, self.variant_count)
     }
 
     /// Drives the shared `SettingsSaver`: a change is written on a worker once it stayed
@@ -319,9 +322,11 @@ impl CloudEditEngine {
             match run.events.try_recv() {
                 Ok(WorkerEvent::Stage(stage)) => run.stage = stage,
                 Ok(WorkerEvent::Finished(Ok(image))) => {
+                    let (mask, whole_region) = (std::mem::take(&mut run.mask), run.whole_region);
                     self.run = None;
                     self.status = Some(StatusLine { text: t!("cleaning.mask_editor.processing_done_status").to_string(), error: false });
-                    return EnginePoll::Done(image);
+                    // The provider's pixels, uncomposited: the host blends them in its mask.
+                    return EnginePoll::DoneRaw(RawRegionResult { image, mask, sample_mask: None, whole_region });
                 }
                 Ok(WorkerEvent::Finished(Err(error))) => {
                     ms_log::runtime_log::log_warn(format!("{LOG_TAG} cloud edit failed: provider={} model={} error={error:?}", run.provider.key(), run.model_id));
@@ -356,21 +361,6 @@ impl CloudEditEngine {
                 .hint_text(t!("cleaning.tools.ai_api_editor.prompt_hint")),
         )
         .changed()
-    }
-
-    /// The collapsible blend section; reports whether a value changed.
-    fn draw_blend(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut changed = false;
-        let blend = &mut self.blend;
-        egui::CollapsingHeader::new(t!("cleaning.tools.ai_api_editor.blend_heading"))
-            .id_salt(BLEND_SECTION_ID_SALT)
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.small(t!("cleaning.tools.ai_api_editor.blend_hint"));
-                changed |= ui.add(WheelSlider::new(&mut blend.dilate_px, 0..=BLEND_RADIUS_MAX_PX).text(t!("cleaning.tools.ai_api_editor.dilate_label"))).changed();
-                changed |= ui.add(WheelSlider::new(&mut blend.feather_px, 0..=BLEND_RADIUS_MAX_PX).text(t!("cleaning.tools.ai_api_editor.feather_label"))).changed();
-            });
-        changed
     }
 
     /// The size the selected model will receive for the current frame, when it can take it.
@@ -443,6 +433,17 @@ fn marks_form(marks: &RunMarks) -> &'static str {
     }
 }
 
+/// The masks of one run from the painted layer: the run mask the host composites inside (the
+/// layer verbatim, or solid in whole-region mode, `mask_for_run`), the mask the provider is
+/// sent (`None` = the whole region: an unpainted layer is never sent as a mask), and the
+/// `whole_region` flag. Pure.
+#[must_use]
+fn run_masks(painted: &[u8]) -> (Vec<u8>, Option<Vec<u8>>, bool) {
+    let (run_mask, whole_region) = mask_for_run(painted);
+    let provider_mask = (!whole_region).then(|| run_mask.clone());
+    (run_mask, provider_mask, whole_region)
+}
+
 /// The localized text of a pipeline stage.
 fn stage_text(stage: ImageEditStage) -> String {
     match stage {
@@ -484,6 +485,12 @@ impl AiEngine for CloudEditEngine {
     /// then refused by the gate, not by the frame). Re-read by the host every frame.
     fn constraints(&self) -> FrameConstraints {
         self.selection.offer().map_or(FrameConstraints::UNCONSTRAINED, |offer| frame_constraints(offer.rule))
+    }
+
+    /// Every run answers the provider's pixels uncomposited; the host finishes them with its
+    /// «Постобработка» inside the run mask.
+    fn answers_raw(&self) -> bool {
+        true
     }
 
     /// ONE layer: where the model may change the page.
@@ -541,7 +548,6 @@ impl AiEngine for CloudEditEngine {
         ui.separator();
 
         changed |= self.draw_prompt(ui);
-        changed |= self.draw_blend(ui);
         self.draw_size_line(ui);
         ui.small(t!("cleaning.tools.ai_api_editor.billing_hint"));
         ui.small(t!("cleaning.tools.ai_api_editor.privacy_hint"));
@@ -598,8 +604,8 @@ impl AiEngine for CloudEditEngine {
             return Err(region_size_refusal(width, height, &constraints).unwrap_or_else(|| t!("cleaning.inpaint.size_mismatch_error").to_string()));
         };
         let endpoint = self.selection.endpoint_choice().map_err(|error| error.to_string())?;
-        // An all-zero mask and no mask mean the same (the whole region); `None` says it plainly.
-        let mask = mask.iter().any(|value| *value != 0).then(|| mask.clone());
+        // An all-zero mask means the whole region: the provider gets none, the host a solid one.
+        let (run_mask, mask, whole_region) = run_masks(mask);
         let job = RunJob {
             provider: self.selection.provider,
             model_id: self.selection.model_id().trim().to_string(),
@@ -608,7 +614,6 @@ impl AiEngine for CloudEditEngine {
             region: request.region,
             mask,
             marks: request.marks,
-            blend: self.blend,
             upscale,
         };
         ms_log::runtime_log::log_info(format!(
@@ -622,7 +627,7 @@ impl AiEngine for CloudEditEngine {
         let (provider, model_id) = (job.provider, job.model_id.clone());
         let cancel = CancelFlag::new();
         let events = spawn_run(job, cancel.clone());
-        self.run = Some(RunInFlight { events, cancel, stage: ImageEditStage::Preparing, provider, model_id });
+        self.run = Some(RunInFlight { events, cancel, stage: ImageEditStage::Preparing, provider, model_id, mask: run_mask, whole_region });
         self.status = None;
         Ok(())
     }
@@ -813,7 +818,7 @@ mod tests {
         let mut engine = CloudEditEngine::new();
         let (_tx, events) = mpsc::channel();
         let cancel = CancelFlag::new();
-        engine.run = Some(RunInFlight { events, cancel: cancel.clone(), stage: ImageEditStage::Sending, provider: ImageEditProvider::Fal, model_id: "m".to_string() });
+        engine.run = Some(RunInFlight { events, cancel: cancel.clone(), stage: ImageEditStage::Sending, provider: ImageEditProvider::Fal, model_id: "m".to_string(), mask: Vec::new(), whole_region: true });
         engine.cancel();
         assert!(cancel.is_cancelled());
         assert!(engine.run.is_none());
@@ -835,7 +840,7 @@ mod tests {
 
         // The worker ends with an answer.
         let (tx, events) = mpsc::channel();
-        engine.run = Some(RunInFlight { events, cancel: CancelFlag::new(), stage: ImageEditStage::Sending, provider: ImageEditProvider::OpenAi, model_id: "gpt-image-2".to_string() });
+        engine.run = Some(RunInFlight { events, cancel: CancelFlag::new(), stage: ImageEditStage::Sending, provider: ImageEditProvider::OpenAi, model_id: "gpt-image-2".to_string(), mask: Vec::new(), whole_region: true });
         engine.cancel();
         assert_eq!(engine.run_block_reason().as_deref(), Some(closing.as_str()));
         let rect = OverlayRectPx { x: 0, y: 0, w: 1024, h: 1024 };
@@ -855,7 +860,7 @@ mod tests {
 
         // The worker dies without answering.
         let (tx, events) = mpsc::channel();
-        engine.run = Some(RunInFlight { events, cancel: CancelFlag::new(), stage: ImageEditStage::Sending, provider: ImageEditProvider::OpenAi, model_id: "gpt-image-2".to_string() });
+        engine.run = Some(RunInFlight { events, cancel: CancelFlag::new(), stage: ImageEditStage::Sending, provider: ImageEditProvider::OpenAi, model_id: "gpt-image-2".to_string(), mask: Vec::new(), whole_region: true });
         engine.cancel();
         assert_eq!(engine.run_block_reason().as_deref(), Some(closing.as_str()));
         drop(tx);
@@ -871,7 +876,7 @@ mod tests {
         let mut engine = CloudEditEngine::new();
         let (_tx, events) = mpsc::channel();
         let cancel = CancelFlag::new();
-        engine.run = Some(RunInFlight { events, cancel: cancel.clone(), stage: ImageEditStage::Waiting { polls: 2 }, provider: ImageEditProvider::Fal, model_id: "m".to_string() });
+        engine.run = Some(RunInFlight { events, cancel: cancel.clone(), stage: ImageEditStage::Waiting { polls: 2 }, provider: ImageEditProvider::Fal, model_id: "m".to_string(), mask: Vec::new(), whole_region: true });
         drop(engine);
         assert!(cancel.is_cancelled());
     }
@@ -882,10 +887,43 @@ mod tests {
     fn a_failed_run_is_attributed_to_its_own_snapshot() {
         let mut engine = CloudEditEngine::new();
         let (tx, events) = mpsc::channel();
-        engine.run = Some(RunInFlight { events, cancel: CancelFlag::new(), stage: ImageEditStage::Sending, provider: ImageEditProvider::Fal, model_id: "fal-model".to_string() });
+        engine.run = Some(RunInFlight { events, cancel: CancelFlag::new(), stage: ImageEditStage::Sending, provider: ImageEditProvider::Fal, model_id: "fal-model".to_string(), mask: Vec::new(), whole_region: true });
         engine.selection = ImageEditSelection::new(ImageEditProvider::OpenAi);
         tx.send(WorkerEvent::Finished(Err(ms_ai_api::image_edit::ImageEditError::Cancelled))).expect("the receiver is alive");
         assert!(matches!(engine.poll_run(&egui::Context::default()), EnginePoll::Failed(_)));
+        assert!(engine.run.is_none());
+    }
+
+    /// A painted layer is both the run mask and the provider's mask; an unpainted one sends the
+    /// provider no mask and gives the host a solid run mask in whole-region mode.
+    #[test]
+    fn run_masks_follow_the_painted_layer() {
+        let mut painted = vec![0u8; 6];
+        painted[4] = 255;
+        assert_eq!(run_masks(&painted), (painted.clone(), Some(painted.clone()), false));
+        assert_eq!(run_masks(&[0u8; 6]), (vec![255u8; 6], None, true));
+    }
+
+    /// The engine answers raw: a finished run is `DoneRaw` carrying the run's own mask and
+    /// whole-region flag (never the picker's state at the time it ends), and the run is cleared.
+    #[test]
+    fn a_finished_run_answers_raw_with_its_own_mask() {
+        let mut engine = CloudEditEngine::new();
+        assert!(engine.answers_raw());
+        let (tx, events) = mpsc::channel();
+        let (run_mask, _, whole_region) = run_masks(&[0, 9, 0, 0]);
+        engine.run = Some(RunInFlight { events, cancel: CancelFlag::new(), stage: ImageEditStage::Sending, provider: ImageEditProvider::OpenAi, model_id: "gpt-image-2".to_string(), mask: run_mask, whole_region });
+        let image = egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(10, 20, 30));
+        tx.send(WorkerEvent::Finished(Ok(image.clone()))).expect("the receiver is alive");
+        match engine.poll_run(&egui::Context::default()) {
+            EnginePoll::DoneRaw(raw) => {
+                assert_eq!(raw.image, image);
+                assert_eq!(raw.mask, vec![0, 9, 0, 0]);
+                assert!(raw.sample_mask.is_none());
+                assert!(!raw.whole_region);
+            }
+            other => panic!("expected DoneRaw, got {other:?}"),
+        }
         assert!(engine.run.is_none());
     }
 

@@ -5,8 +5,9 @@ Purpose:
 One cloud edit run on its own worker thread: read the provider's API key from the credential
 store, convert the region (and the user's marks, when they travel as a reference) to the
 pipeline's RGBA rasters, call `ms_ai_api::image_edit::
-run_image_edit` (which owns the HTTP exchange and the size contract), and turn the edited
-raster back into an `egui::ColorImage` of exactly the region's size.
+run_image_edit` (which owns the HTTP exchange and the size contract), and turn the provider's
+raster back into an `egui::ColorImage` of exactly the region's size. That raster is RAW (not
+composited over the region): the engine hands it to the host as `DoneRaw`.
 
 Key structures:
 - `RunJob`: everything one run needs, snapshotted on the GUI thread
@@ -17,13 +18,13 @@ Key functions:
 - `marks_reference()`: the run's `RunMarks` as the pipeline's reference raster
 
 Notes:
-Every blocking step (key-store read, network, decode, composite) happens here, never on the GUI
+Every blocking step (key-store read, network, decode, downscale) happens here, never on the GUI
 thread. A closed event channel (the engine dropped its receiver) raises the run's cancel flag
 (`stage_sink`), so a run nobody reads stops at the pipeline's next check. The key is read here and handed straight to the pipeline; it is never logged, stored or
 sent back. The prompt is never logged here (the pipeline logs its length only).
 */
 
-use ms_ai_api::image_edit::{CancelFlag, EndpointChoice, ImageEditError, ImageEditProvider, ImageEditRequest, ImageEditStage, MaskBlend, RgbaRegion, read_key, run_image_edit};
+use ms_ai_api::image_edit::{CancelFlag, EndpointChoice, ImageEditError, ImageEditProvider, ImageEditRequest, ImageEditStage, RgbaRegion, read_key, run_image_edit};
 use crate::tools::region_edit_v2::engine::RunMarks;
 use eframe::egui;
 use ms_thread as thread;
@@ -42,13 +43,12 @@ pub(super) struct RunJob {
     pub prompt: String,
     /// The source region (page crop composited with the clean overlay), exactly the frame size.
     pub region: egui::ColorImage,
-    /// The painted mask (`width * height` bytes, 0/255), `None` when nothing is painted.
+    /// The mask the provider is told it may change (`width * height` bytes, nonzero = may
+    /// change), `None` when nothing is painted (the whole region).
     pub mask: Option<Vec<u8>>,
     /// The user's marks as the host packaged them; a `Reference` or `Layer` is sent as the
     /// model's reference image (the engine admits them only for a model that takes one).
     pub marks: RunMarks,
-    /// How the edit is blended back inside the mask.
-    pub blend: MaskBlend,
     /// The upscale factor from `geometry::upscale_factor_for`.
     pub upscale: u8,
 }
@@ -58,7 +58,8 @@ pub(super) struct RunJob {
 pub(super) enum WorkerEvent {
     /// The pipeline reached a new stage.
     Stage(ImageEditStage),
-    /// The run ended: the edited region (exactly the source size) or why it failed.
+    /// The run ended: the provider's raw answer (exactly the source size, opaque, not
+    /// composited) or why it failed.
     Finished(Result<egui::ColorImage, ImageEditError>),
 }
 
@@ -92,7 +93,6 @@ fn run(job: RunJob, cancel: &CancelFlag, tx: &Sender<WorkerEvent>) -> Result<egu
         image,
         reference,
         mask: job.mask,
-        blend: job.blend,
         upscale: job.upscale,
     };
     let outcome = run_image_edit(&request, &key, cancel, stage_sink(tx, cancel))?;
@@ -139,7 +139,8 @@ fn marks_reference(marks: RunMarks) -> Result<Option<RgbaRegion>, ImageEditError
     }
 }
 
-/// The edited raster as a `ColorImage`, refused unless it is exactly `width × height`.
+/// The provider's raster (opaque: `finish` forces alpha 255) as a `ColorImage`, refused unless
+/// it is exactly `width × height`.
 ///
 /// # Errors
 /// `SizeContractViolated` for any other size (the host would refuse it too; this names it).

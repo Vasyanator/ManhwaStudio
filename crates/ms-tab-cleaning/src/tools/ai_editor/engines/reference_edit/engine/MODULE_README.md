@@ -44,9 +44,9 @@ poll_x()   -> try_recv, apply the outcome, clear the receiver
   `dirty` is clear) and nothing is written before the load landed (`SettingsSaver`).
 - **Settings are written once they settle**: the saver waits `SETTINGS_SAVE_DEBOUNCE` (700 ms)
   after the last change, `poll` wakes the GUI per `saver.wake_after(now)`, and a value still
-  owed on drop is flushed by the saver on a worker. A «Постобработка» edit
-  (`RefEditPanelIntents::postprocess_changed`) only owes a save (`note_postprocess_changed`); any
-  other edit (`note_settings_changed`) also re-arms the forecast.
+  owed on drop is flushed by the saver on a worker. A panel edit (`note_settings_changed`) owes
+  a save and re-arms the forecast; the «Нет» stash alone only owes a save. The «Постобработка»
+  values are the host's and never reach this engine.
 - **One query of a kind in flight**: `.status` by `status_wanted` (never without a package
   root), the forecast by the controller's arming, `.prompt_cache.list` by the shared
   controller's `list_wanted` (never without a package root); the status answer counts only for
@@ -72,8 +72,8 @@ poll_x()   -> try_recv, apply the outcome, clear the receiver
   never the run itself; the catalog download never blocks a run (it is not a backend operation); a run started
   while references are still being read is refused with its own sentence.
 - **A run answers raw pixels**: `poll` returns `EnginePoll::DoneRaw` (raw region + the mask and
-  mode `run_input` derived, moved back from the worker); `postprocess_settings` answers the
-  persisted «Постобработка» values, normalized, every frame and for the engine's whole life.
+  mode `run_input` derived, moved back from the worker); `answers_raw` is `true` for the
+  engine's whole life, and the host finishes the answer with its own «Постобработка» settings.
 - **Two runtimes, one engine** (`settings.runtime(desc)`; a model with `sdcpp: None` is always
   PyTorch, `ai_requirement` is `Torch` and nothing below applies): `requires_torch` is "runtime is
   PyTorch", `ai_requirement` is `TorchOrSdcpp` (the picker's gate, either runtime), and

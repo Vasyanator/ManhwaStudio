@@ -4,7 +4,7 @@ File: region_edit_v2/postprocess.rs
 Purpose:
 The host's half of a RAW engine answer (`EnginePoll::DoneRaw`): what a run keeps for it, and the
 one latest-wins worker that turns the raw model output into the shown result — again whenever
-the engine's live post-process settings change while the result is pending. The pixels are
+the host's live post-process settings change while the result is pending. The pixels are
 computed by `ms_region_postprocess::RegionPostprocessor`; this file owns only the inputs, the
 thread and the generation bookkeeping, so `host.rs` gains hooks and no state machine.
 
@@ -244,7 +244,7 @@ impl PendingRaw {
     }
 
     /// Asks for a derivation with `settings` unless they are the ones last asked for (or have
-    /// the same effective form). Cheap; called every frame with the engine's live settings.
+    /// the same effective form). Cheap; called every frame with the host's live settings.
     pub(super) fn request(&mut self, settings: PostprocessSettings) {
         if settings == self.requested_settings {
             return;

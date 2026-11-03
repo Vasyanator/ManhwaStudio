@@ -33,7 +33,10 @@ included); it depends on no workspace crate.
 - `src/status.rs`: `Severity` (`Info`/`Success`/`Warning`/`Error`) and its `color()`; the
   panel-text constants `ERROR`, `WARNING`, `SUCCESS`, `INFO`, plus the two-step destructive
   button fills `DESTRUCTIVE_IDLE_FILL` (at rest) / `DESTRUCTIVE_ARMED_FILL` (armed) and
-  `ON_STATUS_FILL` (a glyph painted on an `ERROR`/`WARNING` fill, e.g. a "!" badge).
+  `ON_STATUS_FILL` (a glyph painted on an `ERROR`/`WARNING` fill, e.g. a "!" badge), and
+  `ATTENTION_FLASH_FILL` (translucent premultiplied yellow painted BEHIND a panel section the app
+  draws the user's eye to; a pulsing caller scales it with `gamma_multiply`. First user: the
+  cleaning region editor's «Постобработка» after a generation).
 - `src/canvas.rs`: chrome drawn over content — selection accent, neutral border, outline
   backing, crop frame/shade, split line/handle/grip, refused/occupied tool state, mask tint,
   modal scrim. Brighter than `status` by design (must read over any page).
@@ -67,6 +70,8 @@ included); it depends on no workspace crate.
   top-left corner and keeps cells screen-constant (one texel per point).
 
 ## Editing map
+- Retune the attention flash: `ATTENTION_FLASH_FILL` in `src/status.rs` (keep it translucent:
+  widget text is drawn over it).
 - Retune a status colour: `src/status.rs` (`ERROR`/`WARNING` also flow into `Visuals` via
   `base_style`).
 - Retune canvas chrome: `src/canvas.rs`.

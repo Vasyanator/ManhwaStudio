@@ -4,13 +4,15 @@ File: crates/ms-theme/src/status.rs
 Purpose:
 Status (severity) colours of studio TEXT and labels on dark panels: error, warning, success and
 in-progress messages, toasts and status lines; plus the fills of a destructive button at rest and
-once armed, and the colour of a glyph painted on an error/warning fill (badges).
+once armed, the colour of a glyph painted on an error/warning fill (badges), and the translucent
+fill that flashes behind a panel section the app draws the user's eye to.
 
 Key structures:
 - Severity
 
 Key constants:
-- ERROR, WARNING, SUCCESS, INFO, DESTRUCTIVE_IDLE_FILL, DESTRUCTIVE_ARMED_FILL, ON_STATUS_FILL
+- ERROR, WARNING, SUCCESS, INFO, DESTRUCTIVE_IDLE_FILL, DESTRUCTIVE_ARMED_FILL, ON_STATUS_FILL,
+  ATTENTION_FLASH_FILL
 
 Notes:
 These are panel-text shades, deliberately softer than the canvas chrome in `canvas.rs`, which must
@@ -48,6 +50,14 @@ pub const DESTRUCTIVE_ARMED_FILL: Color32 = Color32::from_rgb(150, 40, 40);
 /// [`WARNING`]: white reads on both fills.
 pub const ON_STATUS_FILL: Color32 = Color32::WHITE;
 
+/// Background of a panel section the app draws the user's eye to (e.g. the cleaning region
+/// editor's «Постобработка» after a generation), painted BEHIND the section's widgets.
+///
+/// A translucent yellow, premultiplied (rgb 255/205/40 at alpha 0.3): it reads as a highlight on
+/// the dark panel while the white widget text over it stays legible. A pulsing caller scales it
+/// with `Color32::gamma_multiply`, which keeps it premultiplied.
+pub const ATTENTION_FLASH_FILL: Color32 = Color32::from_rgba_unmultiplied_const(255, 205, 40, 77);
+
 /// Severity of a status message; picks its text colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Severity {
@@ -76,7 +86,7 @@ impl Severity {
 
 #[cfg(test)]
 mod tests {
-    use super::{ERROR, INFO, SUCCESS, Severity, WARNING};
+    use super::{ATTENTION_FLASH_FILL, ERROR, INFO, SUCCESS, Severity, WARNING};
 
     #[test]
     fn severity_maps_to_its_constant() {
@@ -94,5 +104,15 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    /// The flash fill is translucent (it must not hide the widgets drawn over it) and its
+    /// premultiplied channels never exceed its alpha.
+    #[test]
+    fn the_attention_fill_is_translucent_and_premultiplied() {
+        let [r, g, b, a] = ATTENTION_FLASH_FILL.to_array();
+        assert!(a > 0 && a < 128, "alpha {a}");
+        assert!(r <= a && g <= a && b <= a);
+        assert!(r > b, "yellow: red over blue");
     }
 }

@@ -23,7 +23,7 @@ Key functions:
 Notes:
 The painted mask is NOT stored here — it belongs to the host's `MaskStack` and arrives
 in `EngineRunRequest::masks`; the working mode is decided by the shared `mask_for_run`
-(`../shared/region_mask.rs`), because the backend refuses `whole_region = true` unless the
+(`region_edit_v2/engine.rs`, re-exported through `../shared`), because the backend refuses `whole_region = true` unless the
 mask really is uniformly 255. The model-path pickers ask for a directory PATH used in place (`PickDirectoryPath`) or
 an existing file; a platform without them answers the request with a typed error. The file
 filters are per component: transformer safetensors or GGUF, VAE safetensors only, text encoder

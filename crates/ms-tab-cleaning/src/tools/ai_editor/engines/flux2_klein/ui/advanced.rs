@@ -28,8 +28,8 @@ Closed by default, and it gathers everything that is set once for a machine or f
 rather than per edit. «Сила изменения» deliberately does NOT live here — it is the panel's
 one creative dial and stays always visible in the body. Where the model lives in memory is
 NOT here: that is the two steps of «Память и скорость». Neither are the feather and the
-colour match: they are applied by the host to a pending result and live in the shared
-«Постобработка» section at the bottom of the body (`../../shared/postprocess_section.rs`).
+colour match: they are the host's settings, applied to a pending result, and live in its
+«Постобработка» section under the body (`region_edit_v2/postprocess_section.rs`).
 */
 
 use super::*;

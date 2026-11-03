@@ -4,7 +4,9 @@ File: ai_api_editor/settings.rs
 Purpose:
 Everything the cloud engine persists to `ms_config::ai_api_edit_settings_path()` — the selected
 provider, each visited provider's model id and endpoint (region id or server address), the
-prompt, the mask blend and the variant count — plus the file IO. WHEN the file is written is the shared
+prompt and the variant count — plus the file IO. The post-processing of the answer is NOT here:
+it is the host's own document (`region_edit_v2::postprocess_store`,
+`ms_config::ai_api_edit_postprocess_settings_path()`). WHEN the file is written is the shared
 `SettingsSaver`'s decision (`region_edit_v2::engine_settings_file`: quiet-time debounce, retry,
 teardown flush); this file only writes it, atomically, through the shared `write_settings_json`.
 
@@ -14,12 +16,15 @@ Key structures:
 Key functions:
 - `load_api_edit_settings()`, `save_api_edit_settings()`
 - `suppress_settings_persistence_for_tests()`: the test-only door that arms the sticky latch
-- `ApiEditSettings::{capture, selection, blend}`: the bridge to the engine's live state
+- `ApiEditSettings::{capture, selection}`: the bridge to the engine's live state
 
 Notes:
 NEVER an API key: keys live only in the OS credential store (`ms_ai_api::image_edit::keys`).
 Providers are stored by their frozen `ImageEditProvider::key()`; an unknown key in a hand-edited
-or newer file is skipped, never mapped onto another provider. The blend is clamped on load.
+or newer file is skipped, never mapped onto another provider. A document of an earlier build may
+still carry `dilate_px` / `feather_px` (the removed «Вклейка в страницу» blend): unknown keys are
+ignored on load (no `deny_unknown_fields`) and dropped by the next save; their values are not
+carried over into the host's post-processing.
 The file IO runs on worker threads only, and a test process never writes the file (the file is
 the user's): `save_api_edit_settings` refuses under `cfg!(test)` OR once the sticky test latch
 is armed (`persistence_suppressed_by_tests`, the pattern of
@@ -28,7 +33,7 @@ is armed (`persistence_suppressed_by_tests`, the pattern of
 
 use crate::tools::region_edit_v2::engine_settings_file::{SettingsWriteError, write_settings_json};
 use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count};
-use ms_ai_api::image_edit::{ImageEditProvider, ImageEditSelection, MaskBlend, ProviderChoice};
+use ms_ai_api::image_edit::{ImageEditProvider, ImageEditSelection, ProviderChoice};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -37,9 +42,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Current format version written to the file. Read back only for diagnostics: every field is
 /// `#[serde(default)]`, so an older or partial document loads with defaults for what it lacks.
 const SETTINGS_VERSION: u32 = 1;
-
-/// Largest dilate / feather radius the panel offers and the loader accepts, in region pixels.
-pub(super) const BLEND_RADIUS_MAX_PX: u32 = 64;
 
 /// One provider's persisted choice (mirrors `ms_ai_api::image_edit::ProviderChoice`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,10 +65,6 @@ pub(super) struct ApiEditSettings {
     pub choices: BTreeMap<String, StoredChoice>,
     /// The edit instruction.
     pub prompt: String,
-    /// `MaskBlend::dilate_px`.
-    pub dilate_px: u32,
-    /// `MaskBlend::feather_px`.
-    pub feather_px: u32,
     /// «Вариантов за запуск»: every variant is one paid request. A document of an earlier build
     /// reads as one.
     pub variant_count: u32,
@@ -74,14 +72,11 @@ pub(super) struct ApiEditSettings {
 
 impl Default for ApiEditSettings {
     fn default() -> Self {
-        let blend = MaskBlend::default();
         Self {
             version: SETTINGS_VERSION,
             provider: default_provider().key().to_string(),
             choices: BTreeMap::new(),
             prompt: String::new(),
-            dilate_px: blend.dilate_px,
-            feather_px: blend.feather_px,
             variant_count: DEFAULT_VARIANT_COUNT,
         }
     }
@@ -95,7 +90,7 @@ fn default_provider() -> ImageEditProvider {
 impl ApiEditSettings {
     /// The document for the engine's live state.
     #[must_use]
-    pub(super) fn capture(selection: &ImageEditSelection, prompt: &str, blend: MaskBlend, variant_count: u32) -> Self {
+    pub(super) fn capture(selection: &ImageEditSelection, prompt: &str, variant_count: u32) -> Self {
         let choices = selection
             .choices
             .iter()
@@ -106,13 +101,11 @@ impl ApiEditSettings {
             provider: selection.provider.key().to_string(),
             choices,
             prompt: prompt.to_string(),
-            dilate_px: blend.dilate_px.min(BLEND_RADIUS_MAX_PX),
-            feather_px: blend.feather_px.min(BLEND_RADIUS_MAX_PX),
             variant_count: normalize_variant_count(variant_count),
         }
     }
 
-    /// The variant count this document describes, clamped like the blend.
+    /// The variant count this document describes, clamped to the offered range.
     #[must_use]
     pub(super) fn variant_count(&self) -> u32 {
         normalize_variant_count(self.variant_count)
@@ -133,12 +126,6 @@ impl ApiEditSettings {
         // The stored choice may have empty fields (or none at all for the selected provider).
         selection.fill_defaults();
         selection
-    }
-
-    /// The mask blend, clamped to the offered range.
-    #[must_use]
-    pub(super) fn blend(&self) -> MaskBlend {
-        MaskBlend { dilate_px: self.dilate_px.min(BLEND_RADIUS_MAX_PX), feather_px: self.feather_px.min(BLEND_RADIUS_MAX_PX) }
     }
 }
 
@@ -225,26 +212,25 @@ mod tests {
     use super::*;
 
     /// Live state -> document -> live state keeps every provider's choice, the prompt and the
-    /// blend; the JSON round trip is lossless.
+    /// variant count; the JSON round trip is lossless.
     #[test]
     fn the_document_round_trips_the_live_state() {
         let mut selection = ImageEditSelection::new(ImageEditProvider::OpenAi);
         selection.select_provider(ImageEditProvider::DashScope);
-        let blend = MaskBlend { dilate_px: 7, feather_px: 3 };
-        let document = ApiEditSettings::capture(&selection, "remove the text", blend, 3);
+        let document = ApiEditSettings::capture(&selection, "remove the text", 3);
         let parsed: ApiEditSettings = serde_json::from_str(&serde_json::to_string(&document).expect("serialize")).expect("deserialize");
         assert_eq!(parsed, document);
 
         let restored = parsed.selection();
         assert_eq!(restored.provider, ImageEditProvider::DashScope);
         assert_eq!(restored.choices, selection.choices, "every visited provider's choice survives");
-        assert_eq!(parsed.blend(), blend);
+        assert_eq!(parsed.variant_count(), 3);
         assert_eq!(parsed.prompt, "remove the text");
         assert!(!serde_json::to_string(&document).expect("serialize").contains("key\""), "no key field is ever written");
     }
 
     /// A partial, hand-edited or newer document loads: missing fields default, an unknown
-    /// provider is skipped (never mapped onto another), out-of-range blend values are clamped.
+    /// provider is skipped (never mapped onto another).
     #[test]
     fn a_partial_or_foreign_document_loads_with_defaults() {
         let parsed: ApiEditSettings = serde_json::from_str(r#"{"provider":"martian_ai","choices":{"martian_ai":{"model_id":"x"},"openai":{"model_id":"gpt-image-2"}},"dilate_px":1000}"#).expect("parses");
@@ -252,9 +238,20 @@ mod tests {
         assert_eq!(selection.provider, default_provider());
         assert!(selection.choices.keys().all(|provider| ImageEditProvider::ALL.contains(provider)));
         assert_eq!(selection.choices.get(&ImageEditProvider::OpenAi).map(|choice| choice.model_id.as_str()), Some("gpt-image-2"));
-        assert_eq!(parsed.blend().dilate_px, BLEND_RADIUS_MAX_PX);
-        assert_eq!(parsed.blend().feather_px, MaskBlend::default().feather_px);
         assert!(parsed.prompt.is_empty());
+    }
+
+    /// A document of an earlier build carrying the removed blend keys (`dilate_px`,
+    /// `feather_px`) still loads, every other field intact; the keys are ignored and a re-saved
+    /// document no longer carries them.
+    #[test]
+    fn an_old_document_with_blend_keys_still_loads() {
+        let old: ApiEditSettings = serde_json::from_str(r#"{"version":1,"provider":"openai","choices":{"openai":{"model_id":"gpt-image-2","endpoint":""}},"prompt":"remove the text","dilate_px":7,"feather_px":3,"variant_count":2}"#).expect("an old document parses");
+        assert_eq!(old.selection().provider, ImageEditProvider::OpenAi);
+        assert_eq!(old.prompt, "remove the text");
+        assert_eq!(old.variant_count(), 2);
+        let resaved = serde_json::to_string(&ApiEditSettings::capture(&old.selection(), &old.prompt, old.variant_count())).expect("serialize");
+        assert!(!resaved.contains("dilate_px") && !resaved.contains("feather_px"), "the removed keys are not written back: {resaved}");
     }
 
     /// A document of an earlier build runs one variant; a hand-edited count is clamped on load

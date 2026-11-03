@@ -11,8 +11,10 @@ Key structures:
 - `VariantPick`: what the switcher asked for (previous, next, a variant by flat index)
 - `VariantPos`: where a flat index sits, as the label reads it («Генерация #X: N/Y»)
 - `VariantOrder`: the pure step model, `(landed, planned)` per generation
-- `VariantRow`: what the frame needs to draw the switcher for one frame
-- `Variant`: one finished image, plus what a raw one needs to be re-derived
+- `VariantRow`: what the frame needs to draw the switcher for one frame, engine names included
+  while the variants come from two or more engines
+- `Variant`: one finished image, the catalog engine that produced it, plus what a raw one needs
+  to be re-derived
 - `VariantStore`: the variants of the frame, the shown one, and their memory
 - `RunSequence`, `SequenceInput`: the runs of one «Обработать», from one captured input
 - `ResolvedActions`: which of a frame's requested actions run
@@ -26,7 +28,9 @@ Notes:
 Generation numbers are never stored: a generation's number is its index + 1 and it gets one when
 its first variant lands, so a failed or cancelled run consumes none. Nothing but `clear` removes
 a variant, so a flat index stays valid for the whole life of the store and a request queued one
-frame late still means the variant the user saw. GUI-free apart from `ColorImage` as data.
+frame late still means the variant the user saw. The host may switch the engine while variants are
+held (an equal mask-layer count, `RegionEditHost::engine_switch_refusal`), so one store may mix
+engines; each variant records its own. GUI-free apart from `ColorImage` as data.
 */
 
 use super::engine::EngineRunRequest;
@@ -175,6 +179,10 @@ pub struct VariantRow {
     pub order: VariantOrder,
     /// Flat index of the shown variant.
     pub shown: usize,
+    /// The title of the engine that produced each variant, one per flat index. `Some` only while
+    /// the held variants come from two or more engines: with one engine there is nothing to tell
+    /// apart, and the label stays «Генерация #X: N/Y».
+    pub engine_titles: Option<Vec<String>>,
 }
 
 /// One finished generation result.
@@ -189,27 +197,39 @@ pub(super) struct Variant {
     /// The stream of images this variant belongs to (`ResultLayer::lineage`), which is also how
     /// the host's one worker names the variant it works on.
     lineage: Option<u64>,
+    /// Index into the host's engine catalog of the engine whose run produced it. The catalog is
+    /// built once per host and never reordered, so the index names one engine for the store's life.
+    engine: usize,
 }
 
 impl Variant {
-    /// A variant of final pixels: it never follows the post-process settings.
+    /// A variant of final pixels, produced by catalog engine `engine`: it never follows the
+    /// post-process settings.
     #[must_use]
-    pub(super) fn final_pixels(image: Arc<ColorImage>) -> Self {
-        Self { image, raw: None, derived_for: None, lineage: None }
+    pub(super) fn final_pixels(image: Arc<ColorImage>, engine: usize) -> Self {
+        Self { image, raw: None, derived_for: None, lineage: None, engine }
     }
 
-    /// A raw variant: `image` is the derivation of `raw` with `effective`.
+    /// A raw variant of catalog engine `engine`: `image` is the derivation of `raw` with
+    /// `effective`.
     #[must_use]
-    pub(super) fn derived(image: Arc<ColorImage>, raw: Arc<RawSource>, effective: EffectiveSettings, lineage: u64) -> Self {
-        Self { image, raw: Some(raw), derived_for: Some(effective), lineage: Some(lineage) }
+    pub(super) fn derived(image: Arc<ColorImage>, raw: Arc<RawSource>, effective: EffectiveSettings, lineage: u64, engine: usize) -> Self {
+        Self { image, raw: Some(raw), derived_for: Some(effective), lineage: Some(lineage), engine }
     }
 
-    /// Whether the image no longer describes the `live` post-process settings: a raw variant, a
-    /// live answer, and the two differ. This one fact is what closes «Применить» while the
-    /// settings and the picture disagree (`RegionFrame::set_result_settling`).
+    /// The catalog index of the engine that produced this variant.
     #[must_use]
-    pub(super) fn stale(&self, live: Option<EffectiveSettings>) -> bool {
-        self.raw.is_some() && live.is_some() && self.derived_for != live
+    pub(super) fn engine(&self) -> usize {
+        self.engine
+    }
+
+    /// Whether the image no longer describes the `live` post-process settings (the host's, which
+    /// always exist): a raw variant whose derivation used other values. This one fact is what
+    /// closes «Применить» while the settings and the picture disagree
+    /// (`RegionFrame::set_result_settling`). A final variant is never stale.
+    #[must_use]
+    pub(super) fn stale(&self, live: EffectiveSettings) -> bool {
+        self.raw.is_some() && self.derived_for != Some(live)
     }
 
     /// The image to show.
@@ -337,10 +357,18 @@ impl VariantStore {
         self.variants.iter().fold(self.base_bytes, |sum, variant| sum.saturating_add(variant.bytes()))
     }
 
-    /// The switcher's data, `None` while there is nothing to switch.
+    /// The switcher's data, `None` while there is nothing to switch. `title_of` names a catalog
+    /// engine; it is asked only while the variants come from two or more engines
+    /// (`VariantRow::engine_titles`), once per variant.
     #[must_use]
-    pub(super) fn row(&self) -> Option<VariantRow> {
-        self.order.row_shown().then(|| VariantRow { order: self.order.clone(), shown: self.shown })
+    pub(super) fn row(&self, title_of: impl Fn(usize) -> String) -> Option<VariantRow> {
+        if !self.order.row_shown() {
+            return None;
+        }
+        let first = self.variants.first().map(Variant::engine);
+        let mixed = self.variants.iter().any(|variant| Some(variant.engine) != first);
+        let engine_titles = mixed.then(|| self.variants.iter().map(|variant| title_of(variant.engine)).collect());
+        Some(VariantRow { order: self.order.clone(), shown: self.shown, engine_titles })
     }
 }
 
@@ -356,21 +384,30 @@ pub(super) struct SequenceInput {
     pub(super) restore: Option<Arc<MarksRestore>>,
 }
 
-/// The runs of one «Обработать»: how many are planned (frozen at the press), how many landed, and
-/// the input the later ones share.
+/// The runs of one «Обработать»: how many are planned (frozen at the press), how many landed, the
+/// input the later ones share and the engine they all run on.
 #[derive(Debug)]
 pub(super) struct RunSequence {
     planned: u32,
     landed: u32,
     input: Option<SequenceInput>,
     next_due: bool,
+    /// Catalog index of the engine selected at the press: every variant of the sequence records
+    /// it. The host refuses an engine switch while a sequence runs, so it is also the selected one.
+    engine: usize,
 }
 
 impl RunSequence {
-    /// A sequence of `planned` runs, already normalized by the caller.
+    /// A sequence of `planned` runs (already normalized by the caller) on catalog engine `engine`.
     #[must_use]
-    pub(super) fn new(planned: u32) -> Self {
-        Self { planned, landed: 0, input: None, next_due: false }
+    pub(super) fn new(planned: u32, engine: usize) -> Self {
+        Self { planned, landed: 0, input: None, next_due: false, engine }
+    }
+
+    /// The catalog index of the engine the sequence runs on.
+    #[must_use]
+    pub(super) fn engine(&self) -> usize {
+        self.engine
     }
 
     /// How many runs were planned.
@@ -515,8 +552,13 @@ mod tests {
         PostprocessSettings { mask_feather_px: feather, ..PostprocessSettings::default() }.effective()
     }
 
+    /// The title a test row gives catalog engine `index`.
+    fn engine_title(index: usize) -> String {
+        format!("engine {index}")
+    }
+
     fn raw_variant(side: usize, lineage: u64) -> Variant {
-        Variant::derived(image(side), raw_source(side, false), settings(1), lineage)
+        Variant::derived(image(side), raw_source(side, false), settings(1), lineage, 0)
     }
 
     #[test]
@@ -546,20 +588,20 @@ mod tests {
     #[test]
     fn a_sealed_generation_shrinks_y() {
         let mut store = VariantStore::default();
-        store.push_generation(Variant::final_pixels(image(2)), 4);
-        store.push_to_last(Variant::final_pixels(image(2)));
-        assert_eq!(store.row().and_then(|row| row.order.pos(1)), Some(VariantPos { generation: 1, n: 2, of: 4 }));
+        store.push_generation(Variant::final_pixels(image(2), 0), 4);
+        store.push_to_last(Variant::final_pixels(image(2), 0));
+        assert_eq!(store.row(engine_title).and_then(|row| row.order.pos(1)), Some(VariantPos { generation: 1, n: 2, of: 4 }));
         store.seal_last();
-        assert_eq!(store.row().and_then(|row| row.order.pos(1)), Some(VariantPos { generation: 1, n: 2, of: 2 }));
+        assert_eq!(store.row(engine_title).and_then(|row| row.order.pos(1)), Some(VariantPos { generation: 1, n: 2, of: 2 }));
     }
 
     #[test]
     fn planned_y_shows_before_the_variants_land() {
         let mut store = VariantStore::default();
-        store.push_generation(Variant::final_pixels(image(2)), 4);
-        assert!(store.row().is_none(), "one variant needs no switcher, whatever is planned");
-        store.push_to_last(Variant::final_pixels(image(2)));
-        let row = store.row().expect("two variants");
+        store.push_generation(Variant::final_pixels(image(2), 0), 4);
+        assert!(store.row(engine_title).is_none(), "one variant needs no switcher, whatever is planned");
+        store.push_to_last(Variant::final_pixels(image(2), 0));
+        let row = store.row(engine_title).expect("two variants");
         assert_eq!((row.shown, row.order.pos(0)), (0, Some(VariantPos { generation: 1, n: 1, of: 4 })), "a later variant does not jump");
     }
 
@@ -569,7 +611,7 @@ mod tests {
     fn the_next_request_carries_its_index_and_the_same_region() {
         let region = ColorImage::filled([2, 2], Color32::RED);
         let template = EngineRunRequest { page_idx: 3, rect_px: OverlayRectPx { x: 1, y: 2, w: 2, h: 2 }, region: region.clone(), masks: vec![vec![255; 4]], marks: RunMarks::None, variant_index: 0 };
-        let mut sequence = RunSequence::new(3);
+        let mut sequence = RunSequence::new(3, 0);
         assert!(sequence.is_first());
         sequence.keep_input(SequenceInput { template, capture: None, restore: None });
         assert!(sequence.note_landed());
@@ -617,10 +659,34 @@ mod tests {
         assert!(!order(&[1]).row_shown());
         assert!(order(&[1, 1]).row_shown());
         let mut store = VariantStore::default();
-        store.push_generation(Variant::final_pixels(image(2)), 1);
-        assert_eq!(store.row(), None);
-        store.push_generation(Variant::final_pixels(image(2)), 1);
-        assert_eq!(store.row(), Some(VariantRow { order: order(&[1, 1]), shown: 1 }));
+        store.push_generation(Variant::final_pixels(image(2), 0), 1);
+        assert_eq!(store.row(engine_title), None);
+        store.push_generation(Variant::final_pixels(image(2), 0), 1);
+        assert_eq!(store.row(engine_title), Some(VariantRow { order: order(&[1, 1]), shown: 1, engine_titles: None }));
+    }
+
+    /// The engine names appear only while the variants come from two or more engines, one per
+    /// flat index, in landing order.
+    #[test]
+    fn engine_titles_appear_only_for_mixed_engines() {
+        let mut store = VariantStore::default();
+        store.push_generation(Variant::final_pixels(image(2), 3), 2);
+        store.push_to_last(Variant::final_pixels(image(2), 3));
+        assert_eq!(store.row(engine_title).and_then(|row| row.engine_titles), None, "one engine: nothing to tell apart");
+        store.push_generation(raw_variant(2, 7), 1);
+        assert_eq!(store.shown().map(Variant::engine), Some(0));
+        let titles = store.row(engine_title).and_then(|row| row.engine_titles);
+        assert_eq!(titles, Some(vec!["engine 3".to_string(), "engine 3".to_string(), "engine 0".to_string()]));
+        store.clear();
+        store.push_generation(Variant::final_pixels(image(2), 1), 1);
+        store.push_generation(Variant::final_pixels(image(2), 1), 1);
+        assert_eq!(store.row(engine_title).and_then(|row| row.engine_titles), None, "a cleared store starts over");
+    }
+
+    /// A sequence keeps the engine it was opened on.
+    #[test]
+    fn a_sequence_remembers_its_engine() {
+        assert_eq!(RunSequence::new(2, 5).engine(), 5);
     }
 
     /// A request queued one frame before a generation landed still means the same variant.
@@ -635,11 +701,11 @@ mod tests {
     #[test]
     fn a_new_generation_jumps_to_its_first_variant() {
         let mut store = VariantStore::default();
-        assert_eq!(store.push_generation(Variant::final_pixels(image(2)), 1), 0);
-        assert_eq!(store.push_generation(Variant::final_pixels(image(2)), 1), 1);
+        assert_eq!(store.push_generation(Variant::final_pixels(image(2), 0), 1), 0);
+        assert_eq!(store.push_generation(Variant::final_pixels(image(2), 0), 1), 1);
         assert!(store.pick(VariantPick::At(0)));
         assert_eq!(store.shown_index(), Some(0));
-        assert_eq!(store.push_generation(Variant::final_pixels(image(2)), 1), 2);
+        assert_eq!(store.push_generation(Variant::final_pixels(image(2), 0), 1), 2);
         assert_eq!(store.shown_index(), Some(2), "wherever the user stood");
         assert!(!store.pick(VariantPick::At(2)), "the same variant is no change");
     }
@@ -648,9 +714,9 @@ mod tests {
     fn clear_is_the_only_removal() {
         let mut store = VariantStore::default();
         store.push_generation(raw_variant(2, 7), 1);
-        store.push_generation(Variant::final_pixels(image(2)), 1);
+        store.push_generation(Variant::final_pixels(image(2), 0), 1);
         store.make_final(0);
-        assert_eq!(store.row().map(|row| row.order.len()), Some(2), "turning final removes nothing");
+        assert_eq!(store.row(engine_title).map(|row| row.order.len()), Some(2), "turning final removes nothing");
         store.clear();
         assert!(store.is_empty());
         assert_eq!((store.shown_index(), store.bytes()), (None, 0));
@@ -662,23 +728,22 @@ mod tests {
         let mut store = VariantStore::default();
         store.push_generation(raw_variant(2, 7), 1);
         let variant = store.shown().expect("just pushed");
-        assert!(!variant.stale(Some(settings(1))));
-        assert!(variant.stale(Some(settings(3))));
-        assert!(!variant.stale(None), "without live settings there is nothing to disagree with");
+        assert!(!variant.stale(settings(1)));
+        assert!(variant.stale(settings(3)));
         store.record_derivation(0, image(2), settings(3));
         let variant = store.shown().expect("still there");
-        assert!(!variant.stale(Some(settings(3))), "the new derivation describes the new settings");
-        assert!(variant.stale(Some(settings(1))));
+        assert!(!variant.stale(settings(3)), "the new derivation describes the new settings");
+        assert!(variant.stale(settings(1)));
     }
 
     #[test]
     fn a_final_variant_is_never_stale() {
-        assert!(!Variant::final_pixels(image(2)).stale(Some(settings(3))));
+        assert!(!Variant::final_pixels(image(2), 0).stale(settings(3)));
         let mut store = VariantStore::default();
         store.push_generation(raw_variant(2, 7), 1);
         store.make_final(0);
         let variant = store.shown().expect("kept");
-        assert!(!variant.stale(Some(settings(3))), "a failed re-derivation leaves a final variant");
+        assert!(!variant.stale(settings(3)), "a failed re-derivation leaves a final variant");
         assert!(variant.raw().is_none());
         assert_eq!(store.index_of(7), Some(0), "it still answers to its stream");
     }
@@ -687,9 +752,9 @@ mod tests {
     fn bytes_count_every_variant_and_each_base_once() {
         let mut store = VariantStore::default();
         assert_eq!(store.bytes(), 0);
-        store.push_generation(Variant::final_pixels(image(2)), 1);
+        store.push_generation(Variant::final_pixels(image(2), 0), 1);
         assert_eq!(store.bytes(), 16, "final pixels: 4 B/px");
-        let variant = Variant::derived(image(2), raw_source(2, true), settings(1), 1);
+        let variant = Variant::derived(image(2), raw_source(2, true), settings(1), 1, 0);
         store.push_generation(variant, 1);
         // Shown 16 + raw image 16 + mask 4, plus the capture: original 16 + sent 16.
         assert_eq!(store.bytes(), 16 + 16 + 16 + 4 + 16 + 16);

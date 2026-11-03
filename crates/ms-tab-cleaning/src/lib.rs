@@ -71,3 +71,8 @@ pub use tab::cleaning_default_dock_layout;
 /// calls it first (with this crate's `test-support` feature enabled from `[dev-dependencies]`).
 #[cfg(any(test, feature = "test-support"))]
 pub use tools::suppress_ai_api_editor_settings_persistence_for_tests;
+/// Test-only door: marks the process as a test process so neither hosted region-edit tool writes
+/// its «Постобработка» file (`ai_editor_postprocess_settings`, `ai_api_edit_postprocess_settings`).
+/// Same use as the door above.
+#[cfg(any(test, feature = "test-support"))]
+pub use tools::suppress_region_edit_postprocess_persistence_for_tests;

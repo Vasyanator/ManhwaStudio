@@ -15,6 +15,12 @@ Main responsibilities:
   mask layers (pushed on construction and on `select_engine`), and the size constraints and
   whether an empty mask is a legal run (both re-read every frame, `push_engine_rules`)
   (D15/D16)
+- own the ONE engine-switch rule (`engine_switch_refusal`, over the pure `switch_refusal`), read
+  by every picker button and by `select_engine`: refused while work is in flight (`Processing`)
+  or while the selected engine calls a switch unsafe, and — on a frame that holds work — when the
+  target declares another number of mask layers. An equal count keeps the masks, their undo, the
+  marks and the marks brush, and is allowed with results pending: the variants stay and record
+  their engine, and the switcher names the engines while they are mixed
 - push the per-frame facts an engine may not cache: backend/Torch availability and the frame
   rectangle
 - gate «Обработать» (`run_block_reason`: the engine's reason, the host's PyTorch rule, the
@@ -35,9 +41,15 @@ Main responsibilities:
 - refuse a result whose size is not exactly the frame rect (D7), with a message and a log
 - finish a RAW engine answer (`EnginePoll::DoneRaw`): keep the unmarked region from the
   hand-off, run the post-process on one latest-wins worker (`postprocess.rs`) and keep the shown
-  variant derived from the engine's live post-process settings (`reconcile_postprocess` retargets
+  variant derived from the HOST's live post-process settings (`reconcile_postprocess` retargets
   the one worker; `request_postprocess` before the frame pass, `poll_postprocess` after the
   engine poll)
+- own those settings: ONE `PostprocessStore` per hosted tool (its own file, migrated once from
+  the engines' legacy files, `postprocess_store.rs`), whichever engine produced a raw variant,
+  and its «Постобработка» section under the engine's parameters (`postprocess_section.rs`,
+  shown while `postprocess_section_shown`); a generation whose first variant lands raw arms the
+  section's attention (open, scroll to it, flash), cleared with the variants and kept across an
+  engine switch
 - own the marks mode (how the marks layer reaches the engine), keep it inside the selected
   engine's `marks_support()` and package the marks into each run (`prepare_run_marks`)
 - own the marks colour selector, and keep its eyedropper click from also painting
@@ -63,6 +75,7 @@ Key functions:
 - `cancel_work()`, `discard_results()`, `cancel_run()`: the two meanings of «Отменить» and both
 - `apply_pick()`: a variant pick, with the settling it causes in the same frame
 - `apply_result()`: the only `&mut CanvasView` action
+- `engine_switch_refusal()` / `switch_refusal()`: the one switch rule (D15), and its pure table
 - `select_engine()`: applies an engine's constraints and mask layers to the frame
 - `capture_clean_overlay()`: the clean chunk that is composited over the page crop
 - `check_result_fits()`: the D7 size check, pure and unit-tested
@@ -92,6 +105,8 @@ use super::frame::{FrameHost, FrameLock, RegionFrame, page_source_size};
 use super::geometry::FrameConstraints;
 use super::layers::{Lineage, ResultLayer};
 use super::postprocess::{Derived, PendingRaw, PostprocessFailure, RawSource, RunCapture};
+use super::postprocess_section::PostprocessAttention;
+use super::postprocess_store::{PostprocessStore, PostprocessStoreSpec};
 use super::variants::{RunKeeps, RunSequence, SequenceInput, Variant, VariantPick, VariantStore, next_run_bytes, normalize_variant_count, resolve_actions, run_fits_budget};
 use crate::tools::base::{
     CleaningTool, RegionLoadRequest, RegionLoadResult, capture_overlay_chunk, overlay_rect_to_scene_rect,
@@ -110,6 +125,7 @@ use eframe::egui;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::JoinHandle;
+use web_time::Instant;
 
 /// Size requirements a frame carries while NO engine could be selected.
 ///
@@ -148,6 +164,9 @@ pub(in crate::tools) struct HostSpec {
     /// Builds the tool's engines, in picker order; the engine at index 0 is selected on
     /// creation. Called once per host: engines hold live channels and worker state.
     pub catalog: fn() -> Vec<Box<dyn AiEngine>>,
+    /// The tool's «Постобработка» settings: its own file, the legacy files it adopts once, and
+    /// the frozen id salt of its section. Unique per tool, like the salts above.
+    pub postprocess: PostprocessStoreSpec,
 }
 
 /// Why a pending result could not be merged into the clean overlay.
@@ -467,8 +486,7 @@ pub struct RegionEditHost {
     /// the runs of a sequence. Never set for an engine whose answer is raw: `run_capture` covers
     /// the marks there.
     marks_restore: Option<Arc<MarksRestore>>,
-    /// `Some` while a run of an engine that answers RAW pixels (`postprocess_settings()` is
-    /// `Some`) is in flight: the unmarked region (the composite base) and the marked one it was
+    /// `Some` while a run of an engine that answers RAW pixels (`answers_raw()`) is in flight: the unmarked region (the composite base) and the marked one it was
     /// sent (the colour-match reference). Taken by `accept_raw_result`; dropped with the run.
     run_capture: Option<Arc<RunCapture>>,
     /// The ONE post-process worker: on a raw answer that has not landed yet, or on the shown
@@ -491,6 +509,12 @@ pub struct RegionEditHost {
     budget_poison_logged: bool,
     /// The binding texts of the brush hints (`set_input_labels`).
     pub(super) labels: Arc<CleaningLabels>,
+    /// The tool's live «Постобработка» settings, persisted to the spec's own file. Every raw
+    /// variant follows them, whichever engine produced it.
+    pub(super) postprocess: PostprocessStore,
+    /// The «Постобработка» "look here": armed when a generation's first RAW variant lands,
+    /// cleared with the variants (`discard_results`), run by the section's draw.
+    pub(super) postprocess_attention: PostprocessAttention,
 }
 
 impl std::fmt::Debug for RegionEditHost {
@@ -558,6 +582,8 @@ impl RegionEditHost {
             variant_budget_bytes: MemoryBudget::for_profile(MemoryProfile::default()).region_variant_bytes_usize(),
             budget_poison_logged: false,
             labels: Arc::default(),
+            postprocess: PostprocessStore::new(&spec.postprocess),
+            postprocess_attention: PostprocessAttention::default(),
         }
     }
 }
@@ -603,11 +629,9 @@ impl RegionEditHost {
 
     /// Why the selected engine says a switch is unsafe right now; `None` when it is free.
     ///
-    /// A SECOND gate beside the frame lock, and an independent one: the lock covers a run,
-    /// this covers work an engine owns that no frame state describes — a model job on the FLUX
-    /// klein bundle, whose progress and cancel live in that engine's panel. Both the picker and
-    /// [`Self::select_engine`] read it, so closing the control and refusing the switch cannot
-    /// drift apart.
+    /// One input of [`Self::engine_switch_refusal`], independent of the frame lock: the lock
+    /// covers a run, this covers work an engine owns that no frame state describes — a model job
+    /// on the FLUX klein bundle, whose progress and cancel live in that engine's panel.
     #[must_use]
     pub(super) fn switch_block_reason(&self) -> Option<String> {
         self.engine().and_then(AiEngine::switch_block_reason)
@@ -664,7 +688,7 @@ impl RegionEditHost {
     /// What a run started now would keep: the same facts `hand_region_to_engine` decides by.
     #[must_use]
     fn run_keeps(&self) -> RunKeeps {
-        if !self.engine().is_some_and(|engine| engine.postprocess_settings().is_some()) {
+        if !self.engine().is_some_and(AiEngine::answers_raw) {
             return RunKeeps::FinalPixels;
         }
         let mode = reconcile_marks_mode(self.marks_mode, self.marks_support());
@@ -681,9 +705,25 @@ impl RegionEditHost {
         normalize_variant_count(self.engine().map_or(1, AiEngine::variant_count))
     }
 
-    /// Opens the sequence of the «Обработать» just queued, freezing the engine's count.
+    /// Opens the sequence of the «Обработать» just queued, freezing the engine's count and
+    /// naming the engine every variant of it records.
     fn open_sequence(&mut self) {
-        self.sequence = Some(RunSequence::new(self.run_variant_count()));
+        self.sequence = Some(RunSequence::new(self.run_variant_count(), self.selected));
+    }
+
+    /// The catalog index of the engine whose run is landing: the open sequence's, or the selected
+    /// one for a run without a sequence (a test's direct hand-off). The two agree, because a
+    /// switch is refused while work is in flight.
+    #[must_use]
+    fn run_engine(&self) -> usize {
+        self.sequence.as_ref().map_or(self.selected, RunSequence::engine)
+    }
+
+    /// The title of catalog engine `idx`, for the variant switcher; empty for an index the
+    /// catalog does not hold (it never shrinks, so this is a guard, not a path).
+    #[must_use]
+    fn engine_title(&self, idx: usize) -> String {
+        self.engines.get(idx).map(|engine| engine.title()).unwrap_or_default()
     }
 
     /// Re-reads the variant budget from the memory profile the clean-overlay model was told
@@ -740,26 +780,63 @@ impl RegionEditHost {
         self.message = Some(ToolMessage { text, error: true });
     }
 
+    /// Why switching to engine `idx` must be refused now, localized; `None` while it may happen
+    /// (and for the selected engine itself, which is no switch, or an index the catalog does
+    /// not hold, which `select_engine` rejects on its own).
+    ///
+    /// THE switch rule (D15), read by every picker button (its disabled tooltip) and by
+    /// [`Self::select_engine`], so a closed button and a refused click cannot disagree. The
+    /// order is [`switch_refusal`]'s. What the rule protects:
+    /// - work in flight (`FrameLock::Processing`: a run, a sequence between two variants, a
+    ///   landing derivation, a mask generation or the region load before either) belongs to the
+    ///   selected engine alone — only it is polled and cancelled — so a switch would strand it;
+    /// - painted work: a target with another mask-layer count would re-create the stack, which
+    ///   is legal only on a `Free` frame. An equal count keeps the masks, their undo history, the
+    ///   marks and the marks brush (`RegionFrame::set_mask_layers`), so it is allowed while a
+    ///   mask or marks are painted and while results are pending: the held variants stay, and
+    ///   a later run of the new engine adds its generation to them.
+    #[must_use]
+    pub(super) fn engine_switch_refusal(&self, idx: usize) -> Option<String> {
+        if idx == self.selected {
+            return None;
+        }
+        let target_layers = self.engines.get(idx)?.mask_layers().len();
+        let engine_reason = self.switch_block_reason();
+        let refusal = switch_refusal(self.frame.lock(), engine_reason.is_some(), self.frame.masks().layer_count(), target_layers)?;
+        Some(match refusal {
+            SwitchRefusal::WorkInFlight => t!("cleaning.tools.area_editor.engine_switch_busy_hint").to_string(),
+            // `engine_busy` was `engine_reason.is_some()`, so the default is never taken.
+            SwitchRefusal::EngineBusy => engine_reason.unwrap_or_default(),
+            SwitchRefusal::LayerCountDiffers => t!("cleaning.tools.area_editor.engine_switch_layers_hint").to_string(),
+        })
+    }
+
     /// Selects engine `idx` and re-shapes the frame around it (D15/D16).
     ///
-    /// Refused while the frame is not free: engines declare different mask layers, so the
-    /// switch would discard painted work. The picker is disabled in that state, and this guard
-    /// is the same rule stated where it is enforceable.
+    /// Refused, with a log line, whenever [`Self::engine_switch_refusal`] refuses: the picker
+    /// closes the button in that state, and this is the same rule stated where it is
+    /// enforceable — a switch must not depend on a control having been drawn this frame. An
+    /// allowed switch keeps the frame's contents: the mask layers are re-tinted in place for an
+    /// equal count, re-created only on a free frame for another; the held variants, the
+    /// «Постобработка» settings (the host's) and the marks layer are never touched.
     ///
     /// The new constraints are applied WITHOUT resizing the frame: a rectangle the new engine
     /// refuses turns the frame red and blocks «Обработать», which is the designed way for the
     /// user to see that this engine wants a different size.
     pub(super) fn select_engine(&mut self, idx: usize) {
-        if idx == self.selected || idx >= self.engines.len() || !self.frame.lock().is_free() {
+        if idx == self.selected || idx >= self.engines.len() {
             return;
         }
-        // The engine's own refusal, stated where it is enforceable for the same reason the
-        // frame lock is: the picker is already closed while it stands, but a switch must not
-        // depend on a control having been drawn this frame.
-        if self.switch_block_reason().is_some() {
+        if let Some(reason) = self.engine_switch_refusal(idx) {
+            ms_log::runtime_log::log_info(format!(
+                "{} engine switch {} -> {idx} refused (frame {:?}): {reason}",
+                self.spec.log_tag,
+                self.selected,
+                self.frame.lock()
+            ));
             return;
         }
-        // A run cannot be in flight (the frame would be locked), but a load job might have been
+        // No run can be in flight (`Processing` is refused), but a load job might have been
         // abandoned by a cancel that has not been polled yet; dropping it here keeps its answer
         // from reaching the newly selected engine.
         self.pending_load = None;
@@ -802,8 +879,8 @@ impl RegionEditHost {
     ///
     /// `set_constraints` re-validates and never resizes, so pushing an unchanged declaration
     /// every frame is free and a changed one turns a refused rectangle red. Mask layers are
-    /// deliberately NOT re-pushed: `set_mask_layers` re-creates the stack and refuses on a
-    /// locked frame, so it stays a `select_engine`-time push.
+    /// deliberately NOT re-pushed: a declaration of another count re-creates the stack and is
+    /// refused on a locked frame, so it stays a `select_engine`-time push under the switch rule.
     fn push_engine_rules(&mut self) {
         let allows_empty = self.engine().is_some_and(AiEngine::allows_empty_mask);
         self.frame.set_allows_empty_mask(allows_empty);
@@ -1164,9 +1241,8 @@ impl RegionEditHost {
         let frame_masks = self.frame.masks();
         let marks_empty = frame_masks.marks_is_empty();
         let marked_overlay = marks_composited_into_region(mode, marks_empty);
-        // Decided at hand-off and frozen for the run: an engine answers raw pixels exactly when
-        // it publishes post-process settings (`AiEngine::postprocess_settings`).
-        let raw_answer = self.engine().is_some_and(|engine| engine.postprocess_settings().is_some());
+        // Decided at hand-off and frozen for the run (`AiEngine::answers_raw`).
+        let raw_answer = self.engine().is_some_and(AiEngine::answers_raw);
         // Overlay mode puts the marks INTO the picture the engine edits; the unmarked region is
         // kept so `accept_result` can take every untouched mark back out of the answer. A raw
         // answer always keeps it: it is the base the host composites the model output over.
@@ -1359,13 +1435,13 @@ impl RegionEditHost {
             EnginePoll::Idle | EnginePoll::Running => {}
             EnginePoll::Done(image) => {
                 if self.run_capture.take().is_some() {
-                    // The engine published post-process settings at hand-off and then answered
-                    // final pixels: whichever half is wrong, the host cannot tell which picture
-                    // it got, so the answer is refused rather than shown.
+                    // The engine said at hand-off that it answers raw pixels and then answered
+                    // final ones: whichever half is wrong, the host cannot tell which picture it
+                    // got, so the answer is refused rather than shown.
                     self.end_run();
                     self.report_error(
                         t!("cleaning.tools.area_editor.error_postprocess").to_string(),
-                        &"contract violation: an engine with post-process settings answered final pixels (Done)",
+                        &"contract violation: an engine that answers raw pixels answered final pixels (Done)",
                     );
                     return;
                 }
@@ -1417,14 +1493,16 @@ impl RegionEditHost {
                 self.spec.log_tag
             ));
         }
-        self.land_variant(ctx, Variant::final_pixels(Arc::new(image)));
+        let engine = self.run_engine();
+        self.land_variant(ctx, Variant::final_pixels(Arc::new(image), engine));
     }
 
     /// The end of every successful run. The first variant of a sequence opens a generation with
     /// its planned Y, and the frame jumps to it; a later one joins that generation and the frame
     /// stays where the user is. Then the sequence goes on (`advance_sequence`), the frame still
     /// `Processing`, or the run ends. Generation numbers come from here, so a run that never
-    /// gets here consumes none.
+    /// gets here consumes none. A generation whose first variant is RAW arms the «Постобработка»
+    /// attention, once per generation (`postprocess_section.rs`); final pixels never do.
     ///
     /// Shown first and stored second: a refusal (a size other than the shown result's, which
     /// the locked rectangle and the D7 checks rule out) leaves the store and the frame agreeing.
@@ -1442,7 +1520,11 @@ impl RegionEditHost {
                 );
                 return;
             }
+            let raw = variant.raw().is_some();
             self.variants.push_generation(variant, usize::try_from(planned).unwrap_or(usize::MAX));
+            if raw {
+                self.postprocess_attention.trigger();
+            }
         } else {
             self.variants.push_to_last(variant);
         }
@@ -1462,9 +1544,9 @@ impl RegionEditHost {
     /// cancelled like one. A worker busy on a stored variant is replaced: the landing goes
     /// first, and `reconcile_postprocess` starts over for whatever is stale after it.
     ///
-    /// Refused, with a log, when the run kept no capture (the engine published no post-process
-    /// settings at hand-off) or publishes none now: both mean the engine broke the
-    /// `DoneRaw` <-> `postprocess_settings` pairing.
+    /// Refused, with a log, when the run kept no capture (the engine did not answer
+    /// `answers_raw()` at hand-off): the engine broke the `DoneRaw` <-> `answers_raw` pairing.
+    /// The settings are the host's own (`PostprocessStore`), so there is always a value.
     fn accept_raw_result(&mut self, ctx: &egui::Context, raw: RawRegionResult) {
         let capture = self.run_capture.take();
         self.marks_restore = None;
@@ -1495,10 +1577,7 @@ impl RegionEditHost {
             refuse(self, &"contract violation: a raw answer (DoneRaw) for a run that kept no capture");
             return;
         };
-        let Some(settings) = self.engine().and_then(AiEngine::postprocess_settings) else {
-            refuse(self, &"contract violation: a raw answer (DoneRaw) from an engine without post-process settings");
-            return;
-        };
+        let settings = self.live_postprocess();
         self.raw_lineage = self.raw_lineage.wrapping_add(1);
         match PendingRaw::start(ctx, Arc::new(RawSource::new(capture, raw)), settings, self.spec.log_tag, self.raw_lineage) {
             Ok(pending) => self.pending_raw = Some(pending),
@@ -1521,17 +1600,26 @@ impl RegionEditHost {
         self.pending_raw.as_ref().is_some_and(|pending| self.variants.index_of(pending.lineage()).is_none())
     }
 
-    /// The engine's live post-process settings, as the store compares them.
+    /// The tool's live post-process settings (normalized), whichever engine is selected: every
+    /// raw variant follows them.
     #[must_use]
-    fn live_postprocess(&self) -> Option<PostprocessSettings> {
-        self.engines.get(self.selected).and_then(|engine| engine.postprocess_settings())
+    fn live_postprocess(&self) -> PostprocessSettings {
+        self.postprocess.settings()
+    }
+
+    /// Whether the «Постобработка» section is drawn under the engine's parameters: the selected
+    /// engine answers raw pixels, or the shown variant is a raw one (it follows the settings
+    /// whichever engine is selected now).
+    #[must_use]
+    pub(super) fn postprocess_section_shown(&self) -> bool {
+        self.engine().is_some_and(AiEngine::answers_raw) || self.variants.shown().is_some_and(|variant| variant.raw().is_some())
     }
 
     /// Whether the shown variant no longer describes the live settings. The frame's settling
     /// flag; a fact of the store, so it turns true in the very call a dial or a pick changes it.
     #[must_use]
     fn shown_stale(&self) -> bool {
-        let live = self.live_postprocess().map(|settings| settings.effective());
+        let live = self.live_postprocess().effective();
         self.variants.shown().is_some_and(|variant| variant.stale(live))
     }
 
@@ -1551,14 +1639,11 @@ impl RegionEditHost {
                 self.pending_raw = None;
             }
         }
-        if let (Some(pending), Some(settings)) = (self.pending_raw.as_mut(), live) {
-            pending.request(settings);
+        if let Some(pending) = self.pending_raw.as_mut() {
+            pending.request(live);
         }
-        if self.pending_raw.is_none()
-            && self.shown_stale()
-            && let Some(settings) = live
-        {
-            self.start_shown_worker(ctx, settings);
+        if self.pending_raw.is_none() && self.shown_stale() {
+            self.start_shown_worker(ctx, live);
         }
         self.frame.set_result_settling(self.shown_stale());
     }
@@ -1613,7 +1698,8 @@ impl RegionEditHost {
         let Derived { image, patch } = derived;
         let Some(index) = self.variants.index_of(lineage) else {
             let source = pending.source();
-            self.land_variant(ctx, Variant::derived(Arc::new(image), source, effective, lineage));
+            let engine = self.run_engine();
+            self.land_variant(ctx, Variant::derived(Arc::new(image), source, effective, lineage, engine));
             return;
         };
         if self.variants.shown_index() != Some(index) {
@@ -1674,8 +1760,10 @@ impl RegionEditHost {
         self.end_run();
     }
 
-    /// Drops every finished variant, the worker with them, and the frame's result.
+    /// Drops every finished variant, the worker with them, the frame's result, and the
+    /// «Постобработка» attention that was about them.
     fn discard_results(&mut self) {
+        self.postprocess_attention.clear();
         self.pending_raw = None;
         self.variants.clear();
         self.frame.set_result(None);
@@ -1782,6 +1870,36 @@ impl RegionEditHost {
     }
 }
 
+/// Why an engine switch is refused (`switch_refusal`), before it is put into words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SwitchRefusal {
+    /// A run, a sequence, a landing derivation, a mask generation or a region load is in flight.
+    WorkInFlight,
+    /// The selected engine calls a switch unsafe (`AiEngine::switch_block_reason`).
+    EngineBusy,
+    /// The frame holds work and the target declares another number of mask layers.
+    LayerCountDiffers,
+}
+
+/// The switch rule as a pure table, in its order: work in flight first (it is the one state no
+/// engine can resume), then the selected engine's own refusal, then a layer count that differs
+/// on a frame that is not `Free` (re-creating a stack that holds nothing loses nothing). Every
+/// other state, `ResultPending` included, allows the switch. `current_layers` is the frame's
+/// mask-layer count, `target_layers` the one the target engine declares.
+#[must_use]
+pub(super) fn switch_refusal(lock: FrameLock, engine_busy: bool, current_layers: usize, target_layers: usize) -> Option<SwitchRefusal> {
+    if lock == FrameLock::Processing {
+        return Some(SwitchRefusal::WorkInFlight);
+    }
+    if engine_busy {
+        return Some(SwitchRefusal::EngineBusy);
+    }
+    match lock {
+        FrameLock::Free => None,
+        FrameLock::MaskPainted | FrameLock::ResultPending | FrameLock::Processing => (current_layers != target_layers).then_some(SwitchRefusal::LayerCountDiffers),
+    }
+}
+
 /// What a frame cancel did, which is what its status line says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CancelSentence {
@@ -1858,11 +1976,13 @@ impl CleaningTool for RegionEditHost {
     }
 
     /// Every engine of the catalog, not only the selected one: an engine switched away from
-    /// within its save debounce still owes its last edit.
+    /// within its save debounce still owes its last edit. Then the tool's own «Постобработка»
+    /// settings.
     fn flush_settings_blocking(&mut self) {
         for engine in &mut self.engines {
             engine.flush_settings_blocking();
         }
+        self.postprocess.flush_blocking();
     }
 
     fn deactivate(&mut self, _canvas: &mut CanvasView) {
@@ -1896,8 +2016,10 @@ impl CleaningTool for RegionEditHost {
     }
 
     /// The scrolled middle of the «Редактор области» dock panel: the selected engine's own
-    /// parameters (§13.1). Its progress is pinned above it (`draw_main_panel_top`) and the
-    /// host actions under it (`draw_main_panel_bottom`), both outside the scroll.
+    /// parameters (§13.1), then — LAST, it docks at the bottom of the body — the host's
+    /// «Постобработка» section while it is shown (`postprocess_section_shown`). The engine's
+    /// progress is pinned above it (`draw_main_panel_top`) and the host actions under it
+    /// (`draw_main_panel_bottom`), both outside the scroll.
     ///
     /// It runs inside `CanvasView::draw` and therefore mutates only the tool: every action
     /// raises a flag the frame consumes at the top of the next pass, re-checked against the
@@ -1908,6 +2030,9 @@ impl CleaningTool for RegionEditHost {
             None => {
                 ui.colored_label(ui.visuals().error_fg_color, t!("cleaning.tools.area_editor.error_no_engine"));
             }
+        }
+        if self.postprocess_section_shown() {
+            self.draw_postprocess(ui);
         }
     }
 
@@ -1950,6 +2075,9 @@ impl CleaningTool for RegionEditHost {
     /// is why the pass lives here rather than in `draw_cursor` (§10.1 of the design).
     ///
     /// The order is load-bearing:
+    /// 0. the tool's «Постобработка» store is polled first: a settings load that landed is what
+    ///    the post-process request below must see, and its saver runs here (the GUI is woken per
+    ///    its deadline, `request_repaint_after`).
     /// 1. `allows_empty_mask` and `constraints` are read back BEFORE the pass, because the
     ///    engine may derive either from a parameter the user changed in this same frame's panel
     ///    body, which ran earlier inside `CanvasView::draw` (an engine whose model picker
@@ -1968,12 +2096,18 @@ impl CleaningTool for RegionEditHost {
     ///    come from one answer; a pick is performed after the pass, before any apply.
     /// 6. the next variant of a sequence starts last, after everything that can land one.
     fn draw_overlay_ui(&mut self, ctx: &egui::Context, canvas: &mut CanvasView, project: &ProjectData, input: &InputFrame) {
+        // First: a settings load that landed this frame is what the reconcile below must see,
+        // and the store's saver runs here (woken per its own deadline).
+        if let Some(wake) = self.postprocess.poll(Instant::now()) {
+            ctx.request_repaint_after(wake);
+        }
         self.push_engine_rules();
         self.push_variant_budget(canvas);
         // Before the pass too: a post-process change made in this frame's panel closes
         // «Применить» before the pass folds or draws an apply (see `request_postprocess`).
         self.request_postprocess(ctx);
-        self.frame.set_variant_row(self.variants.row());
+        let row = self.variants.row(|idx| self.engine_title(idx));
+        self.frame.set_variant_row(row);
 
         let host = FrameHost {
             panel_rects: &self.panel_rects,
@@ -2098,7 +2232,19 @@ mod tests {
         mask_generation_section_salt: "cleaning_region_edit_host_test_mask_generation_section",
         mask_source_picker_salt: "cleaning_region_edit_host_test_mask_source_picker",
         catalog: test_catalog,
+        postprocess: PostprocessStoreSpec {
+            path: test_postprocess_path,
+            legacy_paths: Vec::new,
+            section_salt: "cleaning_region_edit_host_test_postprocess",
+            log_label: "region edit host test",
+        },
     };
+
+    /// A path under the OS temp dir that no test creates: a host's store loads defaults from it,
+    /// and a test build never writes (`postprocess_store::write_postprocess_document`).
+    fn test_postprocess_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ms_region_edit_host_test_never_created_{}", std::process::id())).join("postprocess.json")
+    }
 
     fn test_title() -> &'static str {
         "region edit host test"
@@ -2191,20 +2337,163 @@ mod tests {
         assert_eq!(tool.frame.constraints().min_side, engine.constraints().min_side);
     }
 
-    /// D15: the picker may not switch engines while the frame holds work, because engines
-    /// declare different mask layers and the switch re-creates the stack.
+    /// The switch rule as a table: work in flight refuses everything, the engine's own refusal
+    /// comes next, and a different layer count refuses only a frame that holds work.
     #[test]
-    fn a_locked_frame_refuses_an_engine_switch() {
+    fn switch_refusal_is_one_table() {
+        use FrameLock::{Free, MaskPainted, Processing, ResultPending};
+        assert_eq!(switch_refusal(Processing, false, 1, 1), Some(SwitchRefusal::WorkInFlight));
+        assert_eq!(switch_refusal(Processing, true, 1, 2), Some(SwitchRefusal::WorkInFlight), "work in flight outranks the rest");
+        assert_eq!(switch_refusal(Free, true, 1, 1), Some(SwitchRefusal::EngineBusy));
+        assert_eq!(switch_refusal(MaskPainted, true, 1, 2), Some(SwitchRefusal::EngineBusy), "the engine's refusal outranks the count");
+        for lock in [MaskPainted, ResultPending] {
+            assert_eq!(switch_refusal(lock, false, 1, 1), None, "{lock:?}: an equal count keeps the work");
+            assert_eq!(switch_refusal(lock, false, 1, 2), Some(SwitchRefusal::LayerCountDiffers), "{lock:?}");
+        }
+        assert_eq!(switch_refusal(Free, false, 1, 2), None, "a free frame has nothing to lose");
+        assert_eq!(switch_refusal(Free, false, 2, 2), None);
+    }
+
+    /// A host over three idle engines: two declare one mask layer, the third two.
+    fn host_with_layer_counts() -> RegionEditHost {
         let mut tool = test_host();
-        let first = tool.selected;
+        tool.engines = vec![
+            Box::new(RecordingEngine { title: "first", ..RecordingEngine::idle() }),
+            Box::new(RecordingEngine { title: "second", ..RecordingEngine::idle() }),
+            Box::new(RecordingEngine { layers: 2, title: "two layers", ..RecordingEngine::idle() }),
+        ];
+        tool.selected = 0;
+        tool.frame.place_for_test(0, rect(0, 0, 8, 8));
+        tool
+    }
+
+    /// D15, the one rule: refused while work is in flight (a run, a mask generation) and on a
+    /// layer count that differs while the frame holds work; allowed with a mask painted or a
+    /// result pending at an equal count — the mask and its undo stay — and on any count while the
+    /// frame is free. The picker's tooltip is the same text the action refuses with.
+    #[test]
+    fn an_engine_switch_follows_the_one_rule() {
+        let mut tool = host_with_layer_counts();
         tool.frame.set_processing(true);
-        tool.select_engine(first + 1);
-        assert_eq!(tool.selected, first, "a processing frame must keep its engine");
-        tool.frame.set_processing(false);
-        tool.frame
-            .set_result(Some(ResultLayer::new(egui::ColorImage::filled([2, 2], Color32::WHITE))));
-        tool.select_engine(first + 1);
-        assert_eq!(tool.selected, first, "a frame holding a result must keep its engine too");
+        assert_eq!(tool.engine_switch_refusal(1).as_deref(), Some(t!("cleaning.tools.area_editor.engine_switch_busy_hint")));
+        tool.select_engine(1);
+        assert_eq!(tool.selected, 0, "a run in flight keeps its engine");
+        tool.spawn_detection = stub_detection_spawner;
+        tool.start_mask_detection(PendingLoad { job_id: 1, page_idx: 0, rect: rect(0, 0, 8, 8), purpose: LoadPurpose::MaskGeneration }, egui::ColorImage::filled([8, 8], GREY));
+        assert!(tool.mask_generation_rx.is_some());
+        tool.select_engine(1);
+        assert_eq!(tool.selected, 0, "so does a mask generation");
+        tool.cancel_work();
+        assert_eq!(tool.engine_switch_refusal(0), None, "the selected engine is no switch");
+
+        tool.frame.masks_mut().push_undo();
+        tool.frame.masks_mut().paint_segment((1, 1), (3, 3), 1, false);
+        assert_eq!(tool.frame.lock(), FrameLock::MaskPainted);
+        let mask = tool.frame.masks().bytes(0).to_vec();
+        assert_eq!(tool.engine_switch_refusal(2).as_deref(), Some(t!("cleaning.tools.area_editor.engine_switch_layers_hint")));
+        tool.select_engine(2);
+        assert_eq!((tool.selected, tool.frame.masks().layer_count()), (0, 1), "another count would erase the mask");
+        tool.select_engine(1);
+        assert_eq!(tool.selected, 1, "an equal count switches over a painted mask");
+        assert_eq!(tool.frame.masks().bytes(0), &mask[..], "and keeps it");
+        assert!(tool.frame.masks_mut().undo(), "with its undo");
+        assert_eq!(tool.frame.lock(), FrameLock::Free);
+
+        tool.select_engine(2);
+        assert_eq!((tool.selected, tool.frame.masks().layer_count()), (2, 2), "a free frame takes any count");
+        tool.select_engine(0);
+        assert_eq!((tool.selected, tool.frame.masks().layer_count()), (0, 1));
+
+        tool.engines[0] = Box::new(RecordingEngine { switch_block: Some("downloading".to_string()), ..RecordingEngine::idle() });
+        assert_eq!(tool.engine_switch_refusal(1).as_deref(), Some("downloading"), "the engine's own refusal is the tooltip");
+        tool.select_engine(1);
+        assert_eq!(tool.selected, 0);
+    }
+
+    /// Paints marks into the frame of `tool` the way a marks stroke does (one undo step), with the
+    /// marks brush at `diameter`, and returns the marks bytes.
+    fn paint_marks(tool: &mut RegionEditHost, diameter: usize) -> Vec<u8> {
+        tool.frame.set_paint_target(PaintTarget::Marks);
+        assert!(tool.frame.active_brush_mut().set_radius_px(diameter));
+        tool.frame.masks_mut().push_marks_undo();
+        tool.frame.masks_mut().paint_marks_segment((5, 5), (6, 6), diameter, Color32::GREEN, false);
+        assert!(!tool.frame.masks().marks_is_empty());
+        tool.frame.masks().marks_rgba().to_vec()
+    }
+
+    /// Marks alone lock the frame like a mask, and an equal-count switch keeps them: the pixels,
+    /// their undo step and the marks brush with its size.
+    #[test]
+    fn a_marks_only_switch_keeps_the_marks() {
+        let mut tool = host_with_layer_counts();
+        let marks = paint_marks(&mut tool, 3);
+        assert_eq!(tool.frame.lock(), FrameLock::MaskPainted, "marks are work too");
+        assert!(tool.frame.masks().is_empty());
+        assert!(tool.engine_switch_refusal(2).is_some(), "another count would erase the marks");
+        tool.select_engine(1);
+        assert_eq!(tool.selected, 1);
+        assert_eq!(tool.frame.masks().marks_rgba(), &marks[..]);
+        assert_eq!((tool.frame.paint_target(), tool.frame.active_brush_mut().radius_px()), (PaintTarget::Marks, 3), "the marks brush stays as the user left it");
+        assert!(tool.frame.masks_mut().undo(), "the marks step still undoes");
+        assert!(tool.frame.masks().marks_is_empty());
+    }
+
+    /// A painted mask and marks survive one equal-count switch together, each with its undo step.
+    #[test]
+    fn a_mask_and_marks_switch_keeps_both() {
+        let mut tool = host_with_layer_counts();
+        tool.frame.masks_mut().push_undo();
+        tool.frame.masks_mut().paint_segment((1, 1), (2, 2), 1, false);
+        let mask = tool.frame.masks().bytes(0).to_vec();
+        let marks = paint_marks(&mut tool, 2);
+        tool.select_engine(1);
+        assert_eq!(tool.selected, 1);
+        assert_eq!((tool.frame.masks().bytes(0), tool.frame.masks().marks_rgba()), (&mask[..], &marks[..]));
+        assert!(tool.frame.masks_mut().undo());
+        assert!(tool.frame.masks().marks_is_empty(), "the latest step was the marks'");
+        assert_eq!(tool.frame.masks().bytes(0), &mask[..]);
+        assert!(tool.frame.masks_mut().undo());
+        assert!(tool.frame.masks().is_empty());
+    }
+
+    /// One final-pixel run of the selected engine over a grey region, landed as a variant: the
+    /// path «Обработать» takes after its load.
+    fn land_final_run(tool: &mut RegionEditHost, ctx: &egui::Context, colour: Color32) {
+        tool.open_sequence();
+        tool.frame.set_processing(true);
+        tool.hand_region_to_engine(PendingLoad { job_id: 1, page_idx: 0, rect: rect(0, 0, 8, 8), purpose: LoadPurpose::Run }, egui::ColorImage::filled([8, 8], GREY));
+        assert_eq!(tool.engine_switch_refusal(1 - tool.selected).as_deref(), Some(t!("cleaning.tools.area_editor.engine_switch_busy_hint")), "no switch while it runs");
+        tool.accept_result(ctx, egui::ColorImage::filled([8, 8], colour));
+    }
+
+    /// A switch with a result pending keeps every variant; the next run of the new engine adds a
+    /// generation to them, each variant records its engine, and the switcher names the engines
+    /// only once two of them are held.
+    #[test]
+    fn a_switch_with_a_result_pending_adds_a_generation_of_the_new_engine() {
+        let ctx = egui::Context::default();
+        let mut tool = host_with_layer_counts();
+        tool.frame.masks_mut().paint_segment((1, 1), (3, 3), 1, false);
+        land_final_run(&mut tool, &ctx, MODEL_RED);
+        land_final_run(&mut tool, &ctx, MODEL_RED);
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        let row = tool.variants.row(|idx| tool.engine_title(idx)).expect("two variants");
+        assert_eq!(row.engine_titles, None, "one engine: the plain label");
+
+        assert_eq!(tool.engine_switch_refusal(1), None);
+        tool.select_engine(1);
+        assert_eq!(tool.selected, 1, "a pending result does not hold the engine");
+        assert_eq!((tool.variants.row(|idx| tool.engine_title(idx)).map(|row| row.order.len()), tool.frame.lock()), (Some(2), FrameLock::ResultPending), "the variants stay");
+        assert!(!tool.frame.masks().is_empty(), "so does the mask");
+
+        land_final_run(&mut tool, &ctx, MODEL_BLUE);
+        assert_eq!(tool.variants.shown().map(Variant::engine), Some(1), "the new generation is the new engine's");
+        assert_eq!(shown_centre(&tool), MODEL_BLUE);
+        let row = tool.variants.row(|idx| tool.engine_title(idx)).expect("three variants");
+        assert_eq!(row.engine_titles, Some(vec!["first".to_string(), "first".to_string(), "second".to_string()]));
+        assert_eq!(label_of(&tool, 2), Some((3, 1, 1)), "a generation of its own");
+        tool.frame.set_variant_row(Some(row));
+        assert!(tool.frame.variant_row().is_some_and(|row| row.engine_titles.is_some()), "the frame draws the names");
     }
 
     /// The engine's answer is the only thing that decides whether an empty mask may run, and
@@ -2233,9 +2522,11 @@ mod tests {
             switch_block: None,
             grid: Arc::clone(&grid),
             marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
-            postprocess: Arc::new(Mutex::new(None)),
+            raw: false,
             gate: RunGate::default(),
             script: Arc::default(),
+            layers: 1,
+            title: "recording",
         })];
         tool.selected = 0;
         tool.frame.place_for_test(0, rect(0, 0, 12, 20));
@@ -2721,15 +3012,19 @@ mod tests {
         /// What its `marks_support()` answers, shared for the same reason as `grid`. The
         /// trait default (overlay only) everywhere else.
         marks: Arc<Mutex<MarksSupport>>,
-        /// What its `postprocess_settings()` answers, shared so a test can edit the live
-        /// settings of a pending raw result. `None` (the trait default, final pixels) everywhere
-        /// but the raw-answer tests.
-        postprocess: Arc<Mutex<Option<PostprocessSettings>>>,
+        /// What its `answers_raw()` answers. `false` (the trait default, final pixels) everywhere
+        /// but the raw-answer tests, which edit the HOST's live settings (`tool.postprocess`).
+        raw: bool,
         /// What it answers to the run-gate questions. Torch-free and never refusing
         /// ([`RunGate::default`]) everywhere but the gate tests.
         gate: RunGate,
         /// What a sequence test scripts; empty everywhere else.
         script: Arc<Mutex<EngineScript>>,
+        /// How many mask layers `mask_layers()` declares: `1`, like every catalog engine, except
+        /// in the switch-rule tests that need another count.
+        layers: usize,
+        /// What `title()` answers: `"recording"` except where a test tells engines apart.
+        title: &'static str,
     }
 
     /// The scripted half of a [`RecordingEngine`], shared so a test can change it mid-run.
@@ -2764,9 +3059,11 @@ mod tests {
                 switch_block: None,
                 grid: Arc::new(AtomicUsize::new(1)),
                 marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
-                postprocess: Arc::new(Mutex::new(None)),
+                raw: false,
                 gate: RunGate::default(),
                 script: Arc::default(),
+                layers: 1,
+                title: "recording",
             }
         }
 
@@ -2779,9 +3076,11 @@ mod tests {
                 switch_block: None,
                 grid: Arc::new(AtomicUsize::new(1)),
                 marks: Arc::clone(&marks),
-                postprocess: Arc::new(Mutex::new(None)),
+                raw: false,
                 gate: RunGate::default(),
                 script: Arc::default(),
+                layers: 1,
+                title: "recording",
             };
             (engine, marks)
         }
@@ -2792,7 +3091,7 @@ mod tests {
             "recording"
         }
         fn title(&self) -> String {
-            "recording".to_string()
+            self.title.to_string()
         }
         fn section(&self) -> EngineSection {
             EngineSection::WithoutPrompt
@@ -2814,7 +3113,7 @@ mod tests {
             FrameConstraints { multiple: self.grid.load(Ordering::Relaxed), min_side: 1, ..FrameConstraints::UNCONSTRAINED }
         }
         fn mask_layers(&self) -> Vec<MaskLayerSpec> {
-            vec![MaskLayerSpec { tint: Color32::RED, label_key: "cleaning.region_frame.status.free" }]
+            vec![MaskLayerSpec { tint: Color32::RED, label_key: "cleaning.region_frame.status.free" }; self.layers]
         }
         fn allows_empty_mask(&self) -> bool {
             false
@@ -2837,8 +3136,8 @@ mod tests {
         fn marks_support(&self) -> MarksSupport {
             *recorded(&self.marks)
         }
-        fn postprocess_settings(&self) -> Option<PostprocessSettings> {
-            *recorded(&self.postprocess)
+        fn answers_raw(&self) -> bool {
+            self.raw
         }
         fn variant_count(&self) -> u32 {
             recorded(&self.script).count.max(1)
@@ -2888,9 +3187,11 @@ mod tests {
             switch_block: None,
             grid: Arc::new(AtomicUsize::new(1)),
             marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
-            postprocess: Arc::new(Mutex::new(None)),
+            raw: false,
             gate: RunGate::default(),
             script: Arc::default(),
+            layers: 1,
+            title: "recording",
         })];
         tool.selected = 0;
         (tool, calls)
@@ -2908,9 +3209,11 @@ mod tests {
             switch_block: reason.map(str::to_string),
             grid: Arc::new(AtomicUsize::new(1)),
             marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
-            postprocess: Arc::new(Mutex::new(None)),
+            raw: false,
             gate: RunGate::default(),
             script: Arc::default(),
+            layers: 1,
+            title: "recording",
         };
         let mut tool = test_host();
         tool.engines = vec![Box::new(busy(Some("downloading"))), Box::new(busy(None))];
@@ -2944,19 +3247,29 @@ mod tests {
 
     /// The three sections of the main panel reach the engine's three draw methods, each
     /// exactly once — the progress is drawn ONLY in the pinned top, never again inside the
-    /// scrolled parameters.
+    /// scrolled parameters — for a final-pixel engine and for a raw-answer one, whose scrolled
+    /// body also carries the host's «Постобработка» section (an untouched section edits nothing).
     #[test]
     fn each_main_panel_section_draws_its_own_engine_part() {
         let ctx = egui::Context::default();
         let (mut tool, calls) = tool_with_recording_engine(EnginePoll::Idle);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            tool.draw_main_panel_top(ui);
-            tool.draw_main_panel(ui);
-            tool.draw_main_panel_bottom(ui);
-        })
-        .drop_without_applying_deltas();
-        let calls = recorded(&calls);
-        assert_eq!((calls.progress_draws, calls.parameter_draws, calls.run_options.len()), (1, 1, 1));
+        let raw = raw_engine(EnginePoll::Idle);
+        let raw_calls = Arc::clone(&raw.calls);
+        let mut raw_tool = host_with_post(HARD_EDGE);
+        raw_tool.engines = vec![Box::new(raw)];
+        for tool in [&mut tool, &mut raw_tool] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                tool.draw_main_panel_top(ui);
+                tool.draw_main_panel(ui);
+                tool.draw_main_panel_bottom(ui);
+            })
+            .drop_without_applying_deltas();
+        }
+        for calls in [&calls, &raw_calls] {
+            let calls = recorded(calls);
+            assert_eq!((calls.progress_draws, calls.parameter_draws, calls.run_options.len()), (1, 1, 1));
+        }
+        assert_eq!(raw_tool.postprocess.settings(), HARD_EDGE, "drawing the section edits nothing");
     }
 
     /// `mask_painted` is the MASK stack's answer: marks alone leave it `false` (they never
@@ -2995,9 +3308,11 @@ mod tests {
             switch_block: None,
             grid: Arc::new(AtomicUsize::new(1)),
             marks: Arc::clone(&marks),
-            postprocess: Arc::new(Mutex::new(None)),
+            raw: false,
             gate: RunGate::default(),
             script: Arc::default(),
+            layers: 1,
+            title: "recording",
         })];
         tool.selected = 0;
         tool.marks_mode = MarksMode::SeparateReference;
@@ -3292,26 +3607,34 @@ mod tests {
     const GREY: Color32 = Color32::from_rgb(90, 90, 90);
     const MODEL_RED: Color32 = Color32::from_rgb(200, 0, 0);
 
-    /// A recording engine that publishes `postprocess` (raw answers) and answers `answer` once.
-    fn raw_engine(answer: EnginePoll, postprocess: &Arc<Mutex<Option<PostprocessSettings>>>) -> RecordingEngine {
+    /// A recording engine whose runs answer raw pixels and that answers `answer` once.
+    fn raw_engine(answer: EnginePoll) -> RecordingEngine {
         RecordingEngine {
             calls: Arc::new(Mutex::new(EngineCalls::default())),
             answer,
             switch_block: None,
             grid: Arc::new(AtomicUsize::new(1)),
             marks: Arc::new(Mutex::new(MarksSupport::OVERLAY_ONLY)),
-            postprocess: Arc::clone(postprocess),
+            raw: true,
             gate: RunGate::default(),
             script: Arc::default(),
+            layers: 1,
+            title: "recording",
         }
     }
 
-    /// An 8x8 frame with a 4x4 mask block in its centre; the run is handed over a grey region,
-    /// so the host holds a capture. Returns the tool, the shared settings and the run mask.
-    fn raw_run(settings: PostprocessSettings) -> (RegionEditHost, Arc<Mutex<Option<PostprocessSettings>>>, Vec<u8>) {
-        let postprocess = Arc::new(Mutex::new(Some(settings)));
+    /// A test host whose live post-process settings are `settings`, loaded (no file involved).
+    fn host_with_post(settings: PostprocessSettings) -> RegionEditHost {
         let mut tool = test_host();
-        tool.engines = vec![Box::new(raw_engine(EnginePoll::Idle, &postprocess))];
+        tool.postprocess = PostprocessStore::loaded_for_tests(settings);
+        tool
+    }
+
+    /// An 8x8 frame with a 4x4 mask block in its centre; the run is handed over a grey region,
+    /// so the host holds a capture. Returns the tool (live settings `settings`) and the run mask.
+    fn raw_run(settings: PostprocessSettings) -> (RegionEditHost, Vec<u8>) {
+        let mut tool = host_with_post(settings);
+        tool.engines = vec![Box::new(raw_engine(EnginePoll::Idle))];
         tool.selected = 0;
         tool.frame.place_for_test(0, rect(0, 0, 8, 8));
         let mask: Vec<u8> = (0..64).map(|idx| if (2..6).contains(&(idx % 8)) && (2..6).contains(&(idx / 8)) { 255 } else { 0 }).collect();
@@ -3320,7 +3643,7 @@ mod tests {
         tool.hand_region_to_engine(PendingLoad { job_id: 1, page_idx: 0, rect: rect(0, 0, 8, 8), purpose: LoadPurpose::Run }, egui::ColorImage::filled([8, 8], GREY));
         assert!(tool.run_capture.is_some(), "a raw-answer engine's run keeps the unmarked region");
         assert!(tool.marks_restore.is_none(), "the capture replaces the marks restore");
-        (tool, postprocess, mask)
+        (tool, mask)
     }
 
     /// The model's raw answer for `mask`: red everywhere (a VAE round trip repaints every pixel).
@@ -3353,8 +3676,8 @@ mod tests {
     #[test]
     fn a_raw_answer_lands_as_a_result_after_the_worker() {
         let ctx = egui::Context::default();
-        let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
-        tool.engines = vec![Box::new(raw_engine(EnginePoll::DoneRaw(raw_answer(mask.clone())), &postprocess))];
+        let (mut tool, mask) = raw_run(HARD_EDGE);
+        tool.engines = vec![Box::new(raw_engine(EnginePoll::DoneRaw(raw_answer(mask.clone()))))];
         tool.poll_engine(&ctx);
         assert!(tool.pending_raw.is_some(), "the raw answer started the post-process");
         assert!(tool.run_capture.is_none(), "the capture moved into the worker");
@@ -3374,12 +3697,12 @@ mod tests {
     #[test]
     fn a_settings_change_replaces_the_pending_result() {
         let ctx = egui::Context::default();
-        let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
+        let (mut tool, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer(mask.clone()));
         settle(&mut tool, &ctx);
         let before = tool.frame.result().expect("pending").image().clone();
 
-        *recorded(&postprocess) = Some(PostprocessSettings { mask_feather_px: 3, ..HARD_EDGE });
+        tool.postprocess.edit(PostprocessSettings { mask_feather_px: 3, ..HARD_EDGE });
         // The request half alone: the poll half could already land a fast worker's answer.
         tool.request_postprocess(&ctx);
         assert!(tool.frame.result_settling(), "the change is being derived");
@@ -3407,13 +3730,13 @@ mod tests {
     #[test]
     fn an_apply_in_the_frame_of_a_settings_change_is_dropped() {
         let ctx = egui::Context::default();
-        let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
+        let (mut tool, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer(mask));
         settle(&mut tool, &ctx);
         assert!(tool.frame.buttons().apply, "the settled result can be applied");
 
         // This frame's panel body: a dial changes and «Применить» is queued.
-        *recorded(&postprocess) = Some(PostprocessSettings { mask_feather_px: 5, ..HARD_EDGE });
+        tool.postprocess.edit(PostprocessSettings { mask_feather_px: 5, ..HARD_EDGE });
         tool.frame.request_apply();
         // `draw_overlay_ui` before the pass.
         tool.request_postprocess(&ctx);
@@ -3425,7 +3748,7 @@ mod tests {
     #[test]
     fn cancelling_drops_the_post_process() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
+        let (mut tool, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer(mask));
         settle(&mut tool, &ctx);
         tool.cancel_run();
@@ -3441,10 +3764,9 @@ mod tests {
     #[test]
     fn an_overlay_raw_run_keeps_the_unmarked_original_outside_the_mask() {
         let ctx = egui::Context::default();
-        let postprocess = Arc::new(Mutex::new(Some(HARD_EDGE)));
-        let engine = raw_engine(EnginePoll::Idle, &postprocess);
+        let engine = raw_engine(EnginePoll::Idle);
         let calls = Arc::clone(&engine.calls);
-        let mut tool = test_host();
+        let mut tool = host_with_post(HARD_EDGE);
         tool.engines = vec![Box::new(engine)];
         tool.selected = 0;
         tool.marks_mode = MarksMode::OverlayOnRegion;
@@ -3474,8 +3796,9 @@ mod tests {
         }
     }
 
-    /// The two halves of the `DoneRaw` <-> `postprocess_settings` pairing: a raw answer for a
-    /// run that kept nothing, and final pixels for a run that kept a capture, are both refused.
+    /// The two halves of the `DoneRaw` <-> `answers_raw` pairing: a raw answer for a run that
+    /// kept nothing (a final-pixel engine answering raw), and final pixels for a run that kept a
+    /// capture (a raw engine answering `Done`), are both refused.
     #[test]
     fn a_broken_raw_pairing_is_refused() {
         let ctx = egui::Context::default();
@@ -3487,13 +3810,59 @@ mod tests {
         assert_eq!(tool.frame.lock(), FrameLock::Free, "the refusal releases the frame");
         assert!(tool.message.as_ref().is_some_and(|message| message.error));
 
-        let (mut tool, postprocess, _mask) = raw_run(HARD_EDGE);
-        tool.engines = vec![Box::new(raw_engine(EnginePoll::Done(egui::ColorImage::filled([8, 8], MODEL_RED)), &postprocess))];
+        let (mut tool, _mask) = raw_run(HARD_EDGE);
+        tool.engines = vec![Box::new(raw_engine(EnginePoll::Done(egui::ColorImage::filled([8, 8], MODEL_RED))))];
         tool.poll_engine(&ctx);
         assert!(tool.frame.result().is_none(), "final pixels from a raw-answer run are refused");
         assert!(tool.run_capture.is_none());
         assert!(tool.message.as_ref().is_some_and(|message| message.error));
         assert_ne!(tool.frame.lock(), FrameLock::Processing, "the refusal releases the frame");
+    }
+
+    /// The post settings are the HOST's: a raw variant keeps following them after a switch to an
+    /// engine that answers final pixels, and the selected engine is never asked for them.
+    #[test]
+    fn post_settings_follow_the_host_not_the_engine() {
+        let ctx = egui::Context::default();
+        let (mut tool, mask) = raw_run(HARD_EDGE);
+        tool.accept_raw_result(&ctx, raw_answer(mask.clone()));
+        settle(&mut tool, &ctx);
+        let before = tool.frame.result().expect("pending").image().clone();
+
+        // The selection moves to a final-pixel engine (set directly: the switch rule is not
+        // this test's subject).
+        tool.engines.push(Box::new(RecordingEngine::idle()));
+        tool.selected = 1;
+        assert!(!tool.engine().is_some_and(AiEngine::answers_raw));
+        assert!(tool.postprocess_section_shown(), "the shown raw variant keeps the section");
+
+        tool.postprocess.edit(PostprocessSettings { mask_feather_px: 3, ..HARD_EDGE });
+        tool.request_postprocess(&ctx);
+        assert!(tool.frame.result_settling(), "the raw variant follows the host's settings");
+        settle_shown(&mut tool, &ctx);
+        assert_ne!(tool.frame.result().expect("still pending").image().pixels, before.pixels, "and is re-derived");
+        assert!(tool.frame.buttons().apply);
+    }
+
+    /// The section is drawn while the selected engine answers raw pixels, or while the shown
+    /// variant is a raw one; a final-pixel engine with no raw variant has no section.
+    #[test]
+    fn the_section_shows_for_a_raw_engine_or_a_raw_variant() {
+        let ctx = egui::Context::default();
+        let (mut tool, _calls) = tool_with_recording_engine(EnginePoll::Idle);
+        assert!(!tool.postprocess_section_shown(), "a final-pixel engine and nothing shown");
+        tool.frame.place_for_test(0, rect(0, 0, 8, 8));
+        tool.accept_result(&ctx, egui::ColorImage::filled([8, 8], MODEL_RED));
+        assert!(!tool.postprocess_section_shown(), "a final variant does not follow the settings");
+
+        let (mut tool, mask) = raw_run(HARD_EDGE);
+        assert!(tool.postprocess_section_shown(), "a raw-answer engine, before any result");
+        tool.accept_raw_result(&ctx, raw_answer(mask));
+        settle(&mut tool, &ctx);
+        tool.engines = vec![Box::new(RecordingEngine::idle())];
+        assert!(tool.postprocess_section_shown(), "a raw variant is shown");
+        tool.cancel_run();
+        assert!(!tool.postprocess_section_shown(), "nothing raw left, a final-pixel engine selected");
     }
 
     // -----------------------------------------------------------------------------------
@@ -3514,15 +3883,15 @@ mod tests {
     }
 
     /// A settled raw frame holding two variants, red (0) and blue (1), blue shown.
-    fn two_raw_variants(ctx: &egui::Context) -> (RegionEditHost, Arc<Mutex<Option<PostprocessSettings>>>, Vec<u8>) {
-        let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
+    fn two_raw_variants(ctx: &egui::Context) -> (RegionEditHost, Vec<u8>) {
+        let (mut tool, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(ctx, raw_answer_of(MODEL_RED, mask.clone()));
         settle(&mut tool, ctx);
         run_again(&mut tool);
         tool.accept_raw_result(ctx, raw_answer_of(MODEL_BLUE, mask.clone()));
         settle(&mut tool, ctx);
         assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
-        (tool, postprocess, mask)
+        (tool, mask)
     }
 
     /// The pixel in the middle of the mask of the shown result.
@@ -3538,12 +3907,12 @@ mod tests {
         let mut tool = test_host();
         tool.frame.place_for_test(0, rect(0, 0, 8, 8));
         tool.accept_result(&ctx, egui::ColorImage::filled([8, 8], MODEL_RED));
-        assert!(tool.variants.row().is_none(), "one variant needs no switcher");
+        assert!(tool.variants.row(|_| String::new()).is_none(), "one variant needs no switcher");
         tool.frame.set_processing(true);
         tool.accept_result(&ctx, egui::ColorImage::filled([8, 8], MODEL_BLUE));
 
         assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
-        assert_eq!(tool.variants.row().map(|row| row.shown), Some(1), "the new generation is jumped to");
+        assert_eq!(tool.variants.row(|_| String::new()).map(|row| row.shown), Some(1), "the new generation is jumped to");
         assert_eq!(shown_centre(&tool), MODEL_BLUE);
         tool.apply_pick(&ctx, VariantPick::Prev);
         assert_eq!(shown_centre(&tool), MODEL_RED, "the first result is still there");
@@ -3556,7 +3925,7 @@ mod tests {
     #[test]
     fn a_second_raw_answer_lands_and_ends_processing() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
+        let (mut tool, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask.clone()));
         settle(&mut tool, &ctx);
 
@@ -3570,7 +3939,7 @@ mod tests {
 
         assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
         assert_eq!(shown_centre(&tool), MODEL_BLUE);
-        assert_eq!(tool.variants.row().map(|row| row.order.len()), Some(2));
+        assert_eq!(tool.variants.row(|_| String::new()).map(|row| row.order.len()), Some(2));
         assert!(tool.frame.buttons().apply);
     }
 
@@ -3579,7 +3948,7 @@ mod tests {
     #[test]
     fn a_failed_second_derivation_releases_processing() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
+        let (mut tool, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask.clone()));
         settle(&mut tool, &ctx);
         run_again(&mut tool);
@@ -3590,7 +3959,7 @@ mod tests {
         assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
         assert!(tool.pending_raw.is_none());
         assert_eq!(shown_centre(&tool), MODEL_RED);
-        assert!(tool.variants.row().is_none(), "the failed run added nothing");
+        assert!(tool.variants.row(|_| String::new()).is_none(), "the failed run added nothing");
         assert!(tool.message.as_ref().is_some_and(|message| message.error));
     }
 
@@ -3598,12 +3967,12 @@ mod tests {
     #[test]
     fn a_failed_run_keeps_every_result() {
         let ctx = egui::Context::default();
-        let (mut tool, postprocess, _mask) = two_raw_variants(&ctx);
+        let (mut tool, _mask) = two_raw_variants(&ctx);
         run_again(&mut tool);
-        tool.engines = vec![Box::new(raw_engine(EnginePoll::Failed("no".to_string()), &postprocess))];
+        tool.engines = vec![Box::new(raw_engine(EnginePoll::Failed("no".to_string())))];
         tool.poll_engine(&ctx);
         assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
-        assert_eq!(tool.variants.row().map(|row| row.order.len()), Some(2));
+        assert_eq!(tool.variants.row(|_| String::new()).map(|row| row.order.len()), Some(2));
         assert!(tool.run_capture.is_none());
     }
 
@@ -3611,7 +3980,7 @@ mod tests {
     #[test]
     fn cancelling_a_second_run_keeps_the_first() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
+        let (mut tool, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask.clone()));
         settle(&mut tool, &ctx);
         run_again(&mut tool);
@@ -3632,7 +4001,7 @@ mod tests {
     #[test]
     fn cancelling_a_run_leaves_the_worker_of_a_stored_variant() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, mask) = raw_run(HARD_EDGE);
+        let (mut tool, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask));
         settle(&mut tool, &ctx);
         run_again(&mut tool);
@@ -3644,7 +4013,7 @@ mod tests {
     #[test]
     fn cancelling_without_a_run_drops_every_variant() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        let (mut tool, _mask) = two_raw_variants(&ctx);
         tool.cancel_run();
         assert!(tool.variants.is_empty() && tool.pending_raw.is_none());
         assert!(tool.frame.result().is_none());
@@ -3658,8 +4027,8 @@ mod tests {
     #[test]
     fn switching_to_a_stale_variant_settles_synchronously() {
         let ctx = egui::Context::default();
-        let (mut tool, postprocess, _mask) = two_raw_variants(&ctx);
-        *recorded(&postprocess) = Some(PostprocessSettings { mask_feather_px: 2, ..HARD_EDGE });
+        let (mut tool, _mask) = two_raw_variants(&ctx);
+        tool.postprocess.edit(PostprocessSettings { mask_feather_px: 2, ..HARD_EDGE });
         settle_shown(&mut tool, &ctx);
 
         tool.apply_pick(&ctx, VariantPick::At(0));
@@ -3691,7 +4060,7 @@ mod tests {
     #[test]
     fn switching_to_a_current_variant_starts_no_worker() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        let (mut tool, _mask) = two_raw_variants(&ctx);
         tool.pending_raw = None;
         tool.apply_pick(&ctx, VariantPick::At(0));
         assert!(tool.pending_raw.is_none());
@@ -3705,14 +4074,14 @@ mod tests {
     #[test]
     fn a_dial_during_a_landing_retargets_after_it() {
         let ctx = egui::Context::default();
-        let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
+        let (mut tool, mask) = raw_run(HARD_EDGE);
         tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask.clone()));
         settle(&mut tool, &ctx);
         run_again(&mut tool);
         tool.accept_raw_result(&ctx, raw_answer_of(MODEL_BLUE, mask));
         let landing = tool.pending_raw.as_ref().map(PendingRaw::lineage);
         let dial = PostprocessSettings { mask_feather_px: 4, ..HARD_EDGE };
-        *recorded(&postprocess) = Some(dial);
+        tool.postprocess.edit(dial);
         tool.request_postprocess(&ctx);
         assert_eq!(tool.pending_raw.as_ref().map(PendingRaw::lineage), landing, "the landing outranks a re-derivation");
         assert_eq!(tool.pending_raw.as_ref().map(PendingRaw::effective), Some(dial.effective()), "and follows the dial");
@@ -3730,8 +4099,8 @@ mod tests {
     #[test]
     fn a_later_failure_makes_only_that_variant_final() {
         let ctx = egui::Context::default();
-        let (mut tool, postprocess, _mask) = two_raw_variants(&ctx);
-        *recorded(&postprocess) = Some(PostprocessSettings { mask_feather_px: 2, ..HARD_EDGE });
+        let (mut tool, _mask) = two_raw_variants(&ctx);
+        tool.postprocess.edit(PostprocessSettings { mask_feather_px: 2, ..HARD_EDGE });
         drive(&mut tool, &ctx);
         assert!(tool.frame.result_settling());
 
@@ -3750,7 +4119,7 @@ mod tests {
     #[test]
     fn apply_merges_the_shown_variant() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        let (mut tool, _mask) = two_raw_variants(&ctx);
         tool.apply_pick(&ctx, VariantPick::At(0));
         let shown = tool.variants.shown().map(|variant| Arc::clone(variant.image())).expect("a variant is shown");
         assert_eq!(tool.frame.result().expect("shown").image().pixels, shown.pixels);
@@ -3766,7 +4135,7 @@ mod tests {
     #[test]
     fn deactivate_drops_every_variant() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        let (mut tool, _mask) = two_raw_variants(&ctx);
         let mut canvas = CanvasView::default();
         tool.deactivate(&mut canvas);
         assert!(tool.variants.is_empty() && tool.pending_raw.is_none());
@@ -3798,7 +4167,7 @@ mod tests {
     #[test]
     fn an_apply_is_refused_while_a_run_is_in_flight() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, _mask) = two_raw_variants(&ctx);
+        let (mut tool, _mask) = two_raw_variants(&ctx);
         run_again(&mut tool);
         let mut canvas = CanvasView::default();
         tool.apply_result(&mut canvas);
@@ -3812,7 +4181,7 @@ mod tests {
     #[test]
     fn the_chrome_clear_is_refused_while_a_result_is_held() {
         let ctx = egui::Context::default();
-        let (mut tool, _postprocess, mask) = two_raw_variants(&ctx);
+        let (mut tool, mask) = two_raw_variants(&ctx);
         let painted = mask.iter().filter(|byte| **byte != 0).count();
         assert!(!tool.frame.buttons().clear_mask);
         tool.clear_requested_mask();
@@ -3867,7 +4236,7 @@ mod tests {
 
     /// The label position of a flat index, as the row reads it.
     fn label_of(tool: &RegionEditHost, flat: usize) -> Option<(usize, usize, usize)> {
-        tool.variants.row()?.order.pos(flat).map(|pos| (pos.generation, pos.n, pos.of))
+        tool.variants.row(|_| String::new())?.order.pos(flat).map(|pos| (pos.generation, pos.n, pos.of))
     }
 
     /// Each run starts in the frame the last one landed, with the next index, and the frame
@@ -3913,8 +4282,8 @@ mod tests {
     #[test]
     fn a_raw_sequence_waits_for_the_landing() {
         let ctx = egui::Context::default();
-        let (mut tool, postprocess, mask) = raw_run(HARD_EDGE);
-        let engine = raw_engine(EnginePoll::Idle, &postprocess);
+        let (mut tool, mask) = raw_run(HARD_EDGE);
+        let engine = raw_engine(EnginePoll::Idle);
         let (calls, script) = (Arc::clone(&engine.calls), Arc::clone(&engine.script));
         recorded(&script).count = 2;
         tool.engines = vec![Box::new(engine)];
@@ -3938,15 +4307,83 @@ mod tests {
         assert_eq!(label_of(&tool, 1), Some((1, 2, 2)));
     }
 
+    /// The «Постобработка» attention fires once per generation, when its first RAW variant
+    /// lands: a later variant of the same generation does not re-arm it, a new generation does,
+    /// and final pixels never arm it.
+    #[test]
+    fn the_first_raw_variant_of_a_generation_calls_attention() {
+        let ctx = egui::Context::default();
+        let (mut tool, mask) = raw_run(HARD_EDGE);
+        let engine = raw_engine(EnginePoll::Idle);
+        let (calls, script) = (Arc::clone(&engine.calls), Arc::clone(&engine.script));
+        recorded(&script).count = 2;
+        tool.engines = vec![Box::new(engine)];
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, EnginePoll::DoneRaw(raw_answer_of(MODEL_RED, mask.clone())));
+        assert!(!tool.postprocess_attention.is_pending(), "nothing landed yet: the derivation runs");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while recorded(&calls).variant_indices.len() < 2 {
+            sequence_frame(&mut tool, &ctx);
+            assert!(std::time::Instant::now() < deadline, "the second variant never started");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(tool.postprocess_attention.is_armed(), "the first raw variant arms it");
+        // The section is drawn: the attention runs.
+        assert!(tool.postprocess_attention.begin_frame(0.0).force_open);
+
+        answer_with(&mut tool, &ctx, &script, EnginePoll::DoneRaw(raw_answer_of(MODEL_BLUE, mask.clone())));
+        settle(&mut tool, &ctx);
+        assert_eq!(label_of(&tool, 1), Some((1, 2, 2)));
+        assert!(tool.postprocess_attention.is_pending() && !tool.postprocess_attention.is_armed(), "the second variant of the generation does not re-arm it");
+
+        run_again(&mut tool);
+        tool.accept_raw_result(&ctx, raw_answer_of(MODEL_RED, mask));
+        settle(&mut tool, &ctx);
+        assert!(tool.postprocess_attention.is_armed(), "a new generation arms it again");
+
+        let (mut tool, _calls, script) = sequence_host(2);
+        press_process(&mut tool);
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
+        answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
+        assert_eq!(tool.frame.lock(), FrameLock::ResultPending);
+        assert!(!tool.postprocess_attention.is_pending(), "final pixels never call for the post-process");
+    }
+
+    /// The attention goes with the variants it was about — «Отменить», «Применить», a tool
+    /// switch — but survives an engine switch: the section is the host's.
+    #[test]
+    fn cancel_apply_and_deactivate_clear_the_attention() {
+        let ctx = egui::Context::default();
+        let (mut tool, _mask) = two_raw_variants(&ctx);
+        assert!(tool.postprocess_attention.is_armed());
+        tool.cancel_run();
+        assert!(!tool.postprocess_attention.is_pending(), "cancel");
+
+        let (mut tool, _mask) = two_raw_variants(&ctx);
+        tool.release_after_apply();
+        assert!(!tool.postprocess_attention.is_pending(), "apply");
+
+        let (mut tool, _mask) = two_raw_variants(&ctx);
+        tool.deactivate(&mut CanvasView::default());
+        assert!(!tool.postprocess_attention.is_pending(), "deactivate");
+
+        let (mut tool, _mask) = two_raw_variants(&ctx);
+        tool.engines.push(Box::new(raw_engine(EnginePoll::Idle)));
+        assert_eq!(tool.engine_switch_refusal(1), None);
+        tool.select_engine(1);
+        assert_eq!(tool.selected, 1);
+        assert!(tool.postprocess_attention.is_armed(), "an engine switch keeps it");
+    }
+
     #[test]
     fn the_second_variant_of_a_generation_does_not_jump() {
         let ctx = egui::Context::default();
         let (mut tool, _calls, script) = sequence_host(3);
         press_process(&mut tool);
         answer_with(&mut tool, &ctx, &script, final_answer(MODEL_RED));
-        assert!(tool.variants.row().is_none(), "one variant shows no row, whatever is planned");
+        assert!(tool.variants.row(|_| String::new()).is_none(), "one variant shows no row, whatever is planned");
         answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
-        assert_eq!(tool.variants.row().map(|row| row.shown), Some(0));
+        assert_eq!(tool.variants.row(|_| String::new()).map(|row| row.shown), Some(0));
         assert_eq!(shown_centre(&tool), MODEL_RED);
         assert_eq!(label_of(&tool, 0), Some((1, 1, 3)), "Y is the plan while the sequence runs");
     }
@@ -3961,7 +4398,7 @@ mod tests {
         answer_with(&mut tool, &ctx, &script, final_answer(MODEL_BLUE));
         press_process(&mut tool);
         answer_with(&mut tool, &ctx, &script, final_answer(GREY));
-        assert_eq!(tool.variants.row().map(|row| row.shown), Some(2));
+        assert_eq!(tool.variants.row(|_| String::new()).map(|row| row.shown), Some(2));
         assert_eq!(shown_centre(&tool), GREY);
         assert_eq!(label_of(&tool, 2), Some((2, 1, 2)));
     }
@@ -4061,12 +4498,11 @@ mod tests {
     /// the same frame that fits unmarked is refused marked, and a single first run still fits.
     #[test]
     fn the_budget_charges_the_marked_capture_of_a_raw_generation() {
-        let postprocess = Arc::new(Mutex::new(Some(HARD_EDGE)));
-        let engine = raw_engine(EnginePoll::Idle, &postprocess);
+        let engine = raw_engine(EnginePoll::Idle);
         let script = Arc::clone(&engine.script);
         let marks = Arc::clone(&engine.marks);
         recorded(&script).count = 2;
-        let mut tool = test_host();
+        let mut tool = host_with_post(HARD_EDGE);
         tool.engines = vec![Box::new(engine)];
         tool.selected = 0;
         tool.frame.place_for_test(0, rect(0, 0, 8, 8));
@@ -4095,9 +4531,8 @@ mod tests {
     #[test]
     fn the_marked_estimate_counts_the_two_images_the_capture_holds() {
         let ctx = egui::Context::default();
-        let postprocess = Arc::new(Mutex::new(Some(HARD_EDGE)));
-        let mut tool = test_host();
-        tool.engines = vec![Box::new(raw_engine(EnginePoll::Idle, &postprocess))];
+        let mut tool = host_with_post(HARD_EDGE);
+        tool.engines = vec![Box::new(raw_engine(EnginePoll::Idle))];
         tool.selected = 0;
         tool.marks_mode = MarksMode::OverlayOnRegion;
         tool.frame.place_for_test(0, rect(0, 0, 8, 8));

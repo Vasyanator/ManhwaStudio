@@ -94,7 +94,7 @@ host frame + painted mask (+ marks reference)
         -> publish_progress_frame    (../shared)    generation-guarded bar writes
         -> AiEngine::poll            (engine/mod.rs) drains the channel, answers DoneRaw
         -> host post-process         (region_edit_v2) composite, feather, colour match with
-                                                    AiEngine::postprocess_settings, live
+                                                    the host's own «Постобработка», live
 ```
 
 Queries the panel arms are one-shot and independent of the run: `.status`
@@ -154,10 +154,7 @@ sentences.
   and source, plus the bf16 transformer layout — and its worker probe
   `probe_flux2_installed_formats`), «Энкодер на CPU»
   (`encoder_on_cpu`, default on — also for a file without the field — and sent in every
-  `params`, the forecast's included), «Постобработка» (`postprocess`: the shared
-  `ms_region_postprocess::PostprocessSettings`, embedded `#[serde(flatten)]` so the file keeps
-  its flat `mask_feather_px` / `color_match` / `color_match_local_pct` / `color_match_scale_px`
-  keys; defaults and ranges are that crate's, and none of it is ever sent), and the settings-file
+  `params`, the forecast's included), and the settings-file
   load/save pair (`load_flux2_settings_from` / `save_flux2_settings`, over the shared
   `read_settings_file` / `write_settings_json`: a damaged file is moved aside, never
   overwritten, and when that fails saving is BLOCKED). Edit it to add or change a persisted field. ONE FILE PER VARIANT: 9B keeps `flux2_klein_settings.json` unchanged,
@@ -286,7 +283,7 @@ sentences.
   the load discard the user's file. On PyTorch without Torch
   the engine's own gate refuses with `cleaning.tools.sdcpp.torch_missing_hint` only where sd.cpp
   can run; elsewhere it says nothing and the host's plain «PyTorch required» line applies.
-- **`mask_for_run` is the only place the working mode is decided** (`../shared/region_mask.rs`): a
+- **`mask_for_run` is the only place the working mode is decided** (`region_edit_v2/engine.rs`, re-exported through `../shared`): a
   painted mask is used with `whole_region = false`; an empty one becomes a
   SOLID mask, because the backend refuses `whole_region = true` otherwise.
 - **The wire carries the LATENT mask, the answer is RAW** (protocol 17): the run worker
@@ -294,9 +291,12 @@ sentences.
   `ms_region_postprocess::dilate_ellipse` and sends that; the backend answers its raw decode
   and `params` carries none of the five mask/post fields (the backend refuses them by name).
   `poll` answers `EnginePoll::DoneRaw` with the run's mask and the latent mask as
-  `sample_mask`, and `postprocess_settings()` is `Some` for the engine's whole life (the
-  in-memory `settings.postprocess`, normalized): the HOST composites, feathers and
-  colour-matches, and re-derives a pending result live when the user edits «Постобработка».
+  `sample_mask`, and `answers_raw()` is `true` for the engine's whole life: the HOST
+  composites, feathers and colour-matches with its OWN «Постобработка» settings and re-derives
+  a pending result live when the user edits them. None of those values is this engine's: an
+  older settings file's flat `mask_feather_px` / `color_match` / `color_match_local_pct` /
+  `color_match_scale_px` keys are dropped on load (no `deny_unknown_fields`) and read once,
+  read-only, by the host's migration (`region_edit_v2::postprocess_store`).
 - **«Внимание только к маске» is a persisted CHOICE with an effective wire value**
   (`text_attention_in_mask`, default on). `to_params` sends `setting && !whole_region`, and
   the forecast sends `setting && mask_painted` (`to_profiles_params`) with the

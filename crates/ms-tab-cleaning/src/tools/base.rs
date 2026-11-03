@@ -1475,6 +1475,9 @@ impl RegionEditToolBase {
             .inner
     }
 
+    /// The region-editor section chrome: a separator, then a collapsing header titled `title`
+    /// whose stored fold state is keyed by `("cleaning_region_editor_section", id_source)`, never
+    /// by the (localized) title. See [`Self::draw_region_editor_collapsible_section_with`].
     pub fn draw_region_editor_collapsible_section<AddContents>(
         ui: &mut egui::Ui,
         id_source: impl std::hash::Hash + std::fmt::Debug,
@@ -1484,11 +1487,28 @@ impl RegionEditToolBase {
     ) where
         AddContents: FnOnce(&mut egui::Ui),
     {
+        Self::draw_region_editor_collapsible_section_with(ui, id_source, title, default_open, None, add_contents);
+    }
+
+    /// [`Self::draw_region_editor_collapsible_section`] (same separator, same id salt, so a
+    /// section keeps its stored fold state whichever of the two draws it) with the egui answer
+    /// returned: the header and body responses and the open animation's `openness`. `open`
+    /// is `CollapsingHeader::open`: `Some(state)` sets the fold and egui keeps it as the stored
+    /// state; `None` leaves the user's fold alone.
+    pub fn draw_region_editor_collapsible_section_with<R>(
+        ui: &mut egui::Ui,
+        id_source: impl std::hash::Hash + std::fmt::Debug,
+        title: &str,
+        default_open: bool,
+        open: Option<bool>,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::CollapsingResponse<R> {
         ui.separator();
         egui::CollapsingHeader::new(title)
             .id_salt(("cleaning_region_editor_section", id_source))
             .default_open(default_open)
-            .show(ui, add_contents);
+            .open(open)
+            .show(ui, add_contents)
     }
 
     /// General region-editor frame for a tool that owns its window body but wants

@@ -17,7 +17,7 @@ Main responsibilities:
   region), the run it starts ON THE SELECTED RUNTIME (PyTorch backend or, with that capability,
   Stable-Diffusion.cpp), mid-run cancel, the
   poll it answers with (`EnginePoll::DoneRaw`: the raw region, its mask and mode, either runtime)
-  and the live «Постобработка» settings the host finishes it with (`postprocess_settings`); the
+  which the host finishes with its own live «Постобработка» settings (`answers_raw`); the
   PyTorch requirement follows the runtime (`requires_torch`, the engine's own
   `torch_missing_hint`), the picker gate covers both runtimes (`ai_requirement`), and selecting
   the engine without PyTorch moves it to sd.cpp (`on_selected`, `switch_runtime`);
@@ -39,7 +39,7 @@ Key structures:
 - `ReferenceEditEngine`
 
 Key functions:
-- `AiEngine::{start, poll, cancel, draw_parameters, marks_support, postprocess_settings,
+- `AiEngine::{start, poll, cancel, draw_parameters, marks_support, answers_raw,
   switch_block_reason, requires_torch, ai_requirement, on_selected, run_block_reason}`,
   `ReferenceEditEngine::{run_input, model_readiness, prompt_cache_state,
   prompt_cache_status_entry, profiles_request, catalog_snapshot, poll_catalog_bundle,
@@ -417,7 +417,10 @@ impl ReferenceEditEngine {
     /// Re-arming the one-shot flags, never firing a query here, keeps a keystroke from becoming
     /// a request.
     pub(super) fn note_settings_changed(&mut self) {
-        self.note_postprocess_changed();
+        self.dirty = true;
+        if matches!(self.settings_problem, Some(SettingsProblem::MovedAside(_))) {
+            self.settings_problem = None;
+        }
         self.resources.arm();
         let root = self.settings.effective_root(self.desc);
         let asked = self.status_query_root.as_deref().or(self.status_root.as_deref());
@@ -427,17 +430,6 @@ impl ReferenceEditEngine {
         }
         if self.status_cache_question.as_ref() != Some(&Self::cache_question(self.desc, &self.settings)) {
             self.status_wanted = true;
-        }
-    }
-
-    /// Records a change of the «Постобработка» values ONLY: a save is owed and a "moved aside"
-    /// notice retires, but neither the forecast nor `.status` is re-armed — post-processing
-    /// runs in the host after the run and is no part of either question (`to_params` leaves
-    /// those keys out), and a dragged dial changes it on every frame.
-    pub(super) fn note_postprocess_changed(&mut self) {
-        self.dirty = true;
-        if matches!(self.settings_problem, Some(SettingsProblem::MovedAside(_))) {
-            self.settings_problem = None;
         }
     }
 
@@ -810,10 +802,10 @@ impl AiEngine for ReferenceEditEngine {
         }
     }
 
-    /// Always `Some` (every run answers `DoneRaw`): the persisted «Постобработка» values,
-    /// normalized. Read every frame by the host; a copy of four numbers.
-    fn postprocess_settings(&self) -> Option<PostprocessSettings> {
-        Some(self.settings.postprocess.normalized())
+    /// Always `true`: every run answers `DoneRaw`, which the host finishes with its own
+    /// «Постобработка» settings.
+    fn answers_raw(&self) -> bool {
+        true
     }
 
     fn draw_parameters(&mut self, ui: &mut egui::Ui) {
@@ -1579,8 +1571,7 @@ mod tests {
     /// The salts are arguments inside the drawing code, so no test can read them as values and
     /// egui only keeps their hash; the panel's own sources are scanned instead (compiled in, no
     /// file access). A code that stops spelling a salt as a literal replaces `spelled_salts`
-    /// with what builds it; `PANEL_SALTS` stays as it is. `"cleaning_flux3_klein"` itself is the
-    /// stem the shared «Постобработка» section derives its ids from. The whole panel sits under
+    /// with what builds it; `PANEL_SALTS` stays as it is. The whole panel sits under
     /// `push_id(FLUX3.id)`, pinned by [`the_engine_identity_is_pinned`].
     #[test]
     fn the_id_salts_are_pinned() {

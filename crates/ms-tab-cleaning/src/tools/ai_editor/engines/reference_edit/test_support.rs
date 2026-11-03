@@ -5,13 +5,12 @@ Purpose:
 `cfg(test)` only: the fixtures the `mod tests` of this directory share — the English catalog
 under the crate's locale lock, a `.status` answer with dictated presence, a reference with a
 recognisable byte, and the lists of every `cleaning.tools.reference_edit.*` and
-`cleaning.tools.flux3_klein.*` key the code spells plus the shared «Постобработка» keys the panel
-draws.
+`cleaning.tools.flux3_klein.*` key the code spells.
 
 Key items:
 - `english()`, `status_with()`, `test_reference()`
 - `REF_EDIT_PLAIN_KEYS`, `REF_EDIT_PLACEHOLDER_KEYS` (the stage keys come from `REF_EDIT_STAGES`),
-  `FLUX3_PLAIN_KEYS`, `FLUX3_PLACEHOLDER_KEYS`, `POSTPROCESS_KEYS` (the shared section's full keys), `REF_EDIT_RETIRED_KEYS` (keys of the
+  `FLUX3_PLAIN_KEYS`, `FLUX3_PLACEHOLDER_KEYS`, `REF_EDIT_RETIRED_KEYS` (keys of the
   retired backend download, absent from every catalog)
 
 Notes:
@@ -100,16 +99,6 @@ pub(super) const FLUX3_PLAIN_KEYS: [&str; 29] = [
     "model_root_placeholder", "part_autoencoder", "prompt_tooltip", "reference_cap_hint", "reference_cap_label",
     "reference_cap_off", "source_mode_manual_hint", "steps_hint", "text_encoder_format_bf16_hint",
     "text_encoder_format_gguf_hint", "title", "unload_hint", "vl_refs_gguf_disabled_hint",
-];
-
-/// The FULL keys of the shared «Постобработка» section this panel draws (owned by
-/// `ms_region_postprocess`, outside both namespaces above).
-pub(super) const POSTPROCESS_KEYS: [&str; 10] = [
-    "cleaning.region_postprocess.section_title", "cleaning.region_postprocess.feather_label",
-    "cleaning.region_postprocess.feather_hint", "cleaning.region_postprocess.color_match_label",
-    "cleaning.region_postprocess.color_match_hint", "cleaning.region_postprocess.color_match_local_label",
-    "cleaning.region_postprocess.color_match_local_hint", "cleaning.region_postprocess.color_match_scale_label",
-    "cleaning.region_postprocess.color_match_scale_hint", "cleaning.tab.pixels_suffix",
 ];
 
 /// Every `cleaning.tools.reference_edit.<key>` with the placeholders the code fills.

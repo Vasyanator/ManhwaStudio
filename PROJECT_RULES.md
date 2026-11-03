@@ -113,7 +113,11 @@ the file-size calibration of global §2.5 (recalibrated counts).
   distance transform (`ms_raster::squared_distance_to_mask` / `_with_costs`), region-edit result
   post-processing — colour match, inward feather, composite, the cv2-ellipse mask dilation, the
   post settings' defaults / ranges and their UI body (`ms-region-postprocess`; the Python
-  backend returns raw FLUX klein, Fibo and Qwen Image output and never post-processes),
+  backend returns raw FLUX klein, Fibo and Qwen Image output and never post-processes, nor does
+  `ms_ai_api::image_edit` for the cloud editor), the post settings' file, migration and section
+  placement per region-edit tool (`ms-tab-cleaning` `region_edit_v2::postprocess_store` /
+  `postprocess_section`; no engine owns or draws them) and the run mask of a raw answer
+  (`region_edit_v2::engine::mask_for_run`),
   sRGB <-> CIELAB conversion (`ms_region_postprocess::LabTables` + `encode_srgb`; a caller may own
   only its quantization), the ordered preset writer thread and free default-name allocator
   (`ms_config::preset_store`), the advance between two adjacent glyphs — override guard and

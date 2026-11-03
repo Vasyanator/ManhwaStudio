@@ -565,7 +565,6 @@
   "cleaning.tools.area_editor.constraint_max_area": "Surface jusqu'à {area} px²",
   "cleaning.tools.area_editor.constraint_max_aspect": "Rapport d'aspect jusqu'à {aspect}:1",
   "cleaning.tools.area_editor.constraint_multiple": "Multiple de {multiple} px, côté le plus court à partir de {min_side} px",
-  "cleaning.tools.area_editor.engine_locked_hint": "Le cadre est occupé : les moteurs utilisent des calques de masque différents, changer supprimerait donc le masque peint. Appliquez ou annulez le résultat et effacez le masque d'abord.",
   "cleaning.tools.area_editor.error_apply_failed": "Impossible d'écrire le résultat dans le calque de nettoyage de la page {page}.",
   "cleaning.tools.area_editor.error_no_engine": "Aucun moteur de traitement n'est disponible.",
   "cleaning.tools.area_editor.error_no_frame": "Le cadre n'est pas encore placé sur une page.",

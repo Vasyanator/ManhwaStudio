@@ -6,8 +6,8 @@ The one owner of the region post-processing settings: the persisted struct, its 
 ranges, and the rule that turns stored values into what a run applies.
 
 Key items:
-- `PostprocessSettings`: the stored values (field names are persisted keys of the engines'
-  settings, embedded flattened — never rename one).
+- `PostprocessSettings`: the stored values (field names are persisted keys of the region-edit
+  tools' post settings files and the engines' legacy files, stored flattened — never rename one).
 - `EffectiveSettings`: what `RegionPostprocessor::render` applies.
 - The `*_MAX` / `*_MIN` / `DEFAULT_*` constants: ranges and defaults, used by the UI dials too.
 

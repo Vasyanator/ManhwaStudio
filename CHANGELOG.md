@@ -207,6 +207,8 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 ### Improvements
 
 - **Bubbles and Composition panels update on their own** — while open, they follow every change of the chapter's bubbles (undo, canvas edits, merging, machine translation and OCR results), with no click on «Refresh». A bubble's character, order and page filters in the Bubbles panel now follow too.
+- **Switching the model in the AI region editor keeps your work** — a painted mask, drawn marks and their undo history stay when you pick another model, also while results are waiting to be applied: the next generation of the other model is added to the same list, and the variant switcher names the model once the frame holds results of several. Only models with a different number of mask layers stay unavailable, and no model can be switched while a generation is running.
+- **One «Post-processing» for every model, shown after a generation** — the region editor's «Post-processing» section belongs to the editor rather than to each model, so its settings apply to every model and to every variant in the frame; values you had tuned for a model are carried over once. After a generation the panel scrolls to the section, opens it and briefly highlights it in yellow.
 
 ### Behaviour changes
 
@@ -215,6 +217,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 - **FLUX.1 Fill, watermark removal and MangaOCR (PyTorch) download explicitly** — these models no longer download by themselves on the first run: their panels have the same download block as FLUX.2 and SDXL, and a run with missing files tells you which button to press. Files already on disk are recognized without downloading them again.
 - **Reline** — the model list is read by the app itself: downloaded models stay visible offline, and a typed model path must be absolute (`~` is no longer expanded). A `.pt` model can execute code when it is loaded: such a model carries a warning mark, and before its first run a dialog asks you to confirm it. The answer is remembered for that exact file, so a replaced file asks again.
 - **AI backend works offline** — the backend no longer contacts the network for models; all model downloads go through the app.
+- **Cloud region editor uses «Post-processing»** — the «Blending into the page» section of «AI editing (API)» is replaced by the same «Post-processing» as the local region editor: an inward soft edge on the painted mask and colour matching, an empty mask changing the whole region with colours matched to its edges. The old «Widen mask» and «Soften edge» values are not carried over.
 
 ### Fixes
 
@@ -224,6 +227,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 - **FLUX.1 Fill and Hugging Face access** — loading the model no longer contacts a gated Hugging Face repository for its configuration, so it works without a login.
 - **MangaOCR (PyTorch)** — the option now works: its model can be downloaded, previously nothing could supply it.
 - **Random `cannot import name` error when starting an AI model** — the first run of a model right after the AI backend started could fail with this error and work on the next try, because two tasks were loading the AI libraries at the same time. They now load them one after another. The details of any AI backend error are also kept in `backend-errors.log` next to the program.
+- **Thickness of region-frame marks** — the marks brush size is now the stroke width: size 1 draws one pixel, and a Ctrl+drag rectangle has walls exactly that thick (they were more than twice as thick, and small dots looked like crosses). The brush ring shows the real width.
 
 ---
 
@@ -438,6 +442,8 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 ### Улучшения
 
 - **Панели «Пузыри» и «Компоновка» обновляются сами** — пока панель открыта, она следует за любым изменением пузырей главы (отмена, правки на холсте, объединение, результаты машинного перевода и распознавания), нажимать «Обновить» не нужно. На панели пузырей теперь обновляются и персонаж, порядок и фильтр по странице.
+- **Смена модели в ИИ-редакторе области сохраняет работу** — нарисованная маска, метки и история их отмены остаются при выборе другой модели, в том числе пока результаты ждут применения: следующая генерация другой модели добавляется в тот же список, а переключатель вариантов подписывает модель, когда в рамке есть результаты нескольких. Недоступны только модели с другим числом слоёв маски, а во время генерации модель сменить нельзя.
+- **Одна «Постобработка» для всех моделей и подсказка после генерации** — раздел «Постобработка» принадлежит редактору области, а не каждой модели, поэтому его настройки действуют на все модели и на все варианты в рамке; настроенные ранее для модели значения переносятся один раз. После генерации панель прокручивается к разделу, раскрывает его и ненадолго подсвечивает жёлтым.
 
 ### Изменения поведения
 
@@ -446,6 +452,7 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 - **FLUX.1 Fill, удаление водяных знаков и MangaOCR (PyTorch) скачиваются явно** — эти модели больше не загружаются сами при первом запуске: в их панелях появился тот же блок скачивания, что у FLUX.2 и SDXL, а запуск без файлов подскажет, какую кнопку нажать. Уже лежащие на диске файлы распознаются без повторной загрузки.
 - **Reline** — список моделей читает само приложение: скачанные модели видны и без сети, а введённый вручную путь к модели должен быть абсолютным (`~` больше не раскрывается). Модель `.pt` при загрузке может выполнить код: такая модель помечена значком предупреждения, а перед первым запуском окно просит подтвердить его. Ответ запоминается для этого самого файла, поэтому заменённый файл спросит снова.
 - **ИИ бэкенд работает без сети** — бэкенд больше не обращается в сеть за моделями, все загрузки идут через приложение.
+- **Облачный редактор области использует «Постобработку»** — раздел «Вклейка в страницу» в «ИИ редактировании (API)» заменён той же «Постобработкой», что и в локальном редакторе области: мягкий край внутрь закрашенной маски и подбор цвета, а пустая маска меняет всю область с подбором цвета по её краям. Прежние значения расширения маски и растушёвки не переносятся.
 
 ### Исправления
 
@@ -455,3 +462,4 @@ Released blocks (`## N — YYYY-MM-DD`) are listed oldest first, newest release 
 - **FLUX.1 Fill и доступ к Hugging Face** — загрузка модели больше не обращается к закрытому репозиторию Hugging Face за конфигурацией, поэтому вход в аккаунт не нужен.
 - **MangaOCR (PyTorch)** — вариант заработал: его модель теперь можно скачать, раньше её неоткуда было взять.
 - **Случайная ошибка `cannot import name` при запуске ИИ-модели** — первый запуск модели сразу после старта ИИ-бэкенда мог завершиться этой ошибкой и сработать со второй попытки, потому что две задачи одновременно загружали библиотеки ИИ. Теперь они загружают их по очереди. Подробности любой ошибки ИИ-бэкенда также сохраняются в файле `backend-errors.log` рядом с программой.
+- **Толщина меток в рамке редактора области** — размер кисти меток теперь равен ширине штриха: размер 1 рисует один пиксель, а у прямоугольника по Ctrl+перетаскиванию стенки ровно такой толщины (раньше они были больше чем вдвое толще, а мелкие точки выглядели крестиками). Кольцо кисти показывает настоящую ширину.

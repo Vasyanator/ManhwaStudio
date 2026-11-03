@@ -166,7 +166,7 @@ shared wiki view). The studio never references
   `--no-ai` + platform, the route-availability rule, the effective runtime) and
   `backend_health` (push-driven backend health snapshot, probe thread, device control).
 - `ms-region-postprocess` — the one owner of region-edit result post-processing for engines
-  that answer RAW pixels (FLUX klein, Fibo, Qwen Image): persisted settings (defaults, ranges, whole-region rule),
+  that answer RAW pixels (FLUX klein, Fibo, Qwen Image, the cloud image editor): settings (defaults, ranges, whole-region rule),
   global and local CIELAB colour match, inward feather, composite over the original, the cached
   re-derivation `RegionPostprocessor`, the cv2-exact ellipse dilation (also the FLUX.2 latent mask
   built before a run) and the «Постобработка» section body UI. Core GUI-free, no I/O, no logging.
@@ -202,8 +202,8 @@ shared wiki view). The studio never references
   `image_edit/` is the GUI-free cloud image-EDIT layer: provider/model catalog (size rule per
   model, mask support, extra reference images, Russia availability), one adapter per API shape, a single native
   executor (no retry of paid POSTs, key only to the provider's own hosts) and the exact-size
-  pipeline — integer ×k replicate up / box down only, output must be exactly k·W×k·H, composite
-  only inside the mask. The size VALIDITY decision stays with the cleaning frame
+  pipeline — integer ×k replicate up / box down only, output must be exactly k·W×k·H, answered
+  as the provider's raw W×H pixels (the cleaning host composites them). The size VALIDITY decision stays with the cleaning frame
   (`region_edit_v2::geometry`); `image_edit` carries rule data mapped 1:1 onto it.
   `neurolate/` is the GUI-free NeuroLate cloud OCR / text-detection client (typed form-field
   protocol, a paid POST that carries a fresh `Idempotency-Key`, is never retried and is abandoned — not aborted — on cancel, with
@@ -444,8 +444,11 @@ change) through `ms_studio_tab::StudioTab`; drawing and every ordered sequence s
   engine. The local editor's engines are FLUX.2 klein, LaMa, SDXL and `engines/reference_edit`: ONE
   engine with one `EngineDescriptor` per model (`models/`: FLUX.3 klein, Fibo 2.0 Edit Turbo, Qwen
   Image 2.1 Turbo), where a capability a descriptor lacks is neither drawn, polled nor sent. FLUX
-  klein, Fibo and Qwen Image answer RAW model output; the host finishes it through
-  `ms-region-postprocess` and re-derives the pending result live when post settings change. Writes only through `CleanOverlaysModel`.
+  klein, Fibo, Qwen Image and the cloud engine answer RAW model output; the host finishes it through
+  `ms-region-postprocess` with ONE set of post settings per tool (host-owned file and «Постобработка»
+  section, so variants of different engines in one frame derive alike) and re-derives the pending
+  result live when they change. An engine switch keeps the mask stack and the marks when the
+  mask-layer count is equal and is refused only while work is in flight. Writes only through `CleanOverlaysModel`.
 - **Typing** — `ms-tab-typing` (+ renderer `ms-text-render`): text layers in `LayerDoc`, masks,
   export (PNG, PSD, lossless PDF), custom fonts (compile service, the shared hybrid editor hosted
   as a dock panel here and as a dialog in Settings › Тайп).

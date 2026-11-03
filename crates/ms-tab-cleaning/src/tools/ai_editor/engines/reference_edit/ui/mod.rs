@@ -21,8 +21,8 @@ Main responsibilities:
   «Память и скорость» (the shared `large_model_resources` widget with the DiT format rows and
   «Энкодер на CPU», then the shared text-encoder format rows; on sd.cpp replaced by the shared
   «Stable-Diffusion.cpp» options) and «Для экспертов»
-  (`advanced.rs`), the mask note, and last the shared
-  «Постобработка» section (`shared::draw_postprocess_section`, bottom-docked).
+  (`advanced.rs`), and last the mask note (the host's «Постобработка» section follows the
+  body).
 - hide, never fake, what sd.cpp does not have: the prompt library, the «через энкодер» switches, the AE
   dtype, the fp8 path, the memory widget and the backend's `.unload`; and whatever the descriptor
   names no capability for.
@@ -61,9 +61,6 @@ use advanced::*;
 pub(super) struct RefEditPanelIntents {
     /// A persisted value changed (a save is owed, the forecast re-armed).
     pub(super) settings_changed: bool,
-    /// Only a «Постобработка» value changed: a save is owed, the forecast and `.status` are
-    /// not re-asked (`ReferenceEditEngine::note_postprocess_changed`).
-    pub(super) postprocess_changed: bool,
     /// Only the «Нет» stash (`uncached_prompt`) moved: a save is owed, nothing else.
     pub(super) uncached_changed: bool,
     /// «Обновить»: re-ask `.status`.
@@ -186,10 +183,6 @@ impl RefEditPanelCtx<'_> {
         draw_advanced_section(ui, self.desc, self.settings, &mut self.intents.settings_changed);
         ui.separator();
         ui.small((self.desc.texts.mask_hint)());
-        // LAST: the shared section docks at the bottom of the body's free room. A change is a
-        // save like any other edit (but no forecast question); the host re-derives a pending
-        // result from it every frame.
-        self.intents.postprocess_changed |= draw_postprocess_section(ui, self.desc.salt_stem, &mut self.settings.postprocess);
     }
 
     /// A failed write (retried), a damaged file moved aside, or a file that blocks saving.
@@ -607,7 +600,7 @@ mod tests {
         assert_eq!(settings.text_encoder_format, "bf16");
     }
 
-    /// Every key this panel and its decisions spell (and the shared «Постобработка» section's)
+    /// Every key this panel and its decisions spell
     /// exists in BOTH reference catalogs (en and ru; es / fr / pt fall back to en) with the
     /// placeholders the code fills, and the two texts of a placeholder key agree on them. A `t!` call cannot check this: a unit test
     /// runs with no catalog loaded. The retired download keys and the old ids of the neutral keys
@@ -621,7 +614,6 @@ mod tests {
         let neutral_count = keys.len();
         keys.extend(FLUX3_PLAIN_KEYS.iter().map(|key| (format!("cleaning.tools.flux3_klein.{key}"), &[][..])));
         keys.extend(FLUX3_PLACEHOLDER_KEYS.iter().map(|(key, placeholders)| (format!("cleaning.tools.flux3_klein.{key}"), *placeholders)));
-        keys.extend(POSTPROCESS_KEYS.iter().map(|key| ((*key).to_string(), &[][..])));
         for (tag, source) in ms_i18n::embedded_locales().iter().filter(|(tag, _)| matches!(*tag, "en" | "ru")) {
             let catalog: Value = serde_json::from_str(source).unwrap_or_else(|error| panic!("locale `{tag}` is not valid JSON: {error}"));
             for (index, (key, placeholders)) in keys.iter().enumerate() {

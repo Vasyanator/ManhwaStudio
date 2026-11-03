@@ -565,7 +565,6 @@
   "cleaning.tools.area_editor.constraint_max_area": "Área até {area} px²",
   "cleaning.tools.area_editor.constraint_max_aspect": "Proporção até {aspect}:1",
   "cleaning.tools.area_editor.constraint_multiple": "Múltiplo de {multiple} px, lado menor a partir de {min_side} px",
-  "cleaning.tools.area_editor.engine_locked_hint": "O quadro está ocupado: os motores usam camadas de máscara diferentes, então trocar descartaria a máscara pintada. Aplique ou cancele o resultado e apague a máscara primeiro.",
   "cleaning.tools.area_editor.error_apply_failed": "Não foi possível gravar o resultado na camada de limpeza da página {page}.",
   "cleaning.tools.area_editor.error_no_engine": "Nenhum motor de processamento está disponível.",
   "cleaning.tools.area_editor.error_no_frame": "O quadro ainda não está posicionado em uma página.",

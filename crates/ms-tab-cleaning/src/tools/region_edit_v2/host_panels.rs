@@ -60,16 +60,13 @@ const VARIANT_PANEL_COMBO_W: f32 = 180.0;
 impl RegionEditHost {
     /// Draws the engine picker: toggle buttons in one row per non-empty section (§13.1).
     ///
-    /// Disabled as a whole for TWO independent reasons, each with its own tooltip, because
-    /// "the button is grey" is not a reason a user can act on:
-    /// - the frame is locked (D15): engines declare different mask layers, so a switch would
-    ///   have to discard painted work;
-    /// - the selected engine says a switch is unsafe right now
-    ///   ([`AiEngine::switch_block_reason`]) — a model job on its own bundle, which no frame
-    ///   state describes.
-    ///
-    /// The frame lock is tested FIRST and keeps its own wording: it is the older and more
-    /// specific rule, and an engine that is merely busy must not restate it.
+    /// Each button is enabled on its OWN answer of the one switch rule
+    /// ([`RegionEditHost::engine_switch_refusal`], also enforced by `select_engine`), whose text
+    /// is that button's disabled tooltip, because "the button is grey" is not a reason a user
+    /// can act on: work in flight closes every other button, the selected engine's own refusal
+    /// ([`AiEngine::switch_block_reason`], a model job on its bundle) likewise, and a frame that
+    /// holds work closes only the engines that declare another number of mask layers. The
+    /// selected engine's button never closes on the rule: clicking it is no switch.
     ///
     /// Each engine's button is ALSO gated on the local runtimes it can run on
     /// ([`AiEngine::ai_requirement`], strict `AiCaps`): an `AiButton` that explains the missing
@@ -87,30 +84,19 @@ impl RegionEditHost {
         if !engine_picker_shown(self.engines.len()) {
             return false;
         }
-        let locked = !self.frame.lock().is_free();
-        // Read once per draw, before the rows borrow `self.engines`: it is `Option<String>`,
-        // not `Copy`, and the rows need it for every button's disabled tooltip.
-        let switch_blocked = if locked { None } else { self.switch_block_reason() };
-        // Borrowed, not cloned: `t!` hands out a `&'static str` and the engine's reason lives
-        // in the local above, so a per-frame allocation buys nothing here.
-        let disabled_hint: &str = match switch_blocked.as_deref() {
-            Some(reason) => reason,
-            None => t!("cleaning.tools.area_editor.engine_locked_hint"),
-        };
-        let enabled = !locked && switch_blocked.is_none();
-        // One snapshot for every row: whether a disabled button owes the lock's reason or the
-        // `AiButton`'s own runtime reason.
+        // One snapshot for every row: whether a disabled button owes the switch rule's reason or
+        // the `AiButton`'s own runtime reason.
         let caps = AiCaps::current();
         let mut requested: Option<usize> = None;
         for section in ENGINE_SECTIONS {
-            // Captions are resolved here, before the row closure, so the closure borrows only
-            // this local list and not `self.engines`.
-            let entries: Vec<(usize, String, Option<AiRequirement>)> = self
+            // Captions and refusals are resolved here, before the row closure, so the closure
+            // borrows only this local list and not `self`.
+            let entries: Vec<(usize, String, Option<AiRequirement>, Option<String>)> = self
                 .engines
                 .iter()
                 .enumerate()
                 .filter(|(_, engine)| engine.section() == section)
-                .map(|(idx, engine)| (idx, engine.title(), engine.ai_requirement()))
+                .map(|(idx, engine)| (idx, engine.title(), engine.ai_requirement(), self.engine_switch_refusal(idx)))
                 .collect();
             if entries.is_empty() {
                 continue;
@@ -124,14 +110,16 @@ impl RegionEditHost {
                 // break a long engine name over two LINES instead of moving its button to the
                 // next ROW — the same fix `tab.rs::draw_tool_button_rows` makes.
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                for (idx, title, requirement) in entries {
+                for (idx, title, requirement, refusal) in entries {
                     let selected = idx == self.selected;
+                    let enabled = refusal.is_none();
+                    let disabled_hint = refusal.unwrap_or_default();
                     let response = match requirement {
                         Some(requirement) => {
                             let drawn = AiButton::new(title, requirement).selected(selected).and_enabled(enabled).draw(ui);
-                            // The `AiButton` names an unmet runtime itself; the lock's reason is
-                            // added only when the runtime is there and the lock alone closes it.
-                            if requirement.satisfied(&caps) { drawn.response.on_disabled_hover_text(disabled_hint) } else { drawn.response }
+                            // The `AiButton` names an unmet runtime itself; the switch rule's reason
+                            // is added only when the runtime is there and the rule alone closes it.
+                            if requirement.satisfied(&caps) && !enabled { drawn.response.on_disabled_hover_text(disabled_hint) } else { drawn.response }
                         }
                         None => ui.add_enabled(enabled, egui::Button::new(title).selected(selected)).on_disabled_hover_text(disabled_hint),
                     };
