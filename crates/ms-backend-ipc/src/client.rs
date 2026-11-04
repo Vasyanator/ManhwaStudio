@@ -8,7 +8,11 @@ connected `BackendStream` plus a background reader thread that decodes frames
 
 - `response`/`error`/`progress` frames are routed to the caller registered for
   that `id` (a `Mutex<HashMap<u64, Sender<RouterMsg>>>`);
-- `event{id:0}` frames are fanned out to per-topic subscribers.
+- `event{id:0}` frames are fanned out to per-topic subscribers — except `topic: "log"`, the
+  backend's forwarded log records, which go to the process-wide sink of `remote_log` (never to
+  a topic subscriber), with one malformed frame per connection reported instead of panicking.
+  A replayed record already delivered on the same endpoint is skipped there, so a reconnect does
+  not append the backend's startup ring to `last.log` again.
 
 The handshake (`connect`) sends `hello{v}` and awaits the server `hello`, failing
 fast on a protocol-version mismatch. Requests are issued via `call` (blocking
@@ -321,6 +325,15 @@ struct Shared {
     /// `shutdown()` is called here, and the reader thread (blocked in `read_frame`
     /// on its own clone of the same socket) unblocks with EOF and exits.
     shutdown_handle: Mutex<Option<BackendStream>>,
+    /// Set when the first malformed `log` event of this connection was warned about; reset on
+    /// every (re)connect. A backend that emits a malformed log frame at frame rate must not
+    /// flood `last.log` with one warning per frame.
+    log_frame_warned: AtomicBool,
+    /// The backend this client dials, in the transport's display form (`unix:<path>` /
+    /// `ws://127.0.0.1:<port>`, never the WS token). Key of the remote-log replay dedup, which
+    /// must not reset on a reconnect (`Shared` survives one) but must start over for another
+    /// backend endpoint.
+    log_target: String,
 }
 
 impl Drop for Shared {
@@ -355,8 +368,10 @@ impl BackendClient {
     /// running), handshake I/O failure, or version mismatch.
     pub fn connect() -> Result<Self, String> {
         let endpoint = current_backend_endpoint()?;
+        let log_target = endpoint.to_string();
         let shared = Arc::new(Shared {
             endpoint,
+            log_target,
             write_half: Mutex::new(None),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
@@ -366,6 +381,7 @@ impl BackendClient {
             backend_version: Mutex::new(None),
             generation: AtomicU64::new(0),
             shutdown_handle: Mutex::new(None),
+            log_frame_warned: AtomicBool::new(false),
         });
         let client = BackendClient { shared };
         client.establish()?;
@@ -396,7 +412,13 @@ impl BackendClient {
         // thread is not running yet, so we read the hello reply inline here.
         {
             let mut wh = write_half;
-            write_frame(&mut wh, &protocol::hello_header(), &[])
+            // The log-forwarding opt-in rides on the handshake, which is the ONLY step every
+            // connection runs (reconnects included), so a reconnected client re-requests it
+            // automatically. It is omitted entirely when no sink is installed, keeping the
+            // hello byte-identical to the pre-forwarding one.
+            let hello_header =
+                protocol::hello_header_with_log_forward(crate::remote_log::hello_log_forward());
+            write_frame(&mut wh, &hello_header, &[])
                 .map_err(|err| tf!("backend_ipc.client.hello_send_error", err = err))?;
 
             let hello = read_frame(&mut read_half)
@@ -412,12 +434,23 @@ impl BackendClient {
             // Diagnostic only: the program version is NEVER compared with the backend's.
             // Compatibility is decided solely by `PROTOCOL_VERSION` in `verify_hello` above.
             // Logging both halves keeps a mixed installation identifiable from `last.log`.
+            // `log_forward` is the server's answer to the opt-in: `off` (not requested),
+            // `own` (it is our child; its stderr already reaches this log) or `on` (its records
+            // will arrive as `log` events).
+            let reported_log_forward = hello
+                .header
+                .get(protocol::HEADER_LOG_FORWARD)
+                .and_then(Value::as_str)
+                .unwrap_or("<not reported>");
             ms_log::runtime_log::log_info(format!(
-                "[backend_ipc] handshake ok: protocol={} studio_version={} backend_version={}",
+                "[backend_ipc] handshake ok: protocol={} studio_version={} backend_version={} log_forward={}",
                 protocol::PROTOCOL_VERSION,
                 super::studio_version(),
-                reported_backend_version.unwrap_or("<not reported>")
+                reported_backend_version.unwrap_or("<not reported>"),
+                reported_log_forward
             ));
+            // A new connection gets one malformed-log-frame warning again.
+            self.shared.log_frame_warned.store(false, Ordering::SeqCst);
 
             *self.shared.write_half.lock().unwrap() = Some(wh);
             *self.shared.shutdown_handle.lock().unwrap() = Some(shutdown_handle);
@@ -900,7 +933,14 @@ fn route_frame(shared: &Arc<Shared>, frame: Frame) {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            dispatch_event(shared, &topic, frame.header);
+            // Forwarded backend records are not a general topic: they go to the process-wide
+            // remote-log sink only, so a `subscribe(TOPIC_LOG)` never mixes them with other
+            // event traffic (and never duplicates a sink consumer).
+            if topic == protocol::TOPIC_LOG {
+                route_log_event(shared, &frame.header);
+            } else {
+                dispatch_event(shared, &topic, frame.header);
+            }
         }
         protocol::KIND_PROGRESS => {
             let id = frame_id(&frame.header);
@@ -953,6 +993,27 @@ fn send_to_pending(shared: &Arc<Shared>, id: u64, msg: RouterMsg) {
     };
     if let Some(tx) = sender {
         let _ = tx.send(msg);
+    }
+}
+
+/// Routes one `log` event to the process-wide remote-log sink, dropping (and warning ONCE per
+/// connection about) a malformed frame and skipping a replayed record this process already
+/// delivered on the same backend endpoint (see `remote_log::is_duplicate_replay`).
+///
+/// Log frames are written by the backend's forwarder thread at logging rate, so a defect must
+/// neither panic nor repeat: the first malformed frame of a connection is logged, the rest are
+/// dropped silently until the next (re)connect.
+fn route_log_event(shared: &Arc<Shared>, header: &Value) {
+    let Err(err) = crate::remote_log::deliver_log_event(header, &shared.log_target) else {
+        return;
+    };
+    // `swap` makes the warning one-shot per connection: only the first caller sees `false`.
+    if !shared.log_frame_warned.swap(true, Ordering::SeqCst) {
+        // Only the typed reason: the header itself may hold a 64 KiB message.
+        ms_log::runtime_log::log_warn(format!(
+            "[backend_ipc] v2 reader dropped a malformed `log` event (further ones are silent \
+             until the next connect): {err}"
+        ));
     }
 }
 
@@ -1013,6 +1074,7 @@ pub fn shared_client() -> Result<BackendClient, String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::remote_log::{RemoteLogBuffer, RemoteLogLine};
     use serde_json::json;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
@@ -1170,8 +1232,10 @@ mod tests {
     /// the production `current_backend_endpoint` selection), so tests can inject any
     /// transport (Unix path or loopback WS).
     fn connect_to(endpoint: BackendEndpoint) -> BackendClient {
+        let log_target = endpoint.to_string();
         let shared = Arc::new(Shared {
             endpoint,
+            log_target,
             write_half: Mutex::new(None),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
@@ -1181,6 +1245,7 @@ mod tests {
             backend_version: Mutex::new(None),
             generation: AtomicU64::new(0),
             shutdown_handle: Mutex::new(None),
+            log_frame_warned: AtomicBool::new(false),
         });
         let client = BackendClient { shared };
         client.establish().expect("handshake with test server");
@@ -1570,6 +1635,347 @@ mod tests {
 
         drop(client);
         drop(server);
+    }
+
+    // ========================================================================
+    // Remote-log forwarding (`PROTOCOL.md` §7 (`log` payload); see `crates/ms-backend-ipc/src/remote_log.rs`).
+    // ------------------------------------------------------------------------
+    // The sink and the own launch id are process-wide, while `cargo test` runs test functions
+    // as threads of ONE process: every test below holds this lock, so their global state cannot
+    // interleave.
+    static REMOTE_LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Installs a sink for the current test and returns it.
+    fn install_test_sink() -> Arc<RemoteLogBuffer> {
+        let sink = Arc::new(RemoteLogBuffer::new(1024));
+        crate::remote_log::set_remote_log_sink(Arc::clone(&sink));
+        sink
+    }
+
+    /// Waits up to `timeout` for the next line of `sink`. The buffer never blocks a consumer,
+    /// so this polls (the reader thread delivers asynchronously).
+    fn next_line(sink: &RemoteLogBuffer, timeout: Duration) -> Option<RemoteLogLine> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(line) = sink.drain(1).into_iter().next() {
+                return Some(line);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A multi-connection throwaway backend for the remote-log tests: it records every client
+    /// `hello` and answers `test.emit_log` with a record frame, a dropped-records frame and a
+    /// malformed frame BEFORE the terminal response, so the reader routes them in that order.
+    struct LogTestServer {
+        path: PathBuf,
+        hellos: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl LogTestServer {
+        fn start() -> Self {
+            let unique = format!(
+                "manhwastudio_v2_log_test_{}_{}",
+                std::process::id(),
+                web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let path = std::env::temp_dir().join(unique);
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path).expect("bind log test listener");
+            let hellos = Arc::new(Mutex::new(Vec::new()));
+            let hellos_for_thread = Arc::clone(&hellos);
+
+            // Detached accept loop: it serves every (re)connect of the test and dies with the
+            // process, like `CountingServer`.
+            let _ = thread::spawn(move || {
+                loop {
+                    let Ok((conn, _addr)) = listener.accept() else {
+                        break;
+                    };
+                    let hellos = Arc::clone(&hellos_for_thread);
+                    let _ = thread::spawn(move || serve_log_test_connection(conn, hellos));
+                }
+            });
+
+            Self { path, hellos }
+        }
+
+        /// The `hello` headers received so far, one per accepted connection.
+        fn hello_headers(&self) -> Vec<Value> {
+            self.hellos.lock().expect("log test hello list").clone()
+        }
+    }
+
+    impl Drop for LogTestServer {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Serves one connection of [`LogTestServer`]: records the hello, then echoes requests,
+    /// scripting the log frames for `test.emit_log`.
+    fn serve_log_test_connection(
+        conn: std::os::unix::net::UnixStream,
+        hellos: Arc<Mutex<Vec<Value>>>,
+    ) {
+        let mut read = match conn.try_clone() {
+            Ok(read) => read,
+            Err(_) => return,
+        };
+        let mut write = conn;
+        let Ok(hello) = read_frame(&mut read) else {
+            return;
+        };
+        hellos
+            .lock()
+            .expect("log test hello list")
+            .push(hello.header);
+        let reply = json!({
+            "v": crate::protocol::PROTOCOL_VERSION, "id": 0, "kind": "hello",
+            "backend_version": "9.9.9", "log_forward": "on"
+        });
+        if write_frame(&mut write, &reply, &[]).is_err() {
+            return;
+        }
+        while let Ok(frame) = read_frame(&mut read) {
+            let kind = frame
+                .header
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let id = frame.header.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let method = frame
+                .header
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if kind != "request" {
+                continue;
+            }
+            if method == "test.emit_log" {
+                let events = [
+                    json!({
+                        "v": crate::protocol::PROTOCOL_VERSION, "id": 0, "kind": "event",
+                        "topic": "log", "ts_unix_s": 1_700_000_000.5, "level": "WARNING",
+                        "logger": "modules.ai_backend.ipc.dispatcher", "message": "slow reader",
+                        "exc_text": "Traceback (most recent call last):\nValueError: bad",
+                        "thread": "MainThread", "replay": true
+                    }),
+                    json!({
+                        "v": crate::protocol::PROTOCOL_VERSION, "id": 0, "kind": "event",
+                        "topic": "log", "ts_unix_s": 1_700_000_001.0, "dropped": 7
+                    }),
+                    json!({
+                        "v": crate::protocol::PROTOCOL_VERSION, "id": 0, "kind": "event",
+                        "topic": "log", "level": 42, "message": 43
+                    }),
+                ];
+                for event in events {
+                    if write_frame(&mut write, &event, &[]).is_err() {
+                        return;
+                    }
+                }
+            }
+            if method == "test.emit_log_one" {
+                // Scripted single record: the replay test drives timestamps and the
+                // replay flag through the request fields.
+                let ts = frame.header.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+                let replay = frame
+                    .header
+                    .get("replay")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let event = json!({
+                    "v": crate::protocol::PROTOCOL_VERSION, "id": 0, "kind": "event",
+                    "topic": "log", "ts_unix_s": ts, "level": "INFO", "logger": "root",
+                    "message": format!("record at {ts}"), "replay": replay
+                });
+                if write_frame(&mut write, &event, &[]).is_err() {
+                    return;
+                }
+            }
+            let resp = json!({
+                "v": crate::protocol::PROTOCOL_VERSION, "id": id, "kind": "response",
+                "status": "ok", "echo": method
+            });
+            if write_frame(&mut write, &resp, &frame.blob).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The `hello` asks for forwarding exactly when a sink is installed, carrying our own
+    /// backend's launch id and the default `info` level.
+    #[test]
+    fn hello_requests_log_forward_only_with_a_sink() {
+        let _serial = REMOTE_LOG_TEST_LOCK.lock().expect("serialize the remote-log tests");
+        crate::remote_log::clear_for_tests();
+        let server = LogTestServer::start();
+
+        let _sink = install_test_sink();
+        crate::remote_log::set_own_backend_launch_id(Some("own-launch".to_string()));
+        let client = connect_to_path(server.path.clone());
+        let hellos = server.hello_headers();
+        assert_eq!(hellos.len(), 1, "one connection");
+        assert_eq!(
+            hellos[0].get("log_forward"),
+            Some(&json!({ "launch_id": "own-launch", "min_level": "info" })),
+            "a sink makes the hello request forwarding for our own child"
+        );
+        drop(client);
+
+        // Without a sink the hello is the pre-forwarding shape: no field at all.
+        crate::remote_log::clear_for_tests();
+        let client = connect_to_path(server.path.clone());
+        let hellos = server.hello_headers();
+        assert_eq!(hellos.len(), 2, "the reconnect is a second connection");
+        assert!(
+            hellos[1].get("log_forward").is_none(),
+            "no sink, no opt-in: {:?}",
+            hellos[1]
+        );
+        drop(client);
+        crate::remote_log::clear_for_tests();
+    }
+
+    /// A `log` event reaches the sink typed, is never delivered to general topic subscribers,
+    /// and a malformed frame is dropped (one warning per connection, not one panic).
+    #[test]
+    fn log_event_reaches_the_sink_typed() {
+        let _serial = REMOTE_LOG_TEST_LOCK.lock().expect("serialize the remote-log tests");
+        crate::remote_log::clear_for_tests();
+        let server = LogTestServer::start();
+        let sink = install_test_sink();
+        let client = connect_to_path(server.path.clone());
+        // A general subscriber must stay silent: `log` frames bypass the topic fan-out.
+        let generic = client.subscribe(crate::protocol::TOPIC_LOG);
+
+        client
+            .call("test.emit_log", json!({}), &[], Duration::from_secs(5))
+            .expect("emit_log call");
+
+        let record = next_line(&sink, Duration::from_secs(5))
+            .expect("the forwarded record reaches the sink");
+        assert_eq!(record.level, "WARNING");
+        assert_eq!(record.logger, "modules.ai_backend.ipc.dispatcher");
+        assert_eq!(record.message, "slow reader");
+        assert_eq!(
+            record.exc_text.as_deref(),
+            Some("Traceback (most recent call last):\nValueError: bad")
+        );
+        assert!(record.replay);
+        assert_eq!(record.dropped, 0);
+        assert!((record.ts_unix_s - 1_700_000_000.5).abs() < 1e-6);
+
+        let dropped = next_line(&sink, Duration::from_secs(5))
+            .expect("the dropped-records frame reaches the sink");
+        assert_eq!(dropped.dropped, 7);
+        assert!(!dropped.is_record());
+
+        // The malformed third frame was dropped, not forwarded and not panicking.
+        assert!(next_line(&sink, Duration::from_millis(200)).is_none());
+        // The warning gate is per connection and has fired exactly once for the two defects.
+        assert!(client.shared.log_frame_warned.load(Ordering::SeqCst));
+
+        // Nothing reached the general topic subscriber.
+        assert!(generic.recv_timeout(Duration::from_millis(200)).is_err());
+
+        drop(client);
+        crate::remote_log::clear_for_tests();
+    }
+
+    /// A reconnect re-runs the handshake, so the opt-in is sent again on the new connection.
+    #[test]
+    fn reconnect_re_requests_log_forward() {
+        let _serial = REMOTE_LOG_TEST_LOCK.lock().expect("serialize the remote-log tests");
+        crate::remote_log::clear_for_tests();
+        let server = LogTestServer::start();
+        let _sink = install_test_sink();
+        crate::remote_log::set_own_backend_launch_id(Some("own-launch".to_string()));
+        let client = connect_to_path(server.path.clone());
+        assert_eq!(server.hello_headers().len(), 1);
+
+        // Mark the connection dead WITHOUT closing the socket (as the reconnect-lock test does),
+        // so the next call runs `establish()` again.
+        *client.shared.write_half.lock().unwrap() = None;
+        client.shared.alive.store(false, Ordering::SeqCst);
+        client
+            .call("test.echo", json!({}), b"x", Duration::from_secs(5))
+            .expect("call after reconnect");
+
+        let hellos = server.hello_headers();
+        assert_eq!(hellos.len(), 2, "the reconnect sent a second hello");
+        assert_eq!(
+            hellos[1].get("log_forward"),
+            Some(&json!({ "launch_id": "own-launch", "min_level": "info" })),
+            "the reconnected hello asks again"
+        );
+
+        drop(client);
+        crate::remote_log::clear_for_tests();
+    }
+
+    /// A reconnect replays the backend's startup ring. A record this process already delivered
+    /// is skipped; a record logged during the outage (replayed, but newer) and a live record
+    /// still reach the sink.
+    #[test]
+    fn reconnect_skips_already_delivered_replayed_records() {
+        let _serial = REMOTE_LOG_TEST_LOCK.lock().expect("serialize the remote-log tests");
+        crate::remote_log::clear_for_tests();
+        let server = LogTestServer::start();
+        let sink = install_test_sink();
+        let client = connect_to_path(server.path.clone());
+
+        // Emits one scripted record and asserts it reaches the sink.
+        let emit = |ts: f64, replay: bool| {
+            client
+                .call(
+                    "test.emit_log_one",
+                    json!({ "ts": ts, "replay": replay }),
+                    &[],
+                    Duration::from_secs(5),
+                )
+                .expect("test.emit_log_one call");
+            let line = next_line(&sink, Duration::from_secs(5)).expect("the record reaches the sink");
+            assert!((line.ts_unix_s - ts).abs() < 1e-6);
+        };
+
+        emit(1_700_000_100.0, true);
+        emit(1_700_000_100.5, true);
+        emit(1_700_000_101.0, false);
+
+        // Force the reconnect path WITHOUT closing the socket, as
+        // `reconnect_re_requests_log_forward` does.
+        *client.shared.write_half.lock().unwrap() = None;
+        client.shared.alive.store(false, Ordering::SeqCst);
+        client
+            .call("test.echo", json!({}), b"x", Duration::from_secs(5))
+            .expect("call after reconnect");
+
+        // The new connection replays the same startup ring: both records were delivered above.
+        for ts in [1_700_000_100.0, 1_700_000_100.5] {
+            client
+                .call("test.emit_log_one", json!({ "ts": ts, "replay": true }), &[], Duration::from_secs(5))
+                .expect("replayed record call");
+        }
+        assert!(
+            next_line(&sink, Duration::from_millis(300)).is_none(),
+            "the replayed startup ring must not be appended to last.log a second time"
+        );
+
+        // A record logged while we were disconnected is replayed, but is new to this process.
+        emit(1_700_000_101.5, true);
+        // A live record always passes.
+        emit(1_700_000_102.0, false);
+
+        drop(client);
+        crate::remote_log::clear_for_tests();
     }
 
     // ========================================================================

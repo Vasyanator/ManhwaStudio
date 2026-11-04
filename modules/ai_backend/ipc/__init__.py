@@ -13,6 +13,8 @@ This package contains the complete framed IPC implementation:
 - `frame_ws_server.py`: token-authenticated WebSocket fallback transport
   (`run_frame_ws_server`); same dispatcher/handler stack, different carrier.
 - `events.py`: thread-safe event bus for server-initiated `event` frames.
+- `log_stream.py`: per-connection forwarding of the backend's log records
+  (opt-in at `hello`).
 - `registry.py`: method handler registry (`register`/`get_handler`).
 - `handlers/`: one module per method group, each self-registering at import.
 

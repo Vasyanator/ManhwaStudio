@@ -18,8 +18,9 @@ Main responsibilities:
   it (`RateEstimator`, `RateSource`, `transfer_status`);
 - parse a streamed progress frame (`parse_progress_frame`) and what a large-model run's
   answer says about a degraded run (`parse_degraded`);
-- run one streaming backend call whose id a cancel can reach (`stream_call`), and ask the
-  backend to stop one (`spawn_backend_cancel`) through the STICKY per-operation handshake
+- run one streaming backend call whose id a cancel can reach (`stream_call`), handing a
+  large-model run's memory-record frame to `ms_local_ai::memory_report::record` instead of the
+  bar (`route_frame`), and ask the backend to stop one (`spawn_backend_cancel`) through the STICKY per-operation handshake
   (`CallControl` in the `ProgressClaim`: the id and the cancel meet in either order, one backend
   cancel goes out);
 - keep a cancelled operation counted as busy until its worker ends (`AbandonedJobs`);
@@ -48,6 +49,7 @@ DRAWING of the bar (`draw_stream_progress`) lives in `stream_progress_ui.rs`. Ev
 use ms_backend_ipc::{self as backend_ipc, CallError};
 use ms_local_ai::backend_health::ai_backend_offline_error;
 use ms_local_ai::large_models::{FailureKind, LargeModelStep, RamStep, VramStep};
+use ms_local_ai::memory_report;
 use ms_thread as thread;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -760,7 +762,12 @@ pub(in crate::tools::ai_editor::engines) fn parse_progress_frame(header: &Value)
 /// Streaming call to `method`. Each `progress` frame carries `phase`/`step`/`total`/
 /// `label` in the header and no preview blob — the same shape for a generation, a model
 /// download and every other long operation, which is why they all go through here. A
-/// download additionally fills [`ProgressFrame::file`].
+/// download additionally fills [`ProgressFrame::file`]. The one exception is a large-model
+/// run's memory-record frame (`memory_report` in the header, protocol 31): it goes to
+/// `memory_report::record` (both logs) and never reaches `on_progress` ([`route_frame`]).
+///
+/// Blocking: called only on an engine's worker thread, never the GUI thread (the record is
+/// rendered and logged here too, off the GUI thread).
 ///
 /// `on_started` receives the IPC id of the request as soon as it is on the wire; the
 /// progress state keeps it so a cancel can stop the work backend-side. This is why the call is
@@ -791,12 +798,24 @@ where
     on_started(handle.id());
     handle
         .wait_streaming(
-            |progress_header, _preview_blob| {
-                on_progress(parse_progress_frame(progress_header));
-            },
+            |progress_header, _preview_blob| route_frame(progress_header, |report| memory_report::record(method, report), &mut on_progress),
             frame_timeout,
         )
         .map_err(map_call_error)
+}
+
+/// Hands one streamed frame header to its consumer: a memory-record frame to `on_report`
+/// (never to the bar: it carries no counters), every other frame, parsed, to `on_progress`.
+fn route_frame<R, F>(header: &Value, on_report: R, on_progress: &mut F)
+where
+    R: FnOnce(&Value),
+    F: FnMut(ProgressFrame),
+{
+    if memory_report::is_report_frame(header) {
+        on_report(header);
+    } else {
+        on_progress(parse_progress_frame(header));
+    }
 }
 
 /// The user-facing message of a failed backend call, under the name the engines use: the one
@@ -1369,6 +1388,30 @@ mod tests {
         assert_eq!(sent.lock().expect("record").len(), 1, "and its id is not cancelled");
         retire_progress_generation(&progress, "test");
         assert_eq!(*sent.lock().expect("record"), vec![41, 42], "a cancel after the id is sent at once");
+    }
+
+    /// A memory-record frame reaches only the record consumer, never the bar; the progress
+    /// frames around it are parsed as always, in order.
+    #[test]
+    fn a_memory_report_frame_never_reaches_the_progress_callback() {
+        let frames = [
+            json!({ "phase": "generate", "step": 3, "total": 4 }),
+            json!({ "memory_report": { "schema": 1, "owner": "FLUX.3 klein" } }),
+            json!({ "phase": "generate", "step": 4, "total": 4 }),
+        ];
+        let mut reports: Vec<Value> = Vec::new();
+        let mut progress: Vec<(String, u64, u64)> = Vec::new();
+        let mut on_progress = |frame: ProgressFrame| progress.push((frame.phase, frame.step, frame.total));
+        for header in &frames {
+            route_frame(header, |report| reports.push(report.clone()), &mut on_progress);
+        }
+        assert_eq!(progress, vec![("generate".to_string(), 3, 4), ("generate".to_string(), 4, 4)]);
+        assert_eq!(reports, vec![frames[1].clone()], "the whole header goes to the record consumer");
+
+        // Even a malformed record is the consumer's to log, never a zero-step bar frame.
+        let mut malformed = 0;
+        route_frame(&json!({ "memory_report": null }), |_| malformed += 1, &mut |_| panic!("not a progress frame"));
+        assert_eq!(malformed, 1);
     }
 
     /// An abandoned job keeps the engine busy until its worker answers or ends.

@@ -1063,7 +1063,12 @@ class ProgressFramesGolden(_RigCase):
         with Image.open(io.BytesIO(blob)) as decoded:
             pixels = {"size": decoded.size, "sha256": _pixels_sha256(decoded), "image_len_matches": answer.pop("image_len") == len(blob)}
         # `v` is the protocol version, a fact of the wire and not of FLUX.3: a bump must not read as a regression.
-        frames = [{key: value for key, value in frame.items() if key != "v"} for frame in dispatcher.frames]
+        # The run's memory record (protocol 31): exactly one, the last frame before the terminal. Its
+        # figures are machine and time facts, so it is checked here and left out of the golden.
+        reports = [index for index, frame in enumerate(dispatcher.frames) if "memory_report" in frame]
+        self.assertEqual(reports, [len(dispatcher.frames) - 1])
+        self.assertEqual(dispatcher.frames[-1]["memory_report"]["schema"], 1)
+        frames = [{key: value for key, value in frame.items() if key != "v"} for frame in dispatcher.frames if "memory_report" not in frame]
         self.check("wire_run", _plain({"answer": answer, "image": pixels, "frames": frames}, self.root))
 
 

@@ -21,7 +21,10 @@ with every model library (`prompt_cache_handlers.py`) over
 Streaming: like ``inpaint.flux_fill`` the handler pushes ``progress{id}`` frames
 via the dispatcher's ``ProgressEmitter`` (``HandlerContext.progress_emitter``),
 with a ``phase`` header field that is ``"load"`` (component being built) or
-``"generate"`` (denoising step). No preview blob is ever sent.
+``"generate"`` (denoising step). No preview blob is ever sent. Every admitted
+run also streams ONE memory-record frame (``{memory_report: ...}``, no counters;
+``streaming.memory_report_forwarder``, ``PROTOCOL.md`` §5.10) before the
+terminal frame, on success and failure alike.
 
 Blob convention (the other inpaint methods' two segments, plus one optional):
     request blob = region_png ++ mask_png [++ reference_png]
@@ -66,7 +69,7 @@ from ..protocol import (
 )
 from ..registry import HandlerContext, Interrupted, register
 from .prompt_cache_handlers import handle_build, handle_export, handle_import, handle_list, require_non_empty_str
-from .streaming import progress_forwarder, require_params, require_segment_len
+from .streaming import memory_report_forwarder, progress_forwarder, require_params, require_segment_len
 
 #: The settings reported back as `applied` (`PROTOCOL.md §5.4`): the ones the
 #: client persists after a run. Every name here is present in every response.
@@ -126,6 +129,7 @@ def _handle_inpaint_flux2_klein(
             reference_bytes=reference_png,
             params=params_raw,
             progress_callback=on_progress,
+            memory_report=memory_report_forwarder(ctx, METHOD_INPAINT_FLUX2_KLEIN),
         )
     except (ValueError, FileNotFoundError):
         raise
@@ -145,7 +149,7 @@ def _handle_inpaint_flux2_klein(
         "oom_recovered": bool(result.get("oom_recovered", False)),
         # Every flag, always: the client persists `applied` after a run
         # (`Flux2AppliedFlags` in
-        # `crates/ms-tab-cleaning/src/tools/ai_editor/engines/flux2_klein/progress.rs`).
+        # `crates/ms-tab-cleaning/src/tools/ai_editor/engines/flux2_klein/run_outcome.rs`).
         "applied": {name: bool(applied.get(name, False)) for name in _APPLIED_FLAGS},
         # The EFFECTIVE value (false under `whole_region`), reported beside
         # `applied` rather than inside it: `applied` is persisted into the user's

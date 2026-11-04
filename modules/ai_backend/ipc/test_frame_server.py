@@ -12,7 +12,8 @@ Covers:
 - permissions: the bound socket file has `0o600` perms on POSIX;
 - stop: `stop_event.set()` causes `run_frame_server` to return promptly;
 - concurrency: two concurrent client connections each complete a
-  `hello` + `health` round trip.
+  `hello` + `health` round trip;
+- log forwarding: a `log_forward` hello gets `log` event frames over the socket.
 
 All tests run without torch or any AI model dependency (the `health` method
 only reads the injected snapshot getter).
@@ -20,12 +21,14 @@ only reads the injected snapshot getter).
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 import stat
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -33,6 +36,7 @@ import pytest
 from modules.ai_backend.ipc.framing import read_frame, write_frame
 from modules.ai_backend.ipc.frame_server import FrameBackendInstanceError, run_frame_server
 from modules.ai_backend.ipc.protocol import PROTOCOL_VERSION
+from modules.ai_backend.ipc.log_stream import LogHub
 
 BACKEND_VERSION = "smoke-1.0"
 
@@ -256,3 +260,48 @@ def test_two_concurrent_clients_both_complete(server_socket) -> None:
     for hdr in results:
         assert hdr["service"] == "mf_ai_backend"
         assert hdr["backend_version"] == BACKEND_VERSION
+
+
+def test_log_forward_over_the_unix_transport(tmp_sock) -> None:
+    """A foreign-launch client gets the backend's log records as `log` events."""
+    logger = logging.getLogger(f"test.frame_server.log.{uuid.uuid4().hex}")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    hub = LogHub("own-id")
+    hub.install(logger)
+    stop_event = threading.Event()
+    t = threading.Thread(
+        target=run_frame_server,
+        args=(None, tmp_sock, stop_event),
+        kwargs={
+            "backend_version": BACKEND_VERSION,
+            "get_health_snapshot": _make_snapshot,
+            "log_hub": hub,
+        },
+        daemon=True,
+    )
+    t.start()
+    client = None
+    try:
+        _wait_for_socket(tmp_sock)
+        client = _connect(tmp_sock)
+        client.settimeout(5.0)
+        r = client.makefile("rb", buffering=0)
+        w = client.makefile("wb", buffering=0)
+        write_frame(
+            w,
+            {"v": PROTOCOL_VERSION, "id": 0, "kind": "hello", "log_forward": {"launch_id": "other"}},
+        )
+        hello_hdr, _ = read_frame(r)
+        assert hello_hdr["log_forward"] == "on"
+        logger.warning("over the socket")
+        event, _ = read_frame(r)
+        assert event["kind"] == "event"
+        assert event["topic"] == "log"
+        assert event["message"] == "over the socket"
+    finally:
+        if client is not None:
+            client.close()
+        stop_event.set()
+        t.join(timeout=5.0)
+        hub.uninstall(logger)

@@ -4,7 +4,8 @@ File: modules/ai_backend/ipc/handlers/test_edit_engine.py
 Purpose:
 Unit tests for `edit_engine.py` and `region_blob.py` with a stand-in model: method
 names reach the refusals and cancel texts, the blob split, the run / status /
-unload bodies. FLUX.3's refusal texts are pinned by
+unload bodies, the memory-record frame (named by the method, before the
+terminal on success, refusal and cancel). FLUX.3's refusal texts are pinned by
 `inpaint/flux3_klein/test_refactor_goldens.py`.
 """
 
@@ -15,6 +16,7 @@ import unittest
 from types import SimpleNamespace
 from typing import Any
 
+from modules.ai_backend.ipc.dispatcher import ProgressEmitter
 from modules.ai_backend.ipc.handlers.edit_engine import register_edit_engine
 from modules.ai_backend.ipc.handlers.region_blob import split_region_blob
 from modules.ai_backend.ipc.registry import METHOD_HANDLERS, HandlerContext, Interrupted, get_handler
@@ -54,12 +56,18 @@ class EngineTests(unittest.TestCase):
         self.ctx = HandlerContext(state=SimpleNamespace(engine=service), events=None, get_health_snapshot=dict)
         self.header = {"image_len": 1, "mask_len": 1, "params": {"x": 1}}
         self.cancel = threading.Event()
+        self.sinks: list[Any] = []
 
-    def _edit(self, service: Any, image: bytes, mask: bytes, references: list[bytes], params: dict[str, Any], *, progress_callback: Any, should_cancel: Any) -> dict[str, Any]:
+    def _edit(self, service: Any, image: bytes, mask: bytes, references: list[bytes], params: dict[str, Any], *, progress_callback: Any, should_cancel: Any, memory_report: Any) -> dict[str, Any]:
         self.calls.append((image, mask, references, params, should_cancel))
-        if isinstance(self.outcome, BaseException):
-            raise self.outcome
-        return dict(self.outcome)
+        self.sinks.append(memory_report)
+        try:
+            if isinstance(self.outcome, BaseException):
+                raise self.outcome
+            return dict(self.outcome)
+        finally:
+            # As the service does: the record goes out inside the run, before it returns or raises.
+            memory_report.emit({"schema": 1, "outcome": "failed" if isinstance(self.outcome, BaseException) else "ok"})
 
     def _run(self) -> tuple[dict[str, Any], bytes]:
         handler = get_handler(RUN)
@@ -96,6 +104,26 @@ class EngineTests(unittest.TestCase):
         register_edit_engine(run_method=RUN, status_method=STATUS, unload_method=UNLOAD, service_of=lambda ctx: ctx.state.engine, edit_region=edit_then_fail, canceled=lambda: Canceled, max_references=1)
         with self.assertRaisesRegex(Interrupted, "^test.engine canceled"):
             self._run()
+
+    def _streamed(self) -> list[dict[str, Any]]:
+        """Run with a recording emitter; answers the frames written before the handler returned or raised."""
+        frames: list[dict[str, Any]] = []
+        self.ctx.progress_emitter = ProgressEmitter(SimpleNamespace(_write=lambda header, blob=b"": frames.append(dict(header))), 9)  # type: ignore[attr-defined]
+        try:
+            self._run()
+        except (Interrupted, ValueError):
+            pass
+        return frames
+
+    def test_the_memory_record_frame_is_named_by_the_method_and_precedes_the_terminal(self) -> None:
+        for outcome in ({"image_png": b"out"}, ValueError("причина"), Canceled("стоп")):
+            with self.subTest(outcome=type(outcome).__name__):
+                self.outcome = outcome
+                frames = self._streamed()
+                self.assertEqual(self.sinks[-1].method, RUN)
+                self.assertEqual(len(frames), 1)
+                self.assertIn("memory_report", frames[0])
+                self.assertFalse({"phase", "step", "total", "label"} & set(frames[0]))
 
     def test_status_and_unload(self) -> None:
         status, unload = get_handler(STATUS), get_handler(UNLOAD)

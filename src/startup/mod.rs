@@ -345,19 +345,26 @@ fn wait_for_settings_writes_after_window() {
     ms_settings_ui::pending_config_writes::wait_for_pending_config_writes(SETTINGS_WRITES_EXIT_WAIT);
 }
 
-/// Opens the session log (rotating `last.log` -> `previous.log`) and logs where its files are.
-/// Called ONCE per process, by `run_native` before the mode split (every mode except the
-/// elevated registration helper), so no later window re-opens or re-announces it. A failure is
-/// printed to stderr and startup continues without a file log.
+/// Opens the session log (rotating `last.log` -> `previous.log`) and the memory log (rotating
+/// `memory-last.log` -> `memory-previous.log`), and logs where their files are. Called ONCE per
+/// process, by `run_native` before the mode split (every mode except the elevated registration
+/// helper), so no later window re-opens or re-announces them. A session-log failure is printed
+/// to stderr and startup continues without any file log (the memory log is then not opened
+/// either); a memory-log failure is a WARN in `last.log` and only the memory entries are lost.
 fn init_startup_logging_best_effort() {
     let log_dir = config::data_dir();
     if let Err(err) = runtime_log::init_session_logs(&log_dir) {
         eprintln!("[runtime-log] failed to initialize logging: {err}");
         return;
     }
+    if let Err(err) = ms_log::memory_log::init_memory_log(&log_dir) {
+        runtime_log::log_warn(format!("[startup] memory log unavailable, memory forecast entries are dropped this session: {err}"));
+    }
     runtime_log::log_info(format!(
-        "session log files: last='{}', previous='{}'",
+        "session log files: last='{}', previous='{}', memory last='{}', memory previous='{}'",
         log_dir.join("last.log").display(),
-        log_dir.join("previous.log").display()
+        log_dir.join("previous.log").display(),
+        log_dir.join("memory-last.log").display(),
+        log_dir.join("memory-previous.log").display()
     ));
 }

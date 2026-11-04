@@ -16,8 +16,10 @@ Main responsibilities:
 - `_admit_locked` - the two admissions, the encoder's combined VRAM-axis ceiling
   (`runtime.large_models.paired.live_ceilings`) planned first;
 - `run_admitted_locked` - from the admitted sessions to the end of a run: the
-  disk-read sink, the load scope, the caller's run scope, and the one failure path
-  (`_finish_failed_locked`);
+  disk-read sink, the load scope, the caller's run scope, the one failure path
+  (`_finish_failed_locked`) and the run's memory readings (`memory_recorder`:
+  begun after the admissions, measured until the sessions finished on every
+  outcome; the caller's `run_report.RecordScope` finishes the record);
 - `_step` - one manager step as one observer `Phase`, with the forecast info;
 - `_load_locked`, `encode_steps_locked`, `served_steps_locked` - the steps every
   model runs alike.
@@ -56,7 +58,8 @@ from ...runtime.large_models import paired
 from ...runtime.large_models.degrade import classify_failure
 from ...runtime.large_models.loader import LoadProgressSink
 from ...runtime.large_models.manager import ComponentPlacement, LargeModelError, LargeModelManager, LargeModelRunFailed, PhaseContext, Session
-from ...runtime.large_models.paired import HandleRequest, PairPhases
+from ...runtime.large_models.paired import EncoderNeed, HandleRequest, PairPhases
+from ...runtime.large_models.run_report import RecordScope, RequestFacts, RunRecorder, encoder_count
 from ...runtime.large_models.spec import ExecDevice, LargeModelSpec, RequestShape
 from ...runtime.large_models.tiers import ComponentPlan, IDLE_PHASE, Steps, Tier, VramStep
 from .phases import Phase, PhaseObserver, observed
@@ -359,29 +362,60 @@ class EditServiceCore(ABC):
         log.warning("%s: запуск не допущен (%s): %s", self._owner, model, exc)
 
     # ---- one run ----
-    def run_admitted_locked(self, sessions: Sessions, held: HeldRun, plan: EditPlan, observer: PhaseObserver | None, load_progress: LoadProgressSink | None, run: Callable[[], T]) -> T:
+    def memory_recorder(self, plan: EditPlan, scope: RecordScope | None, *, encoder_on_cpu: bool, need: EncoderNeed, opens_session: bool, encoder_key: str) -> RunRecorder | None:
+        """The run's memory recorder (`run_report.RunRecorder`), attached to `scope`; `None` when the caller asked for no record (`scope` or its sink `None`).
+
+        Call it under the service lock BEFORE the admissions: what the record's
+        forecast counts of the encoder is decided here from `need` (the run's
+        `EncoderNeed`, as the profiles adapter decides it), planning the
+        encoder's forecast like `paired.plan_pair` when it is counted but
+        `opens_session` is false (`run_report.encoder_count`); `encoder_key` is
+        the encoder handle's key. The request facts come from `plan`: its shape,
+        the handles' formats and the observer info's `steps` / `encoder_mode`;
+        `encoder_on_cpu` is the model's «Энкодер на CPU» switch. It measures
+        nothing until `run_admitted_locked` begins it; the scope finishes it.
+        """
+        if scope is None or scope.sink is None:
+            return None
+        encoder_mode = plan.info.get("encoder_mode")
+        request = RequestFacts.of(plan.shape, steps=int(plan.info["steps"]), weight_format=plan.pipeline.format, encoder_format=plan.encoder.format, encoder_on_cpu=encoder_on_cpu, encoder_mode=str(encoder_mode) if encoder_mode is not None else None, lora=False)
+        count = encoder_count(self._large, plan.pipeline, plan.encoder, plan.shape, plan.device, plan.resource_steps, self._pair, need, key=encoder_key, opens_session=opens_session, owner=self._owner)
+        recorder = RunRecorder(self._large, scope.sink, owner=self._owner, model=plan.pipeline.model, device=plan.device, pair=self._pair, request=request, encoder=count)
+        return recorder if scope.attach(recorder) else None
+
+    def run_admitted_locked(self, sessions: Sessions, held: HeldRun, plan: EditPlan, observer: PhaseObserver | None, load_progress: LoadProgressSink | None, run: Callable[[], T], *, recorder: RunRecorder | None = None) -> T:
         """From the admissions to the end of a run: `load_progress` on both sessions, the load scope, `run()`, then the pipeline's `finish`; caller holds `self._lock`.
 
         `held` becomes the last run on success and on failure; any failure goes
-        through `_finish_failed_locked` and is re-raised.
+        through `_finish_failed_locked` and is re-raised. `recorder` (the
+        memory record, `memory_recorder`) begins before the load scope and
+        takes its end readings after the sessions finished, on every outcome;
+        the caller's `RecordScope` finishes it with the request's terminal
+        outcome. It never changes the run's outcome.
         """
         # Registered before the first step, so the load scope's reads are seen too.
         sessions.pipeline.set_load_progress(load_progress)
         if sessions.encoder is not None:
             sessions.encoder.set_load_progress(load_progress)
+        if recorder is not None:
+            recorder.begin(sessions.pipeline, sessions.encoder, admission_degrade=sessions.admission_degrade)
         try:
-            load_failed = True
-            self._load_locked(sessions, plan, observer)
-            load_failed = False
-            result = run()
-        except BaseException as exc:
-            self._finish_failed_locked(sessions, held, exc, load_failed=load_failed)
-            raise
-        sessions.pipeline.finish()
-        self._held = held
-        self._last_error = None
-        self._publish_health_locked()
-        return result
+            try:
+                load_failed = True
+                self._load_locked(sessions, plan, observer)
+                load_failed = False
+                result = run()
+            except BaseException as exc:
+                self._finish_failed_locked(sessions, held, exc, load_failed=load_failed)
+                raise
+            sessions.pipeline.finish()
+            self._held = held
+            self._last_error = None
+            self._publish_health_locked()
+            return result
+        finally:
+            if recorder is not None:
+                recorder.end_measure()
 
     def _release_failed_run_memory(self, exc: BaseException) -> None:
         """Free what a failed run left only in `exc`'s frames, then release the allocator cache.
@@ -451,10 +485,11 @@ class EditServiceCore(ABC):
     def _forecast_info(self, sessions: Sessions, phase: Phase) -> dict[str, Any]:
         """Observer info: the forecast of `phase`'s step and of the whole run, from the plans in force (bytes; host = absolute RSS).
 
-        The run's device peak is the two-handle rule's (`paired.combined_device_peak`
-        over the service's `pair`: the pipeline's phases and the encode moment
-        beside its `ref_encode` weights); its host peak is the pipeline's plus
-        the encoder's growth above the baseline RSS (counted once). A step
+        The run's figures are the two-handle rule's (`paired.run_forecast` over
+        the service's `pair`, encoding exactly when the run holds an encoder
+        session: the pipeline's phases with a retained encoder beside them, the
+        encode moment beside the `ref_encode` weights; host = the pipeline's
+        plus the encoder's growth above the baseline RSS, counted once). A step
         without an entry (ENCODER_RELEASE, or an encoder step of a run without
         an encoder session) reports `None` for its own two keys.
         """
@@ -467,15 +502,13 @@ class EditServiceCore(ABC):
             forecast = pipeline if handle == _PIPELINE else encoder
             if forecast is not None:
                 entry = (forecast.phases if kind == "phase" else forecast.transitions).get(name)
-        host = int(pipeline.host_peak)
-        if encoder is not None:
-            host += max(0, int(encoder.host_peak) - paired.host_baseline(encoder))
+        run = paired.run_forecast(pipeline, encoder, self._pair, encodes=encoder is not None)
         return {
             "forecast_device_peak": entry.device_peak if entry is not None else None,
             "forecast_host_peak": entry.host_peak if entry is not None else None,
-            "forecast_run_device_peak": paired.combined_device_peak(pipeline, encoder, self._pair),
-            "forecast_run_host_peak": host,
-            "forecast_calibrated": bool(pipeline.calibrated and (encoder is None or encoder.calibrated)),
+            "forecast_run_device_peak": run.device_peak,
+            "forecast_run_host_peak": run.host_peak,
+            "forecast_calibrated": run.calibrated,
         }
 
     def _step(self, observer: PhaseObserver | None, phase: Phase, sessions: Sessions, info: Mapping[str, Any], run: Callable[[], T], **extra: Any) -> T:

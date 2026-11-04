@@ -373,12 +373,13 @@ def paired_answer(report: Any, rss_before: int | None, label: str, pair: Any) ->
     `fits` / `vram` / `ram` / `same_as_*` are the PIPELINE's resolved steps
     (the encoder is planned with the same request beside it); a refused
     pipeline or encoder answers that refusal (`reason`, `shortest_resource`,
-    its closest attempt's peaks). Planned, `full_device_peak` is the run's
-    device peak under the two-handle rule (`PairedReport.run_device_peak`
-    over `pair`), `full_host_peak` the run's host peak (absolute RSS,
-    the baseline counted once: `run_host_peak`), `device_calibrated` both
+    its closest attempt's peaks). Planned, `full_device_peak` / `full_host_peak`
+    are the run's forecast (`paired.run_forecast` of the two full forecasts
+    over `pair`, encoding as the report says: a retained encoder beside every
+    pipeline phase, the host baseline counted once), `device_calibrated` both
     handles' flag.
     """
+    from modules.ai_backend.runtime.large_models.paired import run_forecast
     from modules.ai_backend.runtime.large_models.planner import Planned
 
     alone = report.alone.selected
@@ -387,9 +388,7 @@ def paired_answer(report: Any, rss_before: int | None, label: str, pair: Any) ->
         return selected_answer(alone, rss_before, label)
     if encoder is not None and not isinstance(encoder, Planned):
         return selected_answer(encoder, rss_before, f"{label} (text encoder)")
-    device_peak = report.run_device_peak(pair)
-    host_peak = report.run_host_peak()
-    calibrated = alone.full_forecast.device_calibrated and (encoder is None or encoder.full_forecast.device_calibrated)
+    run = run_forecast(alone.full_forecast, encoder.full_forecast if encoder is not None else None, pair, encodes=report.encodes and encoder is not None)
     answer: dict[str, Any] = {
         "fits": True,
         "vram": alone.plan.steps.vram.value,
@@ -398,10 +397,10 @@ def paired_answer(report: Any, rss_before: int | None, label: str, pair: Any) ->
         "same_as_ram": alone.same_as_ram.value if alone.same_as_ram is not None else None,
         "reason": None,
         "shortest_resource": None,
-        "full_device_peak": device_peak,
-        "full_host_peak": host_peak,
-        "host_growth": host_peak - rss_before if host_peak is not None and rss_before is not None else None,
-        "device_calibrated": calibrated,
+        "full_device_peak": run.device_peak,
+        "full_host_peak": run.host_peak,
+        "host_growth": run.host_peak - rss_before if rss_before is not None else None,
+        "device_calibrated": run.device_calibrated,
     }
     log.info(
         "forecast %s -> %s/%s (text encoder %s): device %s GiB, host +%s GiB",
@@ -409,7 +408,7 @@ def paired_answer(report: Any, rss_before: int | None, label: str, pair: Any) ->
         answer["vram"],
         answer["ram"],
         "not counted" if encoder is None else f"{encoder.plan.steps.vram.value}/{encoder.plan.steps.ram.value}",
-        "n/a" if device_peak is None else f"{device_peak / GIB:.2f}",
+        f"{run.device_peak / GIB:.2f}",
         "n/a" if answer["host_growth"] is None else f"{answer['host_growth'] / GIB:.2f}",
     )
     return answer

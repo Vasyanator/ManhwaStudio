@@ -13,6 +13,8 @@ Main responsibilities:
 - install the import guard before any worker thread exists;
 - apply ROCm/MIOpen immediate-mode runtime settings before any inference;
 - resolve the AF_UNIX listening socket path (default standard path or `--socket`);
+- take the per-launch id the spawning application assigned (`--launch-id`, env
+  `MS_BACKEND_LAUNCH_ID`), which decides whose IPC connection gets no forwarded log;
 - pass the Python-side application version into the backend health contract.
 
 Notes:
@@ -130,6 +132,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--launch-id",
+        type=str,
+        default=None,
+        help=(
+            "Id the spawning application assigned to this launch. A client whose "
+            "hello names it reads this process's stderr and gets no log over IPC; "
+            "any other client may ask for the log. Falls back to "
+            "MS_BACKEND_LAUNCH_ID; absent when started by hand."
+        ),
+    )
+    parser.add_argument(
         "--warmup-mangaocr",
         action="store_true",
         help="Warm up MangaOCR model in background right after startup.",
@@ -227,6 +240,8 @@ def main() -> int:
     ws_host = args.ws_host or os.environ.get("WS_HOST") or "127.0.0.1"
     ws_port = args.ws_port if args.ws_port is not None else _env_ws_port()
     ws_token = args.ws_token or os.environ.get("WS_TOKEN")
+    # An empty value means "none" on both paths, like the WS token.
+    launch_id = args.launch_id or os.environ.get("MS_BACKEND_LAUNCH_ID") or None
     run_server(
         socket_path=socket_path,
         warmup_mangaocr=args.warmup_mangaocr,
@@ -235,6 +250,7 @@ def main() -> int:
         ws_host=ws_host,
         ws_port=ws_port,
         ws_token=ws_token,
+        launch_id=launch_id,
     )
     return 0
 

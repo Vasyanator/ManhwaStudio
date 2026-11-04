@@ -106,14 +106,16 @@ It reaches services only through `ctx.state.<AppState field>`, streams intermedi
   the one params owner); `Qwen21Canceled` becomes `Interrupted`.
 - `edit_engine.py`: `register_edit_engine(*, run_method, status_method, unload_method, service_of,
   edit_region, canceled, max_references)`, the three methods every two-handle region-edit model has
-  (a run with a mid-run cancel, `.status`, `.unload`). `edit_region` and `canceled` are functions
+  (a run with a mid-run cancel and its memory record, `.status`, `.unload`). `edit_region` and `canceled` are functions
   that import the model package when called, so a group stays torch-free at import. Registers
   nothing by itself. Not imported by `__init__.py` (it is not a group).
 - `region_blob.py`: `split_region_blob(header, blob, *, method, max_references)`, the strict split
   of `region ++ mask ++ references`. Not imported by `__init__.py` (it is not a group).
-- `streaming.py`: helpers shared by the region-editor groups (`flux2_klein.py`, `flux3_klein.py`),
-  registering no method: `require_segment_len`, `require_params` and `progress_forwarder` (a dead peer
-  never aborts the work; the first failed frame of a request is logged once).
+- `streaming.py`: helpers shared by the region-editor groups (`flux2_klein.py`, `edit_engine.py`),
+  registering no method: `require_segment_len`, `require_params`, `progress_forwarder` (a dead peer
+  never aborts the work; the first failed frame of a request is logged once) and
+  `memory_report_forwarder` (the run's memory-record sink: one `progress` frame
+  `{memory_report}` without counters, `../PROTOCOL.md` §3.2 / §5.10; same dead-peer rule).
   Not imported by `__init__.py` (it is not a group).
 - `prompt_cache_handlers.py`: the bodies of the four `<model>.prompt_cache.*` methods
   (`handle_build` streaming, `handle_list`, `handle_export`, `handle_import`) and the header readers
@@ -170,6 +172,10 @@ It reaches services only through `ctx.state.<AppState field>`, streams intermedi
   where the work is an unbounded network transfer or a long multi-phase run the event itself must
   reach the work (the region editors' runs hand `cancel_event.is_set` in as `should_cancel`), or
   the method is cancellable only on paper.
+- The memory record of a large-model run (`inpaint.flux2_klein` and the `edit_engine` runs) is
+  produced by the service and only forwarded here (`memory_report_forwarder`); the service emits
+  it before it returns or raises, so the frame precedes the terminal one. A handler never builds
+  or judges a record.
 - Raw bytes only: request/response blobs carry PNG bytes, never base64. Two-image inpaint requests
   arrive as one concatenated blob split by the `image_len`/`mask_len` header fields; the same
   convention is used in the response direction by `watermark.remove`.

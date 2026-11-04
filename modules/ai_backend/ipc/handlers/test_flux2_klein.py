@@ -130,6 +130,10 @@ class _FakeFlux2KleinService:
         self.component_action_calls: list[tuple[Any, str, str]] = []
         self.unload_calls = 0
         self.unload_return = True
+        #: The `memory_report` sink of every `inpaint_image_bytes` call, in order.
+        self.memory_reports: list[Any] = []
+        #: When set, the run hands this record to its sink last (before it returns or raises), as the service does.
+        self.record: dict[str, Any] | None = None
 
     def inpaint_image_bytes(
         self,
@@ -139,15 +143,21 @@ class _FakeFlux2KleinService:
         reference_bytes: bytes | None,
         params: dict[str, Any],
         progress_callback: Any = None,
+        memory_report: Any = None,
     ) -> dict[str, Any]:
         self.calls.append((image_bytes, mask_bytes, params))
         self.reference_calls.append(reference_bytes)
-        if progress_callback is not None:
-            for frame in PROGRESS_SCRIPT:
-                progress_callback(*frame)
-        if self._raise_exc is not None:
-            raise self._raise_exc
-        return self._result
+        self.memory_reports.append(memory_report)
+        try:
+            if progress_callback is not None:
+                for frame in PROGRESS_SCRIPT:
+                    progress_callback(*frame)
+            if self._raise_exc is not None:
+                raise self._raise_exc
+            return self._result
+        finally:
+            if self.record is not None and memory_report is not None:
+                memory_report.emit(self.record)
 
     def status(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self.status_calls.append(params)
@@ -520,6 +530,55 @@ def test_cancel_observed_after_the_service_returns_is_an_interrupt() -> None:
             REGION_PNG + MASK_PNG,
             cancel,
         )
+
+
+# ---------------------------------------------------------------------------
+# Memory record (protocol 31)
+# ---------------------------------------------------------------------------
+_RECORD = {"schema": 1, "run_id": 1, "outcome": "ok"}
+
+
+def test_the_run_gets_a_memory_report_sink_named_by_the_method() -> None:
+    svc = _FakeFlux2KleinService()
+    get_handler(METHOD_INPAINT_FLUX2_KLEIN)(_ctx(svc), _header({"params": {}}), REGION_PNG + MASK_PNG, _no_cancel())
+    (sink,) = svc.memory_reports
+    assert sink.method == METHOD_INPAINT_FLUX2_KLEIN
+    assert sink.whole_region is None  # the service records the wire's switch itself
+
+
+def test_the_memory_record_frame_precedes_the_terminal_response() -> None:
+    """The record leaves as one `progress` frame with `memory_report` and no counters, after the progress frames and before the handler returns (the dispatcher writes the terminal only then)."""
+    svc = _FakeFlux2KleinService()
+    svc.record = _RECORD
+    emitter, disp = _emitter()
+    handler = get_handler(METHOD_INPAINT_FLUX2_KLEIN)
+    handler(_ctx(svc, emitter=emitter), _header({"params": {}}), REGION_PNG + MASK_PNG, _no_cancel())
+    assert len(disp.frames) == len(PROGRESS_SCRIPT) + 1
+    header, blob = disp.frames[-1]
+    assert header[HEADER_KIND] == KIND_PROGRESS and header[HEADER_ID] == REQUEST_ID
+    assert header["memory_report"] == _RECORD
+    assert not {"phase", "step", "total", "label"} & set(header)
+    assert blob == b""
+
+
+def test_a_failed_run_still_sends_its_memory_record_before_the_error() -> None:
+    svc = _FakeFlux2KleinService(raise_exc=RuntimeError("boom"))
+    svc.record = {**_RECORD, "outcome": "failed"}
+    emitter, disp = _emitter()
+    with pytest.raises(RuntimeError):
+        get_handler(METHOD_INPAINT_FLUX2_KLEIN)(_ctx(svc, emitter=emitter), _header({"params": {}}), REGION_PNG + MASK_PNG, _no_cancel())
+    assert disp.frames[-1][0]["memory_report"]["outcome"] == "failed"
+
+
+def test_a_dead_peer_never_fails_the_memory_record() -> None:
+    class _DeadDispatcher:
+        def _write(self, header: dict[str, Any], blob: bytes = b"") -> None:
+            raise BrokenPipeError("peer gone")
+
+    svc = _FakeFlux2KleinService()
+    svc.record = _RECORD
+    header, blob = get_handler(METHOD_INPAINT_FLUX2_KLEIN)(_ctx(svc, emitter=ProgressEmitter(_DeadDispatcher(), REQUEST_ID)), _header({"params": {}}), REGION_PNG + MASK_PNG, _no_cancel())
+    assert blob == RESULT_PNG
 
 
 # ---------------------------------------------------------------------------

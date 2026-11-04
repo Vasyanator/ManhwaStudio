@@ -56,9 +56,13 @@ flux2_autoencoder   (torch; runtime.safetensors_stream)
 - `gguf_dit.py`: `gguf_dit_layout`, `dit_layout`, `gguf_dit_quant_types`, `require_dit_keys`, `dit_refusal`.
 - `region_host.py`: `progress_sinks` -> `ProgressSinks`, `progress_stages`, `file_label`,
   `file_component_id`, `PHASE_LABELS`, `FILE_COMPONENTS`, `decode_references`,
-  `require_generated_size`, `edit_answer`.
-- `service_core.py`: `EditServiceCore` (below), `EditPlan`, `HeldRun`, `Sessions`, `placement_of`,
-  `target_of`, `holds`, `steps_info`.
+  `require_generated_size`, `edit_answer`, `record_scope` (the request's memory-record boundary,
+  `run_report.RecordScope`, with the wire's `whole_region`; a model's `edit_region_bytes` opens it
+  around the service call AND the answer).
+- `service_core.py`: `EditServiceCore` (below; `memory_recorder` builds the run's
+  `run_report.RunRecorder` and attaches it to the caller's scope before the admissions,
+  `run_admitted_locked(recorder=)` begins it and takes its end readings; the scope finishes it), `EditPlan`,
+  `HeldRun`, `Sessions`, `placement_of`, `target_of`, `holds`, `steps_info`.
 - `vl_model.py`: `VlEditModel` (registrations, residency keys, the package's AE and encoder files,
   `require_encoder`, the format rows, the encoder component of each build, the specs), `EditModelOptions`,
   `VL_PAIR`, `encoder_block_of`, `text_encoder_block_of`, `encoder_variant`, `encoder_mode_of`,
@@ -195,7 +199,8 @@ time; tests patch on the defining module here (`region_host.file_label`).
 - Pixel value range or rounding: `image_tensors.py`.
 - The phase list: `phases.py`; a phase is also a progress `stage` id (`region_host.py`), and
   `service_core._FORECAST_STEP` holds one row per phase.
-- Run order of the admissions, the failure path, health: `service_core.py`.
+- Run order of the admissions, the failure path, health, where the memory record begins and
+  finishes: `service_core.py` (what it measures and judges: `runtime/large_models/run_report.py`).
 - A wire field reader, the object of a VL model or the frame rule: `wire_fields.py`. Source id rules:
   `formats.py`. A run option every VL model has: `run_options.py`.
 - Which files a VL package holds, keys, format rows, what an encoder must pass, the encoder builds and

@@ -21,7 +21,8 @@ Key functions:
   engine whose encoder has several formats (FLUX.2 klein 4B, FLUX.3 klein).
 - `step_row_label()`, `auto_item_label()`, `run_forecast()`, `forecast_line()`,
   `format_row_label()`, `cap_changes_for()`: the PURE decisions (unit tested; `forecast_line`
-  — the whole run, text encoder included — is also what an engine's readiness line prints).
+  — the backend's whole-run figure `run`, shown as is, never summed here — is also what an
+  engine's readiness line prints).
 
 Notes:
 - Model-agnostic: a model with one weight format (FLUX.2 klein 9B, and 4B outside download
@@ -40,8 +41,8 @@ pub(super) use controller::ResourcesController;
 
 use eframe::egui;
 use ms_local_ai::large_models::{
-    Axis, AxisRows, CapChange, Forecast, FormatRow, LargeModelProfiles, LargeModelStep, LargeModelsError, Limits, SelectedPlan, StepChoice, StepRow,
-    SuggestionKind, format_duration, format_gib,
+    Axis, AxisRows, CapChange, Forecast, FormatRow, LargeModelProfiles, LargeModelStep, LargeModelsError, Limits, RunForecast, SelectedPlan, StepChoice,
+    StepRow, SuggestionKind, format_duration, format_gib,
 };
 use ms_widgets::{ByteCapEdit, WheelComboBox};
 
@@ -155,40 +156,13 @@ pub(super) fn auto_item_label<S: LargeModelStep>(recommended: Option<S>) -> Stri
     }
 }
 
-/// The forecast of the WHOLE run an answer describes: the selected plan's, plus the text
-/// encoder's when the answer carries one (`profiles.encoder`; the backend sends it exactly
-/// when the run must count the encoder). `None` without a selected forecast.
-///
-/// Combined the way the backend's ADMISSION combines them (`service.py`
-/// `large_model_profiles` / `_reservation_of`): the pipeline is planned with the encoder's
-/// reservation CLAIMED beside it, so the two reservations add up. Device memory: the two
-/// device peaks add (a CPU-pinned encoder reports `0`). Host memory: both host peaks include
-/// the backend's baseline RSS, which the process holds once, so the sum takes it out once
-/// (`Forecast::host_baseline`; a backend that does not report it counts it twice, an
-/// over-estimate, never an under one). That baseline holds no large-model bytes (protocol 24),
-/// so each handle's resident bytes are counted once and the total reads "the backend with only
-/// this run's models loaded", whatever other large model is resident now.
-/// Time: encode and denoise run one after the other, so loads and totals add, and a step's
-/// time stays the pipeline's. Calibrated only when both halves are.
+/// The forecast of the WHOLE run an answer describes: the backend's `run` object
+/// (`paired.RunForecast`, the one owner of combining the pipeline with its text encoder),
+/// read as is. `None` when the answer carries none — then no figure is shown, never a sum of
+/// `selected` and `encoder` computed here.
 #[must_use]
-pub(super) fn run_forecast(profiles: &LargeModelProfiles) -> Option<Forecast> {
-    let pipeline = profiles.selected.forecast.as_ref()?;
-    let Some(encoder) = profiles.encoder.as_ref().and_then(|encoder| encoder.forecast.as_ref()) else {
-        return Some(pipeline.clone());
-    };
-    let baseline = encoder.host_baseline.or(pipeline.host_baseline).unwrap_or(0).min(encoder.host_peak);
-    Some(Forecast {
-        device_peak: pipeline.device_peak.saturating_add(encoder.device_peak),
-        host_peak: pipeline.host_peak.saturating_add(encoder.host_peak - baseline),
-        peak_phase: pipeline.peak_phase.clone(),
-        load_cold_s: pipeline.load_cold_s + encoder.load_cold_s,
-        load_warm_s: pipeline.load_warm_s + encoder.load_warm_s,
-        per_step_s: pipeline.per_step_s,
-        total_s: pipeline.total_s + encoder.total_s,
-        calibrated: pipeline.calibrated && encoder.calibrated,
-        device_calibrated: pipeline.device_calibrated && encoder.device_calibrated,
-        host_baseline: pipeline.host_baseline,
-    })
+pub(super) fn run_forecast(profiles: &LargeModelProfiles) -> Option<&RunForecast> {
+    profiles.run.as_ref()
 }
 
 /// The one-line forecast of the whole run ([`run_forecast`]): peaks and the time of a
@@ -197,10 +171,10 @@ pub(super) fn run_forecast(profiles: &LargeModelProfiles) -> Option<Forecast> {
 /// differently.
 #[must_use]
 pub(super) fn forecast_line(profiles: &LargeModelProfiles) -> Option<String> {
-    run_forecast(profiles).as_ref().map(forecast_text)
+    run_forecast(profiles).map(forecast_text)
 }
 
-fn forecast_text(forecast: &Forecast) -> String {
+fn forecast_text(forecast: &RunForecast) -> String {
     tf!(
         "large_models.forecast.line_status",
         vram = format_gib(forecast.device_peak),
@@ -419,7 +393,7 @@ fn draw_selected(ui: &mut egui::Ui, profiles: &LargeModelProfiles, stale: bool, 
         if !forecast.calibrated {
             ui.small(t!("large_models.forecast.uncalibrated_hint"));
         }
-        let line = forecast_text(&forecast);
+        let line = forecast_text(forecast);
         let tooltip = tf!("large_models.forecast.peak_phase_tooltip", phase = forecast.peak_phase);
         if stale {
             ui.weak(line).on_hover_text(tooltip);
@@ -606,31 +580,42 @@ mod tests {
         .expect("fixture parses")
     }
 
-    /// The pipeline's forecast of the line tests: 1.5 GiB device, 4 GiB host of which 1 GiB is
-    /// the backend's baseline.
-    fn pipeline_forecast() -> Forecast {
-        Forecast {
+    /// The pinned v31 two-handle answer (recorded from the backend's handler), with `run`.
+    fn fixture_profiles_v31() -> LargeModelProfiles {
+        ms_local_ai::large_models::parse_profiles(
+            &serde_json::from_str::<Value>(include_str!("../../../../../ms-local-ai/fixtures/large_models_profiles_v31.json")).expect("fixture JSON"),
+        )
+        .expect("fixture parses")
+    }
+
+    /// A run figure of the line tests: 1.5 GiB device, 4 GiB host.
+    fn run_figure() -> RunForecast {
+        RunForecast {
             device_peak: 3 << 29,
             host_peak: 1 << 32,
+            host_baseline: 1 << 30,
             peak_phase: "denoise".to_string(),
+            device_overhead: 0,
+            calibrated: true,
+            device_calibrated: true,
             load_cold_s: 30.0,
             load_warm_s: 3.0,
             per_step_s: 1.0,
             total_s: 40.0,
-            calibrated: true,
-            device_calibrated: true,
-            host_baseline: Some(1 << 30),
+            encoder_counted: true,
+            encodes: true,
+            vram: None,
+            ram: None,
         }
     }
 
     #[test]
-    fn the_forecast_line_exists_only_with_a_forecast() {
+    fn the_forecast_line_exists_only_with_a_run_figure() {
         let _locale = english();
         let mut profiles = fixture_profiles();
-        profiles.encoder = None;
-        profiles.selected.forecast = None;
+        assert_eq!(profiles.run, None, "the v13 answer has no `run`");
         assert_eq!(forecast_line(&profiles), None);
-        profiles.selected.forecast = Some(pipeline_forecast());
+        profiles.run = Some(run_figure());
         // The repeated run swaps the cold load (30 s) for the warm one (3 s): 40 - 30 + 3.
         assert_eq!(
             forecast_line(&profiles).as_deref(),
@@ -643,44 +628,22 @@ mod tests {
         assert_eq!(refusal_text(&selected), "Not enough system memory.");
     }
 
-    /// With an encoder in the answer, the run's forecast is the sum the backend's admission
-    /// assumes: device peaks add, host peaks add with the shared baseline taken out once,
-    /// times add; without a reported baseline the host sum errs high, never low.
+    /// The run figure is the backend's `run` object as is: exactly the fixture's figures, the
+    /// line the widget and the readiness line print is its text, and without `run` there is no
+    /// figure even though `selected` and `encoder` both carry forecasts (no sum here).
     #[test]
-    fn the_run_forecast_adds_the_text_encoder_as_admission_does() {
+    fn the_run_figure_is_the_backends_run_object() {
         let _locale = english();
-        let mut profiles = fixture_profiles();
-        profiles.selected.forecast = Some(pipeline_forecast());
-        let encoder_forecast = Forecast {
-            device_peak: 1 << 30,
-            host_peak: (1 << 30) + (1 << 31),
-            peak_phase: "encode".to_string(),
-            load_cold_s: 10.0,
-            load_warm_s: 1.0,
-            per_step_s: 0.0,
-            total_s: 12.0,
-            calibrated: false,
-            device_calibrated: true,
-            host_baseline: Some(1 << 30),
-        };
-        let encoder = profiles.encoder.as_mut().expect("the fixture carries the encoder plan");
-        encoder.forecast = Some(encoder_forecast.clone());
-        let total = run_forecast(&profiles).expect("a forecast");
-        assert_eq!(total.device_peak, (3 << 29) + (1 << 30), "device peaks add");
-        assert_eq!(total.host_peak, (1 << 32) + (1 << 31), "the encoder adds its growth, not a second baseline");
-        assert!((total.total_s - 52.0).abs() < 1e-9 && (total.load_cold_s - 40.0).abs() < 1e-9 && (total.load_warm_s - 4.0).abs() < 1e-9);
-        assert!((total.per_step_s - 1.0).abs() < 1e-9, "a denoise step is the pipeline's");
-        assert!(!total.calibrated, "calibrated only when both halves are");
-        // 2.5 GiB device, 6 GiB host, repeated 52 - 40 + 4 = 16 s.
-        assert_eq!(forecast_line(&profiles).as_deref(), Some("≈ 2.5 GiB video memory, 6.0 GiB RAM, ~16 s (52 s on the first run)"));
+        let mut profiles = fixture_profiles_v31();
+        let run = run_forecast(&profiles).expect("the v31 answer carries `run`");
+        assert_eq!(Some(run), profiles.run.as_ref());
+        assert_eq!((run.device_peak, run.host_peak, run.peak_phase.as_str()), (13_220_446_208, 29_662_117_888, "encode"));
+        assert_eq!(forecast_line(&profiles), Some(forecast_text(run)), "the readiness line is the widget's line");
 
-        let encoder = profiles.encoder.as_mut().expect("the fixture carries the encoder plan");
-        encoder.forecast = Some(Forecast { host_baseline: None, ..encoder_forecast });
-        profiles.selected.forecast = Some(Forecast { host_baseline: None, ..pipeline_forecast() });
-        assert_eq!(run_forecast(&profiles).map(|total| total.host_peak), Some((1 << 32) + (1 << 30) + (1 << 31)), "no baseline: counted twice, over not under");
-
-        profiles.encoder = None;
-        assert_eq!(run_forecast(&profiles), profiles.selected.forecast, "no encoder: the plan's own forecast");
+        profiles.run = None;
+        assert!(profiles.selected.forecast.is_some() && profiles.encoder.as_ref().is_some_and(|encoder| encoder.forecast.is_some()));
+        assert_eq!(run_forecast(&profiles), None, "no `run`: no figure, no fallback sum");
+        assert_eq!(forecast_line(&profiles), None);
     }
 
     fn format_row(id: &str, fits_best: Option<StepChoice>) -> FormatRow {

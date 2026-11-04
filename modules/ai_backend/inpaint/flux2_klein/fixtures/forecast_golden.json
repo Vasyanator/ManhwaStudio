@@ -7,7 +7,7 @@
   },
   "forecast_memory": {
     "max_keep_512": {
-      "vram_bytes": 32084051524,
+      "vram_bytes": 33856905714,
       "ram_bytes": 0,
       "phases": {
         "encode": {
@@ -19,11 +19,11 @@
           "ram_bytes": 0
         },
         "denoise": {
-          "vram_bytes": 21159042867,
+          "vram_bytes": 33292188475,
           "ram_bytes": 0
         },
         "decode": {
-          "vram_bytes": 21723760106,
+          "vram_bytes": 33856905714,
           "ram_bytes": 0
         }
       },
@@ -37,8 +37,8 @@
         "vae": 168120878,
         "activations": 3956780961,
         "peak_encode": 32084051524,
-        "peak_denoise": 21159042867,
-        "peak_decode": 21723760106
+        "peak_denoise": 33292188475,
+        "peak_decode": 33856905714
       },
       "vram_step": "max",
       "ram_step": "keep",
@@ -48,7 +48,7 @@
       "calibrated": true
     },
     "max_keep_1024": {
-      "vram_bytes": 32084051524,
+      "vram_bytes": 40482752600,
       "ram_bytes": 0,
       "phases": {
         "encode": {
@@ -60,11 +60,11 @@
           "ram_bytes": 0
         },
         "denoise": {
-          "vram_bytes": 25229519335,
+          "vram_bytes": 37362664943,
           "ram_bytes": 0
         },
         "decode": {
-          "vram_bytes": 28349606992,
+          "vram_bytes": 40482752600,
           "ram_bytes": 0
         }
       },
@@ -78,8 +78,8 @@
         "vae": 168120878,
         "activations": 14653104315,
         "peak_encode": 32084051524,
-        "peak_denoise": 25229519335,
-        "peak_decode": 28349606992
+        "peak_denoise": 37362664943,
+        "peak_decode": 40482752600
       },
       "vram_step": "max",
       "ram_step": "keep",
@@ -89,7 +89,7 @@
       "calibrated": true
     },
     "max_keep_512_reference": {
-      "vram_bytes": 32084051524,
+      "vram_bytes": 33970601220,
       "ram_bytes": 0,
       "phases": {
         "encode": {
@@ -101,11 +101,11 @@
           "ram_bytes": 0
         },
         "denoise": {
-          "vram_bytes": 21837455612,
+          "vram_bytes": 33970601220,
           "ram_bytes": 0
         },
         "decode": {
-          "vram_bytes": 21723760106,
+          "vram_bytes": 33856905714,
           "ram_bytes": 0
         }
       },
@@ -119,8 +119,8 @@
         "vae": 168120878,
         "activations": 4635193706,
         "peak_encode": 32084051524,
-        "peak_denoise": 21837455612,
-        "peak_decode": 21723760106
+        "peak_denoise": 33970601220,
+        "peak_decode": 33856905714
       },
       "vram_step": "max",
       "ram_step": "keep",
@@ -130,7 +130,7 @@
       "calibrated": true
     },
     "max_keep_512_attention_mask": {
-      "vram_bytes": 32084051524,
+      "vram_bytes": 33856905714,
       "ram_bytes": 0,
       "phases": {
         "encode": {
@@ -142,11 +142,11 @@
           "ram_bytes": 0
         },
         "denoise": {
-          "vram_bytes": 21172150067,
+          "vram_bytes": 33305295675,
           "ram_bytes": 0
         },
         "decode": {
-          "vram_bytes": 21723760106,
+          "vram_bytes": 33856905714,
           "ram_bytes": 0
         }
       },
@@ -160,8 +160,8 @@
         "vae": 168120878,
         "activations": 3969888161,
         "peak_encode": 32084051524,
-        "peak_denoise": 21172150067,
-        "peak_decode": 21723760106,
+        "peak_denoise": 33305295675,
+        "peak_decode": 33856905714,
         "attention_mask": 13107200
       },
       "vram_step": "max",
@@ -541,7 +541,7 @@
       "calibrated": true
     },
     "auto_auto_512": {
-      "vram_bytes": 32084051524,
+      "vram_bytes": 33856905714,
       "ram_bytes": 0,
       "phases": {
         "encode": {
@@ -553,11 +553,11 @@
           "ram_bytes": 0
         },
         "denoise": {
-          "vram_bytes": 21159042867,
+          "vram_bytes": 33292188475,
           "ram_bytes": 0
         },
         "decode": {
-          "vram_bytes": 21723760106,
+          "vram_bytes": 33856905714,
           "ram_bytes": 0
         }
       },
@@ -571,8 +571,8 @@
         "vae": 168120878,
         "activations": 3956780961,
         "peak_encode": 32084051524,
-        "peak_denoise": 21159042867,
-        "peak_decode": 21723760106
+        "peak_denoise": 33292188475,
+        "peak_decode": 33856905714
       },
       "vram_step": "auto",
       "ram_step": "auto",

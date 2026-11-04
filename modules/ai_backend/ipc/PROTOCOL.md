@@ -9,7 +9,7 @@ This document is the single source of truth. Both sides are implemented purely
 from it. The Python constants live in `protocol.py`; the Rust side mirrors the
 same string/number values. Any field listed here is part of the contract.
 
-- **Protocol version:** `30` (`PROTOCOL_VERSION`). This is the ONLY compatibility
+- **Protocol version:** `31` (`PROTOCOL_VERSION`). This is the ONLY compatibility
   gate between the two halves: it is compared in the `hello` handshake and lives in
   `protocol.py` mirrored by `crates/ms-backend-ipc/src/protocol.rs`. It MUST be bumped in BOTH
   files on ANY change to this contract, not only on one judged breaking — a new method,
@@ -78,7 +78,7 @@ WebSocket is only a carrier.
 
 | Field             | Type   | Required on            | Meaning                                                                 |
 |-------------------|--------|------------------------|-------------------------------------------------------------------------|
-| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 30. Optional/ignored on others.  |
+| `v`               | int    | `hello`                | Protocol version. `PROTOCOL_VERSION` = 31. Optional/ignored on others.  |
 | `id`              | u64    | all framed messages    | Correlation id. `0` means a server-initiated frame (events, hello).     |
 | `kind`            | string | all                    | One of `hello`,`request`,`response`,`progress`,`event`,`cancel`,`error`.|
 | `method`          | string | `request`              | Method name, e.g. `ocr.manga`. See §5.                                  |
@@ -86,6 +86,7 @@ WebSocket is only a carrier.
 | `status`          | string | `response`             | `ok` \| `error` \| `interrupted`.                                       |
 | `error`           | string | `response(error)`,`error` | Human-readable error message.                                        |
 | `backend_version` | string | server `hello`         | Backend app version (e.g. `3.4.2`). DIAGNOSTIC ONLY — never compared.    |
+| `log_forward`     | object / string | client `hello` (optional) / server `hello` (always) | Client: `{launch_id, min_level}` asks for this connection's log stream; server: `"on"` \| `"own"` \| `"off"`. See §3.1. |
 | _method params_   | mixed  | `request`              | Inline request fields (see each method in §5).                          |
 | _result fields_   | mixed  | `response(ok)`         | Inline result fields (see each method in §5).                           |
 
@@ -126,6 +127,41 @@ client applies the same rule to the server's `v` in the reply above.
 client logs it and never compares it with its own build version. Two halves whose
 `PROTOCOL_VERSION` agrees are compatible regardless of their program versions.
 
+**Log forwarding opt-in.** A client that wants the backend's log records on this
+connection adds one optional field to its `hello`:
+
+```json
+{ "v": 1, "id": 0, "kind": "hello",
+  "log_forward": { "launch_id": "4f0c…", "min_level": "info" } }
+```
+
+- `launch_id: string|null` — the id the client gave the backend it spawned itself
+  (`ai_backend.py --launch-id`, env `MS_BACKEND_LAUNCH_ID`); `null` when it spawned
+  none. The client's own child's stderr already reaches the client, so its log
+  must not arrive twice.
+- `min_level: "info"|"warning"|"error"` — optional, default `"info"`; records below
+  it are not sent.
+
+The server reply ALWAYS carries `log_forward`:
+
+| value   | meaning                                                                                   |
+|---------|-------------------------------------------------------------------------------------------|
+| `"on"`  | requested, and `launch_id` is not this backend's own: `log` events follow (§7)             |
+| `"own"` | `launch_id` equals this backend's own launch id: nothing is forwarded                      |
+| `"off"` | not requested (or this server forwards no logs): nothing is forwarded                      |
+
+A backend started without a launch id never answers `"own"`. A `log_forward` that
+is not an object of that shape (a non-string `launch_id`, an unknown `min_level`)
+is a protocol `error` frame (`id: 0`) and the connection is closed, like a version
+mismatch. The opt-in is PER CONNECTION and lives exactly as long as it: the client
+repeats it in the `hello` of every reconnect, and a closed connection ends its
+stream. No `log` frame precedes the server's `hello` reply.
+
+**Reachability.** A client reaches a backend it did not spawn only over the AF_UNIX
+transport (the fixed or `--socket` path). On the Windows WebSocket transport the
+port and token are known only to the app that spawned the backend, so there the
+answer is always `"own"` in practice; the mechanism itself is transport-neutral.
+
 ### 3.2 `request` → `progress`* → `response` (correlated by `id`)
 
 The client sends a `request`:
@@ -143,6 +179,14 @@ terminal frame:
 { "v": 1, "id": 42, "kind": "progress", "step": 7, "total": 30 }
 ```
 (blob = optional preview PNG bytes for SDXL; otherwise blob_len = 0)
+
+A `progress` frame MAY instead carry `memory_report: object` (v31) and then
+NONE of `phase` / `step` / `total` / `label` (blob_len = 0): the memory record
+of one admitted large-model run (§5.10 "Memory record"). It is not progress: a
+client routes it to its memory log and never to a progress bar. A method that
+sends one sends it at most once per request, always before the terminal frame
+(the service emits it inside the run, on the handler thread, before the
+handler returns or raises), on success, failure and cancel alike.
 
 The server then emits exactly one terminal `response`:
 
@@ -180,7 +224,9 @@ or cancels explicitly.
 ```
 
 Events are not correlated to any request (`id = 0`). They replace health polling
-and carry device changes and optional log streaming. See §7 for per-topic
+and carry device changes. `health` and `device` go to every handshaken
+connection; `log` goes only to a connection whose `hello` negotiated
+`log_forward: "on"` (§3.1), never to every client. See §7 for per-topic
 payloads. Clients that do not care about a topic ignore it.
 
 ### 3.5 `error` — protocol-level error
@@ -1323,7 +1369,7 @@ present).
 
 | method                       | request fields (inline)                                                                                         | response fields (status=ok) |
 |------------------------------|------------------------------------------------------------------------------------------------------------------|-----------------------------|
-| `large_models.profiles`      | `model: string` (required), `params: object={}`, `shape: object` (required), `format: string\|null`, `vram_step: string\|null`, `ram_step: string\|null` | `model`, `format`, `selected: object`, `vram: object`, `ram: object`, `learned_floor: object\|null`, `limits: object`, `formats: object[]`, `suggestions: object[]` |
+| `large_models.profiles`      | `model: string` (required), `params: object={}`, `shape: object` (required), `format: string\|null`, `vram_step: string\|null`, `ram_step: string\|null` | `model`, `format`, `selected: object`, `vram: object`, `ram: object`, `learned_floor: object\|null`, `limits: object`, `formats: object[]`, `suggestions: object[]`; a two-handle model adds `encoder`, `encoder_formats`, `run` (below) |
 | `large_models.limits.set`    | `vram_cap_bytes: int\|null`, `ram_cap_bytes: int\|null` (each optional)                                          | `limits: {vram_cap, ram_cap}` |
 | `large_models.status`        | (none)                                                                                                           | `large_models: object[]`, `limits: {vram_cap, ram_cap}` |
 | `large_models.unload`        | `model: string\|null`                                                                                            | `unloaded: string[]` (residency keys) |
@@ -1364,6 +1410,28 @@ Notes:
   per_step_s, total_s}, calibrated: bool, device_calibrated: bool}|null,
   plan_summary: [{component, tier, exec_device, blocks_device, blocks_host,
   blocks_disk}]}`. A refusal carries the closest attempt's forecast.
+- `run: object|null` (v31, two-handle models: FLUX.2 / FLUX.3 klein, Fibo,
+  Qwen Image): THE forecast of one run of both handles, computed by the backend
+  alone (`runtime/large_models/paired.py` `run_forecast`; the client shows it
+  verbatim and never combines `selected` and `encoder` itself): `{device_peak,
+  host_peak, host_baseline, peak_phase, device_overhead, calibrated,
+  device_calibrated, time: {load_cold_s, load_warm_s, per_step_s, total_s},
+  encoder_counted: bool, encodes: bool, vram: string|null, ram: string|null}`.
+  Over the plans a run ADMITS (the pipeline planned alone, the encoder beside its
+  reservation; full forecasts, a refusal's closest attempt): `device_peak` = the
+  maximum of every pipeline phase's device peak plus the encoder's between-runs
+  device weights (an encoder kept on the card under `max` stays beside them; `0`
+  when it parks or drops), and, when `encodes`, the encode moment (the
+  pipeline's resting weights + the encoder's encode peak); `peak_phase` names
+  the bounding pipeline phase or `encode`; `host_peak` = the pipeline's host peak
+  plus the encoder's growth above `host_baseline` (the baseline counted once);
+  `device_overhead` the device context inside `device_peak` (`0` on a host run
+  device); `calibrated` / `device_calibrated` both handles'; `time` loads and
+  totals of the two handles added, `per_step_s` the pipeline's;
+  `encoder_counted` whether the encoder's forecast is inside (`false` when
+  `encoder` is `null`, or refused without a forecast); `vram` / `ram` the
+  pipeline's admitted steps (`null` when refused). `null` only when the pipeline
+  has no forecast at all.
 - `vram: {steps: [{id, fits, same_as: string|null, below_floor: bool,
   device_peak: int|null, total_s: float|null}], recommended: string|null,
   floor: string|null}` — the four VRAM steps planned with the selected RAM step
@@ -1449,9 +1517,9 @@ Notes:
   `text_encoder_format`; v28: `vl_refs` when `region_to_encoder` /
   `references_to_encoder` leaves an image for the encoder after the presence rule over
   `shape.references`, else `text`) is planned on what the pipeline leaves, under the same
-  device ceiling a run gives it; `selected` stays the pipeline's plan, so the
-  run's total is `selected` + `encoder`, summed by the client, and both
-  forecasts carry `host_baseline`. `encoder` is the encoder's `selected`, `null`
+  device ceiling a run gives it; `selected` stays the pipeline's plan, the
+  run's total is `run` (v31; before, the client summed `selected` + `encoder`),
+  and both forecasts carry `host_baseline`. `encoder` is the encoder's `selected`, `null`
   exactly when the encoder is neither needed nor resident (a `text` caption
   served by the prompt library or memory, or no installed encoder; the
   params' `prompt` and prompt-library fields decide, so the client sends them;
@@ -1503,8 +1571,8 @@ Notes:
   PIPELINE's (transformer + VAE), planned with the text encoder's admission
   claimed (the encoder planned on what the pipeline leaves, under the same
   device ceiling, as a run admits it); `selected` stays the PIPELINE's plan (the
-  encoder enters it only as a claim), so the run's total memory is `selected` +
-  `encoder`, summed by the client. The answer adds `encoder: object|null` — the
+  encoder enters it only as a claim); the run's total memory is `run` (v31;
+  before, the client summed `selected` + `encoder`). The answer adds `encoder: object|null` — the
   encoder's `selected`; since v21 `null` means "the encoder is not needed AND not
   resident": every prompt the run needs (the prompt, plus `""` under
   classifier-free guidance) is in the in-memory cache and the encoder handle of
@@ -1536,6 +1604,84 @@ Notes:
   step pair: `inpaint/flux2_klein/memory.py` (`requested_steps`). The migration of
   a client's saved settings from the retired placement wire is the client's
   (`ms-tab-cleaning` `flux2_klein/settings.rs`, `legacy_memory_steps`).
+
+#### Memory record (v31)
+
+Every ADMITTED run of `inpaint.flux2_klein`, `inpaint.flux3_klein`,
+`inpaint.fibo2_edit` and `inpaint.qwen_image21` (PyTorch) streams ONE
+`progress` frame `{memory_report: <record>}` (§3.2) before its terminal frame:
+on success, on a memory failure, on any other failure and on a cancel. The
+record's `outcome` is the REQUEST's terminal result: an answer that fails after
+the run (size check, encoding) makes it `failed`. An
+admission refusal sends none (no run happened; the refusal is the terminal
+error). Owner of the measurement, the record and the verdict:
+`runtime/large_models/run_report.py`; the client renders the verdict as received
+and never re-judges. Record (`schema: 1`; every byte figure an int, `null`
+where it could not be measured; the Rust consumer's pinned examples are
+`crates/ms-local-ai/fixtures/memory_report_v31_{ok,under,failed}.json`):
+
+```
+schema: 1, ts: float (unix s, end of the run), run_id: int (backend process counter, from 1),
+first_run_in_process: bool, method: string, owner: string ("FLUX.3 klein"), model: string,
+pipeline_key: string, encoder_key: string|null (the encoder session the run opened),
+outcome: "ok"|"failed"|"canceled", error: string|null,
+failure: {kind, step: {vram, ram}, phase: string|null, deficit_bytes}|null   (memory failures only),
+device: {name, label, gcn_arch: string|null, capability: string|null, total_bytes: int|null, host_device: bool},
+torch: {flavour, version, hip_version: string|null, cuda_version: string|null}, platform: string,
+tables: {device_class, calibrated: bool, source},
+request: {width, height, references: [[w, h]], prompt_tokens: int|null, steps, weight_format,
+          encoder_format: string|null, encoder_on_cpu: bool, encoder_mode: string|null, lora: bool,
+          encoder_counted: bool, encodes: bool, whole_region: bool|null},
+steps: {requested: {vram, ram}, pipeline_admitted, pipeline_effective, encoder_admitted|null, encoder_effective|null},
+forecast: {admitted: <run>, final: <run>|null, guarded_device_peak: int, relaxed: bool},
+measured: {device_torch_before, device_torch_peak, device_used_before, device_used_peak,
+           others_device_start, others_device_end, device_overhead_assumed,
+           host_rss_before, host_rss_peak, host_rss_end, others_host_start, others_host_end,
+           samples: int, sample_interval_s: float, concurrent_keys: [string]},
+degrade: {degraded: bool, reason: string|null, retries: int, admission_degrade: string|null,
+          rungs: [{kind, step: {vram, ram}, failure_kind, deficit_bytes, steps_after: {vram, ram}|null}],
+          floor_recorded: bool, hints: [string]},
+verdict: {device: <verdict>, host: <verdict>}
+<verdict> = {status: "ok"|"under"|"over"|"not_judged"|"not_applicable",
+             severity: "error"|"warn"|"info"|"none", forecast: int|null, actual: int|null,
+             delta: int|null (actual - forecast), note: string}
+```
+
+- `<run>` is the `run` object of `large_models.profiles` (above) over the run's
+  sessions: `admitted` over the plans as admitted (the figure the user was
+  shown and the verdict's reference), `final` over the plans in force at the end
+  (after any degrade); `vram` / `ram` the pipeline's steps. `admitted` is the
+  profiles answer's `run` for the same request: the encoder is counted
+  (`request.encoder_counted`) and encodes (`request.encodes`) exactly as that
+  answer decides from the request (installed and needed, or resident), whether
+  or not the run then opened an encoder session (a served prompt opens none);
+  the counted encoder's handle is never an "other" holding. `guarded_device_peak` is the same
+  figure over the guarded forecasts; `relaxed` that a plan was admitted without
+  its estimated device activations.
+- Actual, device: `max_memory_reserved` since the run's start (`device_torch_peak`,
+  this process, allocator cache included) − `others_device_start` (ledger device
+  bytes of every other TORCH-runtime holding of both pools; an onnxruntime arena
+  is outside torch's allocator) + `device_overhead_assumed` (the
+  forecast's own context constant: the context is not measurable in production).
+  `device_used_*` (`mem_get_info`, sampled) is information only.
+- Actual, host: `host_rss_peak` (sampled `RssAnon + RssShmem` every
+  `sample_interval_s`) − `others_host_start` (ledger host bytes of every other
+  LARGE holding; small-pool bytes are inside the baseline on both sides).
+- Rules per axis, in order: `not_applicable` (`severity` `none`) for the device
+  axis of a host run device; `not_judged` (`info`) when another large run
+  overlapped this one on the device (the peak counter is process-wide: it is
+  reset only on an idle device), another lease was in use at the start, at the
+  end or at any sample (`concurrent_keys`), the other holdings' ledger moved at
+  any point of the run, the run was canceled, it failed for a non-memory reason, a memory
+  failure hit the OTHER axis, or the figure could not be measured (the `note`
+  names which); a memory failure on this axis is `under` + `error` with `actual`
+  `null` (an admitted run that died of memory was predicted wrong); else
+  `under` iff actual > forecast + 256 MiB, `over` iff forecast − actual >
+  max(2 GiB, 50 % of actual), otherwise `ok` (`info`). `under` / `over` are
+  `error`, or `warn` on an uncalibrated axis (device: not `device_calibrated` or
+  `relaxed`; host: not `calibrated`), on the host axis of the first run of the
+  backend process, and on a degraded run (either session, or lowered at the
+  admission); the `note` says why.
 
 ---
 
@@ -1587,12 +1733,37 @@ Events are `kind:"event"`, `id:0`, with a `topic`. Payload fields are inline in
 |--------------|--------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------|
 | `health`     | periodic (~1s) snapshot push               | `ok: bool`, `service: "mf_ai_backend"`, `backend_version: string`, `snapshot_unix_s: float`, `is_torch_available: bool`, `ocr: {easyocr, mangaocr, paddleocr, paddleocrvl, suryaocr, baberuocr}` (each that service's own `health()` object with at least `ready: bool`; `paddleocrvl` is `{ready, device, model, last_error}` where `model` is the resident variant label or `null`, and `baberuocr` is `{ready, device, last_error}` where `device` is the effective vision device, e.g. `"CUDAExecutionProvider:0"` or `"CPUExecutionProvider"`, or `null` when nothing is resident; its decoders always run on the CPU), `text_detector: {ctd, paddle, surya}`, `inpaint: {lama_v2, lama_mpe, aot, zits, zits_pp, flux_fill, flux2_klein, flux3_klein, fibo2_edit, qwen_image21}` (`flux3_klein` since v15: `Flux3KleinService.health()`; `fibo2_edit` and `qwen_image21` since v27: each service's `health()`, the key set of `.status` above; `zits` since v30: `{ready, model: "zits", device, last_error}`; `zits_pp` since v30: `{ready, model: "zits_pp", device, model_files: {model, lsm_hawp}\|null, last_error}`, `model_files` the files of the last load, `null` before one), `watermark: object`, `image_processing: {reline}`, `machine_translation: object`, `model_manager: object` (see "`model_manager` payload" below), `torch: object|null` (since v18, see "`torch` payload" below). (Warming-up form: `snapshot_state:"warming_up"` plus `ok/service/backend_version/snapshot_unix_s/is_torch_available`.) | none              |
 | `device`     | device/provider selection changed          | the full `device.get` result shape (selected/available torch + onnx fields)                                                                                                                                                    | none              |
-| `log`        | optional backend log line stream (opt-in)  | `level: string` (e.g. `"info"\|"warn"\|"error"`), `message: string`, `ts_unix_s: float` (optional)                                                                                                                             | none              |
+| `log`        | one backend `logging` record, only on a connection that negotiated `log_forward: "on"` (§3.1) | see "`log` payload" below                                                                                                                                                                                       | none              |
 
 The `health` snapshot payload mirrors `_build_health_snapshot` /
 `_get_health_snapshot` in `server.py` exactly (each nested service value is that
 service's own `.health()` object, passed through). The `health` event replaces
 the Rust client polling `GET /health`.
+
+**`log` payload** (`ipc/log_stream.py`). One frame per record of the backend's
+root logger at or above the connection's `min_level`:
+- `ts_unix_s: float` — record creation time, unix seconds;
+- `level: string` — the Python level name (`"INFO"`, `"WARNING"`, `"ERROR"`,
+  `"CRITICAL"`, or a custom level's name), not mapped to client severities;
+- `logger: string` — the logger name (e.g. `modules.ai_backend.ipc.dispatcher`);
+- `message: string` — the formatted message (`record.getMessage()`);
+- `exc_text: string` — OPTIONAL, present only when the record carries a traceback
+  and/or a stack (`log.exception`, `exc_info=`, `stack_info=`);
+- `thread: string` — the emitting thread's name;
+- `replay: bool` — `true` for a record that was logged BEFORE this connection
+  subscribed and is replayed from the backend's ring of its last 300 records (so an
+  external backend's startup errors are not lost); `false` for a live record;
+- `dropped: int` — records lost to overflow of this connection's queue (2000
+  records, drop-oldest) immediately before this one; `0` normally. After an
+  overflow exactly one frame carries the count.
+
+`message` and `exc_text` are each cut to at most 64 KiB of UTF-8
+(`LOG_TEXT_MAX_BYTES`), the marker ` ... [truncated]` included, never splitting a
+character. Only records that go through Python `logging` are forwarded: `print`
+output, tracebacks printed directly and native library output still reach only
+the backend's stderr. The backend never blocks its logging thread on a client: a
+slow client loses the oldest queued records (counted in `dropped`), and a client
+that stops reading entirely loses the connection after the 2 s event write bound.
 
 **`model_manager` payload** (`server._model_manager_health`). The small pool's
 four counters keep their names and meaning: `max_loaded_models`,

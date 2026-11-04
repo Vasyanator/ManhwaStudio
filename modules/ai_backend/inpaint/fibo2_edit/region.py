@@ -11,7 +11,7 @@ saw the grey.
 
 Key functions:
 - `edit_region_bytes(service, image_png, mask_png, reference_pngs, params, *,
-  progress_callback, should_cancel)` -> the answer dict;
+  progress_callback, should_cancel, memory_report)` -> the answer dict;
 - `grey_out(region_rgb, mask_u8)`: the mask rule;
 - `progress_sinks(progress_callback, should_cancel)`: THE frame builder,
   `edit_engine.region_host.progress_sinks` bound to this model.
@@ -37,6 +37,7 @@ import secrets
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from ...runtime.large_models.run_report import MemoryReportSink
 from ..edit_engine import region_host
 from ..edit_engine.region_host import FILE_COMPONENTS, PHASE_LABELS, STAGE_PREPARE, ProgressCallback, ProgressSinks, edit_answer
 from ..region_imaging import decode_image_rgb, decode_mask, require_solid_mask
@@ -96,6 +97,7 @@ def edit_region_bytes(
     *,
     progress_callback: ProgressCallback | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    memory_report: MemoryReportSink | None = None,
 ) -> dict[str, Any]:
     """Edit one region; returns the `inpaint.fibo2_edit` answer.
 
@@ -103,6 +105,10 @@ def edit_region_bytes(
     colour match, no composite), `seed`, `steps`, `width`, `height`, `text_tokens`,
     `applied` (`format`, `fp8_compute` `None`, `compute_path`, `encoder_mode`
     `vl` | `text` = the encoder build that ran, `ae_dtype`), the step keys, `degraded`, `degrade_reason`.
+
+    `memory_report` (`None` = no record) gets the run's memory record
+    (`region_host.record_scope`: opened around the service call AND the answer,
+    so a failing answer makes the record `failed`; `whole_region` recorded).
 
     # Raises
     `ValueError` for the refusals in the module notes and for a generated image that
@@ -132,5 +138,7 @@ def edit_region_bytes(
     sinks.prepare()
     request = Fibo2Request(instruction=wire.prompt, image=Image.fromarray(source, "RGB"), seed=seed)
     log.info("%s: правка области %dx%d, сид %d, %s", _OWNER, width, height, seed, "вся область" if wire.whole_region else "по маске")
-    result = service.generate(request, wire.options, observer=sinks.observer, step_callback=sinks.on_step, load_progress=sinks.on_read)
-    return edit_answer(result, width=width, height=height, encoder_mode=result.applied.encoder_mode, ae_dtype=AE_DTYPE, owner=_OWNER)
+    # The record's outcome is the request's: the scope spans the answer too.
+    with region_host.record_scope(memory_report, whole_region=wire.whole_region, canceled=Fibo2Canceled) as scope:
+        result = service.generate(request, wire.options, observer=sinks.observer, step_callback=sinks.on_step, load_progress=sinks.on_read, memory_report=scope)
+        return edit_answer(result, width=width, height=height, encoder_mode=result.applied.encoder_mode, ae_dtype=AE_DTYPE, owner=_OWNER)

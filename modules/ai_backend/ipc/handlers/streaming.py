@@ -3,7 +3,7 @@ File: modules/ai_backend/ipc/handlers/streaming.py
 
 Purpose:
 Request-reading and progress-streaming helpers shared by the handler groups of
-the region editors (`flux2_klein.py`, `flux3_klein.py`). Registers NO method:
+the region editors (`flux2_klein.py`, `edit_engine.py`). Registers NO method:
 it is a helper module, not a handler group, so `__init__.py` does not import it.
 
 Key functions:
@@ -12,7 +12,12 @@ Key functions:
 - `progress_forwarder()` — the request's `ProgressEmitter` as a service
   `progress_callback` (`{phase, step, total, label}` plus the optional
   `file_step` / `file_total` / `file_label` / `file_component` and `stage`; a dead peer never
-  aborts the work, the first failure is logged once).
+  aborts the work, the first failure is logged once);
+- `memory_report_forwarder()` — the request's `ProgressEmitter` as the run's
+  memory-record sink (`run_report.MemoryReportSink`): one `progress` frame
+  `{memory_report: <record>}` with no counters (`PROTOCOL.md` §3.2, §5.10),
+  emitted by the service before it returns or raises, so it always precedes
+  the terminal frame; same dead-peer rule.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from ...runtime.large_models.run_report import MemoryReportSink
 from ..registry import HandlerContext
 
 log = logging.getLogger(__name__)
@@ -114,3 +120,32 @@ def progress_forwarder(ctx: HandlerContext, method: str) -> "Any":
                 log.warning("%s: progress frame not delivered (%s: %s), phase=%s step=%s/%s; the work continues, later failures of this request are not logged again", method, type(exc).__name__, exc, fields["phase"], fields["step"], fields["total"])
 
     return on_progress
+
+
+#: The frame-header key of a memory-record frame (`PROTOCOL.md` §3.2).
+MEMORY_REPORT_KEY = "memory_report"
+
+
+def memory_report_forwarder(ctx: HandlerContext, method: str) -> MemoryReportSink:
+    """Bind the request's `ProgressEmitter` into the run's memory-record sink for `method`.
+
+    The record goes out as ONE `progress` frame whose header carries
+    `memory_report` and none of `phase` / `step` / `total` / `label` (the
+    client routes it to its memory log, never to a progress bar), with an
+    empty blob. The service emits it inside the run, before it returns or
+    re-raises, so on this handler thread it always precedes the terminal
+    frame. A dead peer never aborts the work: an emit failure is logged at
+    WARNING with the method and swallowed. Without an emitter (a
+    non-streaming call) the record is dropped.
+    """
+    emitter = getattr(ctx, PROGRESS_EMITTER_ATTR, None)
+
+    def emit(record: dict[str, Any]) -> None:
+        if emitter is None:
+            return
+        try:
+            emitter.emit({MEMORY_REPORT_KEY: record}, b"")
+        except Exception as exc:  # noqa: BLE001 - a write failure means the peer is gone; the work goes on (docstring)
+            log.warning("%s: memory record frame not delivered (%s: %s); the work continues", method, type(exc).__name__, exc)
+
+    return MemoryReportSink(method=method, emit=emit)

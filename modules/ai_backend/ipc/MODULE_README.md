@@ -23,7 +23,9 @@ frame_server.py          — AF_UNIX listener + worker pool + EventBus construct
 frame_ws_server.py       — WebSocket (TCP) listener; token-authed handshake, same stack
     └── dispatcher.py    — per-connection read loop, hello handshake, cancel registry
         ├── framing.py   — [u32 BE header_len][header_json][u32 BE blob_len][blob] codec
-        ├── events.py    — EventBus: fan-out event{id:0} frames to all live connections
+        ├── events.py    — EventBus: fan-out event{id:0} frames to all live connections;
+        │                  the bounded event write shared with the log stream
+        ├── log_stream.py— LogHub: per-connection forwarding of logging records (opt-in at hello)
         ├── protocol.py  — shared constants (kind/topic/method/status names, version, guards)
         └── registry.py  — METHOD_HANDLERS dict + register() + HandlerContext + imports handlers/
             └── handlers/ — one module per group; each self-registers at import time
@@ -47,7 +49,7 @@ frame_ws_server.py       — WebSocket (TCP) listener; token-authed handshake, s
 ```
 
 Tests live next to the code they cover: `test_framing.py`, `test_events.py`, `test_dispatcher.py`,
-`test_frame_server.py`, and `test_frame_ws_server.py` in this directory, and one
+`test_log_stream.py`, `test_frame_server.py`, and `test_frame_ws_server.py` in this directory, and one
 `handlers/test_<group>.py` per handler module in `handlers/`. They import the package under its
 `modules.ai_backend.ipc...` dotted name (pytest puts the repo root on `sys.path`) and run without
 torch or any model: every test drives the handlers with a `SimpleNamespace`/`MagicMock` stand-in for
@@ -69,7 +71,7 @@ Every message in either direction is a single frame:
 ## Message kinds and event topics
 
 Seven kinds (`hello`, `request`, `progress`, `response`, `cancel`, `event`, `error`) and three event
-topics (`health`, `device`, `log`). Their exact directions, payload fields and
+topics (`health`, `device`, `log`; `log` only on a connection that asked for it at `hello`). Their exact directions, payload fields and
 lifecycles are specified in `PROTOCOL.md` §3 and §7 — deliberately NOT restated here, because two
 copies of a wire contract in one directory drift.
 
@@ -84,10 +86,26 @@ header, blob)` serializes one frame atomically. `FrameWriteLock` serializes conc
 threads per connection. `encode_frame` builds the bytes without I/O (used by `EventBus` to encode
 once and fan the same bytes to all subscribers).
 
-### `events.py` — `EventBus`
+### `events.py` — `EventBus`, `write_event_frame`
 Thread-safe fan-out of `event{id:0}` frames to all registered `EventSink`s. Each sink is a
-`(writer, write_lock, sock)` triple; the sock enables a per-write send timeout so a slow/dead
-client is dropped rather than stalling the publisher for all other connections.
+`(writer, write_lock, sock)` triple. `write_event_frame` is the one write path of every
+server-push frame (broadcast events and the log stream): under the connection's write lock, a
+socket-backed sink gets a 2 s deadline for the whole frame, made with `poll` + per-call
+`MSG_DONTWAIT` so the socket's own timeout — which the connection's READER runs under — is never
+changed. A frame that misses the deadline shuts the connection down (a partly written frame would
+corrupt the stream) and the sink is dropped. A sink without a socket (the WebSocket adapter, test
+sinks) is written through its writer; the adapter bounds that write itself. `publish` refuses the
+`log` topic: it is never broadcast.
+
+### `log_stream.py` — `LogHub`
+A `logging.Handler` installed on the root logger by `server.run_server` before any service is
+built. `emit` formats the record (message, traceback, both truncated to 64 KiB) and appends it to
+a 300-record replay ring and to every subscription's bounded drop-oldest queue (2000); it never
+writes, waits on a socket or logs. `LogHub.subscribe(sink, min_level)` replays the ring
+(`replay: true`) atomically with the registration and starts ONE forwarder thread per connection,
+which writes `event{topic:"log"}` frames through `write_event_frame`; records emitted on a
+forwarder thread are dropped (no feedback). `parse_log_forward` / `negotiate_log_forward` hold the
+hello-time rule (`on` / `own` / `off`, `PROTOCOL.md` §3.1).
 
 ### `registry.py` — `HandlerContext`, `METHOD_HANDLERS`, `register`
 `HandlerContext` carries `state` (shared `AppState`), `events` (`EventBus`), `get_health_snapshot`,
@@ -97,7 +115,10 @@ handlers). `register(method, handler)` populates `METHOD_HANDLERS`; the decorato
 triggering all self-registrations.
 
 ### `dispatcher.py` — `Dispatcher`
-Per-connection read loop. Performs the `hello` handshake, routes `request` frames to a shared
+Per-connection read loop. Performs the `hello` handshake (including the `log_forward`
+negotiation: the subscription is registered under the write lock of the hello reply, so no log
+frame precedes it and every later record is live; it is closed in `serve`'s `finally`), routes
+`request` frames to a shared
 `ThreadPoolExecutor`, tracks per-id `cancel` events, and serializes all outbound frames through
 `FrameWriteLock`. `ProgressEmitter` (one per in-flight request, injected via `dataclasses.replace`
 on a per-request context copy) lets streaming handlers push `progress{id}` frames safely under
@@ -190,7 +211,20 @@ live in `handlers/MODULE_README.md`.
     there. Do not add a platform test here: that would put the same rule in two places, and this
     layer is torch-free and cannot ask the question anyway.
 - Event fan-out is best-effort. A broken or slow sink is dropped silently; the publisher never
-  raises. Slow-client isolation uses a 2 s per-write socket timeout (`_PUBLISH_WRITE_TIMEOUT_S`).
+  raises. Slow-client isolation is a 2 s per-frame write deadline (`_PUBLISH_WRITE_TIMEOUT_S`);
+  on the AF_UNIX transport a missed deadline shuts the connection down, on the WebSocket transport
+  the adapter's full-queue put timeout tears it down — the same bound on both.
+- **Never set a timeout or the blocking mode on a connection socket from a write path.** The
+  reader shares the socket: a `recv` it enters while such a timeout is in force inherits it, and an
+  idle client then loses its connection (`test_events.test_event_write_never_times_out_the_idle_reader`).
+  Bound a write with `poll` + `MSG_DONTWAIT` (`events._send_with_deadline`); `socket.dup()` is no
+  way out either, since `O_NONBLOCK` belongs to the shared open file description. The AF_UNIX
+  transport therefore requires `socket.MSG_DONTWAIT` (`run_frame_server` refuses to start
+  without it).
+- **Log records are per connection.** Only a connection whose hello negotiated `log_forward: "on"`
+  gets `log` events, written by its own forwarder thread; `LogHub.emit` runs on whatever thread
+  logs (handlers, the health worker, a library) and must stay non-blocking and log-free. The hub's
+  own launch id (`ai_backend.py --launch-id`) decides `own`.
 - Handlers must not import `server.py` directly; they receive `AppState` via `HandlerContext.state`.
   ONE documented exception, a stateless function module with no `AppState` counterpart, imported
   INSIDE a function so the handler module remains torch-free at import time:
@@ -209,6 +243,8 @@ live in `handlers/MODULE_README.md`.
 ## Editing map
 - Wire format or protocol constants: `framing.py` and `protocol.py`; update `PROTOCOL.md` first.
 - Event bus fan-out behavior or slow-client isolation: `events.py`.
+- Log forwarding (record format, queue/ring sizes, truncation, the on/own/off rule): `log_stream.py`;
+  the hello field handling: `dispatcher.py`; wire: `PROTOCOL.md` §3.1, §7.
 - Handshake, cancel registry, in-flight cap, progress emitter wiring, or outbound error-text
   sanitizing: `dispatcher.py` (the rewrite itself lives in `../runtime/error_text.py`).
 - AF_UNIX listener, single-instance safety, or worker pool: `frame_server.py`.

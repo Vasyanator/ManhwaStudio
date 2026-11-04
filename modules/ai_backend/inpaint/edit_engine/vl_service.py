@@ -11,7 +11,8 @@ a phase, never their order.
 
 Main responsibilities:
 - `generate`: `_plan`, then, under the service lock, the encode cache, the
-  processor, the admissions and the run scope;
+  processor, the admissions and the run scope (with the memory record when the
+  caller passes a sink);
 - `_effective`: the one place a run or a forecast applies `EncoderImages.effective`;
 - `_generate_locked`: the run scope;
 - `plan_profiles` / `large_model_profiles`: `paired.plan_pair` over `VL_PAIR`;
@@ -75,6 +76,7 @@ from ...runtime.large_models import paired
 from ...runtime.large_models.loader import LoadProgressSink
 from ...runtime.large_models.manager import LargeModelManager, PhaseContext
 from ...runtime.large_models.paired import EncoderNeed, HandleRequest
+from ...runtime.large_models.run_report import RecordScope
 from ...runtime.large_models.spec import FormatInfo, LargeModelSpec, RequestShape
 from ...runtime.large_models.tiers import Steps, Tier
 from ...runtime.residency.footprint import normalize_device
@@ -290,6 +292,7 @@ class VlEditService(EditServiceCore):
         observer: PhaseObserver | None = None,
         step_callback: StepCallback | None = None,
         load_progress: LoadProgressSink | None = None,
+        memory_report: RecordScope | None = None,
     ) -> EditResult:
         """Generate one image for `request` with `options`.
 
@@ -297,7 +300,11 @@ class VlEditService(EditServiceCore):
         when the manager retries the denoise on a gentler plan. Exceptions of
         `observer` and `step_callback` propagate (raise the model's cancel exception
         to cancel). `load_progress` becomes the disk-read sink of both sessions for
-        the run.
+        the run. `memory_report` (`None` = no record) is the caller's
+        `run_report.RecordScope`: the run's recorder is attached to it once the
+        run is planned and measures from the admissions to the sessions' end;
+        the scope (the code building the complete answer) finishes the record.
+        An admission refusal has none.
 
         Before the admissions (refusals here cost no load): the request, the frame,
         the DiT and AE files, the DiT header, the selected encoder. Then, under the
@@ -330,6 +337,8 @@ class VlEditService(EditServiceCore):
         with self._lock:
             served = self._encodes.get(plan.key)
             batch = self._batch_locked(plan) if served is None else None
+            recording = memory_report is not None and memory_report.sink is not None
+            recorder = self.memory_recorder(plan, memory_report, encoder_on_cpu=plan.model_options.options.encoder_on_cpu, need=self._encoder_need(plan.model_options), opens_session=served is None, encoder_key=self._encoder_handle_key(plan.model_options)) if recording else None
             sessions = self._admit_locked(plan, encodes=served is None)
             held = VlHeldRun(
                 session=sessions.pipeline,
@@ -344,7 +353,7 @@ class VlEditService(EditServiceCore):
                 # A lowered run shows as one for its whole length, not from its end.
                 self._held = held
                 self._publish_health_locked()
-            result = self.run_admitted_locked(sessions, held, plan, observer, load_progress, lambda: self._generate_locked(sessions, plan, held, observer, step_callback, served, batch))
+            result = self.run_admitted_locked(sessions, held, plan, observer, load_progress, lambda: self._generate_locked(sessions, plan, held, observer, step_callback, served, batch), recorder=recorder)
         log.info(
             "%s: готово %dx%d за %.1f с (текст %d токенов, %s, шаги %s%s)",
             owner,
@@ -496,8 +505,8 @@ class VlEditService(EditServiceCore):
     def _plan_pair(self, model_options: EditModelOptions, shape: RequestShape, *, format: str | None, steps: Steps) -> paired.PairedReport:
         """`paired.plan_pair` of `model_options`; a model that lowers a request at its admission lowers it here too, so the forecast answers what a run does."""
         pipeline, encoder = self._handles(model_options, dit_format=format)
-        counted = self._encoder_need(model_options).counted
-        return paired.plan_pair(self._large, pipeline, encoder if counted else None, shape, model_options.device, steps, VL_PAIR)
+        need = self._encoder_need(model_options)
+        return paired.plan_pair(self._large, pipeline, encoder if need.counted else None, shape, model_options.device, steps, VL_PAIR, encodes=need.encodes)
 
     def large_model_profiles(self, params: dict[str, Any], shape: RequestShape, *, format: str | None, steps: Steps) -> dict[str, Any]:
         """`large_models.profiles` for a run: the pipeline's pickers with the encoder's admission claimed (`paired.PairedReport.to_wire`).

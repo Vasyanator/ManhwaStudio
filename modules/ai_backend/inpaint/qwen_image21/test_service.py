@@ -390,9 +390,9 @@ class EncoderSwitchTests(_Case):
         seen: list[str] = []
         real = paired.plan_pair
 
-        def spy(manager: Any, pipeline: Any, encoder: Any, *args: Any) -> Any:
+        def spy(manager: Any, pipeline: Any, encoder: Any, *args: Any, **kwargs: Any) -> Any:
             seen.append(encoder.model)
-            return real(manager, pipeline, encoder, *args)
+            return real(manager, pipeline, encoder, *args, **kwargs)
 
         steps = Steps(VramStep.AUTO, RamStep.AUTO)
         alone = RequestShape(SIZE, SIZE, ((SIZE, SIZE),), steps=PASSES)

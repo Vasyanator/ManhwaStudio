@@ -4,7 +4,8 @@
 The process's LOCAL AI facts, GUI-free: which local AI runtimes this process may use and the one
 rule that maps an AI route onto "can run here" (`local_ai`), and the push-driven health model of
 the Python AI backend with its device-control probe thread (`backend_health`), and the one Rust
-client of the backend's large-model pool (`large_models`).
+client of the backend's large-model pool (`large_models`), and the consumer of the backend's
+per-run memory record (`memory_report`).
 
 ## Architecture
 Consumers: the Translation tab (OCR / text-detector routing, health gating), the Cleaning tab
@@ -15,14 +16,18 @@ warnings), the launcher's reline flow and the root (`LocalAiAvailability::for_pr
 Consumers of `large_models`: the Cleaning tab's large-model engines (FLUX.2 klein) and the AI
 backend settings pane's «Большие модели» section.
 
+Consumer of `memory_report`: the Cleaning tab's `engines/shared/stream_progress.rs`
+`stream_call` (every large-model engine's streaming call), on the engine's worker thread.
+
 Dependencies: `ms-backend-ipc` (all backend calls via `shared_client()`), `ms-config`
 (`AiRuntime`), `ms-platform` (capability table), `ms-sysprobe` (`ai_backend_capabilities`
-slots, the model registry's `ModelRuntime`), `ms-log`, `ms-thread`, `ms-i18n`. Layer: the `ms-project / ms-widgets /
+slots, the model registry's `ModelRuntime`), `ms-log` (`runtime_log`, `memory_log`), `ms-thread`, `ms-i18n`, `serde` + `thiserror`
+(`memory_report`). Layer: the `ms-project / ms-widgets /
 ms-native-runtime` line (`ARCHITECTURE.md` §2).
 
 ## Files and submodules
 - `lib.rs`: crate root, mounts the i18n macros.
-- `large_models.rs`: the `large_models.*` client (protocol v13, `PROTOCOL.md` §5.10): the step
+- `large_models.rs`: the `large_models.*` client (protocol v13 plus the v31 `run`, `PROTOCOL.md` §5.10): the step
   vocabulary (`VramStep` / `RamStep` behind `LargeModelStep`, wire ids + localized labels and
   hints), the answer types and their STRICT parsers (`parse_profiles`, `parse_pool_status`,
   `parse_limits`: an unknown step id or a missing required field is `Malformed`, never a silent
@@ -33,15 +38,33 @@ ms-native-runtime` line (`ARCHITECTURE.md` §2).
   (one request in flight, latest wins, a superseded answer kept as stale) and `LimitsWriter`
   (debounced latest-wins `limits.set`, AXIS-SCOPED: an untouched axis travels as `Keep` so two
   editors never overwrite each other; a pending edit is sent on a worker when the writer drops). Both take an injectable worker function for tests. The
-  pinned answer shape is `../fixtures/large_models_profiles_v13.json` (also read by the Python
-  contract test). A question's `ProfilesRequest::references` (`[w, h]` of every reference image,
+  pinned answer shapes are `../fixtures/large_models_profiles_v13.json` (also read by the Python
+  contract test) and `../fixtures/large_models_profiles_v31.json` (a two-handle answer recorded
+  from the backend's real handler, with `run`). A question's `ProfilesRequest::references` (`[w, h]` of every reference image,
   FLUX.3 klein: the region first) travel as `shape.references` only when non-empty, so a model
   without references (FLUX.2) sends the shape it always did; they are part of `ProfilesKey`.
   The answer's FLUX.2-only additive keys `encoder` (the text encoder's plan) and
   `encoder_formats` (its weight-format rows, the `formats` row shape) read as `None` / empty
   when absent or `null`, and are parsed strictly when present. A forecast's optional
-  `host_baseline` (the baseline RSS its `host_peak` includes) reads as `None` when absent; it
-  lets a consumer add two forecasts' host peaks without counting the process twice.
+  `host_baseline` (the baseline RSS its `host_peak` includes) reads as `None` when absent.
+  The v31 key `run` is `RunForecast`, the backend's forecast of the WHOLE run
+  (`paired.RunForecast.to_wire()` plus the admitted `vram` / `ram` steps; `None` when absent or
+  `null`, strict when present). It is the one Rust mirror of that wire object and
+  `parse_run_forecast` its one parser: `memory_report` reads its record's forecasts through it.
+  Rust never combines two handles' `Forecast`s; a surface shows `run` or no figure.
+- `memory_report.rs`: the consumer of the memory record a large-model run sends once per
+  admitted run (protocol 31, `PROTOCOL.md` §5.10): a `progress` frame whose header carries
+  `memory_report` (the frame key is owned here: `is_report_frame`). `MemoryReport` is the typed
+  mirror of record schema 1 (nullable fields are `Option`, unknown extra keys tolerated; a
+  missing field, an unknown enum id or another `schema` is a `MemoryReportError`);
+  `render_entry` is the `memory-last.log` entry (header line
+  `[ts] [SEVERITY] <owner> <model> <format> <WxH> <steps> steps | device <status>: forecast X GiB,
+  actual Y GiB (±Z GiB) | host ...`, one indented line per section, the record as compact JSON
+  last); `summary_line` is the one `last.log` line of a record at WARN or ERROR; `record`
+  writes both (`ms_log::memory_log::write_entry`, `runtime_log::log_warn` / `log_error`) and
+  writes a malformed record raw with one WARN line. The pinned record shapes are
+  `../fixtures/memory_report_v31_{ok,under,failed}.json` (FLUX.3 klein on a ROCm gfx1201 card;
+  the value of the frame's `memory_report` key), which the backend's producer must match.
 - `local_ai.rs`: `LocalAiAvailability` (may this process use the Python backend / native ONNX /
   the Stable-Diffusion.cpp worker: `--no-ai` switches all three off, the platform capability
   table decides independently, a platform reason wins; built once at startup), the process-global
@@ -90,6 +113,9 @@ ms-native-runtime` line (`ARCHITECTURE.md` §2).
   its own thread; nothing here runs on the GUI thread or blocks it.
 - The i18n keys keep their `translation.backend_health.*` / `translation.local_ai.*` names
   (catalog keys are stable ids, not module paths).
+- `memory_report` never re-judges: the verdict, its thresholds and each axis' severity are the
+  backend's (`runtime/large_models/run_report.py`); the record's severity is only the worse of
+  the two axes. Its text is English log text (i18n exclusion: `dev-docs/i18n_exclusions.md` §F).
 - No egui, no tab state; this crate must never depend on a tab crate, `ms-settings-ui`,
   `ms-launcher` or the root package.
 
@@ -98,6 +124,11 @@ ms-native-runtime` line (`ARCHITECTURE.md` §2).
   (`LocalAiAvailability::resolve`, `AiRouteKind::availability`).
 - A new health field or device-control command: `backend_health.rs` (`HealthFields`,
   `apply_health_fields`, `AiBackendProbeCommand`).
+- A memory-record shape change: `memory_report.rs` (mirror + rendering + tests) and its three
+  fixtures, together with the backend's `run_report.py` and a `PROTOCOL_VERSION` bump.
+- A `RunForecast` wire change (`paired.RunForecast.to_wire()`): `large_models.rs`
+  (`RunForecast`, `run_forecast_of`), both fixtures that carry one (`large_models_profiles_v31.json`,
+  the three `memory_report_v31_*.json`) and `memory_report.rs` `figures_line`.
 - A `large_models.*` shape change: `large_models.rs` (parser + its test) and the fixture, then
   the consumers (`ms-tab-cleaning` `ai_editor::large_model_resources`, `ms-settings-ui`
   `large_models_panel`).

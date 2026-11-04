@@ -14,7 +14,7 @@ Key functions:
 - `draw_mask_ring(region_rgb, mask_u8)`: the region with the ring drawn on it, and the
   ring's box, which the answer reports as `ring_box`;
 - `edit_region_bytes(service, image_png, mask_png, reference_pngs, params, *,
-  progress_callback, should_cancel)` -> the answer dict;
+  progress_callback, should_cancel, memory_report)` -> the answer dict;
 - `progress_sinks(progress_callback, should_cancel)`: THE frame builder,
   `edit_engine.region_host.progress_sinks` bound to this model.
 
@@ -37,6 +37,7 @@ import secrets
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from ...runtime.large_models.run_report import MemoryReportSink
 from ..edit_engine import region_host
 from ..edit_engine.region_host import FILE_COMPONENTS, PHASE_LABELS, STAGE_PREPARE, ProgressCallback, ProgressSinks, decode_references, edit_answer
 from ..region_imaging import decode_image_rgb, decode_mask, require_solid_mask
@@ -143,10 +144,15 @@ def edit_region_bytes(
     *,
     progress_callback: ProgressCallback | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    memory_report: MemoryReportSink | None = None,
 ) -> dict[str, Any]:
     """Edit one region; returns the `inpaint.qwen_image21` answer: `region_host.edit_answer` plus `ring_box`.
 
     `ring_box` is `draw_mask_ring`'s box, `None` for a whole-region run or when no side fit.
+
+    `memory_report` (`None` = no record) gets the run's memory record
+    (`region_host.record_scope`: opened around the service call AND the answer,
+    so a failing answer makes the record `failed`; `whole_region` recorded).
 
     # Raises
     `ValueError` for the refusals in the module notes and for a generated image that
@@ -175,5 +181,7 @@ def edit_region_bytes(
     model_input, ring_box = (region_rgb, None) if wire.whole_region else draw_mask_ring(region_rgb, mask_u8)
     request = Qwen21Request(instruction=wire.prompt, image=Image.fromarray(model_input, "RGB"), seed=seed, references=tuple(references))
     log.info("%s: правка области %dx%d, %d доп. референсов, сид %d, %s", _OWNER, width, height, len(references), seed, "вся область" if wire.whole_region else "по маске")
-    result = service.generate(request, wire.options, observer=sinks.observer, step_callback=sinks.on_step, load_progress=sinks.on_read)
-    return {**edit_answer(result, width=width, height=height, encoder_mode=result.applied.encoder_mode, ae_dtype=AE_DTYPE, owner=_OWNER), "ring_box": ring_box}
+    # The record's outcome is the request's: the scope spans the answer too.
+    with region_host.record_scope(memory_report, whole_region=wire.whole_region, canceled=Qwen21Canceled) as scope:
+        result = service.generate(request, wire.options, observer=sinks.observer, step_callback=sinks.on_step, load_progress=sinks.on_read, memory_report=scope)
+        return {**edit_answer(result, width=width, height=height, encoder_mode=result.applied.encoder_mode, ae_dtype=AE_DTYPE, owner=_OWNER), "ring_box": ring_box}

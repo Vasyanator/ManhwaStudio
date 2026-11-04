@@ -49,6 +49,15 @@ Notes:
   `check_backend_spawnable` / `BackendSpawnBlocker`, which inspection callers also use.
 - Process manager/status/output lines are mirrored into runtime file logs via
   `ms_log::runtime_log`.
+- Backend log forwarding: the supervisor installs the process-wide remote-log sink of
+  `ms_backend_ipc` at start and mints a fresh launch id before every spawn (`--launch-id`), so
+  the client's `hello` tells the backend whether it is OUR child. A backend the app did not
+  spawn — started by hand or left over — forwards its `logging` records over IPC into a bounded
+  drop-oldest sink (`REMOTE_LOG_BUFFER_CAPACITY`); the process worker drains it each tick into
+  `append_process_log` as `[remote] …` lines, including a line for the records the sink had to
+  drop. The feature is platform-neutral code but effectively unix/macOS: on Windows the endpoint
+  (port + token) is published only by our own child, so an external backend cannot be reached at
+  all.
 */
 
 use ms_backend_ipc as backend_ipc;
@@ -331,6 +340,10 @@ impl AiBackendSupervisor {
     /// is `None` or already true). The gate runs on the worker thread, never on the GUI
     /// thread, and must be cheap and non-blocking. A user Start/Restart/Stop (or turning
     /// autostart off) while the autostart is still deferred cancels it: user intent wins.
+    ///
+    /// With the backend allowed it also installs the process-wide remote-log sink before the
+    /// process worker exists (see [`spawn_ai_backend_process_worker`]), so a backend this app
+    /// did NOT spawn has its records forwarded into `last.log` and the panel.
     pub fn start_with_autostart_gate(local_ai: LocalAiAvailability, gate: Option<AutostartGate>) -> Self {
         // Prime the global capability hints: unknown until the first honest signal, or
         // known-unavailable for a runtime this process may not use.
@@ -378,12 +391,23 @@ impl AiBackendSupervisor {
             // spawn (the whole AI backend is compiled out), so the supervisor keeps a
             // probe channel but no process runtime.
             #[cfg(not(target_arch = "wasm32"))]
-            let process_runtime = Some(spawn_ai_backend_process_worker(
-                Arc::clone(&process_snapshot),
-                Arc::clone(&health),
-                user_settings_file,
-                AutostartDeferral::new(auto_start, gate),
-            ));
+            let process_runtime = {
+                // One sink for the process, installed before the worker exists: from the first
+                // `hello` on, every backend connection asks for log forwarding. A backend this
+                // app spawned answers "own" (its stderr already reaches `last.log`); any other
+                // backend forwards its records, drained on the worker's tick below. The sink is
+                // bounded and drop-oldest, so a logging storm costs a bounded buffer and a
+                // reported drop count instead of unbounded memory or a stalled IPC reader.
+                let remote_log = Arc::new(backend_ipc::RemoteLogBuffer::new(REMOTE_LOG_BUFFER_CAPACITY));
+                backend_ipc::set_remote_log_sink(Arc::clone(&remote_log));
+                Some(spawn_ai_backend_process_worker(
+                    Arc::clone(&process_snapshot),
+                    Arc::clone(&health),
+                    user_settings_file,
+                    AutostartDeferral::new(auto_start, gate),
+                    remote_log,
+                ))
+            };
             #[cfg(target_arch = "wasm32")]
             let process_runtime: Option<AiBackendProcessRuntime> = {
                 // Touch the otherwise-native inputs so they are not flagged unused.
@@ -596,12 +620,19 @@ fn connected_at(health: &Mutex<AiBackendHealthSnapshot>) -> Option<Instant> {
 /// autostart it keeps `ai_backend_capabilities::set_backend_starting` current every tick: an
 /// armed autostart, or a launch (`start_since`) that has not connected yet
 /// ([`settle_start_watch`] over the shared `health` snapshot).
+///
+/// It also drains `remote_log`, the bounded sink installed on `ms_backend_ipc` by
+/// [`AiBackendSupervisor::start_with_autostart_gate`]: log records the backend forwards over
+/// IPC because this app did not spawn it. They are appended through the same
+/// [`append_process_log`] path as the child's stdout/stderr, so they reach both the settings
+/// panel ring and `last.log` under the `AI_BACKEND` tag.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_ai_backend_process_worker(
     snapshot: Arc<Mutex<AiBackendProcessSnapshot>>,
     health: Arc<Mutex<AiBackendHealthSnapshot>>,
     user_settings_file: PathBuf,
     mut autostart: AutostartDeferral,
+    remote_log: Arc<backend_ipc::RemoteLogBuffer>,
 ) -> AiBackendProcessRuntime {
     let (tx, rx) = mpsc::channel::<AiBackendProcessCommand>();
     let thread = thread::spawn(move || {
@@ -645,6 +676,7 @@ fn spawn_ai_backend_process_worker(
                 }
             }
             drain_backend_output(&snapshot, &output_rx);
+            drain_remote_log_output(&snapshot, &remote_log);
             poll_backend_exit(&snapshot, &mut child);
             start_since = settle_start_watch(start_since, child.is_some(), connected_at(&health), Instant::now());
             ms_sysprobe::ai_backend_capabilities::set_backend_starting(!should_exit && (autostart.is_armed() || start_since.is_some()));
@@ -862,6 +894,17 @@ fn start_ai_backend_process(
         .env("PYTHONUNBUFFERED", "1")
         .arg("-u")
         .arg("ai_backend.py");
+
+    // A FRESH per-launch id identifies this child to the backend: the client sends it in every
+    // `hello`, the backend compares it with its own `--launch-id`, and answers `log_forward:
+    // "own"` — its log records already reach us through the stderr pipe below, so forwarding
+    // them over IPC would duplicate every line. A backend we did not spawn has a different id
+    // (or none) and forwards its records instead. Published BEFORE the spawn so the first
+    // connection after it cannot miss the id; a spawn that then fails leaves an id no backend
+    // holds, which matches nothing and is therefore harmless.
+    let launch_id = uuid::Uuid::new_v4().to_string();
+    backend_ipc::set_own_backend_launch_id(Some(launch_id.clone()));
+    command.arg("--launch-id").arg(&launch_id);
 
     // Transport differs by platform. Build the argv and remember how to reach the
     // child in one place (`BackendLaunch`), so the stdout-parsing hookup below
@@ -1134,6 +1177,59 @@ fn drain_backend_output(
     }
 }
 
+/// Capacity of the process-wide remote-log sink, in records. The sink drops its OLDEST records
+/// on overflow and reports the count, so this bounds the app's memory against a logging storm
+/// (~2 ticks of the drain rate below; the backend's own per-connection queue holds 2000). Each
+/// record is at most two texts of 64 KiB, the backend's truncation ceiling.
+#[cfg(not(target_arch = "wasm32"))]
+const REMOTE_LOG_BUFFER_CAPACITY: usize = 1024;
+
+/// Upper bound on forwarded backend records drained per worker tick. The sink is bounded, so
+/// this only buys fairness: a logging storm is spread over several ticks instead of delaying
+/// the commands and autostart that live on the same worker thread.
+#[cfg(not(target_arch = "wasm32"))]
+const REMOTE_LOG_LINES_PER_TICK: usize = 512;
+
+/// Appends the records the backend forwarded over IPC, up to [`REMOTE_LOG_LINES_PER_TICK`] per
+/// tick; the rest stay queued for the next one. Records the sink had to drop arrive as one
+/// leading dropped-records frame, which becomes the usual `[remote] N log records dropped`
+/// line. Worker thread only.
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_remote_log_output(
+    snapshot: &Arc<Mutex<AiBackendProcessSnapshot>>,
+    remote_log: &backend_ipc::RemoteLogBuffer,
+) {
+    for line in remote_log.drain(REMOTE_LOG_LINES_PER_TICK) {
+        for text in remote_log_lines(&line) {
+            append_process_log(snapshot, text);
+        }
+    }
+}
+
+/// Formats one forwarded backend record into the process-log lines it becomes.
+///
+/// First line: `[remote] <LEVEL> <logger>: <message>`. The Python level name travels inside the
+/// text — like the child's `[stderr]` lines keep theirs — because the app's file log has one
+/// `AI_BACKEND` line kind and no level parameter. A record with a traceback adds one
+/// `[remote] <line>` per traceback line (the panel ring is line-based, and an untagged traceback
+/// would read as if the app itself printed it); a frame reporting lost records contributes
+/// `[remote] <n> log records dropped` first. These are log lines, not user-facing strings, so
+/// they stay English and grep-able (`dev-docs/i18n_exclusions.md`). Pure, so it is unit-tested.
+#[cfg(not(target_arch = "wasm32"))]
+fn remote_log_lines(line: &backend_ipc::RemoteLogLine) -> Vec<String> {
+    let mut lines = Vec::new();
+    if line.dropped > 0 {
+        lines.push(format!("[remote] {} log records dropped", line.dropped));
+    }
+    if line.is_record() {
+        lines.push(format!("[remote] {} {}: {}", line.level, line.logger, line.message));
+        if let Some(exc_text) = line.exc_text.as_deref() {
+            lines.extend(exc_text.lines().map(|text| format!("[remote] {text}")));
+        }
+    }
+    lines
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn append_process_log(snapshot: &Arc<Mutex<AiBackendProcessSnapshot>>, line: String) {
     let now = Instant::now();
@@ -1260,12 +1356,12 @@ pub fn save_ai_backend_autostart(user_settings_file: &Path, enabled: bool) -> Re
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{
-        AiBackendProcessCommand, AutostartDeferral, AutostartPoll, BackendSpawnBlocker, WsPortLine, backend_payload_is_current,
-        check_backend_spawnable, check_backend_spawnable_on, command_cancels_autostart, load_ai_backend_autostart, parse_ws_port_line, save_ai_backend_autostart,
-        BACKEND_START_WATCH_DEADLINE, settle_start_watch,
+        AiBackendProcessCommand, AiBackendProcessSnapshot, AutostartDeferral, AutostartPoll, BackendSpawnBlocker, WsPortLine, backend_payload_is_current,
+        check_backend_spawnable, check_backend_spawnable_on, command_cancels_autostart, drain_remote_log_output, load_ai_backend_autostart, parse_ws_port_line, remote_log_lines,
+        save_ai_backend_autostart, BACKEND_START_WATCH_DEADLINE, settle_start_watch,
     };
     use web_time::{Duration, Instant};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The start watch ends on a connect AFTER the launch, or when the process is gone; an
@@ -1437,6 +1533,101 @@ mod tests {
         assert_eq!(parse_ws_port_line("MS_BACKEND_WS_PORT=abc"), WsPortLine::Malformed);
         // 70000 > u16::MAX: checked parse rejects it instead of truncating.
         assert_eq!(parse_ws_port_line("MS_BACKEND_WS_PORT=70000"), WsPortLine::Malformed);
+    }
+
+    /// A forwarded backend record becomes one tagged line, its traceback follows line by line
+    /// (each tagged, so it cannot read as an app line), and a dropped-records frame is one
+    /// line. A replayed record formats like any other.
+    #[test]
+    fn remote_log_lines_tag_every_line() {
+        let record = ms_backend_ipc::RemoteLogLine {
+            ts_unix_s: 1.5,
+            level: "WARNING".to_string(),
+            logger: "modules.ai_backend.ipc.dispatcher".to_string(),
+            message: "slow reader".to_string(),
+            exc_text: Some(
+                "Traceback (most recent call last):\n  File \"a.py\", line 1\nValueError: bad"
+                    .to_string(),
+            ),
+            replay: false,
+            dropped: 0,
+        };
+        assert_eq!(
+            remote_log_lines(&record),
+            vec![
+                "[remote] WARNING modules.ai_backend.ipc.dispatcher: slow reader".to_string(),
+                "[remote] Traceback (most recent call last):".to_string(),
+                "[remote]   File \"a.py\", line 1".to_string(),
+                "[remote] ValueError: bad".to_string(),
+            ]
+        );
+
+        let dropped = ms_backend_ipc::RemoteLogLine {
+            ts_unix_s: 0.0,
+            level: String::new(),
+            logger: String::new(),
+            message: String::new(),
+            exc_text: None,
+            replay: false,
+            dropped: 7,
+        };
+        assert_eq!(
+            remote_log_lines(&dropped),
+            vec!["[remote] 7 log records dropped".to_string()]
+        );
+
+        let replay = ms_backend_ipc::RemoteLogLine {
+            ts_unix_s: 0.0,
+            level: "INFO".to_string(),
+            logger: "root".to_string(),
+            message: "boot".to_string(),
+            exc_text: None,
+            replay: true,
+            dropped: 0,
+        };
+        assert_eq!(
+            remote_log_lines(&replay),
+            vec!["[remote] INFO root: boot".to_string()]
+        );
+    }
+
+    /// Records the bounded sink had to drop reach the panel and the file log through the same
+    /// `[remote] … dropped` line as the backend's own queue overflow, and the records that
+    /// survived follow them.
+    #[test]
+    fn drain_reports_client_side_drops() {
+        let snapshot = Arc::new(Mutex::new(AiBackendProcessSnapshot::new(false)));
+        let buffer = ms_backend_ipc::RemoteLogBuffer::new(2);
+        for i in 0..4 {
+            buffer.push(ms_backend_ipc::RemoteLogLine {
+                ts_unix_s: f64::from(i),
+                level: "INFO".to_string(),
+                logger: "root".to_string(),
+                message: format!("boot {i}"),
+                exc_text: None,
+                replay: false,
+                dropped: 0,
+            });
+        }
+
+        drain_remote_log_output(&snapshot, &buffer);
+
+        let logs: Vec<String> = snapshot
+            .lock()
+            .expect("process snapshot")
+            .logs
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            logs,
+            vec![
+                "[remote] 2 log records dropped".to_string(),
+                "[remote] INFO root: boot 2".to_string(),
+                "[remote] INFO root: boot 3".to_string(),
+            ]
+        );
+        assert!(buffer.is_empty(), "draining the sink empties it");
     }
 
     /// Ordinary backend log lines without the marker are ignored.

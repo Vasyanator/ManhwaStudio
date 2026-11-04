@@ -12,7 +12,7 @@ only (non-empty, or solid under `whole_region`).
 
 Key functions:
 - `edit_region_bytes(service, image_png, mask_png, reference_pngs, params, *,
-  progress_callback, should_cancel)` -> the answer dict (module notes);
+  progress_callback, should_cancel, memory_report)` -> the answer dict (module notes);
 - `build_prompt_cache(service, params, *, name, progress_callback,
   should_cancel)` -> the `.prompt_cache.build` answer, with the same frames
   (stages `prepare`, `encoder_load`, `encode`, `encoder_release`);
@@ -45,6 +45,7 @@ import secrets
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from ...runtime.large_models.run_report import MemoryReportSink
 from ..edit_engine import region_host
 from ..edit_engine.region_host import FILE_COMPONENTS, PHASE_LABELS, STAGE_PREPARE, ProgressCallback, ProgressSinks, decode_references, require_generated_size
 from ..region_imaging import decode_image_rgb, decode_mask, encode_png_rgb, require_solid_mask
@@ -75,6 +76,7 @@ def edit_region_bytes(
     *,
     progress_callback: ProgressCallback | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    memory_report: MemoryReportSink | None = None,
 ) -> dict[str, Any]:
     """Edit one region with FLUX.3 klein; returns the `inpaint.flux3_klein` answer.
 
@@ -85,6 +87,10 @@ def edit_region_bytes(
     that ran after the presence rule (`text` / `vl_refs`), `ae_dtype`), the
     step keys `vram_step`, `ram_step`, `vram_step_effective`,
     `ram_step_effective`, `degraded`, `degrade_reason`.
+
+    `memory_report` (`None` = no record) gets the run's memory record
+    (`region_host.record_scope`: opened around the service call AND the answer,
+    so a failing answer makes the record `failed`; `whole_region` recorded).
 
     # Raises
     `ValueError` for the refusals in the module notes and for a generated
@@ -109,30 +115,32 @@ def edit_region_bytes(
     sinks.prepare()
     request = Flux3Request(caption=wire.prompt, references=(Image.fromarray(region_rgb, "RGB"), *references), width=width, height=height, seed=seed, steps=wire.steps)
     log.info("FLUX.3 klein: правка области %dx%d, %d доп. референсов, сид %d, %s", width, height, len(references), seed, "вся область" if wire.whole_region else "по маске")
-    result = service.generate(request, wire.options, observer=sinks.observer, step_callback=sinks.on_step, load_progress=sinks.on_read, prompt_cache=wire.prompt_cache)
-    generated = require_generated_size(result.image, width, height, owner=_OWNER)
-    applied = result.applied
-    return {
-        "image_png": encode_png_rgb(generated),
-        "seed": int(result.seed),
-        "steps": int(result.steps),
-        "width": int(width),
-        "height": int(height),
-        "text_tokens": int(result.text_tokens),
-        "applied": {
-            "format": applied.variant.value,
-            "fp8_compute": applied.fp8_compute.value if applied.fp8_compute is not None else None,
-            "compute_path": applied.compute_path,
-            "encoder_mode": applied.encoder_mode.value,
-            "ae_dtype": applied.ae_dtype.value,
-        },
-        "vram_step": applied.steps_requested.vram.value,
-        "ram_step": applied.steps_requested.ram.value,
-        "vram_step_effective": applied.steps_effective.vram.value,
-        "ram_step_effective": applied.steps_effective.ram.value,
-        "degraded": bool(applied.degraded),
-        "degrade_reason": applied.degrade_reason,
-    }
+    # The record's outcome is the request's: the scope spans the answer too.
+    with region_host.record_scope(memory_report, whole_region=wire.whole_region, canceled=Flux3Canceled) as scope:
+        result = service.generate(request, wire.options, observer=sinks.observer, step_callback=sinks.on_step, load_progress=sinks.on_read, prompt_cache=wire.prompt_cache, memory_report=scope)
+        generated = require_generated_size(result.image, width, height, owner=_OWNER)
+        applied = result.applied
+        return {
+            "image_png": encode_png_rgb(generated),
+            "seed": int(result.seed),
+            "steps": int(result.steps),
+            "width": int(width),
+            "height": int(height),
+            "text_tokens": int(result.text_tokens),
+            "applied": {
+                "format": applied.variant.value,
+                "fp8_compute": applied.fp8_compute.value if applied.fp8_compute is not None else None,
+                "compute_path": applied.compute_path,
+                "encoder_mode": applied.encoder_mode.value,
+                "ae_dtype": applied.ae_dtype.value,
+            },
+            "vram_step": applied.steps_requested.vram.value,
+            "ram_step": applied.steps_requested.ram.value,
+            "vram_step_effective": applied.steps_effective.vram.value,
+            "ram_step_effective": applied.steps_effective.ram.value,
+            "degraded": bool(applied.degraded),
+            "degrade_reason": applied.degrade_reason,
+        }
 
 
 def build_prompt_cache(

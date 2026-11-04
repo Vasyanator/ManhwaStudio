@@ -246,9 +246,9 @@ class TextOnlyTests(_Case):
         seen: list[str] = []
         real = paired.plan_pair
 
-        def spy(manager: Any, pipeline: Any, encoder: Any, *args: Any) -> Any:
+        def spy(manager: Any, pipeline: Any, encoder: Any, *args: Any, **kwargs: Any) -> Any:
             seen.append(encoder.model)
-            return real(manager, pipeline, encoder, *args)
+            return real(manager, pipeline, encoder, *args, **kwargs)
 
         shape = RequestShape(SIZE, SIZE, ((SIZE, SIZE),), steps=4)
         with patch.object(paired, "plan_pair", spy):

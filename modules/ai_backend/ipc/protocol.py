@@ -245,8 +245,18 @@ from __future__ import annotations
 # `model`, `lsm_hawp`); a missing, extra or relative role or a missing file is
 # refused naming it. The `health` payload gains `inpaint.zits` and
 # `inpaint.zits_pp`.
+# 31: one owner of a large-model run's forecast and a per-run memory record:
+# `large_models.profiles` answers gain `run` (the backend's forecast of the run
+# the current settings would admit; the client shows it verbatim and never
+# combines handles); every admitted FLUX.2 klein / FLUX.3 klein / Fibo / Qwen
+# Image generation sends ONE `progress` frame carrying `memory_report` (forecast
+# vs measured RAM/VRAM, context, per-axis verdict) just before its terminal
+# frame, on success, failure and cancel (PROTOCOL.md §3.2, §5.10). Backend-log
+# forwarding: the client `hello` may carry `log_forward` (`launch_id`,
+# `min_level`); the reply always carries `log_forward` (`on`/`own`/`off`); with
+# `on`, `log` event frames reach that connection only (PROTOCOL.md §2, §3.1, §7).
 # ============================================================================
-PROTOCOL_VERSION = 30
+PROTOCOL_VERSION = 31
 
 # ============================================================================
 # FRAME SIZE GUARDS
@@ -301,7 +311,7 @@ VALID_STATUSES = frozenset({STATUS_OK, STATUS_ERROR, STATUS_INTERRUPTED})
 # ============================================================================
 TOPIC_HEALTH = "health"          # Periodic health snapshot push.
 TOPIC_DEVICE = "device"          # Device/provider selection state changed.
-TOPIC_LOG = "log"                # Optional backend log line stream.
+TOPIC_LOG = "log"                # Backend log records; per connection, opt-in at hello.
 
 VALID_TOPICS = frozenset(
     {
@@ -526,6 +536,30 @@ HEADER_TOPIC = "topic"      # str: event topic (VALID_TOPICS).
 HEADER_STATUS = "status"    # str: response status (VALID_STATUSES).
 HEADER_ERROR = "error"      # str: error message.
 HEADER_BACKEND_VERSION = "backend_version"  # str: hello reply backend version.
+
+# --- Backend log forwarding (PROTOCOL.md §3.1, §7 `log`) ---
+# Client `hello` (optional): `log_forward: {launch_id: str|null, min_level?: str}`;
+# server `hello` reply (always): `log_forward: "on"|"own"|"off"`.
+HEADER_LOG_FORWARD = "log_forward"
+LOG_FORWARD_LAUNCH_ID = "launch_id"   # str|null: id of the backend the client spawned.
+LOG_FORWARD_MIN_LEVEL = "min_level"   # str: one of the LOG_MIN_LEVEL_* values.
+LOG_MIN_LEVEL_INFO = "info"
+LOG_MIN_LEVEL_WARNING = "warning"
+LOG_MIN_LEVEL_ERROR = "error"
+LOG_FORWARD_ON = "on"     # Records are forwarded on this connection.
+LOG_FORWARD_OWN = "own"   # launch_id is this backend's own: nothing forwarded.
+LOG_FORWARD_OFF = "off"   # Not requested: nothing forwarded.
+# `event{topic:"log"}` header fields.
+LOG_FIELD_TS_UNIX_S = "ts_unix_s"   # float: record creation time, unix seconds.
+LOG_FIELD_LEVEL = "level"           # str: Python level name (`INFO`, `WARNING`, ...).
+LOG_FIELD_LOGGER = "logger"         # str: logger name.
+LOG_FIELD_MESSAGE = "message"       # str: formatted message (truncated).
+LOG_FIELD_EXC_TEXT = "exc_text"     # str, optional: traceback / stack (truncated).
+LOG_FIELD_THREAD = "thread"         # str: name of the emitting thread.
+LOG_FIELD_REPLAY = "replay"         # bool: from the startup ring replayed on subscribe.
+LOG_FIELD_DROPPED = "dropped"       # int: records lost to overflow before this one.
+# Bound on `message` and on `exc_text`, each, in UTF-8 bytes (marker included).
+LOG_TEXT_MAX_BYTES = 64 * 1024
 
 # --- Model locations sent by Rust (the backend never downloads these models) ---
 # `inpaint.zits` / `inpaint.zits_pp` (v30, required): object role -> absolute path

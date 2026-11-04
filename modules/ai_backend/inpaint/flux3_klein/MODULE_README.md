@@ -383,9 +383,9 @@ order above.
   performs; the load scope and `DIT_OFFLOAD` are parts of the pipeline's `idle->ref_encode`,
   `ENCODER_LOAD` the encoder's `idle->encode`, `ENCODE` its `encode`; `None` for
   `ENCODER_RELEASE`, the encoder's `finish`), `forecast_run_device_peak` of the whole run under
-  the two-handle rule (`paired.combined_device_peak` over `FLUX3_PAIR`) and
-  `forecast_run_host_peak` (the pipeline's host peak plus the encoder's growth above the baseline
-  RSS, an upper bound), `forecast_calibrated` (both handles; host peaks are the anonymous RSS
+  the two-handle rule and `forecast_run_host_peak` (both `paired.run_forecast` over `FLUX3_PAIR`:
+  a retained encoder beside every pipeline phase; host = the pipeline's host peak plus the encoder's
+  growth above the baseline RSS, an upper bound), `forecast_calibrated` (both handles; host peaks are the anonymous RSS
   the manager saw with every large-pool holding taken out, plus the handle's own peak); `vram_step_effective` / `ram_step_effective` are the plan in force of
   the step's handle;
 - `DIT_LOAD`, `AE_LOAD`: `action` = `loaded` | `resident` (nothing read: already held, or the

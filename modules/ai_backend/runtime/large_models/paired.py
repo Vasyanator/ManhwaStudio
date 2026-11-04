@@ -6,10 +6,12 @@ The two-handle memory rule of a model service that runs ONE operation over two
 large-model handles: a PIPELINE handle (admitted first) and a TEXT-ENCODER
 handle (admitted second, on what the pipeline's reservation left). It owns the
 combined VRAM-axis ceiling of the pair, the encoder's device cap beside an
-admitted pipeline, the reservation / host-baseline arithmetic and the
-three-step `large_models.profiles` composition with its wire answer. Model
-packages (FLUX.2 klein, FLUX.3 klein) name their phases through `PairPhases`;
-nothing here names a model family.
+admitted pipeline, the reservation / host-baseline arithmetic, THE forecast of
+one run of the pair (`run_forecast`: the only place two handles' forecasts are
+combined; the UI shows it verbatim, the observer and the calibration tool read
+it) and the three-step `large_models.profiles` composition with its wire
+answer. Model packages (FLUX.2 klein, FLUX.3 klein, Fibo 2.0 Edit, Qwen Image
+2.1) name their phases through `PairPhases`; nothing here names a model family.
 
 Main responsibilities:
 - `PairPhases` - which pipeline phases bound the run's device peak, the
@@ -18,16 +20,19 @@ Main responsibilities:
 - `HandleRequest` - one handle of a request (registered model, options, weight
   format); `EncoderNeed` - what a request asks of the encoder handle
   (`counted`: the one rule of whether a forecast counts it);
+- `run_forecast` -> `RunForecast` - the forecast of one run of both handles
+  (device peak with a retained encoder, host peak with the baseline counted
+  once, times, calibration flags; `to_wire`);
 - the combined VRAM-axis rule (module notes): `encode_moment_device`,
-  `combined_device_peak`,
+  `combined_device_peak` (`run_forecast`'s device peak of an encoding run),
   `encoder_device_cap`, `combined_ceilings`, `live_ceilings` (the ceilings over
   a live manager) and `encoder_cap_beside` (the cap of an admitted pipeline
   session);
 - `host_baseline` / `reservation_of` / `with_host_baseline` - what one
   admission reserves and the baseline RSS inside a forecast's host peak;
 - `plan_pair` -> `PairedReport` (`to_wire`: the `large_models.profiles` answer
-  of a two-handle model; `run_device_peak` / `run_host_peak`: the run's peaks
-  as admitted).
+  of a two-handle model, with its `run` object; `run`: the run's forecast over
+  the admitted plans).
 
 Notes:
 - Combined VRAM-axis monotonicity (the two handles together): the planner
@@ -45,6 +50,11 @@ Notes:
   together. A host run device has no VRAM axis: no ceiling.
 - The ceilings are planned BEFORE the run's pipeline holds a reservation (the
   manager would claim it a second time); `live_ceilings` is read-only.
+- A retained encoder (its between-runs tier on the card: VRAM «Максимум»
+  without «Энкодер на CPU») stays on the device beside every pipeline phase
+  after its release, so `run_forecast` adds the encoder's idle-state device
+  weights to each of them (0 when the encoder parks or drops). The encode
+  moment is counted only when the run encodes.
 - Everything here is read-only over the manager (`profiles` only): it never
   acquires, loads or reserves, and never takes a service lock.
 """
@@ -56,7 +66,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .forecast import Forecast
+from .forecast import Forecast, TimeForecast
 from .manager import LargeModelManager, ProfilesReport, Session
 from .planner import Planned, PlanResult
 from .spec import RequestShape
@@ -123,13 +133,118 @@ def encode_moment_device(pipeline: Forecast, encoder: Forecast | None, phases: P
     return int(pipeline.phases[phases.rest].device_weights) + (encode if encode > 0 else int(pipeline.device_overhead))
 
 
-def combined_device_peak(pipeline: Forecast, encoder: Forecast | None, phases: PairPhases) -> int:
-    """The device peak of one run of both handles (bytes): the pipeline's `phases.pipeline` peaks, and the encode moment (`encode_moment_device`).
+#: `RunForecast.peak_phase` when the encode moment bounds the run.
+ENCODE_MOMENT = "encode"
 
-    `encoder=None` (or an encoder forecast without that phase) = nothing is encoded.
+
+@dataclass(frozen=True)
+class RunForecast:
+    """The forecast of one run of a two-handle model (`run_forecast`; bytes, seconds).
+
+    `device_peak`: the run's device peak (`0` on a host run device);
+    `host_peak`: absolute RSS with the baseline counted once; `host_baseline`:
+    that baseline (the pipeline's, `host_baseline`); `peak_phase`: the pipeline
+    phase bounding `device_peak`, or `ENCODE_MOMENT`; `device_overhead`: the
+    device context constant inside `device_peak` (`0` on a host run device);
+    `calibrated` / `device_calibrated`: both counted handles' flags; `time`:
+    loads and totals of the two handles added (they run one after the other),
+    the per-step time the pipeline's; `encoder_counted`: the encoder's forecast
+    is inside the figures; `encodes`: the encode moment is.
     """
-    peak = max(int(pipeline.phases[name].device_peak) for name in phases.pipeline)
-    return max(peak, encode_moment_device(pipeline, encoder, phases))
+
+    device_peak: int
+    host_peak: int
+    host_baseline: int
+    peak_phase: str
+    device_overhead: int
+    calibrated: bool
+    device_calibrated: bool
+    time: TimeForecast
+    encoder_counted: bool
+    encodes: bool
+
+    def to_wire(self) -> dict[str, Any]:
+        """The wire object (`large_models.profiles` `run`, PROTOCOL.md §5.10): keys as the fields, `time` as a forecast's `time`."""
+        time_ = self.time
+        return {
+            "device_peak": self.device_peak,
+            "host_peak": self.host_peak,
+            "host_baseline": self.host_baseline,
+            "peak_phase": self.peak_phase,
+            "device_overhead": self.device_overhead,
+            "calibrated": self.calibrated,
+            "device_calibrated": self.device_calibrated,
+            "time": {"load_cold_s": time_.load_cold_s, "load_warm_s": time_.load_warm_s, "per_step_s": time_.per_step_s, "total_s": time_.total_s},
+            "encoder_counted": self.encoder_counted,
+            "encodes": self.encodes,
+        }
+
+
+def run_forecast(pipeline: Forecast, encoder: Forecast | None, phases: PairPhases, *, encodes: bool) -> RunForecast:
+    """THE forecast of one run of both handles: the one place two handles' forecasts are combined.
+
+    `encoder=None`: the encoder is not counted (`EncoderNeed.counted` false).
+    Device: the maximum of every `phases.pipeline` phase's device peak plus the
+    encoder's idle-state device weights (a retained encoder stays on the card
+    beside them, module notes; 0 without an encoder or when it parks / drops)
+    and, when `encodes`, the encode moment (`encode_moment_device`). Host: the
+    pipeline's host peak plus the encoder's growth above its baseline RSS (the
+    baseline counted once; an upper bound, the two peaks need not coincide).
+
+    # Raises
+    `ValueError` when `encodes` but there is no encoder forecast or it has no
+    `phases.encode` phase (a caller bug: an encode the figure cannot see).
+    """
+    if encodes and (encoder is None or phases.encode not in encoder.phases):
+        raise ValueError(f"run_forecast: an encoding run needs an encoder forecast with the {phases.encode!r} phase")
+    retained = int(encoder.phases[IDLE_PHASE].device_weights) if encoder is not None else 0
+    peak_phase = phases.pipeline[0]
+    device_peak = -1
+    for name in phases.pipeline:
+        peak = int(pipeline.phases[name].device_peak) + retained
+        if peak > device_peak:
+            device_peak, peak_phase = peak, name
+    if encodes:
+        moment = encode_moment_device(pipeline, encoder, phases)
+        if moment > device_peak:
+            device_peak, peak_phase = moment, ENCODE_MOMENT
+    host_peak = int(pipeline.host_peak)
+    time_ = pipeline.time
+    calibrated, device_calibrated = pipeline.calibrated, pipeline.device_calibrated
+    overhead = int(pipeline.device_overhead)
+    if encoder is not None:
+        host_peak += max(0, int(encoder.host_peak) - host_baseline(encoder))
+        other = encoder.time
+        time_ = TimeForecast(load_cold_s=time_.load_cold_s + other.load_cold_s, load_warm_s=time_.load_warm_s + other.load_warm_s, per_step_s=time_.per_step_s, total_s=time_.total_s + other.total_s)
+        calibrated = calibrated and encoder.calibrated
+        device_calibrated = device_calibrated and encoder.device_calibrated
+        # One device context per process: a CPU-pinned encoder reports 0, an
+        # encoder on the card the same table constant as the pipeline.
+        overhead = max(overhead, int(encoder.device_overhead))
+    return RunForecast(
+        device_peak=device_peak,
+        host_peak=host_peak,
+        host_baseline=host_baseline(pipeline),
+        peak_phase=peak_phase,
+        device_overhead=overhead,
+        calibrated=bool(calibrated),
+        device_calibrated=bool(device_calibrated),
+        time=time_,
+        encoder_counted=encoder is not None,
+        encodes=encodes,
+    )
+
+
+def combined_device_peak(pipeline: Forecast, encoder: Forecast | None, phases: PairPhases) -> int:
+    """The device peak of one run of both handles (bytes): `run_forecast`'s, encoding exactly when `encoder` is given.
+
+    The ceiling chain's figure (`combined_ceilings`): a VRAM-axis rule that
+    always assumes the run encodes. `encoder=None` = nothing is encoded.
+
+    # Raises
+    `ValueError` for an encoder forecast without the `phases.encode` phase.
+    """
+    return run_forecast(pipeline, encoder, phases, encodes=encoder is not None).device_peak
 
 
 def encoder_device_cap(ceiling: int | None, pipeline: Forecast, phases: PairPhases) -> int | None:
@@ -251,43 +366,49 @@ class PairedReport:
     the encoder beside `alone`'s reservation under the combined ceiling
     (`None` = the encoder is not counted); `combined`: the pipeline planned
     again with the encoder's reservation claimed (`None` when the encoder is
-    not counted or was refused).
+    not counted or was refused). `phases`: the model's binding of the rule;
+    `encodes`: whether the run encodes (`EncoderNeed.encodes`; only meaningful
+    with a counted encoder), both read by `run` and the wire `run` object.
     """
 
     alone: ProfilesReport
     encoder: ProfilesReport | None
     combined: ProfilesReport | None
+    phases: PairPhases
+    encodes: bool
 
     def to_wire(self) -> dict[str, Any]:
-        """The wire answer: the pipeline's `ProfilesReport.to_dict()` plus the additive `encoder` and `encoder_formats`.
+        """The wire answer: the pipeline's `ProfilesReport.to_dict()` plus the additive `encoder`, `encoder_formats` and `run`.
 
         `selected` is the pipeline's plan (of `combined` when there is one, else
-        of `alone`), so the run's total is `selected` + `encoder`, summed by the
-        client; each forecast carries `host_baseline` (`with_host_baseline`).
+        of `alone`); each forecast carries `host_baseline` (`with_host_baseline`).
         `encoder` is the encoder's `selected` (`null` when not counted) and
         `encoder_formats` its `formats` rows (`[]` when not counted). A refused
         encoder makes `selected.fits` false with the encoder's `reason` /
-        `shortest_resource` and no step pair.
+        `shortest_resource` and no step pair. `run` is the forecast of the
+        run (`_shown_run`, the figure the client shows verbatim; `null` only
+        when the pipeline has no forecast).
         """
+        run = self._shown_run()
         if self.encoder is None:
             answer = self.alone.to_dict()
-            return {**answer, "selected": with_host_baseline(answer["selected"], self.alone.selected), "encoder": None, "encoder_formats": []}
+            return {**answer, "selected": with_host_baseline(answer["selected"], self.alone.selected), "encoder": None, "encoder_formats": [], "run": run}
         encoder_report = self.encoder.to_dict()
         encoder_selected = with_host_baseline(encoder_report["selected"], self.encoder.selected)
         encoder_formats = encoder_report["formats"]
         if self.combined is None:
             answer = self.alone.to_dict()
             answer["selected"] = {**with_host_baseline(answer["selected"], self.alone.selected), "fits": False, "vram": None, "ram": None, "needs_reclaim": None, "reason": encoder_selected["reason"], "shortest_resource": encoder_selected["shortest_resource"]}
-            return {**answer, "encoder": encoder_selected, "encoder_formats": encoder_formats}
+            return {**answer, "encoder": encoder_selected, "encoder_formats": encoder_formats, "run": run}
         answer = self.combined.to_dict()
-        return {**answer, "selected": with_host_baseline(answer["selected"], self.combined.selected), "encoder": encoder_selected, "encoder_formats": encoder_formats}
+        return {**answer, "selected": with_host_baseline(answer["selected"], self.combined.selected), "encoder": encoder_selected, "encoder_formats": encoder_formats, "run": run}
 
-    def run_device_peak(self, phases: PairPhases) -> int | None:
-        """The device peak of one run as it is admitted (bytes): `combined_device_peak` of `alone`'s plan and the encoder's beside it.
+    def run(self) -> RunForecast | None:
+        """The forecast of one run as it is admitted (`run_forecast` over `alone`'s plan and the encoder's beside it, full forecasts).
 
         `None` when the pipeline or a counted encoder is refused. Consumers:
-        the FLUX.3 observer and calibration (`forecast_memory`'s `vram_bytes`
-        is the FLUX.2 offline counterpart).
+        the calibration tool and the tests (the observer computes the same
+        figure over the admitted sessions).
         """
         if not isinstance(self.alone.selected, Planned):
             return None
@@ -296,29 +417,26 @@ class PairedReport:
             if not isinstance(self.encoder.selected, Planned):
                 return None
             encoder = self.encoder.selected.full_forecast
-        return combined_device_peak(self.alone.selected.full_forecast, encoder, phases)
+        return run_forecast(self.alone.selected.full_forecast, encoder, self.phases, encodes=self.encodes and encoder is not None)
 
-    def run_host_peak(self) -> int | None:
-        """The host peak of one run as it is admitted (bytes): `alone`'s plus the encoder's, the baseline RSS counted once.
+    def _shown_run(self) -> dict[str, Any] | None:
+        """The wire `run` object: `run_forecast` over the SHOWN forecasts (a plan's full one, a refusal's closest attempt) plus `vram` / `ram`.
 
-        The baseline excludes every large-pool holding (`host_baseline`), so
-        each handle's resident bytes are counted once, by its own forecast:
-        the figure is the backend with only this pair loaded. An upper bound
-        only because the two handles' host peaks need not coincide; `None`
-        when the pipeline or a counted encoder is refused.
+        `vram` / `ram` are `alone`'s steps (what a run admits; `null` when the
+        pipeline is refused). A counted encoder whose refusal carries no
+        forecast is left out of the figures (`encoder_counted` false). `None`
+        when the pipeline has no forecast at all.
         """
-        if not isinstance(self.alone.selected, Planned):
+        pipeline = _shown_forecast(self.alone.selected)
+        if pipeline is None:
             return None
-        pipeline = self.alone.selected.full_forecast
-        if self.encoder is None:
-            return int(pipeline.host_peak)
-        if not isinstance(self.encoder.selected, Planned):
-            return None
-        encoder = self.encoder.selected.full_forecast
-        return int(pipeline.host_peak) + max(0, int(encoder.host_peak) - host_baseline(encoder))
+        encoder = _shown_forecast(self.encoder.selected) if self.encoder is not None else None
+        run = run_forecast(pipeline, encoder, self.phases, encodes=self.encodes and encoder is not None)
+        steps = self.alone.selected.plan.steps if isinstance(self.alone.selected, Planned) else None
+        return {**run.to_wire(), "vram": steps.vram.value if steps is not None else None, "ram": steps.ram.value if steps is not None else None}
 
 
-def plan_pair(manager: LargeModelManager, pipeline: HandleRequest, encoder: HandleRequest | None, shape: RequestShape, device: str, steps: Steps, phases: PairPhases) -> PairedReport:
+def plan_pair(manager: LargeModelManager, pipeline: HandleRequest, encoder: HandleRequest | None, shape: RequestShape, device: str, steps: Steps, phases: PairPhases, *, encodes: bool | None = None) -> PairedReport:
     """The three-step planning of a two-handle request on `manager` (read-only; never waits for a service lock).
 
     (1) the pipeline alone; (2) when `encoder` is given (`None` = not counted,
@@ -326,15 +444,19 @@ def plan_pair(manager: LargeModelManager, pipeline: HandleRequest, encoder: Hand
     the same requested `steps`, with the combined VRAM-axis ceiling a run would
     give it (`live_ceilings`, module notes); (3) when (2) plans, the pipeline
     again with the encoder's reservation claimed. Every call plans the handle's
-    own `format`.
+    own `format`. `encodes` (`EncoderNeed.encodes`) says whether the run
+    encodes; `None` = exactly when the encoder is counted (a counted encoder
+    that only is resident over served texts then over-counts the encode
+    moment, never under-counts).
 
     # Raises
     `ValueError` from `LargeModelManager.profiles` (an unregistered model, a
     format the model lacks, an invalid claim).
     """
     alone = manager.profiles(pipeline.model, pipeline.options, shape, device=device, format=pipeline.format, steps=steps)
+    run_encodes = (encoder is not None) and (encodes is None or encodes)
     if encoder is None:
-        return PairedReport(alone, None, None)
+        return PairedReport(alone, None, None, phases, run_encodes)
     pipeline_claim = reservation_of(alone.selected.forecast) if isinstance(alone.selected, Planned) else (0, 0)
     cap = None
     if isinstance(alone.selected, Planned):
@@ -343,7 +465,7 @@ def plan_pair(manager: LargeModelManager, pipeline: HandleRequest, encoder: Hand
         cap = encoder_device_cap(ceilings[1][selected_vram], alone.selected.full_forecast, phases) if ceilings is not None else None
     beside = manager.profiles(encoder.model, encoder.options, shape, device=device, format=encoder.format, steps=steps, claimed_device_bytes=pipeline_claim[0], claimed_host_bytes=pipeline_claim[1], device_cap_bytes=cap)
     if not isinstance(beside.selected, Planned):
-        return PairedReport(alone, beside, None)
+        return PairedReport(alone, beside, None, phases, run_encodes)
     encoder_claim = reservation_of(beside.selected.forecast)
     combined = manager.profiles(pipeline.model, pipeline.options, shape, device=device, format=pipeline.format, steps=steps, claimed_device_bytes=encoder_claim[0], claimed_host_bytes=encoder_claim[1])
-    return PairedReport(alone, beside, combined)
+    return PairedReport(alone, beside, combined, phases, run_encodes)

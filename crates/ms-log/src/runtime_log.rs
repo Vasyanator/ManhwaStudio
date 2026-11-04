@@ -4,23 +4,33 @@ Session log writer with file rotation for desktop runtime diagnostics.
 
 Main responsibilities:
 - `init_session_logs`: rotates `last.log -> previous.log`, creates new `last.log`,
-  starts async writer thread and installs panic hook.
+  starts the `runtime-log-writer` thread and installs the panic hook.
 - `log_info` / `log_warn` / `log_error`: generic log entry points for Rust-side events.
 - `log_ai_backend`: dedicated tag for lines coming from AI backend process manager/output.
-- Internals keep file I/O off GUI thread using channel + background writer thread.
+- Line format `[<unix secs>.<millis>] [<LEVEL>] <message>` is owned here; the rotation and
+  the writer thread are `rotating.rs` (file I/O off the calling thread, best effort).
 */
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use crate::rotating::{self, RotationNames};
+use std::path::Path;
+use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 use web_time::{SystemTime, UNIX_EPOCH};
+
+/// The session log pair; the error words match the texts this module always reported.
+const SESSION_LOG: RotationNames = RotationNames { last: "last.log", previous: "previous.log", dir_label: "log dir", file_label: "log" };
 
 static LOG_TX: OnceLock<Sender<String>> = OnceLock::new();
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 
+/// Opens the session log in `log_dir` once per process: rotates the pair, starts the writer
+/// thread, installs the panic hook (logs `panic: ...` then chains the previous hook) and logs
+/// "runtime logging started". A second call is a no-op returning `Ok`.
+///
+/// # Errors
+/// The rotation's message (see `rotating::rotate_pair`) or a failed writer-thread spawn; no
+/// file log exists afterwards and every `log_*` call is dropped.
 pub fn init_session_logs(log_dir: &Path) -> Result<(), String> {
     let _guard = match INIT_LOCK.lock() {
         Ok(guard) => guard,
@@ -30,15 +40,10 @@ pub fn init_session_logs(log_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    prepare_log_files(log_dir)?;
-    let last_log_path = log_dir.join("last.log");
-    let (tx, rx) = mpsc::channel::<String>();
-    // ms_thread: std::thread on native, Web Worker (wasm_thread) on wasm.
-    ms_thread::Builder::new()
-        .name("runtime-log-writer".to_string())
-        .spawn(move || run_writer(last_log_path, rx))
-        .map_err(|err| format!("failed to spawn runtime log thread: {err}"))?;
+    let last_log_path = rotating::rotate_pair(log_dir, &SESSION_LOG)?;
+    let tx = rotating::spawn_line_writer(last_log_path, "runtime-log-writer").map_err(|err| format!("failed to spawn runtime log thread: {err}"))?;
 
+    // Cannot fail: INIT_LOCK is held and LOG_TX was checked empty above.
     let _ = LOG_TX.set(tx);
     install_panic_hook_once();
     log_info("runtime logging started");
@@ -61,55 +66,6 @@ pub fn log_ai_backend(message: impl AsRef<str>) {
     push("AI_BACKEND", message.as_ref());
 }
 
-fn prepare_log_files(log_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(log_dir)
-        .map_err(|err| format!("failed to create log dir '{}': {err}", log_dir.display()))?;
-    let last_path = log_dir.join("last.log");
-    let previous_path = log_dir.join("previous.log");
-
-    match fs::remove_file(&previous_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(format!(
-                "failed to remove previous log '{}': {err}",
-                previous_path.display()
-            ));
-        }
-    }
-
-    if last_path.is_file() {
-        fs::rename(&last_path, &previous_path).map_err(|err| {
-            format!(
-                "failed to rotate log '{}' -> '{}': {err}",
-                last_path.display(),
-                previous_path.display()
-            )
-        })?;
-    }
-
-    File::create(&last_path)
-        .map_err(|err| format!("failed to create '{}': {err}", last_path.display()))?;
-    Ok(())
-}
-
-fn run_writer(last_log_path: PathBuf, rx: mpsc::Receiver<String>) {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&last_log_path);
-    let Ok(file) = file else {
-        return;
-    };
-    let mut writer = BufWriter::new(file);
-    while let Ok(line) = rx.recv() {
-        if writeln!(writer, "{line}").is_err() {
-            break;
-        }
-        let _ = writer.flush();
-    }
-}
-
 fn install_panic_hook_once() {
     if PANIC_HOOK_INSTALLED.set(()).is_err() {
         return;
@@ -124,6 +80,7 @@ fn install_panic_hook_once() {
 fn push(level: &str, message: &str) {
     let line = format!("[{}] [{level}] {message}", unix_timestamp_millis());
     if let Some(tx) = LOG_TX.get() {
+        // Best effort: a writer that ended (unopenable file, failed write) drops the line.
         let _ = tx.send(line);
     }
 }
@@ -132,5 +89,71 @@ fn unix_timestamp_millis() -> String {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => format!("{}.{:03}", duration.as_secs(), duration.subsec_millis()),
         Err(_) => "0.000".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rotating::test_support::{TempDir, read};
+    use std::fs;
+    use std::sync::mpsc;
+
+    #[test]
+    fn rotation_creates_dir_and_empty_last_without_previous() {
+        let tmp = TempDir::new("session-fresh");
+        let dir = tmp.0.join("nested");
+        let last = rotating::rotate_pair(&dir, &SESSION_LOG).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(last, dir.join("last.log"));
+        assert_eq!(read(&dir.join("last.log")), "");
+        assert!(!dir.join("previous.log").exists());
+    }
+
+    #[test]
+    fn rotation_moves_last_to_previous_and_drops_old_previous() {
+        let tmp = TempDir::new("session-rotate");
+        let dir = &tmp.0;
+        fs::create_dir_all(dir).unwrap_or_else(|err| panic!("{err}"));
+        fs::write(dir.join("previous.log"), "oldest\n").unwrap_or_else(|err| panic!("{err}"));
+        fs::write(dir.join("last.log"), "run one\n").unwrap_or_else(|err| panic!("{err}"));
+        rotating::rotate_pair(dir, &SESSION_LOG).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(read(&dir.join("previous.log")), "run one\n");
+        assert_eq!(read(&dir.join("last.log")), "");
+    }
+
+    #[test]
+    fn second_rotation_moves_first_run_lines_into_previous() {
+        let tmp = TempDir::new("session-twice");
+        let dir = &tmp.0;
+        rotating::rotate_pair(dir, &SESSION_LOG).unwrap_or_else(|err| panic!("{err}"));
+        fs::write(dir.join("last.log"), "first run\n").unwrap_or_else(|err| panic!("{err}"));
+        rotating::rotate_pair(dir, &SESSION_LOG).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(read(&dir.join("previous.log")), "first run\n");
+        assert_eq!(read(&dir.join("last.log")), "");
+    }
+
+    #[test]
+    fn rotation_reports_a_directory_that_cannot_be_created() {
+        let tmp = TempDir::new("session-blocked");
+        fs::create_dir_all(&tmp.0).unwrap_or_else(|err| panic!("{err}"));
+        let blocker = tmp.0.join("file");
+        fs::write(&blocker, "x").unwrap_or_else(|err| panic!("{err}"));
+        let err = rotating::rotate_pair(&blocker.join("dir"), &SESSION_LOG).err().unwrap_or_default();
+        assert!(err.starts_with("failed to create log dir '"), "{err}");
+    }
+
+    #[test]
+    fn writer_appends_one_line_per_message() {
+        let tmp = TempDir::new("session-writer");
+        let dir = &tmp.0;
+        rotating::rotate_pair(dir, &SESSION_LOG).unwrap_or_else(|err| panic!("{err}"));
+        let path = dir.join("last.log");
+        let (tx, rx) = mpsc::channel::<String>();
+        for line in ["alpha", "beta"] {
+            tx.send(line.to_string()).unwrap_or_else(|err| panic!("{err}"));
+        }
+        drop(tx);
+        rotating::run_line_writer(&path, &rx);
+        assert_eq!(read(&path), "alpha\nbeta\n");
     }
 }

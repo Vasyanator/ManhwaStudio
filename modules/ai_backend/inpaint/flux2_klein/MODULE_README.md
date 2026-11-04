@@ -129,8 +129,9 @@ object itself.
   `steps_fields` / `STEP_FIELD_KEYS` (the four step keys of an answer), `FLUX2_PAIR` (FLUX.2's
   `paired.PairPhases`) and the combined VRAM-axis rule bound to it (`combined_device_peak`,
   `encoder_device_cap`; `combined_ceilings` re-exported from `paired`), `forecast_memory`
-  (the two-handle run forecast from the manager's planner + forecast; consumers: the calibration
-  tool and the golden test), `is_host_run_device`. No arithmetic of its own.
+  (the two-handle run forecast from the manager's planner + forecast, its `vram_bytes` the
+  `paired.run_forecast` device peak, a retained encoder beside denoise / decode; consumers: the
+  calibration tool and the golden test), `is_host_run_device`. No arithmetic of its own.
 - `pipeline.py`: what a run does WITH the placed modules — the prompt encode, the warm-up decode,
   the execution-device check, ONE VAE decode attempt with its tiling options, and the residency
   vocabulary / action matrix (`residency_of`, `_component_actions`).
@@ -157,9 +158,9 @@ object itself.
   `test_characterization.ProfilesGoldenTests` over a REAL manager with fake budgets (tiny real
   models: every step pair x encoder counted / cached / resident-and-cached / on the CPU, plus the
   device cap each real run passes to the encoder's `acquire`; header-only klein 9B files with the
-  reference table, a host-short budget included), recorded before the two-handle rule moved to
-  `runtime/large_models/paired.py`; a refactor keeps it byte-identical (`--write-profiles-golden`
-  only for a deliberate behaviour change).
+  reference table, a host-short budget included; each two-handle answer with its `run` object),
+  recorded before the two-handle rule moved to `runtime/large_models/paired.py`; a refactor keeps it byte-identical
+  (`--write-profiles-golden` only for a deliberate behaviour change).
 - `fixtures/prompt_cache_golden.json`: the golden prompt-library answers and refusal texts of
   `test_prompt_cache_golden.py` (`.status` cache keys, build new / already / rename, list, export,
   import of every kind, the v1 migration report), recorded before the orchestration moved to

@@ -19,7 +19,10 @@ Main responsibilities:
   CPU from RAM; always under the combined VRAM-axis ceiling planned before
   the pipeline's admission, `_combined_ceilings`, `runtime.large_models.paired` module notes), then the denoise and the VAE decode run as manager phases (a
   memory failure re-plans along the degrade ladder: tiled decode, lowered tile,
-  a lower «Видеопамять» step);
+  a lower «Видеопамять» step); with a `memory_report` sink, the run's memory
+  record (`runtime.large_models.run_report`, `_memory_recorder`) is begun after
+  the pipeline's admission and finished by a `RecordScope` around the run and
+  its answer, before the call returns or raises;
 - `component_action` - one per-component residency action, each a manager
   session (load / unload / park in RAM / back to the GPU / warm-up);
 - `_prompt_plan` - THE answer to "which embedding serves each text this run
@@ -77,6 +80,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -88,6 +92,7 @@ from ...runtime.health_snapshot import HealthSnapshot
 from ...runtime.large_models import paired
 from ...runtime.large_models.manager import LargeModelManager, MemoryLimitsStore, ProfilesReport, Session, SessionObserver
 from ...runtime.large_models.paired import EncoderNeed, HandleRequest
+from ...runtime.large_models.run_report import EncoderCount, MemoryReportSink, RecordScope, RequestFacts, RunRecorder, encoder_count
 from ...runtime.large_models.spec import ExecDevice
 from ...runtime.large_models.spec import RequestShape
 from ...runtime.large_models.tiers import RamStep, Steps, VramStep
@@ -428,10 +433,11 @@ class Flux2KleinInpaintService:
         that report is the answer (`ProfilesReport.to_dict()`; `model` is the
         dtype's registration):
         `selected` stays the PIPELINE's plan (the encoder enters it only as a
-        claim), so the run's total is `selected` + `encoder`, summed by the
-        client; each of the two `forecast` objects carries the additive
+        claim); the run's total is the additive `run` (`paired.run_forecast`
+        over the plans a run admits, encoding as `_encoder_need(...).encodes`
+        says); each of the two `forecast` objects carries the additive
         `host_baseline` (the baseline RSS inside its `host_peak`,
-        `paired.with_host_baseline`) so that sum counts the process once. The additive key `encoder` is the encoder's `selected`, or
+        `paired.with_host_baseline`). The additive key `encoder` is the encoder's `selected`, or
         `null` when the encoder is not needed AND not resident
         (`EncoderNeed.counted`: every prompt the run needs is cached and the
         encoder handle holds no byte, or no encoder is installed); a resident
@@ -455,8 +461,9 @@ class Flux2KleinInpaintService:
         guidance = self._effective_guidance_scale(normalized) > 1.0
         options = large_model.pipeline_options(normalized, guidance=guidance)
         pipeline_request = HandleRequest(large_model.pipeline_model_name(normalized["dtype"]), options, format or large_model.weight_format_of(options))
-        encoder_request = _encoder_request(large_model.encoder_options(normalized)) if self._encoder_need(normalized, device).counted else None
-        return paired.plan_pair(self._large, pipeline_request, encoder_request, shape, device, steps, memory.FLUX2_PAIR).to_wire()
+        need = self._encoder_need(normalized, device)
+        encoder_request = _encoder_request(large_model.encoder_options(normalized)) if need.counted else None
+        return paired.plan_pair(self._large, pipeline_request, encoder_request, shape, device, steps, memory.FLUX2_PAIR, encodes=need.encodes).to_wire()
 
     # ---- status / health ----
     def status(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -609,6 +616,7 @@ class Flux2KleinInpaintService:
         reference_bytes: bytes | None = None,
         params: dict[str, Any] | None = None,
         progress_callback: ProgressCb | None = None,
+        memory_report: MemoryReportSink | None = None,
     ) -> dict[str, Any]:
         """Regenerate the masked part of `image_bytes` and return the RAW decoded region.
 
@@ -632,6 +640,12 @@ class Flux2KleinInpaintService:
         effective steps (`memory.steps_fields`: `vram_step`, `ram_step`,
         `vram_step_effective`, `ram_step_effective`), `degraded` and
         `degrade_reason`.
+
+        `memory_report` (`None` = no record) gets the run's memory record
+        (`runtime.large_models.run_report`, `whole_region` recorded): one per
+        admitted run, finished by a `RecordScope` around the whole run AND the
+        answer (an answer that fails afterwards makes it `failed`), before this
+        returns or raises; an admission refusal has none.
 
         # Raises
         `ValueError` for bad params, region, mask or reference, an empty mask
@@ -681,7 +695,9 @@ class Flux2KleinInpaintService:
                 # bare matmul shape error inside the denoise.
                 require_encoder_transformer_compatible(normalized)
                 large_model.require_loadable(normalized, encoder=bool(plan.to_encode))
-                result = self._run_locked(normalized, region_rgb, mask_u8, reference_rgb, steps, report, frames, plan)
+                # The record's outcome is the request's: the scope spans the answer built in `_run_locked`.
+                with RecordScope(replace(memory_report, whole_region=bool(normalized["whole_region"])) if memory_report is not None else None) as scope:
+                    result = self._run_locked(normalized, region_rgb, mask_u8, reference_rgb, steps, report, frames, plan, scope)
                 self._last_error = None
                 self._publish_health_locked()
             except Exception as exc:
@@ -700,11 +716,16 @@ class Flux2KleinInpaintService:
         report: Callable[[int, str], None],
         frames: LoadFrames | None,
         plan: PromptPlan,
+        scope: RecordScope | None = None,
     ) -> dict[str, Any]:
         """The run under `self._lock`: pipeline session, prompt, denoise, decode; answers the raw decode.
 
         `mask_u8` is the binarized latent mask from the wire, passed to the
         pipeline unchanged; `plan` the run's prompt plan (`_prompt_plan`).
+        `scope`: the request's memory-record scope (`_memory_recorder`): the
+        recorder begins right after the pipeline's admission, learns the
+        encoder session when it opens and takes its end readings after both
+        sessions finished; the caller's scope finishes it.
         """
         height, width = region_rgb.shape[:2]
         device = self._device_name()
@@ -718,10 +739,14 @@ class Flux2KleinInpaintService:
         # reservation (`_combined_ceilings`); only when this run will encode
         # (a resident encoder over a cached prompt is never touched by the run).
         ceilings = None
-        if self._encoder_need(normalized, device, plan=plan).encodes:
+        need = self._encoder_need(normalized, device, plan=plan)
+        if need.encodes:
             alone = self._large.profiles(model, options, shape, device=device, format=large_model.weight_format_of(options), steps=steps)
             ceilings = self._combined_ceilings(alone, large_model.encoder_options(normalized), shape, device, until=VramStep.MIN)
+        recorder = self._memory_recorder(normalized, options, shape, model, device, steps, need, scope)
         session = self._acquire(model, options, shape, steps, device, frames)
+        if recorder is not None:
+            recorder.begin(session, None)
         loaded = False
         try:
             with session:
@@ -729,7 +754,7 @@ class Flux2KleinInpaintService:
                 self._active_key = session.key
                 self._load_pipeline_locked(session, normalized, report, cold=cold)
                 loaded = True
-                embeds, encoder_retries = self._prompt_embeds_locked(normalized, plan, report, steps=steps, device=device, shape=shape, device_cap_bytes=self._encoder_cap(ceilings, session), frames=frames)
+                embeds, encoder_retries = self._prompt_embeds_locked(normalized, plan, report, steps=steps, device=device, shape=shape, device_cap_bytes=self._encoder_cap(ceilings, session), frames=frames, on_encoder=recorder.note_encoder if recorder is not None else None)
                 retries += encoder_retries
                 latents_cpu, image_processor = session.run_phase(
                     large_model.PHASE_DENOISE,
@@ -750,6 +775,9 @@ class Flux2KleinInpaintService:
             if cold and not loaded:
                 self._drop_failed_load_locked(session.key)
             raise
+        finally:
+            if recorder is not None:
+                recorder.end_measure()
 
         import numpy as np
 
@@ -772,6 +800,39 @@ class Flux2KleinInpaintService:
             "degraded": bool(degraded),
             "degrade_reason": degrade_reason,
         }
+
+    def _memory_recorder(self, normalized: dict[str, Any], options: Any, shape: RequestShape, model: str, device: str, steps: Steps, need: EncoderNeed, scope: RecordScope | None) -> RunRecorder | None:
+        """The run's memory recorder (`run_report.RunRecorder` over `memory.FLUX2_PAIR`) attached to `scope`; `None` when no record was asked for.
+
+        Call it BEFORE the pipeline's admission: what the record's forecast
+        counts of the encoder follows the run's `need` exactly as
+        `large_model_profiles` counts it (`run_report.encoder_count`; the
+        encoder's key is declared whenever it is counted, so its idle bytes are
+        never "other" holdings, and the session the run opens later reaches
+        the recorder through `note_encoder`). FLUX.2 has no mid-run cancel.
+        Never raises for an encoder the run will not use: an encoder format or
+        key that cannot be derived is recorded as `null` / left out.
+        """
+        if scope is None or scope.sink is None:
+            return None
+        encoder_format = None
+        encoder_request = None
+        if normalized["text_encoder_path"]:
+            try:
+                encoder_options = large_model.encoder_options(normalized)
+                encoder_format = large_model.weight_format_of(encoder_options)
+                encoder_request = _encoder_request(encoder_options)
+            except ValueError as exc:
+                log.info("FLUX.2 klein: формат текстового энкодера не определён для записи о памяти (%s)", exc)
+        request = RequestFacts.of(shape, steps=int(options.steps), weight_format=large_model.weight_format_of(options), encoder_format=encoder_format, encoder_on_cpu=bool(normalized["encoder_on_cpu"]), encoder_mode=None, lora=bool(normalized.get("lora_path")))
+        encoder_key = self._handle_key(lambda: self._encoder_key(normalized, normalized["text_encoder_fp8"], device, on_cpu=normalized["encoder_on_cpu"]), "text_encoder") if need.counted else None
+        if encoder_request is None:
+            count = EncoderCount(EncoderNeed(encodes=False, resident=False), None)
+        else:
+            pipeline_request = HandleRequest(model, options, large_model.weight_format_of(options))
+            count = encoder_count(self._large, pipeline_request, encoder_request, shape, device, steps, memory.FLUX2_PAIR, need, key=encoder_key, opens_session=need.encodes, owner="FLUX.2 klein")
+        recorder = RunRecorder(self._large, scope.sink, owner="FLUX.2 klein", model=model, device=device, pair=memory.FLUX2_PAIR, request=request, encoder=count)
+        return recorder if scope.attach(recorder) else None
 
     def _load_pipeline_locked(
         self,
@@ -948,6 +1009,7 @@ class Flux2KleinInpaintService:
         shape: Any,
         device_cap_bytes: int | None = None,
         frames: LoadFrames | None = None,
+        on_encoder: Callable[[Session], None] | None = None,
     ) -> tuple[dict[str, Any], int]:
         """`({"prompt", "negative"} host embeddings, encoder retries)` following `plan`.
 
@@ -960,7 +1022,8 @@ class Flux2KleinInpaintService:
         else the run is refused naming the file. `negative` is `None` unless
         classifier-free guidance is active. `device_cap_bytes`: the encoder's
         device ceiling beside the pipeline (`_encoder_cap`); `frames` the
-        request's progress (the encoder session's sink).
+        request's progress (the encoder session's sink); `on_encoder` is told
+        the encoder session right after its admission (the memory record).
 
         # Raises
         `ValueError` when a chosen file vanished and nothing can replace it.
@@ -992,7 +1055,7 @@ class Flux2KleinInpaintService:
                 )
         retries = 0
         if missing:
-            retries, encoded = self._encode_prompts_locked(normalized, missing, report, frames, steps=steps, device=device, shape=shape, device_cap_bytes=device_cap_bytes)
+            retries, encoded = self._encode_prompts_locked(normalized, missing, report, frames, steps=steps, device=device, shape=shape, device_cap_bytes=device_cap_bytes, on_encoder=on_encoder)
             tensors.update(encoded)
         else:
             report(LOAD_STEP_ENCODER_DONE, "Промпт взят из кэша")
@@ -1013,6 +1076,7 @@ class Flux2KleinInpaintService:
         shape: Any,
         release: bool = False,
         device_cap_bytes: int | None = None,
+        on_encoder: Callable[[Session], None] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Encode `texts` through an encoder session into the memory cache; returns `(retries, {text: embedding})`.
 
@@ -1025,6 +1089,8 @@ class Flux2KleinInpaintService:
         prompt-cache build's own release).
         `device_cap_bytes` is the encoder's device ceiling beside an admitted
         pipeline (`None` when no pipeline is involved: the cache build).
+        `on_encoder` is told the encoder session right after its admission
+        (the run's memory record).
         `frames` is the request's progress: the encoder's read streams its
         bytes on `LOAD_STEP_TEXT_ENCODER` (a read inside the encode phase, on
         the current step).
@@ -1044,6 +1110,8 @@ class Flux2KleinInpaintService:
         report(LOAD_STEP_TEXT_ENCODER, "Загрузка текстового энкодера")
         encoder_session = self._acquire(model, options, shape, steps, device, frames, device_cap_bytes=device_cap_bytes)
         with encoder_session:
+            if on_encoder is not None:
+                on_encoder(encoder_session)
             encoder_session.load(large_model.TEXT_ENCODER)
             report(LOAD_STEP_ENCODE, "Кодирование промпта")
 

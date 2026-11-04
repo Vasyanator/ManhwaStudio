@@ -274,11 +274,15 @@ class EncoderOnTheCardTests(unittest.TestCase):
         self.assertTrue(out["fits"])
         self.assertEqual((out["vram_step_effective"], out["ram_step_effective"]), ("max", "keep"))
         # Most of the 9B encoder sits beside the pipeline on the card (as much as
-        # the room left by the pipeline's reservation holds), so the encode moment
-        # raises the device peak above the pipeline's own phases.
+        # the room left by the pipeline's reservation holds) and stays there
+        # between runs under MAX, so it is counted beside denoise and decode
+        # too (`paired.run_forecast`): the run peak is the largest of the
+        # phases, each above the pipeline's resting weights plus half the encoder.
         half_encoder = out["breakdown"]["text_encoder"] // 2
         self.assertGreater(out["phases"]["encode_standalone"]["vram_bytes"], half_encoder)
-        self.assertGreater(out["vram_bytes"], max(out["phases"]["denoise"]["vram_bytes"], out["phases"]["decode"]["vram_bytes"]))
+        for name in ("denoise", "decode"):
+            self.assertGreater(out["phases"][name]["vram_bytes"], out["resident"]["pipeline_device"] + half_encoder, name)
+        self.assertEqual(out["vram_bytes"], max(entry["vram_bytes"] for entry in out["phases"].values()))
 
 
 if __name__ == "__main__":

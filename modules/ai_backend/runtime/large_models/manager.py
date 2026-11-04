@@ -41,6 +41,10 @@ Main responsibilities:
   `KEEP_LIMIT`), `floors` / `reset_floors`,
   `status`, `placements` (`ComponentPlacement` per component, from the
   ledger), `health`, `unload` / `unload_key`;
+- the read-only facts a run's memory record measures with (`run_report.py`):
+  `others_state` (`OthersState`), `host_probe`, `device_probe`, `cost_tables`,
+  `is_host_device`, and `Session.full_forecast` / `relaxed` /
+  `floor_recorded`;
 - persistence seam `LimitsStore` (+ `JsonLimitsStore`, `MemoryLimitsStore`,
   `limits_store_path`) and the Linux OOM backstop `apply_oom_score_backstop`.
 
@@ -113,10 +117,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, TypeVar
 
-from ..memory_budget import DeviceBudget, HostWatch, SpillVerdict, detect_sysmem_spill
+from ..memory_budget import DeviceBudget, HostBudget, HostWatch, SpillVerdict, detect_sysmem_spill
 from ..residency.arbiter import BudgetProbes, MemoryBudgetProbes, ModelUsageLease, Reservation, ResidencyArbiter
 from ..residency.footprint import is_device_accounted, normalize_device
-from ..residency.holdings import Action, Freed, HoldingsView, Need, Offer, OfferClass, Part, Pool, Requester, Shortfall, Urgency
+from ..residency.holdings import Action, Freed, HoldingsView, Need, Offer, OfferClass, Part, Pool, Requester, Runtime, Shortfall, Urgency
 from ..residency.holdings import Tier as PartTier
 from .cost_tables import CostTables, detect_device_class
 from .degrade import MAX_RETRIES, FloorEntry, FloorKey, FloorsStore, LearnedFloors, Ladder, Replan, RunFailure, FailureKind, classify_failure, with_requested_steps
@@ -722,6 +726,7 @@ class Session:
         self._ladder = Ladder(handle.spec, start=planned, options=options, replan=self._replan, max_retries=manager._max_retries)
         self._current: str | None = None
         self._finished = False
+        self._floor_recorded = False
         self._extra_device = 0
         self._extra_host = 0
         self._progress: Any = None
@@ -755,6 +760,21 @@ class Session:
     def forecast(self) -> Forecast:
         """The forecast of the plan in force."""
         return self._ladder.current.forecast
+
+    @property
+    def full_forecast(self) -> Forecast:
+        """The FULL forecast of the plan in force (every activation counted: the figure the user is shown, `Planned.full_forecast`); `forecast` is the guarded one."""
+        return self._ladder.current.full_forecast
+
+    @property
+    def relaxed(self) -> bool:
+        """Whether the plan in force was admitted without its estimated device activations (`Planned.relaxed`, the uncalibrated rule)."""
+        return self._ladder.current.relaxed
+
+    @property
+    def floor_recorded(self) -> bool:
+        """Whether `finish` recorded a new learned floor for this run (a successful run that ended lower on an axis); `False` before `finish`."""
+        return self._floor_recorded
 
     @property
     def options(self) -> Any:
@@ -937,7 +957,7 @@ class Session:
             elif self._ladder.vram_lowered or self._ladder.ram_lowered:
                 failure = next((rung.failure for rung in reversed(self._ladder.history) if rung.planned is not None), None)
                 steps = self.plan.steps
-                self._manager._floors.record(FloorEntry(handle.floor_key, steps.vram if self._ladder.vram_lowered else None, steps.ram if self._ladder.ram_lowered else None, failure.kind.value if failure else "", failure.step if failure else "", self._manager._clock()))
+                self._floor_recorded = self._manager._floors.record(FloorEntry(handle.floor_key, steps.vram if self._ladder.vram_lowered else None, steps.ram if self._ladder.ram_lowered else None, failure.kind.value if failure else "", failure.step if failure else "", self._manager._clock()))
             handle.steps_effective = self.plan.steps
             handle.degraded = self.degraded
             handle.degrade_reason = self.degrade_reason
@@ -1201,6 +1221,17 @@ def _transport_device(transport: Transport, fallback: str) -> Any:
 # =====================================================================
 #  Manager
 # =====================================================================
+@dataclass(frozen=True)
+class OthersState:
+    """`LargeModelManager.others_state`: the ledger's view of every holding but a run's own (bytes; fingerprints compare equal exactly when that side did not move)."""
+
+    device_bytes: int
+    host_bytes: int
+    device_fingerprint: tuple[tuple[str, str, int, bool, bool], ...]
+    host_fingerprint: tuple[tuple[str, str, int, bool, bool], ...]
+    in_use: tuple[str, ...]
+
+
 class LargeModelManager:
     """The large-model pool (see the module contracts).
 
@@ -1564,6 +1595,63 @@ class LargeModelManager:
         if handle is None:
             return MappingProxyType({})
         return _placements(handle)
+
+    # ------------------------------------------------- measurement reads (run_report)
+    def others_state(self, device: str | None, *, exclude: Collection[str]) -> OthersState:
+        """What the ledger holds for every holding NOT named in `exclude` (keys of either pool), from ONE snapshot of both pools (no probe; never waits for a session).
+
+        `device_bytes`: resident TORCH-runtime holdings of both pools on
+        `device` (`0` for `None` or a host run device: no device axis; an
+        onnxruntime arena is outside torch's allocator, so it never counts
+        against a torch peak). `host_bytes`: resident LARGE-pool holdings (the
+        small pool's host bytes are inside the baseline RSS a forecast's host
+        peak carries). `device_fingerprint` / `host_fingerprint`: the state
+        behind each axis (every resident or loading holding on that side, its
+        bytes and transition flags), equal between two reads exactly when
+        nothing on that side moved. `in_use`: the sorted keys with a lease in
+        use.
+        """
+        excluded = frozenset(exclude)
+        device_name = normalize_device(device) if device is not None else None
+        device_axis = device_name is not None and not self._is_host_device(device_name)
+        device_bytes = host_bytes = 0
+        device_rows: list[tuple[str, str, int, bool, bool]] = []
+        host_rows: list[tuple[str, str, int, bool, bool]] = []
+        in_use: set[str] = set()
+        for pool in tuple(Pool):
+            for holding in self._arbiter.holdings(pool).values():
+                if holding.key in excluded:
+                    continue
+                if holding.in_use_count > 0:
+                    in_use.add(holding.key)
+                if not (holding.resident or holding.loading):
+                    continue
+                footprint = holding.footprint
+                torch_on_device = device_axis and footprint.device == device_name and footprint.runtime is Runtime.TORCH
+                if torch_on_device:
+                    device_rows.append((pool.value, holding.key, int(footprint.device_bytes), holding.loading, holding.evicting))
+                    if holding.resident:
+                        device_bytes += footprint.device_bytes
+                host_rows.append((pool.value, holding.key, int(footprint.host_bytes), holding.loading, holding.evicting))
+                if pool is Pool.LARGE and holding.resident:
+                    host_bytes += footprint.host_bytes
+        return OthersState(device_bytes=device_bytes, host_bytes=host_bytes, device_fingerprint=tuple(sorted(device_rows)), host_fingerprint=tuple(sorted(host_rows)), in_use=tuple(sorted(in_use)))
+
+    def host_probe(self) -> HostBudget:
+        """A fresh host reading through the manager's probes (the same `RssAnon + RssShmem` reading the baseline RSS uses); never raises."""
+        return self._probes.host()
+
+    def device_probe(self, device: str) -> DeviceBudget:
+        """A fresh reading of `device` through the manager's probes (`total == 0` = unknown); never raises."""
+        return self._probes.device(normalize_device(device) or str(device))
+
+    def cost_tables(self, device: str) -> CostTables:
+        """The cost tables forecasts on `device` are computed with."""
+        return self._tables_for(normalize_device(device) or str(device))
+
+    def is_host_device(self, device: str) -> bool:
+        """Whether `device` is a host run device (its memory IS the host's: no VRAM axis)."""
+        return self._is_host_device(normalize_device(device) or str(device))
 
     def health(self) -> dict[str, Any]:
         """The health payload part: `{large_models: status(), limits: {vram_cap, ram_cap}}` (no probe)."""

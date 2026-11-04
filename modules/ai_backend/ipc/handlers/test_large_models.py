@@ -12,7 +12,8 @@ Coverage:
 - every method is registered and listed in `ALL_METHODS`;
 - `profiles`: the adapter seam (`large_model_inputs` -> options, device; the
   optional `large_model_name` -> the registration planned; a composing
-  `large_model_profiles` adapter answers itself), the
+  `large_model_profiles` adapter answers itself; a two-handle adapter's
+  answer carries the `run` object of `paired.PairedReport.to_wire`), the
   `shape` -> `RequestShape` and `vram_step` / `ram_step` -> `Steps` mappings
   (absent = `auto`), the two-axis answer shape, the wire answer is
   JSON-serializable, and invalid requests (the retired `profile` included) are
@@ -46,6 +47,7 @@ from modules.ai_backend.ipc.registry import HandlerContext, get_handler
 from modules.ai_backend.runtime.large_models import _test_fixtures as fx
 from modules.ai_backend.runtime.large_models.degrade import FloorEntry, FloorKey
 from modules.ai_backend.runtime.large_models.manager import LargeModelManager, MemoryLimitsStore
+from modules.ai_backend.runtime.large_models.paired import HandleRequest, PairedReport, PairPhases, plan_pair
 from modules.ai_backend.runtime.large_models.spec import RequestShape
 from modules.ai_backend.runtime.large_models.tiers import AUTO_STEPS, Limits, RamStep, Steps, VramStep
 from modules.ai_backend.runtime.memory_budget import DeviceBudget, HostBudget
@@ -108,6 +110,23 @@ class _ComposingAdapter(_Adapter):
     def large_model_profiles(self, params: dict[str, Any], shape: RequestShape, *, format: str | None, steps: Steps) -> dict[str, Any]:
         self.composed.append((params, shape, format, steps))
         return {"model": "composed"}
+
+
+class _PairingAdapter(_Adapter):
+    """A two-handle adapter over the rig's manager: `paired.plan_pair(...).to_wire()` with the toy as pipeline (`toy`) and encoder (`toy.variant`)."""
+
+    PAIR = PairPhases(pipeline=("denoise", "decode"), rest="denoise", encode="encode")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.manager: LargeModelManager | None = None
+        self.reports: list[PairedReport] = []
+
+    def large_model_profiles(self, params: dict[str, Any], shape: RequestShape, *, format: str | None, steps: Steps) -> dict[str, Any]:
+        assert self.manager is not None, "the rig wires the manager"
+        report = plan_pair(self.manager, HandleRequest("toy", {"options": True}, format or "big"), HandleRequest("toy.variant", {"options": True}, "small"), shape, "cuda:0", steps, self.PAIR)
+        self.reports.append(report)
+        return report.to_wire()
 
 
 class _GatedStore(MemoryLimitsStore):
@@ -226,6 +245,19 @@ class ProfilesTests(unittest.TestCase):
         answer = rig.call(protocol.METHOD_LARGE_MODELS_PROFILES, {"model": "toy", "params": {"p": 1}, "shape": SHAPE, "format": "small", "ram_step": "min"})
         self.assertEqual(answer, {"model": "composed"})
         self.assertEqual(adapter.composed, [({"p": 1}, RequestShape(1024, 768, ((512, 512),), 120), "small", Steps(VramStep.AUTO, RamStep.MIN))])
+
+    def test_a_two_handle_answer_carries_the_run_forecast(self) -> None:
+        adapter = _PairingAdapter()
+        rig = _Rig(self, adapter=adapter)
+        adapter.manager = rig.manager
+        answer = rig.call(protocol.METHOD_LARGE_MODELS_PROFILES, {"model": "toy", "params": {}, "shape": SHAPE, "vram_step": "phase", "ram_step": "keep"})
+        run = adapter.reports[-1].run()
+        assert run is not None
+        self.assertEqual(set(answer["run"]), {*run.to_wire(), "vram", "ram"})
+        self.assertEqual({key: answer["run"][key] for key in run.to_wire()}, run.to_wire(), "the admitted run's figure, field by field")
+        self.assertEqual((answer["run"]["vram"], answer["run"]["ram"]), ("phase", "keep"))
+        self.assertTrue(answer["run"]["encoder_counted"] and answer["run"]["encodes"])
+        self.assertEqual(json.loads(json.dumps(answer))["run"], answer["run"], "JSON-serializable")
 
     def test_a_learned_floor_is_reported_per_axis(self) -> None:
         floor = FloorEntry(key=FloorKey("test_class", "toy", "big"), vram=VramStep.HALF, ram=None, reason="device", step="denoise", recorded_at=1.0)

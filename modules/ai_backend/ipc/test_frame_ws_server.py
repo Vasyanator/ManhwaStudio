@@ -21,7 +21,8 @@ Covers:
   `RejectConnection` (401) rather than a `TypeError` traceback;
 - slow/dead-client isolation (INV-B): once the bounded outbound queue fills, a
   producer `write` raises `BrokenPipeError` within the put timeout and tears the
-  connection down instead of blocking the publisher forever.
+  connection down instead of blocking the publisher forever;
+- log forwarding: a `log_forward` hello gets `log` event frames over the carrier.
 
 All tests are hermetic: the server binds an ephemeral TCP port (0) and the
 `health` method only reads the injected snapshot getter, so no torch / AI model
@@ -31,16 +32,19 @@ capturing the server's `MS_BACKEND_WS_PORT=<port>` stdout line.
 
 from __future__ import annotations
 
+import logging
 import socket
 import sys
 import threading
 import time
+import uuid
 
 import pytest
 
 from modules.ai_backend.ipc import frame_ws_server
 from modules.ai_backend.ipc.framing import encode_frame, read_frame
 from modules.ai_backend.ipc.frame_ws_server import run_frame_ws_server
+from modules.ai_backend.ipc.log_stream import LogHub
 from modules.ai_backend.ipc.protocol import PROTOCOL_VERSION
 
 from wsproto import ConnectionType, WSConnection
@@ -415,3 +419,52 @@ def test_write_isolates_wedged_client(monkeypatch) -> None:
     # The wedged connection was torn down so producers stop targeting it.
     assert sock.closed is True
     assert adapter._closed is True
+
+
+def test_log_forward_over_the_ws_transport() -> None:
+    """A foreign-launch client gets the backend's log records over the WS carrier."""
+    logger = logging.getLogger(f"test.frame_ws_server.log.{uuid.uuid4().hex}")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    hub = LogHub("own-id")
+    hub.install(logger)
+    stop_event = threading.Event()
+    cap = _PortCapture(sys.stdout)
+    old_stdout = sys.stdout
+    sys.stdout = cap
+    t = threading.Thread(
+        target=run_frame_ws_server,
+        args=(None, "127.0.0.1", 0, WS_TOKEN, stop_event),
+        kwargs={
+            "backend_version": BACKEND_VERSION,
+            "get_health_snapshot": _make_snapshot,
+            "log_hub": hub,
+        },
+        daemon=True,
+    )
+    t.start()
+    try:
+        assert cap.ready.wait(5.0), "server did not print MS_BACKEND_WS_PORT in time"
+    finally:
+        sys.stdout = old_stdout
+    client = None
+    try:
+        assert cap.port is not None
+        client = _WsClient("127.0.0.1", cap.port, WS_TOKEN)
+        assert client.accepted is True
+        client.send_frame(
+            {"v": PROTOCOL_VERSION, "id": 0, "kind": "hello", "log_forward": {"launch_id": "other"}}
+        )
+        hello_hdr, _ = read_frame(client)
+        assert hello_hdr["log_forward"] == "on"
+        logger.warning("over the websocket")
+        event, _ = read_frame(client)
+        assert event["kind"] == "event"
+        assert event["topic"] == "log"
+        assert event["message"] == "over the websocket"
+    finally:
+        if client is not None:
+            client.close()
+        stop_event.set()
+        t.join(timeout=5.0)
+        hub.uninstall(logger)

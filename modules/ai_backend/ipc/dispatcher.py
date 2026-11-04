@@ -9,7 +9,10 @@ worker threads, tracks per-id cancellation, and serializes all outbound frames
 
 Main responsibilities:
 - handshake: read the client `hello`, validate `v` == PROTOCOL_VERSION, reply
-  `hello{v, backend_version}` or an `error` frame + close on mismatch;
+  `hello{v, backend_version, log_forward}` or an `error` frame + close on mismatch;
+  the client's optional `log_forward` request opens this connection's log
+  stream (`log_stream.LogHub`, PROTOCOL.md §3.1) unless it names this backend's
+  own launch id; a malformed request is an `error` frame + close;
 - per `request{id, method}`: register a cancel `threading.Event` for that id,
   submit the handler to a thread pool, let it emit `progress{id}` frames, then
   emit the terminal `response{id, status, ...}` (+ blob) or an `error` frame;
@@ -28,7 +31,8 @@ Notes:
 One `Dispatcher` instance serves one connection. It is constructed with the
 shared `HandlerContext`, a shared `ThreadPoolExecutor`, and the shared
 `EventBus`. The connection registers with the bus for the duration so health
-events fan out to it.
+events fan out to it; its log subscription, when negotiated, is closed on the
+same exit path.
 """
 
 from __future__ import annotations
@@ -43,8 +47,16 @@ from typing import Any
 from ..runtime.error_text import sanitize_torch_error
 from .events import EventBus, EventSink
 from .framing import FrameError, FrameWriteLock, StreamClosed, read_frame, write_frame
+from .log_stream import (
+    LogForwardRequestError,
+    LogHub,
+    LogSubscription,
+    negotiate_log_forward,
+    parse_log_forward,
+)
 from .protocol import (
     HEADER_BACKEND_VERSION,
+    HEADER_LOG_FORWARD,
     HEADER_ERROR,
     HEADER_ID,
     HEADER_KIND,
@@ -57,6 +69,7 @@ from .protocol import (
     KIND_REQUEST,
     KIND_RESPONSE,
     KIND_CANCEL,
+    LOG_FORWARD_ON,
     PROTOCOL_VERSION,
     STATUS_ERROR,
     STATUS_INTERRUPTED,
@@ -97,7 +110,11 @@ class ProgressEmitter:
 
 
 class Dispatcher:
-    """Serves one v2 connection: read loop + worker dispatch + write serialization."""
+    """Serves one v2 connection: read loop + worker dispatch + write serialization.
+
+    `log_hub` is the process's `LogHub` (`None`: this server forwards no logs and
+    answers every `log_forward` request with `off`).
+    """
 
     def __init__(
         self,
@@ -109,6 +126,7 @@ class Dispatcher:
         *,
         backend_version: str,
         sock: Any = None,
+        log_hub: LogHub | None = None,
     ) -> None:
         self._reader = reader
         self._writer = writer
@@ -123,6 +141,9 @@ class Dispatcher:
         # the publisher for everyone else (FIX-4).
         self._sink = EventSink(writer, self._write_lock, sock)
         self._handshake_done = False
+        self._log_hub = log_hub
+        # This connection's log stream; set only by a handshake that answered `on`.
+        self._log_sub: LogSubscription | None = None
 
         # Per-id cancellation registry. Guarded by `_cancels_lock`.
         self._cancels_lock = threading.Lock()
@@ -183,6 +204,8 @@ class Dispatcher:
             traceback.print_exc()
         finally:
             self._events.unregister(self._sink)
+            if self._log_sub is not None:
+                self._log_sub.close()
 
     def _do_handshake(self, header: dict[str, Any]) -> bool:
         """Validate and answer the client `hello`. Returns False to close."""
@@ -199,20 +222,49 @@ class Dispatcher:
             )
             return False
 
+        try:
+            log_request = parse_log_forward(header.get(HEADER_LOG_FORWARD))
+        except LogForwardRequestError as exc:
+            self._send_error_frame(0, f"Invalid hello: {exc}.")
+            return False
+        hub = self._log_hub
+        log_forward = negotiate_log_forward(
+            log_request,
+            hub.own_launch_id if hub is not None else None,
+            hub_available=hub is not None,
+        )
+
         reply = {
             HEADER_VERSION: PROTOCOL_VERSION,
             HEADER_ID: 0,
             HEADER_KIND: KIND_HELLO,
             HEADER_BACKEND_VERSION: self._backend_version,
+            HEADER_LOG_FORWARD: log_forward,
         }
-        try:
-            self._write(reply)
-        except Exception:  # noqa: BLE001 - peer vanished during handshake
-            return False
+        # The log subscription is registered while the write lock is held for
+        # the reply: its forwarder's first frame waits for that lock, so no log
+        # frame precedes the hello on the wire, and every record emitted after
+        # the client has the reply reaches it live (never only via the replay).
+        with self._write_lock:
+            if log_forward == LOG_FORWARD_ON and hub is not None and log_request is not None:
+                self._log_sub = hub.subscribe(self._sink, log_request.min_levelno)
+            try:
+                write_frame(self._writer, reply)
+            except Exception:  # noqa: BLE001 - peer vanished during handshake
+                if self._log_sub is not None:
+                    self._log_sub.close()
+                    self._log_sub = None
+                return False
 
         self._handshake_done = True
         # Now that the client is ready, subscribe it to server events.
         self._events.register(self._sink)
+        if self._log_sub is not None:
+            log.info(
+                "Forwarding the backend log to a client that did not start this backend "
+                "(min level %s).",
+                logging.getLevelName(self._log_sub.min_levelno),
+            )
         return True
 
     def _route(self, header: dict[str, Any], blob: bytes) -> None:
@@ -393,11 +445,13 @@ def serve_connection(
     *,
     backend_version: str,
     sock: Any = None,
+    log_hub: LogHub | None = None,
 ) -> None:
     """Convenience entry point: build a `Dispatcher` and run its read loop.
 
     `sock` is the underlying connection socket (optional); when supplied it is
     handed to the event sink so the bus can bound per-write blocking (FIX-4).
+    `log_hub` serves `log_forward` requests (`None`: they are answered `off`).
     """
     Dispatcher(
         reader,
@@ -407,4 +461,5 @@ def serve_connection(
         events,
         backend_version=backend_version,
         sock=sock,
+        log_hub=log_hub,
     ).serve()

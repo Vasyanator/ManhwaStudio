@@ -97,8 +97,16 @@ is ephemeral and published per process.
   (`ws_io_loop`, `WsShared`, `WsHandle`), and the process-global WS endpoint holder.
   Edit here to change how connections are opened, timed out, or torn down.
 - `client.rs`: `BackendClient`, `CallHandle`, reader thread, id demux, reconnect, event
-  subscriptions, `shared_client()`. A `#[cfg(wasm32)]` stub mirrors the public surface
+  subscriptions (with `topic: "log"` routed to the remote-log sink instead of the subscribers),
+  `shared_client()`. A `#[cfg(wasm32)]` stub mirrors the public surface
   and returns clear errors (no backend on web). Edit here for routing/lifecycle logic.
+- `remote_log.rs`: the client half of backend-log forwarding (wire: `PROTOCOL.md` §7 (`log` payload)) — the
+  typed `RemoteLogLine` a `topic: "log"` event carries, its validating parser, the bounded
+  `RemoteLogBuffer` sink (drop-oldest, never blocks the reader, reports its own drops), the
+  replay-dedup rule, and the two process-global seeds the handshake reads:
+  `set_own_backend_launch_id` (the id of the backend THIS app spawned, minted per spawn by the
+  supervisor) and `set_remote_log_sink` (installed once by the AI-backend supervisor, drained on
+  its worker tick). Edit here for the record shape, the opt-in value or the hand-off policy.
 
 ## Contracts and invariants
 - Crate boundary: this crate depends on `ms-log` (diagnostics), `ms-i18n` (user-facing
@@ -123,6 +131,28 @@ is ephemeral and published per process.
   expands to the library's own `0.1.0`. Unseeded it logs `<unknown>` rather
   than a plausible-looking wrong number. It is diagnostic only — `hello_header()` does not
   carry it, so it is not part of the wire contract and never affects `PROTOCOL_VERSION`.
+- **Backend-log forwarding** (`remote_log.rs`, `PROTOCOL.md` §7 (`log` payload)). The client asks for the
+  backend's `logging` records only when a remote-log sink is installed, and only through the
+  `hello` handshake (`log_forward {launch_id, min_level}`), which every connection — reconnects
+  included — re-sends, so a reconnect re-requests it and the server's per-connection
+  subscription is rebuilt. `launch_id` is our own child's id when we spawned it; a backend
+  whose own `--launch-id` matches answers `"own"` and forwards nothing (the app already has its
+  stderr), any other backend forwards and answers `"on"`. `topic: "log"` events go straight to
+  the process-global sink as a typed `RemoteLogLine`, never to `subscribe(TOPIC_LOG)`; a
+  malformed frame is dropped with ONE warning per connection (the frames arrive at logging rate,
+  so a per-frame warning would flood `last.log`). `RemoteLogLine` carries `ts_unix_s`, `level`,
+  `logger`, `message`, `exc_text`, `replay` and `dropped`; a frame may carry only `dropped`.
+  The sink is a `RemoteLogBuffer`: the reader pushes without ever waiting for the consumer, a
+  full buffer evicts its OLDEST records, and its drain reports the evicted count as one
+  `RemoteLogLine` with only `dropped` set (the same shape the backend uses for its own queue
+  overflow), so a logging storm costs bounded memory plus a visible drop line. The reader also
+  skips a `replay` record whose `ts_unix_s` is not newer than the newest record already handed to
+  the sink for the same endpoint (`DeliveredLogStamp`): a reconnect replays the backend's startup
+  ring, and those lines must not be appended to `last.log` again. The stamp is per endpoint and
+  process-global, so another backend starts from scratch. The supervisor owns what the sink
+  receives (the `[remote]` lines of the process log); this crate owns the wire. Windows: an
+  external backend is unreachable (its WS endpoint is published only by our own child), so the
+  feature is effectively unix/macOS.
 - Wire bytes are identical on both transports; the receiver treats all payloads as one
   ordered byte stream and delimits frames by the length prefixes (WS: do NOT assume one
   WS message == one frame).
@@ -186,4 +216,8 @@ symptom: read the backend log the test prints before blaming the environment.
 - To add a new transport variant, extend `BackendEndpoint` + `Inner` and match all arms
   (no `_ =>` on the project enums), then wire it into `connect_endpoint`.
 - To change request routing, reconnect, or subscriptions, see `client.rs`.
+- To change what a forwarded backend log record carries or how forwarding is requested, see
+  `remote_log.rs` + `protocol.rs` (mirror `modules/ai_backend/ipc/protocol.py` and
+  `PROTOCOL.md` §7 (`log` payload)); the `[remote]` line format and the draining live in the
+  `ms-settings-ui` supervisor (`ai_backend_supervisor.rs`).
 - The WS endpoint is published from the backend supervisor via `set_ws_endpoint`.

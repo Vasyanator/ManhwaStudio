@@ -1231,7 +1231,7 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(inputs.reclaimable.host_bytes, 0)
 
     def test_a_resident_encoder_is_counted_once_in_the_paired_run_peak(self) -> None:
-        """`paired.run_host_peak`: the pipeline's baseline no longer holds the resident encoder, so the run figure does not depend on residency."""
+        """`PairedReport.run()` host peak: the pipeline's baseline no longer holds the resident encoder, so the run figure does not depend on residency."""
         from .paired import HandleRequest, PairPhases, host_baseline, plan_pair
 
         rig = self._rig()
@@ -1245,10 +1245,10 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(host_baseline(resident.alone.selected.full_forecast), self.BASE, "the resident encoder is not in the pipeline's baseline")
         self.assertEqual(host_baseline(resident.encoder.selected.full_forecast), self.BASE)
         expected = self.BASE + (resident.alone.selected.full_forecast.host_peak - self.BASE) + (resident.encoder.selected.full_forecast.host_peak - self.BASE)
-        self.assertEqual(resident.run_host_peak(), expected)
+        self.assertEqual(resident.run().host_peak, expected)
         self.assertTrue(rig.manager.unload_key(encoder_key))
         cold = plan_pair(rig.manager, pipeline, encoder, SHAPE, "cuda:0", PHASE_KEEP, phases)
-        self.assertEqual(resident.run_host_peak(), cold.run_host_peak(), "residency changes nothing in the run figure")
+        self.assertEqual(resident.run().host_peak, cold.run().host_peak, "residency changes nothing in the run figure")
 
 
 def _hint(nbytes: int) -> Any:

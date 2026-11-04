@@ -227,7 +227,16 @@ use serde_json::{Map, Value, json};
 /// `tsr`, `structure_upsample`, `lsm_hawp`; ZITS++ `model`, `lsm_hawp`); a missing, extra or
 /// relative role or a missing file is refused naming it. The `health` payload gains `inpaint.zits`
 /// and `inpaint.zits_pp`.
-pub const PROTOCOL_VERSION: u32 = 30;
+/// 31: one owner of a large-model run's forecast and a per-run memory record:
+/// [`METHOD_LARGE_MODELS_PROFILES`] answers gain `run` (the backend's forecast of the run the
+/// current settings would admit; the client shows it verbatim and never combines handles); every
+/// admitted FLUX.2 klein / FLUX.3 klein / Fibo / Qwen Image generation sends ONE `progress` frame
+/// carrying `memory_report` (forecast vs measured RAM/VRAM, context, per-axis verdict) just before
+/// its terminal frame, on success, failure and cancel (`PROTOCOL.md` §3.2, §5.10). Backend-log
+/// forwarding: the client `hello` may carry [`HEADER_LOG_FORWARD`] (`launch_id`, `min_level`); the
+/// reply always carries `log_forward` (`on` / `own` / `off`); with `on`, `log` event frames reach
+/// that connection only (`PROTOCOL.md` §2, §3.1, §7).
+pub const PROTOCOL_VERSION: u32 = 31;
 
 // ============================================================================
 // FRAME SIZE GUARDS
@@ -267,7 +276,64 @@ pub const STATUS_INTERRUPTED: &str = "interrupted";
 
 pub const TOPIC_HEALTH: &str = "health";
 pub const TOPIC_DEVICE: &str = "device";
+/// Backend log records forwarded to ONE subscribing connection (see the remote-log block
+/// below). Never routed to general topic subscribers: `client::route_frame` sends it to the
+/// process-wide sink installed with `remote_log::set_remote_log_sink`.
 pub const TOPIC_LOG: &str = "log";
+
+// ============================================================================
+// REMOTE LOG FORWARDING (hello `log_forward` opt-in + the `log` event fields)
+// ============================================================================
+//
+// When this app did NOT spawn the backend it is connected to, that backend's `logging`
+// records reach the app over IPC instead of through a stderr pipe it cannot see. The opt-in
+// rides on the `hello` handshake (re-sent automatically on every reconnect), is keyed by a
+// per-launch id, and the records arrive as `log` events on that one connection only.
+// Wire contract: `modules/ai_backend/ipc/PROTOCOL.md` §2 (hello), §7 (`log` payload).
+
+/// Client `hello` field: the log-forwarding opt-in object
+/// (`{launch_id: string|null, min_level: "info"|"warning"|"error"}`), present only when the
+/// application installed a remote-log sink.
+pub const HEADER_LOG_FORWARD: &str = "log_forward";
+/// `log_forward.launch_id`: the per-launch id of the backend THIS app spawned (`null` when it
+/// spawned none). A backend whose own `--launch-id` equals it answers [`LOG_FORWARD_OWN`].
+pub const HEADER_LAUNCH_ID: &str = "launch_id";
+/// `log_forward.min_level`: the lowest Python record level to forward.
+pub const HEADER_MIN_LEVEL: &str = "min_level";
+/// `hello` reply value of [`HEADER_LOG_FORWARD`]: records are being forwarded on this
+/// connection.
+pub const LOG_FORWARD_ON: &str = "on";
+/// `hello` reply value of [`HEADER_LOG_FORWARD`]: the launch id matched the backend's own, so
+/// nothing is forwarded (its stderr already reaches the app).
+pub const LOG_FORWARD_OWN: &str = "own";
+/// `hello` reply value of [`HEADER_LOG_FORWARD`]: forwarding was not requested.
+pub const LOG_FORWARD_OFF: &str = "off";
+/// Lowest record level requested by this client.
+pub const LOG_MIN_LEVEL_INFO: &str = "info";
+/// Middle record level: warnings and errors only.
+pub const LOG_MIN_LEVEL_WARNING: &str = "warning";
+/// Highest record level: errors only.
+pub const LOG_MIN_LEVEL_ERROR: &str = "error";
+
+/// `log` event field: the record's creation time, Unix seconds (JSON number, fractional).
+pub const HEADER_TS_UNIX_S: &str = "ts_unix_s";
+/// `log` event field: the Python logging level name (`INFO`, `WARNING`, `ERROR`, …).
+pub const HEADER_LEVEL: &str = "level";
+/// `log` event field: the Python logger name.
+pub const HEADER_LOGGER: &str = "logger";
+/// `log` event field: the formatted message (truncated by the backend at 64 KiB, with a
+/// marker).
+pub const HEADER_MESSAGE: &str = "message";
+/// `log` event field, optional: the formatted exception traceback (same truncation rule).
+pub const HEADER_EXC_TEXT: &str = "exc_text";
+/// `log` event field, optional: the Python thread name the record was emitted on.
+pub const HEADER_THREAD: &str = "thread";
+/// `log` event field, optional bool: the record comes from the backend's startup ring, replayed
+/// when this connection subscribed.
+pub const HEADER_REPLAY: &str = "replay";
+/// `log` event field, optional int: records the backend lost to its bounded queue since the
+/// previous frame of this connection. A frame may carry only this count.
+pub const HEADER_DROPPED: &str = "dropped";
 
 // ============================================================================
 // METHOD NAMES (dotted namespace.action form)
@@ -522,10 +588,36 @@ pub const HEADER_MODEL_FILES: &str = "model_files";
 /// Builds a `hello` frame header (`{ v, id: 0, kind: "hello" }`).
 #[must_use]
 pub fn hello_header() -> Value {
+    hello_header_with_log_forward(None)
+}
+
+/// Builds a `hello` frame header, adding the optional [`HEADER_LOG_FORWARD`] opt-in object.
+///
+/// `log_forward` is `Some` only when this process installed a remote-log sink; the client
+/// builds it with [`log_forward_value`]. A `None` hello is byte-identical to the pre-forwarding
+/// one, so an application without a sink asks for nothing.
+#[must_use]
+pub fn hello_header_with_log_forward(log_forward: Option<Value>) -> Value {
+    let mut map = Map::new();
+    map.insert(HEADER_VERSION.to_string(), json!(PROTOCOL_VERSION));
+    map.insert(HEADER_ID.to_string(), json!(0));
+    map.insert(HEADER_KIND.to_string(), json!(KIND_HELLO));
+    if let Some(log_forward) = log_forward {
+        map.insert(HEADER_LOG_FORWARD.to_string(), log_forward);
+    }
+    Value::Object(map)
+}
+
+/// Builds the `log_forward` value of a client `hello`: our own backend's per-launch id (`None`
+/// when this app spawned none, sent as JSON `null`) and the lowest record level to forward.
+///
+/// A backend whose own `--launch-id` equals `launch_id` answers [`LOG_FORWARD_OWN`] and sends
+/// nothing; any other backend forwards its records ([`LOG_FORWARD_ON`]).
+#[must_use]
+pub fn log_forward_value(launch_id: Option<&str>, min_level: &str) -> Value {
     json!({
-        HEADER_VERSION: PROTOCOL_VERSION,
-        HEADER_ID: 0,
-        HEADER_KIND: KIND_HELLO,
+        HEADER_LAUNCH_ID: launch_id,
+        HEADER_MIN_LEVEL: min_level,
     })
 }
 
@@ -666,6 +758,67 @@ mod tests {
         assert_eq!(parse_python_protocol_version(source), Some(7));
         assert_eq!(parse_python_protocol_version("PROTOCOL_VERSION = later\n"), None);
         assert_eq!(parse_python_protocol_version("nothing here\n"), None);
+    }
+
+    /// The remote-log wire names must be spelled identically on both sides (`PROTOCOL.md` §2
+    /// hello, §7 `log` payload): a typo on either would only show up as a silently ignored
+    /// opt-in or a log frame the client drops. The two sides name the constants differently
+    /// (Python `LOG_FORWARD_*` / `LOG_FIELD_*`), so the pairs map Python name -> Rust value.
+    #[test]
+    fn python_remote_log_wire_names_match_rust() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PYTHON_PROTOCOL_REL_PATH);
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(err) => panic!("cannot read the Python protocol mirror at {}: {err}", path.display()),
+        };
+        let pairs = [
+            ("HEADER_LOG_FORWARD", HEADER_LOG_FORWARD),
+            ("LOG_FORWARD_LAUNCH_ID", HEADER_LAUNCH_ID),
+            ("LOG_FORWARD_MIN_LEVEL", HEADER_MIN_LEVEL),
+            ("LOG_FORWARD_ON", LOG_FORWARD_ON),
+            ("LOG_FORWARD_OWN", LOG_FORWARD_OWN),
+            ("LOG_FORWARD_OFF", LOG_FORWARD_OFF),
+            ("LOG_MIN_LEVEL_INFO", LOG_MIN_LEVEL_INFO),
+            ("LOG_MIN_LEVEL_WARNING", LOG_MIN_LEVEL_WARNING),
+            ("LOG_MIN_LEVEL_ERROR", LOG_MIN_LEVEL_ERROR),
+            ("LOG_FIELD_TS_UNIX_S", HEADER_TS_UNIX_S),
+            ("LOG_FIELD_LEVEL", HEADER_LEVEL),
+            ("LOG_FIELD_LOGGER", HEADER_LOGGER),
+            ("LOG_FIELD_MESSAGE", HEADER_MESSAGE),
+            ("LOG_FIELD_EXC_TEXT", HEADER_EXC_TEXT),
+            ("LOG_FIELD_THREAD", HEADER_THREAD),
+            ("LOG_FIELD_REPLAY", HEADER_REPLAY),
+            ("LOG_FIELD_DROPPED", HEADER_DROPPED),
+        ];
+        for (name, rust_value) in pairs {
+            let python_value = parse_python_string_constant(&source, &format!("{name} "));
+            assert_eq!(python_value, Some(rust_value), "{name} diverged between protocol.rs and {}", path.display());
+        }
+    }
+
+    /// A hello without the opt-in is byte-identical to the pre-forwarding shape; with it, the
+    /// object is nested under `log_forward` and the reserved fields still win.
+    #[test]
+    fn hello_header_carries_log_forward_only_when_requested() {
+        let plain = hello_header();
+        assert_eq!(plain, hello_header_with_log_forward(None));
+        assert!(plain.get(HEADER_LOG_FORWARD).is_none());
+        assert_eq!(plain[HEADER_VERSION], json!(PROTOCOL_VERSION));
+        assert_eq!(plain[HEADER_ID], json!(0));
+        assert_eq!(plain[HEADER_KIND], json!(KIND_HELLO));
+
+        let with_sink = hello_header_with_log_forward(Some(log_forward_value(
+            Some("launch-1"),
+            LOG_MIN_LEVEL_INFO,
+        )));
+        assert_eq!(with_sink[HEADER_KIND], json!(KIND_HELLO));
+        assert_eq!(with_sink[HEADER_LOG_FORWARD][HEADER_LAUNCH_ID], json!("launch-1"));
+        assert_eq!(with_sink[HEADER_LOG_FORWARD][HEADER_MIN_LEVEL], json!("info"));
+
+        // No own backend: the launch id is present and null (a JSON `null`, not an omission).
+        let no_own = hello_header_with_log_forward(Some(log_forward_value(None, LOG_MIN_LEVEL_INFO)));
+        assert_eq!(no_own[HEADER_LOG_FORWARD][HEADER_LAUNCH_ID], Value::Null);
+        assert!(no_own[HEADER_LOG_FORWARD].get(HEADER_LAUNCH_ID).is_some());
     }
 
     #[test]

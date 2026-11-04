@@ -134,6 +134,12 @@ the file-size calibration of global §2.5 (recalibrated counts).
   backend memory budget (usable memory: `modules/ai_backend/runtime/memory_budget.py`; ledger and
   reclaim: `runtime/residency/`), large-model placement / forecast / degrade
   (`runtime/large_models/`: a model service declares specs and phases, never moves a weight),
+  the forecast of one large-model run and the UI's figure for it (`runtime/large_models/paired.run_forecast`,
+  wire `run` of `large_models.profiles`; Rust never combines two handles), the per-run memory
+  measurement, record and verdict thresholds (`runtime/large_models/run_report.py`; the backend
+  writes no log file, `ms_log::memory_log` owns it), the rotation of every app log file
+  (`ms_log` `rotating.rs`), backend-log forwarding to a non-spawning app (`ipc/log_stream.py` +
+  `ms_backend_ipc::remote_log`; the launch id is minted by the supervisor per spawn),
   the two-handle (pipeline + encoder) memory rule — combined VRAM-axis ceiling, encoder cap,
   the two-handle profiles answer (`runtime/large_models/paired.py`, bound per model by `PairPhases`),
   prompt-cache orchestration — memory embeddings, what serves each needed text, build / list /

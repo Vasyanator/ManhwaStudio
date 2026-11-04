@@ -29,7 +29,10 @@ Main responsibilities:
 - maintain a non-blocking health snapshot and publish it as a `health` event on
   the IPC event bus (including the `torch` build facts of
   `runtime/torch_flavour.torch_health_payload`);
-- expose the backend version metadata for Rust-side compatibility checks.
+- expose the backend version metadata for Rust-side compatibility checks;
+- install the backend log hub (`ipc/log_stream.LogHub`, root logger) before any
+  service is built, so a client that did not start this backend can receive
+  its log records, startup included, over IPC (`run_server(launch_id=...)`).
 
 Transport:
 The backend speaks the framed, multiplexed IPC protocol over one of two byte
@@ -411,8 +414,16 @@ def run_server(
     ws_host: str = "127.0.0.1",
     ws_port: int = 0,
     ws_token: str | None = None,
+    launch_id: str | None = None,
 ) -> None:
     """Build all AI services and serve the framed IPC protocol over the chosen transport.
+
+    `launch_id` is the id the spawning application gave this process
+    (`ai_backend.py --launch-id`; `None` when started by hand). A client whose
+    `hello` names it gets no forwarded log (it reads this process's stderr);
+    every other client that asks gets the log records over IPC (`ipc/log_stream.py`).
+    The log hub is installed on the root logger first, so the records of the
+    service build below are in its replay ring.
 
     `transport` selects the byte transport for the SAME framed, multiplexed IPC
     protocol:
@@ -432,6 +443,10 @@ def run_server(
     Raises ValueError for an unknown `transport` value or a `"ws"` transport with
     no `ws_token`.
     """
+    from .ipc.log_stream import LogHub
+
+    log_hub = LogHub(launch_id)
+    log_hub.install()
     state = build_app_state(app_version)
     # Linux: make the kernel's OOM killer pick this backend, never the editor
     # (`General.large_models_oom_score_adj`, default on; never raises).
@@ -490,6 +505,7 @@ def run_server(
                 backend_version=state.app_version,
                 get_health_snapshot=lambda: _get_health_snapshot(state),
                 events=event_bus,
+                log_hub=log_hub,
             )
         elif transport == "ws":
             if not ws_token:
@@ -509,6 +525,7 @@ def run_server(
                 backend_version=state.app_version,
                 get_health_snapshot=lambda: _get_health_snapshot(state),
                 events=event_bus,
+                log_hub=log_hub,
             )
         else:
             raise ValueError(

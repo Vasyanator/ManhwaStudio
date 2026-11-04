@@ -134,18 +134,33 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
 - `manager.py`: `LargeModelManager` (`register`, `acquire(steps=)`, `profiles(claimed_*_bytes=)` ->
   `ProfilesReport`, `limits` / `set_limits` (partial, atomic: `KEEP_LIMIT`), `floors` /
   `reset_floors`, `status`, `placements` -> `ComponentPlacement`, `health`, `unload` /
-  `unload_key`; the `host_device` seam), `Session` (`settle`, `placements`), `PhaseContext`,
+  `unload_key`; the `host_device` seam; the measurement reads of `run_report`: `others_state`
+  -> `OthersState` (torch-runtime device bytes, large host bytes, per-axis fingerprints, leases in
+  use), `host_probe`, `device_probe`, `cost_tables`, `is_host_device`), `Session`
+  (`settle`, `placements`; `full_forecast`, `relaxed`, `floor_recorded` for the record), `PhaseContext`,
   the large `PoolPolicy`, the errors (`LargeModelRefused`, `LargeModelRunFailed`),
   the store seam (`LimitsStore`, `JsonLimitsStore`, `MemoryLimitsStore`, `limits_store_path`) and
   `apply_oom_score_backstop` (Linux `oom_score_adj = 1000`, `General.large_models_oom_score_adj`).
 - `paired.py`: the two-handle rule of a service that admits a PIPELINE handle and then a
   TEXT-ENCODER handle beside its reservation (FLUX.2 klein; FLUX.3 klein; the `inpaint/edit_engine` VL models): `PairPhases` (the
   pipeline phases that bound the run, the `rest` phase whose weights sit beside the encode, the
-  encoder's phase), `HandleRequest`, `EncoderNeed` (`counted`), the combined VRAM-axis ceiling
+  encoder's phase), `HandleRequest`, `EncoderNeed` (`counted`), THE run forecast (`run_forecast` ->
+  `RunForecast`, `to_wire`), the combined VRAM-axis ceiling
   (`encode_moment_device`, `combined_device_peak`, `encoder_device_cap`, `combined_ceilings`, `live_ceilings`,
   `encoder_cap_beside`), `reservation_of` / `host_baseline` / `with_host_baseline`, and
-  `plan_pair` -> `PairedReport` (`to_wire`: the two-handle `large_models.profiles` answer;
-  `run_device_peak` / `run_host_peak`). Read-only over the manager (`profiles` only).
+  `plan_pair` -> `PairedReport` (`to_wire`: the two-handle `large_models.profiles` answer with
+  its `run` object; `run()`: the run's forecast over the admitted plans). Read-only over the
+  manager (`profiles` only).
+- `run_report.py`: the per-run memory record (protocol 31, `ipc/PROTOCOL.md` §5.10 "Memory
+  record"): `RecordScope` (the request boundary that finishes the record with the terminal
+  outcome), `EncoderCount` / `encoder_count` (what the forecast counts of the encoder, as
+  `plan_pair` decides it for the panel), `RunRecorder` (`begin` after the admissions,
+  `note_encoder`, `end_measure`, `finish` -> the record to a `MemoryReportSink`), `MemorySampler`
+  (host RSS, device used and the other holdings' ledger, one daemon thread per run),
+  `TorchDeviceStats` (the allocator's peak reserved bytes), `PeakRegistry` (the process-wide
+  owner of those counters), and THE verdict (`judge` /
+  `judge_axis`: the thresholds `UNDER_TOLERANCE_BYTES`, `OVER_ABS_BYTES`, `OVER_FRACTION` live
+  only here). Stdlib at import.
 - `_test_fixtures.py`: header-only safetensors writer, the toy three-component spec, round-number
   tables, budget builders (tests only).
 - `_mechanics_test_fixtures.py`: the real-torch 6-block toy model, a safetensors writer with data,
@@ -161,6 +176,10 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   `test_manager.py` `BaselineTests` pins the baseline / room contract over the real manager
   (two other large handles resident, a busy handle that is not reclaimable, `plan_pair`'s run
   figure with a resident encoder).
+- `test_run_report.py`: the verdict table, the sampler, and `RunRecorder` over `test_manager`'s
+  real-manager rig with a scripted allocator (success, memory failure, cancel, other holdings,
+  a concurrent lease, a host run device); the record's shape against the Rust consumer's
+  fixtures (`crates/ms-local-ai/fixtures/memory_report_v31_*.json`).
 - `test_inventory.py` (also the spec validation), `test_tiers.py`, `test_cost_tables.py`,
   `test_forecast.py`, `test_planner.py`: the contracts below. `test_inventory.py` and
   `test_hooks.py` also cover a GGUF file (written with `.._gguf_test_fixtures`; skipped without
@@ -193,7 +212,7 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   `_large_free_rss`); small-pool models, the runtime and the allocator cache stay in. A reported
   host peak therefore reads "the backend with only this plan's large model loaded" (the user's
   contract for the forecast line), and the two handles of a pair carry the same baseline, so
-  `paired.run_host_peak` / the client's sum count a resident encoder once. The guard does not
+  `paired.run_forecast` counts a resident encoder once. The guard does not
   use that figure as room: a fit judges the host GROWTH (peak - baseline, baseline-independent)
   against `Budgets.host_room` = probed headroom + own bytes - claims (+ `Reclaimable` idle
   holdings), so other handles' bytes stay occupied unless the arbiter could reclaim them.
@@ -351,12 +370,32 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   it, the pipeline again with the encoder's claim (`selected` + `encoder`, each forecast with
   its `host_baseline`; a refused encoder refuses `selected`); the encoder is left out only when
   `EncoderNeed.counted` is false. A model binds it through its own `PairPhases`.
+- **One owner of the run's forecast (`paired.run_forecast`).** The figure of one run of two
+  handles is computed there and nowhere else: the wire `run` object of `large_models.profiles`
+  (the client shows it verbatim), the observers' `forecast_run_*` keys, the calibration tool's
+  reference and FLUX.2's offline `forecast_memory` `vram_bytes`. Device: every pipeline phase
+  with the encoder's between-runs device weights beside it (a retained encoder under VRAM
+  «Максимум» stays on the card after its release; `0` when it parks or drops), and the encode
+  moment only when the run encodes; host: the pipeline's peak plus the encoder's growth above
+  the baseline (counted once); times added. The wire figure is over the plans a run admits
+  (`alone` + the encoder beside it), never over the `combined` re-plan.
 - **Sysmem spill** (NVIDIA Windows only, `memory_budget.detect_sysmem_spill`): checked after every
   phase; a spilled phase keeps its result and degrades the remaining phases
   (`Session.hints` gets `nvidia_sysmem_fallback`).
 - Limits and floors persist through `LimitsStore`; the stage-1 `JsonLimitsStore` lives at
   `limits_store_path(<backend cache root>)`, the cache root being resolved by the composition root
   through `engines.paddle_onnx.resolve_compiled_cache_root()` (no upward import from `runtime/`).
+- **Memory record** (`run_report.py`): exactly one per ADMITTED two-handle run whose caller asked
+  for one (an admission refusal has none), finished by the caller's `RecordScope` around the run
+  AND its answer (the outcome is the request's) before the terminal frame. It is judged against
+  the panel's figure: `paired.run_forecast` over the admitted pipeline and the encoder as the
+  run's `EncoderNeed` counts it (`encoder_count`; never a forecast of its own). "Other" holdings
+  (subtracted from the measured peaks) are every key but the pipeline's and the counted
+  encoder's; only torch-runtime device bytes are subtracted from a torch peak. A measurement that
+  fails is `null` and the axis `not_judged`; nothing in the recorder can change a run's outcome.
+  `reset_peak_memory_stats` is process-wide: `PeakRegistry` resets only an idle device, and an
+  overlapped run, a lease in use or a moved ledger seen at the start, the end or by the sampler
+  makes the axis `not_judged`, never an ERROR.
 
 ## Editing map
 - To change what a step pair means, edit `tiers.template_for` and its table (and `test_tiers.py`
@@ -373,8 +412,12 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
 - To support a new model, write its `LargeModelSpec` in the model package; nothing here changes.
   A two-handle model (pipeline + encoder) declares its `paired.PairPhases` and calls
   `paired.plan_pair` / `live_ceilings` / `encoder_cap_beside`; the rule itself changes only in
-  `paired.py` (`test_paired.py`, FLUX.2 `ProfilesGoldenTests`).
+  `paired.py` (`test_paired.py`, FLUX.2 `ProfilesGoldenTests`). What the run's forecast counts
+  (and therefore the UI's figure): `paired.run_forecast` only.
 - To change how memory is probed or the reserves, edit `../memory_budget.py`, not this package.
+- To change what a run's memory record measures, its shape or the verdict thresholds, edit
+  `run_report.py` (`test_run_report.py`); a shape change is a protocol change and moves the Rust
+  consumer (`ms_local_ai::memory_report`) and its fixtures with it.
 - To change the admission (planner inputs, Q-P1, the reservation), the session steps (incl.
   `finish` / `settle`), the load-progress sink, the placements or the pool offers, edit `manager.py`; the rung order, what
   counts as a memory failure or the floors, `degrade.py`; a model-specific rung is a

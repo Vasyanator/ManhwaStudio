@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "ts": 1793712611.874,
+  "run_id": 2,
+  "first_run_in_process": false,
+  "method": "inpaint.flux3_klein",
+  "owner": "FLUX.3 klein",
+  "model": "flux3_klein",
+  "pipeline_key": "flux3_klein:q8_0|cuda:0|auto|float32|/models/flux3_klein|dit=/models/flux3_klein/flux-3-klein-9b-Q8_0.gguf",
+  "encoder_key": "flux3_klein_text_encoder:bf16|cuda:0|text|/models/flux3_klein|host_pin=encoder",
+  "outcome": "ok",
+  "error": null,
+  "failure": null,
+  "device": {
+    "name": "AMD Radeon AI PRO R9700",
+    "label": "cuda:0",
+    "gcn_arch": "gfx1201",
+    "capability": "12.0",
+    "total_bytes": 34208743424,
+    "host_device": false
+  },
+  "torch": {
+    "flavour": "rocm",
+    "version": "2.13.0+rocm10.1.0",
+    "hip_version": "10.1.0",
+    "cuda_version": null
+  },
+  "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.42",
+  "tables": {
+    "device_class": "rocm_gfx1201",
+    "calibrated": true,
+    "source": "fitted by tools/large_model_calibration fit from 2 report(s) (fibo2, qwen), AMD Radeon AI PRO R9700, torch 2.13.0+rocm10.1.0"
+  },
+  "request": {
+    "width": 1024,
+    "height": 1024,
+    "references": [
+      [
+        1024,
+        1024
+      ],
+      [
+        896,
+        1152
+      ]
+    ],
+    "prompt_tokens": 57,
+    "steps": 4,
+    "weight_format": "q8_0",
+    "encoder_format": "bf16",
+    "encoder_on_cpu": true,
+    "encoder_mode": "text",
+    "lora": false,
+    "encoder_counted": true,
+    "encodes": true,
+    "whole_region": false
+  },
+  "steps": {
+    "requested": {
+      "vram": "auto",
+      "ram": "auto"
+    },
+    "pipeline_admitted": {
+      "vram": "phase",
+      "ram": "keep"
+    },
+    "pipeline_effective": {
+      "vram": "phase",
+      "ram": "keep"
+    },
+    "encoder_admitted": {
+      "vram": "min",
+      "ram": "keep"
+    },
+    "encoder_effective": {
+      "vram": "min",
+      "ram": "keep"
+    }
+  },
+  "forecast": {
+    "admitted": {
+      "device_peak": 10737418240,
+      "host_peak": 19327352832,
+      "host_baseline": 3328599654,
+      "peak_phase": "denoise",
+      "device_overhead": 600834048,
+      "calibrated": true,
+      "device_calibrated": true,
+      "time": {
+        "load_cold_s": 31.8,
+        "load_warm_s": 4.9,
+        "per_step_s": 2.4,
+        "total_s": 45.2
+      },
+      "encoder_counted": true,
+      "encodes": true,
+      "vram": "phase",
+      "ram": "keep"
+    },
+    "final": {
+      "device_peak": 10737418240,
+      "host_peak": 19327352832,
+      "host_baseline": 3328599654,
+      "peak_phase": "denoise",
+      "device_overhead": 600834048,
+      "calibrated": true,
+      "device_calibrated": true,
+      "time": {
+        "load_cold_s": 31.8,
+        "load_warm_s": 4.9,
+        "per_step_s": 2.4,
+        "total_s": 45.2
+      },
+      "encoder_counted": true,
+      "encodes": true,
+      "vram": "phase",
+      "ram": "keep"
+    },
+    "guarded_device_peak": 11140071424,
+    "relaxed": false
+  },
+  "measured": {
+    "device_torch_before": 0,
+    "device_torch_peak": 11811160064,
+    "device_used_before": 1073741824,
+    "device_used_peak": 13314719744,
+    "others_device_start": 0,
+    "others_device_end": 0,
+    "device_overhead_assumed": 600834048,
+    "host_rss_before": 17179869184,
+    "host_rss_peak": 18790481920,
+    "host_rss_end": 18253611008,
+    "others_host_start": 0,
+    "others_host_end": 0,
+    "samples": 917,
+    "sample_interval_s": 0.05,
+    "concurrent_keys": []
+  },
+  "degrade": {
+    "degraded": false,
+    "reason": null,
+    "retries": 0,
+    "admission_degrade": null,
+    "rungs": [],
+    "floor_recorded": false,
+    "hints": []
+  },
+  "verdict": {
+    "device": {
+      "status": "under",
+      "severity": "error",
+      "forecast": 10737418240,
+      "actual": 12411994112,
+      "delta": 1674575872,
+      "note": "actual exceeds the forecast by more than 256 MiB"
+    },
+    "host": {
+      "status": "ok",
+      "severity": "info",
+      "forecast": 19327352832,
+      "actual": 18790481920,
+      "delta": -536870912,
+      "note": "within tolerance"
+    }
+  }
+}

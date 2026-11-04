@@ -29,6 +29,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **AI backend works offline** — the backend no longer contacts the network for models; all model downloads go through the app.
 - **Cloud region editor uses «Post-processing»** — the «Blending into the page» section of «AI editing (API)» is replaced by the same «Post-processing» as the local region editor: an inward soft edge on the painted mask and colour matching, an empty mask changing the whole region with colours matched to its edges. The old «Widen mask» and «Soften edge» values are not carried over.
 - **The «AI removal (AOT)» tool is gone** — AOT now lives in the AI region editor's «No prompt» section, with its working-size setting kept between sessions. As with LaMa, «Process» stays off until a mask is painted.
+- **Memory forecast of FLUX and the other large models** — the RAM / VRAM line in «Memory and speed» now shows exactly the forecast the run is checked against. The VRAM figure is usually lower than before (the text encoder's and the model's peaks no longer add up, as they never occur together), but with «Maximum speed» it is higher by the size of the text encoder kept on the card, which was missing before.
 
 ### Fixes
 
@@ -39,6 +40,11 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **MangaOCR (PyTorch)** — the option now works: its model can be downloaded, previously nothing could supply it.
 - **Random `cannot import name` error when starting an AI model** — the first run of a model right after the AI backend started could fail with this error and work on the next try, because two tasks were loading the AI libraries at the same time. They now load them one after another. The details of any AI backend error are also kept in `backend-errors.log` next to the program.
 - **Thickness of region-frame marks** — the marks brush size is now the stroke width: size 1 draws one pixel, and a Ctrl+drag rectangle has walls exactly that thick (they were more than twice as thick, and small dots looked like crosses). The brush ring shows the real width.
+
+### Technical
+
+- **Memory forecast log** — after every FLUX.2 Klein, FLUX.3 Klein, Fibo and Qwen Image generation, `memory-last.log` (the previous session in `memory-previous.log`) records the RAM and VRAM forecast, the memory actually used, the graphics card, the PyTorch build, the model and its formats, the memory steps and the region size. A forecast that was too low, or far too high, is marked as an error there, and `last.log` gets one short line about it.
+- **AI backend log from an external backend** — when the AI backend was started outside this copy of the program (by hand or by another open copy), its log lines now reach `last.log` and the backend panel, marked `[remote]`.
 
 ---
 
@@ -73,6 +79,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **ИИ бэкенд работает без сети** — бэкенд больше не обращается в сеть за моделями, все загрузки идут через приложение.
 - **Облачный редактор области использует «Постобработку»** — раздел «Вклейка в страницу» в «ИИ редактировании (API)» заменён той же «Постобработкой», что и в локальном редакторе области: мягкий край внутрь закрашенной маски и подбор цвета, а пустая маска меняет всю область с подбором цвета по её краям. Прежние значения расширения маски и растушёвки не переносятся.
 - **Инструмент «AI удаление (AOT)» убран** — AOT теперь в разделе «Без промпта» ИИ-редактора области, а его рабочий размер сохраняется между сеансами. Как и у LaMa, «Обработать» недоступна, пока маска не нарисована.
+- **Прогноз памяти FLUX и других больших моделей** — строка RAM / VRAM в «Память и скорость» теперь показывает ровно тот прогноз, с которым сверяется запуск. VRAM обычно ниже прежнего (пики текстового энкодера и модели больше не складываются: они никогда не бывают одновременно), но при «Максимум скорости» выше на размер оставленного на видеокарте энкодера, которого раньше в прогнозе не было.
 
 ### Исправления
 
@@ -83,3 +90,8 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **MangaOCR (PyTorch)** — вариант заработал: его модель теперь можно скачать, раньше её неоткуда было взять.
 - **Случайная ошибка `cannot import name` при запуске ИИ-модели** — первый запуск модели сразу после старта ИИ-бэкенда мог завершиться этой ошибкой и сработать со второй попытки, потому что две задачи одновременно загружали библиотеки ИИ. Теперь они загружают их по очереди. Подробности любой ошибки ИИ-бэкенда также сохраняются в файле `backend-errors.log` рядом с программой.
 - **Толщина меток в рамке редактора области** — размер кисти меток теперь равен ширине штриха: размер 1 рисует один пиксель, а у прямоугольника по Ctrl+перетаскиванию стенки ровно такой толщины (раньше они были больше чем вдвое толще, а мелкие точки выглядели крестиками). Кольцо кисти показывает настоящую ширину.
+
+### Техническое
+
+- **Лог прогноза памяти** — после каждой генерации FLUX.2 Klein, FLUX.3 Klein, Fibo и Qwen Image в `memory-last.log` (прошлый сеанс — в `memory-previous.log`) записываются прогноз RAM и VRAM, фактически занятая память, видеокарта, сборка PyTorch, модель и её форматы, шаги памяти и размер области. Слишком низкий или сильно завышенный прогноз отмечается там как ошибка, а в `last.log` попадает одна короткая строка об этом.
+- **Лог ИИ бэкенда, запущенного извне** — если ИИ бэкенд запущен не этой копией программы (вручную или другой открытой копией), его строки лога теперь попадают в `last.log` и в панель бэкенда с пометкой `[remote]`.

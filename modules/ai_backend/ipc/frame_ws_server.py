@@ -88,6 +88,7 @@ from wsproto.events import (
 
 from .dispatcher import serve_connection
 from .events import EventBus
+from .log_stream import LogHub
 from .registry import HandlerContext
 
 # Worker pool size for concurrent request handlers across all connections. Kept
@@ -561,15 +562,17 @@ def _build_ws_handler(
     events: EventBus,
     backend_version: str,
     ws_token: str,
+    log_hub: LogHub | None,
 ):
     """Build a `BaseRequestHandler` subclass bound to the shared runtime objects.
 
     Each accepted connection performs the WS handshake + token check, then runs
     the SAME `serve_connection` used by the AF_UNIX transport over a
     `_WsStreamAdapter`. `sock=None` is passed to `serve_connection`: the raw TCP
-    socket must NOT be handed to the event bus, because a per-write
-    `settimeout` on it would corrupt WS framing (events.py explicitly supports
-    `sock=None`).
+    socket must NOT be handed to the event bus: the event and log writes go
+    through the adapter (its bounded outbound queue is their write deadline),
+    never straight to the socket the wsproto writer thread owns, and the
+    reader's socket timeout is never touched (events.py supports `sock=None`).
     """
 
     class _WsHandler(socketserver.BaseRequestHandler):
@@ -596,6 +599,7 @@ def _build_ws_handler(
                     # sock=None; slow/dead-client isolation is instead provided by
                     # the adapter's bounded outbound queue (FIX-4 parity).
                     sock=None,
+                    log_hub=log_hub,
                 )
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 # Normal client disconnect mid-stream; nothing to clean up.
@@ -619,6 +623,7 @@ def run_frame_ws_server(
     backend_version: str,
     get_health_snapshot: Callable[[], dict[str, Any]],
     events: EventBus | None = None,
+    log_hub: LogHub | None = None,
     max_workers: int = _DEFAULT_MAX_WORKERS,
 ) -> EventBus:
     """Serve the frame protocol over WebSocket on `(ws_host, ws_port)` until stop.
@@ -632,8 +637,10 @@ def run_frame_ws_server(
 
     `ws_port == 0` binds an ephemeral port. `ws_token` must be a non-empty string
     (the handshake compares it constant-time); it is fixed for the process
-    lifetime. Returns the `EventBus` used by the server (the same object passed
-    via `events`, or a freshly created one).
+    lifetime. `log_hub` (the process's `LogHub`, or `None` to forward no logs)
+    answers each connection's `log_forward` hello request. Returns the
+    `EventBus` used by the server (the same object passed via `events`, or a
+    freshly created one).
     """
     if not ws_token:
         raise ValueError(
@@ -650,7 +657,7 @@ def run_frame_ws_server(
         events=bus,
         get_health_snapshot=get_health_snapshot,
     )
-    handler_cls = _build_ws_handler(ctx, pool, bus, backend_version, ws_token)
+    handler_cls = _build_ws_handler(ctx, pool, bus, backend_version, ws_token, log_hub)
     server = FrameWsServer((ws_host, ws_port), handler_cls)
 
     # Read the actual bound port (ephemeral when ws_port==0) and hand it to the

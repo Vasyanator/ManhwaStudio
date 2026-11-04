@@ -1,14 +1,16 @@
 /*
 FILE OVERVIEW: crates/ms-local-ai/src/large_models.rs
-The ONE Rust client of the backend's large-model pool (`large_models.*`, protocol v13,
-`modules/ai_backend/ipc/PROTOCOL.md` §5.10): the wire types, their strict parsers, the five
+The ONE Rust client of the backend's large-model pool (`large_models.*`, protocol v13 plus
+the v31 `run` object, `modules/ai_backend/ipc/PROTOCOL.md` §5.10): the wire types, their strict parsers, the five
 calls, the step vocabulary with its localized labels and hints, and the two latest-wins
 helpers the UI drives (`ProfilesQuery`, `LimitsWriter`).
 
 Main types:
 - `VramStep` / `RamStep` (the two step axes, behind the `LargeModelStep` trait), `StepChoice`.
 - `ProfilesRequest` -> `LargeModelProfiles` (`SelectedPlan`, `Forecast`, `AxisRows`,
-  `StepRow`, `LearnedFloor`, `ProbedLimits`, `FormatRow`, `Suggestion`).
+  `StepRow`, `LearnedFloor`, `ProbedLimits`, `FormatRow`, `Suggestion`, `RunForecast`).
+- `RunForecast`: the backend's forecast of one whole run (`paired.RunForecast.to_wire()`),
+  shown verbatim; also the type of the memory record's forecasts (`memory_report`).
 - `Limits`, `CapChange`, `LargePoolStatus` / `LargeModelEntry` (the pushed health part).
 - `RefusalReason`, `FailureKind`, `Resource`, `SuggestionKind`: backend machine codes mapped
   onto typed enums, because `ms-i18n` resolves only `&'static` keys.
@@ -18,7 +20,7 @@ Main types:
   `Keep`; a pending edit is delivered on a worker when the writer is dropped).
 
 Main functions:
-- `parse_profiles`, `parse_pool_status`, `parse_limits` (pure, strict: an unknown step id
+- `parse_profiles`, `parse_pool_status`, `parse_limits`, `parse_run_forecast` (pure, strict: an unknown step id
   or a missing required field is `Malformed`, never a silent zero).
 - `fetch_profiles`, `set_limits`, `unload`, `reset_learned` (blocking IPC: WORKER THREADS
   ONLY), `limits_set_header`, `profiles_request_header`.
@@ -411,14 +413,66 @@ pub struct Forecast {
     /// The baseline RSS `host_peak` includes (the backend process without this model's
     /// weights; `service.py` `_reservation_of` reads the same figure back from the idle
     /// phase). Optional and additive on the wire (`host_baseline`); `None` from a backend
-    /// that does not report it. Needed to ADD two forecasts' host peaks without counting
-    /// the process twice.
+    /// that does not report it. Informational: two handles are combined only by the backend
+    /// ([`RunForecast`]).
     pub host_baseline: Option<u64>,
 }
 
 impl Forecast {
     /// Seconds of a REPEATED run: the first-run total with the cold load swapped for the
     /// warm one. Never negative.
+    #[must_use]
+    pub fn warm_total_s(&self) -> f64 {
+        (self.total_s - self.load_cold_s + self.load_warm_s).max(0.0)
+    }
+}
+
+/// The forecast of ONE RUN of a model's handles, as the backend computes it
+/// (`runtime/large_models/paired.py` `RunForecast.to_wire()`, the one owner): the pipeline's
+/// phase peaks with a retained text encoder beside them, the encode moment when the run
+/// encodes, the host peak with the baseline counted once, the two handles' times added. Rust
+/// shows it verbatim and never combines two handles' [`Forecast`]s itself.
+///
+/// Carried by the `profiles` answer (`run`, protocol 31) and by the memory record
+/// (`forecast.admitted` / `final`, `memory_report`); [`parse_run_forecast`] is its one parser.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunForecast {
+    /// Bytes; `0` on a host run device.
+    pub device_peak: u64,
+    /// ABSOLUTE peak RSS of the backend process, its baseline counted once.
+    pub host_peak: u64,
+    /// The baseline RSS inside `host_peak`.
+    pub host_baseline: u64,
+    /// The pipeline phase (or `encode`) the device peak belongs to.
+    pub peak_phase: String,
+    /// The device context constant inside `device_peak` (`0` on a host run device).
+    pub device_overhead: u64,
+    /// Both handles' forecasts are calibrated.
+    pub calibrated: bool,
+    /// Both handles' device figures are calibrated.
+    pub device_calibrated: bool,
+    /// First run's loads of both handles, at the cold disk rate.
+    pub load_cold_s: f64,
+    /// A repeated run's loads, at the page-cache rate.
+    pub load_warm_s: f64,
+    /// One denoise step (the pipeline's).
+    pub per_step_s: f64,
+    /// First run end to end, both handles.
+    pub total_s: f64,
+    /// The text encoder is part of the figure.
+    pub encoder_counted: bool,
+    /// The run encodes (the encode moment is part of the device figure).
+    pub encodes: bool,
+    /// The pipeline plan's VRAM step a run admits; `None` when the pipeline is refused (or the
+    /// record does not name it).
+    pub vram: Option<VramStep>,
+    /// The pipeline plan's RAM step a run admits; `None` as for `vram`.
+    pub ram: Option<RamStep>,
+}
+
+impl RunForecast {
+    /// Seconds of a REPEATED run: the first-run total with the cold loads swapped for the
+    /// warm ones. Never negative.
     #[must_use]
     pub fn warm_total_s(&self) -> f64 {
         (self.total_s - self.load_cold_s + self.load_warm_s).max(0.0)
@@ -559,6 +613,11 @@ pub struct LargeModelProfiles {
     /// The text encoder's weight-format rows (FLUX.2, same row shape as `formats`), best
     /// first; empty when the backend does not report them (older backends, FLUX.3).
     pub encoder_formats: Vec<FormatRow>,
+    /// The forecast of the whole run (protocol 31 `run`), the figure every surface shows;
+    /// `None` when the answer carries none (the pipeline has no forecast, or an adapter that
+    /// does not compose a run) — then no figure is shown, never a sum of `selected` and
+    /// `encoder`.
+    pub run: Option<RunForecast>,
 }
 
 /// One loaded large-model handle (health `model_manager.large_models[]`).
@@ -735,6 +794,39 @@ pub fn parse_profiles(header: &Value) -> Result<LargeModelProfiles, LargeModelsE
         // Additive key of the FLUX.2 adapter: absent for a model without a text encoder.
         encoder: root.opt_child("encoder")?.map(|encoder| parse_selected(&encoder)).transpose()?,
         encoder_formats,
+        // Protocol 31: absent or `null` = no run figure; present, parsed strictly.
+        run: root.opt_child("run")?.map(|run| run_forecast_of(&run)).transpose()?,
+    })
+}
+
+/// Parses one run forecast (`paired.RunForecast.to_wire()` plus the optional `vram` / `ram`
+/// steps). `path` names the value in `Malformed` messages (e.g. `forecast.admitted`).
+///
+/// # Errors
+/// `Malformed` (naming the field) when it is not an object, a required field is missing or of
+/// the wrong type, or a step id is unknown.
+pub fn parse_run_forecast(value: &Value, path: &str) -> Result<RunForecast, LargeModelsError> {
+    run_forecast_of(&Obj::of(value, path)?)
+}
+
+fn run_forecast_of(obj: &Obj<'_>) -> Result<RunForecast, LargeModelsError> {
+    let time = obj.child("time")?;
+    Ok(RunForecast {
+        device_peak: obj.u64("device_peak")?,
+        host_peak: obj.u64("host_peak")?,
+        host_baseline: obj.u64("host_baseline")?,
+        peak_phase: obj.str("peak_phase")?.to_string(),
+        device_overhead: obj.u64("device_overhead")?,
+        calibrated: obj.bool("calibrated")?,
+        device_calibrated: obj.bool("device_calibrated")?,
+        load_cold_s: time.f64("load_cold_s")?,
+        load_warm_s: time.f64("load_warm_s")?,
+        per_step_s: time.f64("per_step_s")?,
+        total_s: time.f64("total_s")?,
+        encoder_counted: obj.bool("encoder_counted")?,
+        encodes: obj.bool("encodes")?,
+        vram: obj.opt_step("vram")?,
+        ram: obj.opt_step("ram")?,
     })
 }
 
@@ -1464,6 +1556,75 @@ mod tests {
         assert_eq!(profiles.selected.forecast.as_ref().and_then(|forecast| forecast.host_baseline), Some(1_610_612_736));
         value["selected"]["forecast"]["host_baseline"] = json!("lots");
         assert!(matches!(parse_profiles(&value), Err(LargeModelsError::Malformed(_))));
+    }
+
+    /// A two-handle v31 answer recorded from the backend's real handler (`large_models.profiles`
+    /// over `paired.plan_pair(...).to_wire()`, the handler test's toy rig).
+    const FIXTURE_V31: &str = include_str!("../fixtures/large_models_profiles_v31.json");
+
+    fn fixture_v31() -> Value {
+        serde_json::from_str(FIXTURE_V31).expect("the v31 profiles fixture is valid JSON")
+    }
+
+    /// The v31 answer parses with its `run` object, field by field as the backend wrote it,
+    /// and that figure is NOT what adding `selected` and `encoder` would give: the encode
+    /// moment, not the sum of two whole-handle peaks, bounds the device here.
+    #[test]
+    fn parses_the_v31_run_forecast() {
+        let profiles = parse_profiles(&fixture_v31()).expect("the v31 fixture parses");
+        let run = profiles.run.as_ref().expect("a two-handle answer carries `run`");
+        assert_eq!(
+            *run,
+            RunForecast {
+                device_peak: 13_220_446_208,
+                host_peak: 29_662_117_888,
+                host_baseline: 1_073_741_824,
+                peak_phase: "encode".to_string(),
+                device_overhead: 0,
+                calibrated: true,
+                device_calibrated: true,
+                load_cold_s: 49.25,
+                load_warm_s: 0.0,
+                per_step_s: 3.192,
+                total_s: 113.296_364,
+                encoder_counted: true,
+                encodes: true,
+                vram: Some(VramStep::Phase),
+                ram: Some(RamStep::Keep),
+            }
+        );
+        assert!((run.warm_total_s() - (113.296_364 - 49.25)).abs() < 1e-9);
+        let pipeline = profiles.selected.forecast.as_ref().expect("pipeline forecast");
+        let encoder = profiles.encoder.as_ref().and_then(|encoder| encoder.forecast.as_ref()).expect("encoder forecast");
+        assert_ne!(run.device_peak, pipeline.device_peak + encoder.device_peak, "the backend's run figure is no sum of two handles");
+        assert_eq!(parse_profiles(&fixture()).expect("v13").run, None, "an answer without `run` has no run figure");
+    }
+
+    /// `run` is additive: `null` reads as none; present, it is strict (a missing field, a
+    /// wrong type or an unknown step id is malformed naming the field); its steps are optional.
+    #[test]
+    fn the_run_forecast_is_strict_when_present() {
+        let mut value = fixture_v31();
+        value["run"] = Value::Null;
+        assert_eq!(parse_profiles(&value).expect("run: null").run, None);
+
+        let mut value = fixture_v31();
+        value["run"]["vram"] = Value::Null;
+        value["run"].as_object_mut().expect("object").remove("ram");
+        let run = parse_profiles(&value).expect("steps are optional").run.expect("run");
+        assert_eq!((run.vram, run.ram), (None, None));
+
+        for (key, broken) in [("host_baseline", Value::Null), ("encodes", json!("yes")), ("vram", json!("turbo"))] {
+            let mut value = fixture_v31();
+            value["run"][key] = broken;
+            match parse_profiles(&value) {
+                Err(LargeModelsError::Malformed(message)) => assert!(message.contains(&format!("run.{key}")), "{message}"),
+                other => panic!("`run.{key}`: expected Malformed, got {other:?}"),
+            }
+        }
+        let mut value = fixture_v31();
+        value["run"]["time"].as_object_mut().expect("object").remove("total_s");
+        assert!(matches!(parse_profiles(&value), Err(LargeModelsError::Malformed(m)) if m.contains("run.time.total_s")));
     }
 
     /// An unknown step id is a malformed answer naming the field, never a silent fallback.

@@ -23,6 +23,8 @@ Main responsibilities:
   steps (`Session.load` / `transition` / `run_phase` / `finish`), each
   bracketed by its observer `Phase`; an optional disk-read sink
   (`load_progress`) becomes both sessions' `set_load_progress` for the run;
+  an optional `memory_report` scope gets the run's memory record
+  (`EditServiceCore.memory_recorder`, `run_report.RecordScope`);
 - `health` / `unload` - inherited from `edit_engine.service_core.EditServiceCore`,
   with this model's published key (`fp8_compute`) and the text-processor cache;
 - `large_model_profiles` - the `large_models.profiles` adapter: the two-handle
@@ -107,6 +109,7 @@ from ...runtime.large_models import paired
 from ...runtime.large_models.loader import LoadProgressSink
 from ...runtime.large_models.manager import LargeModelError, LargeModelManager, PhaseContext
 from ...runtime.large_models.paired import EncoderNeed, HandleRequest
+from ...runtime.large_models.run_report import RecordScope
 from ...runtime.large_models.spec import RequestShape
 from ...runtime.large_models.tiers import Steps, Tier
 from ...runtime.prompt_cache_service import EmbeddingMemory, PromptCacheOrchestrator, entry_info, require_prompt_to_cache
@@ -383,6 +386,7 @@ class Flux3KleinService(EditServiceCore):
         step_callback: StepCallback | None = None,
         load_progress: LoadProgressSink | None = None,
         prompt_cache: Flux3PromptCacheRequest | None = None,
+        memory_report: RecordScope | None = None,
     ) -> Flux3Result:
         """Generate one image for `request` with the package and run options `options`.
 
@@ -410,6 +414,12 @@ class Flux3KleinService(EditServiceCore):
         `loader.LoadProgress` frames on this thread, inside the observer phase
         whose step performs the read. Rate limiting is the manager's; a sink
         that raises is logged and ignored, so it cannot cancel a read.
+
+        `memory_report` (`None` = no record) is the caller's
+        `run_report.RecordScope`: the run's recorder is attached to it before
+        the admissions and measures until the sessions' end; the scope (the
+        code building the complete answer) finishes the record. An admission
+        refusal has none.
 
         Before the admissions (refusals here cost no load): the package files and
         `config.json`, a GGUF DiT's header (`_require_gguf_dit`), `normalize_request`, the presence rule
@@ -461,6 +471,8 @@ class Flux3KleinService(EditServiceCore):
         )
         with self._lock:
             prompt = self._prompt_locked(plan, prompt_cache or Flux3PromptCacheRequest())
+            recording = memory_report is not None and memory_report.sink is not None
+            recorder = self.memory_recorder(plan, memory_report, encoder_on_cpu=options.encoder_on_cpu, need=self._encoder_need(plan.model_options, caption=plan.caption, prompt_cache=prompt_cache or Flux3PromptCacheRequest()), opens_session=prompt.encodes, encoder_key=_encoder_handle_key(options, plan.device)) if recording else None
             sessions = self._admit_locked(plan, encodes=prompt.encodes)
             held = _Held(
                 session=sessions.pipeline,
@@ -471,7 +483,7 @@ class Flux3KleinService(EditServiceCore):
                 compute_path=large_model.compute_path(options.variant, plan.model_options.fp8_compute),
                 fp8_applied=plan.model_options.fp8_compute if options.variant is WeightFormat.FP8R else None,
             )
-            result = self.run_admitted_locked(sessions, held, plan, observer, load_progress, lambda: self._generate_locked(sessions, plan, held, observer, step_callback, prompt))
+            result = self.run_admitted_locked(sessions, held, plan, observer, load_progress, lambda: self._generate_locked(sessions, plan, held, observer, step_callback, prompt), recorder=recorder)
         log.info(
             "%s: готово %dx%d за %.1f с (текст %d токенов, шаги %s%s)",
             _OWNER,
@@ -612,8 +624,9 @@ class Flux3KleinService(EditServiceCore):
         would give it; (3) the pipeline again with the encoder's reservation
         claimed. `format` is the DiT format to plan (`None` = the request's
         selected one, not the manager's best, so the answer describes the run
-        the same params start). The calibration tool reads the run peaks from
-        the report (`run_device_peak(FLUX3_PAIR)`, `run_host_peak`).
+        the same params start). The run figures are the report's `run()`
+        (`paired.run_forecast`, encoding as `_encoder_need(...).encodes` says);
+        the calibration tool reads them through `measure.paired_answer`.
 
         # Raises
         `ValueError` for invalid params (`wire.normalize_flux3_params`) or a
@@ -651,15 +664,15 @@ class Flux3KleinService(EditServiceCore):
             model_options = dataclasses.replace(model_options, options=options)
         pipeline, encoder = self._handles(model_options, dit_format=format)
         need = self._encoder_need(model_options, caption=caption, prompt_cache=prompt_cache or Flux3PromptCacheRequest())
-        return paired.plan_pair(self._large, pipeline, encoder if need.counted else None, shape, model_options.device, steps, FLUX3_PAIR)
+        return paired.plan_pair(self._large, pipeline, encoder if need.counted else None, shape, model_options.device, steps, FLUX3_PAIR, encodes=need.encodes)
 
     def large_model_profiles(self, params: dict[str, Any], shape: RequestShape, *, format: str | None, steps: Steps) -> dict[str, Any]:
         """`large_models.profiles` for a FLUX.3 run: the PIPELINE's pickers with the text encoder's admission claimed (`plan_profiles(...).to_wire()`).
 
         The answer is FLUX.2's shape (`paired.PairedReport.to_wire`): `selected`
-        is the pipeline's plan (the run's total is `selected` + `encoder`,
-        summed by the client; each forecast carries `host_baseline` so that sum
-        counts the process once); `model` the pipeline's registration; the
+        is the pipeline's plan (each forecast carries `host_baseline`); the
+        run's total is the additive `run` (`paired.run_forecast`, encoding as
+        `_encoder_need(...).encodes` says); `model` the pipeline's registration; the
         additive `encoder` is the encoder's `selected` (`null` exactly when the
         encoder is not counted, `EncoderNeed.counted`) and `encoder_formats`
         its `formats` rows (one per offered encoder format; `[]` when

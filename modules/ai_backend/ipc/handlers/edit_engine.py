@@ -12,6 +12,10 @@ functions that import the model package when called.
 
 Cancellation is observed INSIDE the run (`cancel_event.is_set` is the region
 editor's `should_cancel`); the model's cancel exception becomes `Interrupted`.
+
+Every admitted run also streams ONE memory-record frame
+(`streaming.memory_report_forwarder`, `PROTOCOL.md` §5.10), before the
+terminal frame, on success, failure and cancel alike.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from typing import Any
 
 from ..registry import HandlerContext, Interrupted, register
 from .region_blob import split_region_blob
-from .streaming import progress_forwarder, require_params
+from .streaming import memory_report_forwarder, progress_forwarder, require_params
 
 
 def register_edit_engine(
@@ -39,8 +43,9 @@ def register_edit_engine(
     """Register `run_method`, `status_method` and `unload_method` over the service `service_of(ctx)`.
 
     `edit_region(service, image_png, mask_png, references, params, *,
-    progress_callback, should_cancel)` runs one region and answers the header
-    fields plus `image_png`; `canceled()` returns the model's cancel exception;
+    progress_callback, should_cancel, memory_report)` runs one region and
+    answers the header fields plus `image_png` (`memory_report`: the run's
+    memory-record sink, `streaming.memory_report_forwarder`); `canceled()` returns the model's cancel exception;
     `max_references` caps the request's `reference_lens`.
     """
 
@@ -60,6 +65,7 @@ def register_edit_engine(
                 params,
                 progress_callback=progress_forwarder(ctx, run_method),
                 should_cancel=cancel_event.is_set,
+                memory_report=memory_report_forwarder(ctx, run_method),
             )
         except canceled_type:
             raise Interrupted(f"{run_method} canceled.") from None

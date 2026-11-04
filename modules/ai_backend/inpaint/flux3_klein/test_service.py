@@ -150,12 +150,13 @@ class ManagerWiringTests(_Case):
         self.assertEqual(self.recorder.begin(Phase.ENCODER_LOAD)["forecast_host_peak"], encoder.transitions["idle->encode"].host_peak)
         release = self.recorder.begin(Phase.ENCODER_RELEASE)
         self.assertEqual((release["forecast_device_peak"], release["forecast_host_peak"]), (None, None))
-        # The run's peaks are the two-handle rule's, the same in every phase.
-        run_device = paired.combined_device_peak(forecast, encoder, FLUX3_PAIR)
-        run_host = forecast.host_peak + max(0, encoder.host_peak - paired.host_baseline(encoder))
+        # The run's figures are the two-handle rule's (`paired.run_forecast`,
+        # the run encodes), the same in every phase.
+        run = paired.run_forecast(forecast, encoder, FLUX3_PAIR, encodes=True)
+        self.assertEqual(run.host_peak, forecast.host_peak + max(0, encoder.host_peak - paired.host_baseline(encoder)))
         for phase in Phase:
             info = self.recorder.begin(phase)
-            self.assertEqual((info["forecast_run_device_peak"], info["forecast_run_host_peak"]), (run_device, run_host), phase)
+            self.assertEqual((info["forecast_run_device_peak"], info["forecast_run_host_peak"], info["forecast_calibrated"]), (run.device_peak, run.host_peak, run.calibrated), phase)
 
     def test_the_dit_runs_every_step_through_the_manager(self) -> None:
         self._run(request=Flux3Request(caption="a cat", steps=3))
@@ -533,8 +534,9 @@ class WireIntegrationTests(_Case):
         # The run admits the plans the profiles adapter composes (same models,
         # formats, steps and encoder ceiling chain). The observer reports the
         # ADMITTED forecasts (`Session.forecast`, uncalibrated activations left
-        # out, `forecast_calibrated` says so), the report's `run_*_peak` the
-        # full ones: compared here over the admitted forecasts of the report.
+        # out, `forecast_calibrated` says so), the report's `run()` and the
+        # wire `run` the FULL ones of the same plans: the figure the UI shows
+        # equals `run_forecast` over the admitted sessions' full forecasts.
         from ...runtime.large_models import paired
 
         from .large_model import FLUX3_PAIR
@@ -547,9 +549,14 @@ class WireIntegrationTests(_Case):
         self._run(self._options(vram_step=steps.vram, ram_step=steps.ram), Flux3Request(caption=caption, steps=4))
         pipeline, encoder = report.alone.selected.forecast, report.encoder.selected.forecast
         info = self.recorder.begin(Phase.DENOISE)
-        self.assertEqual(info["forecast_run_device_peak"], paired.combined_device_peak(pipeline, encoder, FLUX3_PAIR))
-        self.assertEqual(info["forecast_run_host_peak"], pipeline.host_peak + max(0, encoder.host_peak - paired.host_baseline(encoder)))
-        self.assertGreaterEqual(report.run_device_peak(FLUX3_PAIR), info["forecast_run_device_peak"])
+        admitted = paired.run_forecast(pipeline, encoder, FLUX3_PAIR, encodes=True)
+        self.assertEqual((info["forecast_run_device_peak"], info["forecast_run_host_peak"]), (admitted.device_peak, admitted.host_peak))
+        # The admitted plans' full forecasts (the ladder's `Planned`; no public
+        # `Session` accessor in this package yet).
+        full = paired.run_forecast(self._session()._ladder.current.full_forecast, self._encoder_session()._ladder.current.full_forecast, FLUX3_PAIR, encodes=True)
+        shown = report.to_wire()["run"]
+        self.assertEqual({key: shown[key] for key in full.to_wire()}, full.to_wire(), "the UI figure IS the admitted run's figure")
+        self.assertEqual(report.run(), full)
 
     def test_the_encoder_is_admitted_under_its_combined_ceiling(self) -> None:
         # «Максимум скорости» has no higher step: no ceiling. A lower VRAM step

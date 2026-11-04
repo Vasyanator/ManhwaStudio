@@ -83,7 +83,9 @@ class HandlerTests(unittest.TestCase):
             self.assertEqual(image.size, (SIZE, SIZE))
         self.assertEqual(set(header["applied"]), {"format", "fp8_compute", "compute_path", "encoder_mode", "ae_dtype"})
         self.assertEqual(set(header) - {"applied"}, {"image_len", "seed", "steps", "width", "height", "text_tokens", "vram_step", "ram_step", "vram_step_effective", "ram_step_effective", "degraded", "degrade_reason"})
-        stages = [frame["stage"] for frame in self.dispatcher.frames]
+        # The run's memory record (protocol 31) is one frame without counters: exactly one, never a stage.
+        self.assertEqual(sum("memory_report" in frame for frame in self.dispatcher.frames), 1)
+        stages = [frame["stage"] for frame in self.dispatcher.frames if "memory_report" not in frame]
         self.assertEqual(stages[0], "prepare")
         self.assertIn("denoise", stages)
 

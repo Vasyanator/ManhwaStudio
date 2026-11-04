@@ -160,6 +160,21 @@ not the dependency list.
   (`settle_start_watch` over the health snapshot), the launch failing, the process exiting, a
   Stop, or `BACKEND_START_WATCH_DEADLINE` (180 s: a hung backend must not block the sd.cpp
   fallback forever).
+  **Backend log forwarding**: the supervisor installs the process-wide remote-log sink of
+  `ms_backend_ipc` at start and mints a FRESH random launch id before every spawn
+  (`--launch-id`, published via `set_own_backend_launch_id`), so the client's `hello` tells the
+  backend whether it is our own child (`"own"`, nothing forwarded — its stderr already reaches
+  `last.log`) or a backend this app did not spawn (`"on"`: its `logging` records arrive as `log`
+  events). That sink is a bounded `RemoteLogBuffer` (`REMOTE_LOG_BUFFER_CAPACITY`, drop-oldest in
+  the reader, never a blocking send), and the process worker drains it on each tick
+  (`REMOTE_LOG_LINES_PER_TICK`) into `append_process_log`, so the records become
+  `[remote] <LEVEL> <logger>: <message>` lines (a traceback follows line by line, a lost-record
+  frame — the backend's queue overflow or the client sink's own evictions — becomes one
+  `[remote] … N log records dropped` line) in both the panel ring and `last.log` under the
+  `AI_BACKEND` tag. The line format is `remote_log_lines` (pure, tested); the per-tick bound plus
+  the sink's own capacity keep a logging storm from delaying the worker's commands or growing the
+  app's memory. The code is platform-neutral, but on Windows an external backend is unreachable
+  (its endpoint is published only by our own child), so the feature is effectively unix/macOS.
 - `settings_warnings/`: per-setting warnings ("!" badges) of the shared panes — the
   GUI-free model (`SettingKey`, `WarningReason` owning the level, `WarningSet`
   aggregation), the native-only checks, the `SettingsWarnings` worker runtime
@@ -237,7 +252,9 @@ not the dependency list.
   build report is worded, `torch_build_text.rs`.
 - To change what the AI pane offers or reports, see `ai_backend_panel/` (its editing map); which device ids
   an EP offers or what the capability probe gathers, `onnx_caps.rs`; how the backend process
-  is started, watched or stopped (and what blocks a spawn), `ai_backend_supervisor.rs`.
+  is started, watched or stopped (and what blocks a spawn), how a forwarded backend log record
+  is formatted or drained into the process log, `ai_backend_supervisor.rs` (the wire itself is
+  `ms_backend_ipc::remote_log`).
 - To change a persisted settings key, add the writer in `ms-config` first, then call it here.
 - To change the tours, see `tutorial/` (`id.rs` for the stable keys, the per-surface step
   scripts live with their surfaces in the launcher).

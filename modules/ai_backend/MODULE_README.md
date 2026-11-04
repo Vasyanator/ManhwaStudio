@@ -50,7 +50,7 @@ ai_backend.py (repo root)          — process entrypoint: offline fence, puts <
 - `server.py`: composition root — `build_app_state(app_version, *, user_config=None,
   large_models_cache_root=None)` constructs every service and the `AppState` (one
   `ResidencyArbiter` shared by the small pool and the `LargeModelManager`; `large_model_adapters`
-  lists the services `large_models.profiles` serves: `flux2_klein`, `flux3_klein`); `run_server` applies the
+  lists the services `large_models.profiles` serves: `flux2_klein`, `flux3_klein`, `fibo2_edit`, `qwen_image21`); `run_server` applies the
   OOM backstop and starts the framed IPC. The two keyword seams exist so tests never touch the
   user's documents.
 - `__init__.py`: PEP 562 lazy re-export of `run_server`, so importing a light submodule (e.g.
@@ -105,6 +105,13 @@ the convention `browser/` already used.
   fatal: on an install directory the process cannot write (a macOS bundle, for one, whose
   `data_dir` Python does not know) the file stays absent and stderr is the only copy. The handlers'
   own `traceback.print_exc()` calls reach stderr only.
+- **A client that did not start the backend can still read its log, over IPC.** `server.run_server`
+  installs `ipc/log_stream.LogHub` on the root logger before building any service; a client whose
+  `hello` carries `log_forward` gets the `logging` records (the last 300 replayed, then live) on that
+  connection only, unless its `launch_id` equals this process's `--launch-id` (env
+  `MS_BACKEND_LAUNCH_ID`): the app that spawned the backend reads its stderr instead
+  (`ipc/PROTOCOL.md` §3.1, §7). `print` output is not forwarded. Reachable only over the AF_UNIX
+  transport (on Windows the WebSocket endpoint is known only to the spawning app).
 - **Two import roots, both must keep working.** The running backend imports this package as
   top-level `ai_backend.*` (repo-root `ai_backend.py` puts `<repo>/modules` on `sys.path`); the test
   suite imports it as `modules.ai_backend.*`. Intra-package imports must therefore always be

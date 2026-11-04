@@ -67,19 +67,13 @@ client of `large_models.*`); the cap editor is `ms_widgets::ByteCapEdit`.
 - Stored widget state is namespaced by the caller's `id_salt` (both pickers and the fold).
 - `forecast_line(&LargeModelProfiles)` is the one formatter of the run's forecast; an engine's
   readiness line prints it too, so the two surfaces cannot read differently. `{total}` is a
-  REPEATED run (`Forecast::warm_total_s`), `{cold}` the first run end to end.
-- **The figure is the WHOLE run** (`run_forecast`): `selected.forecast` plus `encoder.forecast`
-  whenever the answer carries an encoder (the backend alone decides when the encoder counts).
-  Combined as the backend's admission combines them — the pipeline is planned with the
-  encoder's reservation claimed beside it: device peaks add, host peaks add with the shared
-  baseline RSS taken out once (`Forecast::host_baseline`; absent = counted twice, an
-  over-estimate), times add (encode, then denoise). Since protocol 24 that baseline holds no
-  large-model bytes, so the RAM figure reads "the backend with only this run's models loaded"
-  (another resident large model and a resident encoder are not added in); a CPU-pinned
-  encoder reports device peak `0`. The encoder line stays as the breakdown.
-  The device sum is what admission reserves for the two handles together; the backend's
-  `paired.combined_device_peak` (the maximum over the run's moments, which its combined VRAM
-  ceilings use) can be lower. The two figures differ by design; the widget shows the sum.
+  REPEATED run (`RunForecast::warm_total_s`), `{cold}` the first run end to end.
+- **The figure is the WHOLE run, and it is the backend's** (`run_forecast` = the answer's
+  `run`, `paired.RunForecast`: pipeline phase peaks with a retained encoder beside them, the
+  encode moment when the run encodes, the host baseline counted once, times added). This
+  module never combines `selected.forecast` with `encoder.forecast`: an answer without `run`
+  shows no figure. The encoder line (`encoder_line`, the encoder's own `selected` forecast)
+  stays as the breakdown.
 
 ## Editing map
 - To change what a picker row or the forecast line SAYS: `step_row_label` / `forecast_line`

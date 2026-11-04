@@ -1,0 +1,264 @@
+{
+  "model": "toy",
+  "format": "big",
+  "selected": {
+    "vram_requested": "phase",
+    "ram_requested": "keep",
+    "vram": "phase",
+    "ram": "keep",
+    "fits": true,
+    "needs_reclaim": {
+      "device_bytes": 0,
+      "host_bytes": 0
+    },
+    "reason": null,
+    "shortest_resource": null,
+    "forecast": {
+      "device_peak": 9730785280,
+      "host_peak": 15367929856,
+      "peak_phase": "denoise",
+      "time": {
+        "load_cold_s": 24.625,
+        "load_warm_s": 0.0,
+        "per_step_s": 3.192,
+        "total_s": 56.648182
+      },
+      "calibrated": true,
+      "device_calibrated": true,
+      "host_baseline": 1073741824
+    },
+    "plan_summary": [
+      {
+        "component": "dit",
+        "tier": "device",
+        "exec_device": "run_device",
+        "blocks_device": 8,
+        "blocks_host": 0,
+        "blocks_disk": 0
+      },
+      {
+        "component": "encoder",
+        "tier": "device",
+        "exec_device": "run_device",
+        "blocks_device": 4,
+        "blocks_host": 0,
+        "blocks_disk": 0
+      },
+      {
+        "component": "ae",
+        "tier": "device",
+        "exec_device": "run_device",
+        "blocks_device": 0,
+        "blocks_host": 0,
+        "blocks_disk": 0
+      }
+    ]
+  },
+  "vram": {
+    "applicable": true,
+    "steps": [
+      {
+        "id": "max",
+        "fits": true,
+        "same_as": null,
+        "below_floor": false,
+        "device_peak": 14294188032,
+        "total_s": 38.179432
+      },
+      {
+        "id": "phase",
+        "fits": true,
+        "same_as": null,
+        "below_floor": false,
+        "device_peak": 9730785280,
+        "total_s": 56.648182
+      },
+      {
+        "id": "half",
+        "fits": true,
+        "same_as": "phase",
+        "below_floor": false,
+        "device_peak": 9730785280,
+        "total_s": 56.648182
+      },
+      {
+        "id": "min",
+        "fits": true,
+        "same_as": null,
+        "below_floor": false,
+        "device_peak": 3288334336,
+        "total_s": 46.648182000000006
+      }
+    ],
+    "recommended": "max",
+    "floor": null
+  },
+  "ram": {
+    "applicable": true,
+    "steps": [
+      {
+        "id": "keep",
+        "fits": true,
+        "same_as": null,
+        "below_floor": false,
+        "host_peak": 15367929856,
+        "total_s": 56.648182
+      },
+      {
+        "id": "run",
+        "fits": true,
+        "same_as": null,
+        "below_floor": false,
+        "host_peak": 15099494400,
+        "total_s": 50.241932
+      },
+      {
+        "id": "min",
+        "fits": true,
+        "same_as": null,
+        "below_floor": false,
+        "host_peak": 2147483648,
+        "total_s": 38.179432
+      }
+    ],
+    "recommended": "keep",
+    "floor": null
+  },
+  "learned_floor": null,
+  "limits": {
+    "vram_cap": null,
+    "ram_cap": null,
+    "ram_total": 137438953472,
+    "ram_free": 66571993088,
+    "ram_cgroup_limit": null,
+    "ram_reserve": 2147483648,
+    "vram_total": 34359738368,
+    "vram_free": 25232932864,
+    "vram_reserve": 536870912
+  },
+  "formats": [
+    {
+      "id": "big",
+      "available": true,
+      "reason": null,
+      "dit_bytes": 8589934592,
+      "compute_path": "native",
+      "quality_rank": 2,
+      "fits_best": {
+        "vram": "max",
+        "ram": "keep"
+      }
+    },
+    {
+      "id": "small",
+      "available": true,
+      "reason": null,
+      "dit_bytes": 4294967296,
+      "compute_path": "native",
+      "quality_rank": 1,
+      "fits_best": {
+        "vram": "max",
+        "ram": "keep"
+      }
+    }
+  ],
+  "suggestions": [],
+  "encoder": {
+    "vram_requested": "phase",
+    "ram_requested": "keep",
+    "vram": "phase",
+    "ram": "keep",
+    "fits": true,
+    "needs_reclaim": {
+      "device_bytes": 0,
+      "host_bytes": 0
+    },
+    "reason": null,
+    "shortest_resource": null,
+    "forecast": {
+      "device_peak": 9730785280,
+      "host_peak": 15367929856,
+      "peak_phase": "denoise",
+      "time": {
+        "load_cold_s": 24.625,
+        "load_warm_s": 0.0,
+        "per_step_s": 3.192,
+        "total_s": 56.648182
+      },
+      "calibrated": true,
+      "device_calibrated": true,
+      "host_baseline": 1073741824
+    },
+    "plan_summary": [
+      {
+        "component": "dit",
+        "tier": "device",
+        "exec_device": "run_device",
+        "blocks_device": 8,
+        "blocks_host": 0,
+        "blocks_disk": 0
+      },
+      {
+        "component": "encoder",
+        "tier": "device",
+        "exec_device": "run_device",
+        "blocks_device": 4,
+        "blocks_host": 0,
+        "blocks_disk": 0
+      },
+      {
+        "component": "ae",
+        "tier": "device",
+        "exec_device": "run_device",
+        "blocks_device": 0,
+        "blocks_host": 0,
+        "blocks_disk": 0
+      }
+    ]
+  },
+  "encoder_formats": [
+    {
+      "id": "big",
+      "available": true,
+      "reason": null,
+      "dit_bytes": 8589934592,
+      "compute_path": "native",
+      "quality_rank": 2,
+      "fits_best": {
+        "vram": "max",
+        "ram": "keep"
+      }
+    },
+    {
+      "id": "small",
+      "available": true,
+      "reason": null,
+      "dit_bytes": 4294967296,
+      "compute_path": "native",
+      "quality_rank": 1,
+      "fits_best": {
+        "vram": "max",
+        "ram": "keep"
+      }
+    }
+  ],
+  "run": {
+    "device_peak": 13220446208,
+    "host_peak": 29662117888,
+    "host_baseline": 1073741824,
+    "peak_phase": "encode",
+    "device_overhead": 0,
+    "calibrated": true,
+    "device_calibrated": true,
+    "time": {
+      "load_cold_s": 49.25,
+      "load_warm_s": 0.0,
+      "per_step_s": 3.192,
+      "total_s": 113.296364
+    },
+    "encoder_counted": true,
+    "encodes": true,
+    "vram": "phase",
+    "ram": "keep"
+  }
+}

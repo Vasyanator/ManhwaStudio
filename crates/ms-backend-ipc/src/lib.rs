@@ -23,6 +23,10 @@ Submodules:
   id demultiplexing, hello handshake, reconnect, event subscriptions), the
   process-wide `shared_client()` accessor, and the diagnostic-only host-version
   seed (`set_studio_version` / `studio_version`).
+- `remote_log`: the client half of backend-log forwarding — the typed `RemoteLogLine` a
+  `log` event carries, its parser, the bounded `RemoteLogBuffer` sink with its replay-dedup
+  rule, and the two process-global seeds the `hello` handshake reads
+  (`set_own_backend_launch_id`, `set_remote_log_sink`).
 
 Transport:
 The framed codec runs over a pluggable transport selected per platform by
@@ -43,6 +47,7 @@ extern crate ms_i18n;
 pub mod client;
 pub mod frame;
 pub mod protocol;
+pub mod remote_log;
 pub mod textdetector;
 pub mod transport;
 
@@ -71,5 +76,13 @@ pub use client::{BackendClient, CallError, CallHandle, shared_client};
 // startup; it is logged at every handshake and is diagnostic only — never on the wire.
 #[allow(unused_imports)]
 pub use client::{set_studio_version, studio_version};
+
+// Backend-log forwarding (spec: `PROTOCOL.md` §7 (`log` payload)). The supervisor installs the sink once at
+// start and records the per-launch id of every backend child it spawns; the `hello` handshake
+// then asks the backend it is connected to for its records. `RemoteLogLine` is the typed
+// record the sink receives; `RemoteLogBuffer` is the bounded, drop-oldest queue the reader
+// pushes into and the supervisor's worker drains.
+#[allow(unused_imports)]
+pub use remote_log::{RemoteLogBuffer, RemoteLogLine, set_own_backend_launch_id, set_remote_log_sink};
 #[allow(unused_imports)]
 pub use frame::{Frame, read_frame, write_frame};

@@ -266,6 +266,11 @@ class ServedRunTests(_CacheCase):
         self.assertTrue(self.rig.manager.placements(self._encoder_key(options)))
         profiles = self._profiles(vram_step="max", ram_step="keep", encoder_on_cpu=False)
         self.assertIsNotNone(profiles["encoder"], "a resident encoder is counted")
+        # Counted, but the caption is served: the run never encodes, so the run
+        # figure carries no encode moment (`paired.run_forecast(encodes=False)`).
+        run = profiles["run"]
+        self.assertEqual((run["encoder_counted"], run["encodes"]), (True, False))
+        self.assertNotEqual(run["peak_phase"], "encode")
         self._run(options=options)
         self.assertFalse(self._encoder_admitted())
         self.assertEqual(len(self.rig.encode_calls), 1)

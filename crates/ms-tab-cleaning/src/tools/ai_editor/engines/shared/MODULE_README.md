@@ -12,7 +12,8 @@ request headers, its settings document and migrations, its staleness rules, its 
 ```
 engine (flux2_klein/, reference_edit/)
   -> stream_progress     EngineProgress + generation guard, rate window, frame parser,
-                         stream_call (id-exposing streaming call), spawn_backend_cancel
+                         stream_call (id-exposing streaming call; memory-record frames go to
+                         ms_local_ai::memory_report, never the bar), spawn_backend_cancel
   -> stream_progress_ui  draw_stream_progress[_staged] (one bar, a second while a download names
                          a file; the staged variant names a frame by the engine's stage label)
   -> (re-export)         ms_model_store::hf_token_row: HfTokenControl + HfTokenAction (the token
@@ -51,7 +52,10 @@ forecast / caps / learned-floor half of «Память и скорость» is 
   carries the byte fields, restarted per file
   and component), `ProgressFrame` / `parse_progress_frame` (the optional second level with its
   optional `file_component`, localized by `file_component_label`), `RunDegraded` / `parse_degraded`,
-  `stream_call` + `map_call_error`, `spawn_backend_cancel`, and the rate / ETA formatters.
+  `stream_call` + `map_call_error` (its `route_frame` hands a frame carrying `memory_report` —
+  protocol 31, one per admitted large-model run — to `ms_local_ai::memory_report::record`, which
+  writes `memory-last.log` and, on a missed forecast, one `last.log` line; such a frame never
+  reaches `on_progress`), `spawn_backend_cancel`, and the rate / ETA formatters.
 - `stream_progress_ui.rs`: `draw_stream_progress` (the backend's `label` text; a load's file bar
   names its component, and the speed line shows under the file bar of ANY frame that carries the byte
   fields — download, load, encode or a denoise re-read) and

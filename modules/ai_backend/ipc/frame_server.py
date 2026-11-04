@@ -12,7 +12,8 @@ Main responsibilities:
 - a per-connection handler that wraps the accepted socket in buffered
   read/write file objects and runs `serve_connection`;
 - `run_frame_server(state, socket_path, stop_event, ...)`: build the shared
-  `EventBus`, `HandlerContext`, and worker pool, then serve until `stop_event`.
+  `EventBus`, `HandlerContext`, and worker pool, then serve until `stop_event`;
+  the process's `LogHub` (when given) serves every connection's `log_forward`.
 
 Notes:
 This module is intentionally free of any heavy/torch imports so the framing,
@@ -34,6 +35,7 @@ from typing import Any, Callable
 
 from .dispatcher import serve_connection
 from .events import EventBus
+from .log_stream import LogHub
 from .registry import HandlerContext
 
 # Worker pool size for concurrent request handlers across all connections.
@@ -123,6 +125,7 @@ def _build_handler(
     pool: ThreadPoolExecutor,
     events: EventBus,
     backend_version: str,
+    log_hub: LogHub | None,
 ):
     """Build a `BaseRequestHandler` subclass bound to the shared runtime objects."""
 
@@ -143,8 +146,10 @@ def _build_handler(
                     backend_version=backend_version,
                     # The accepted socket lets the event bus bound per-write
                     # blocking so a slow/dead client can't stall events to the
-                    # rest (FIX-4).
+                    # rest (FIX-4). The bound never changes the socket's own
+                    # timeout, which this handler's reads run under.
                     sock=self.request,
+                    log_hub=log_hub,
                 )
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
@@ -169,6 +174,7 @@ def run_frame_server(
     backend_version: str,
     get_health_snapshot: Callable[[], dict[str, Any]],
     events: EventBus | None = None,
+    log_hub: LogHub | None = None,
     max_workers: int = _DEFAULT_MAX_WORKERS,
 ) -> EventBus:
     """Serve the v2 frame protocol on `socket_path` until `stop_event` is set.
@@ -178,13 +184,23 @@ def run_frame_server(
     `serve_forever` on a `FrameUnixServer`. A background thread watches
     `stop_event` and calls `server.shutdown()` so this function returns cleanly.
 
+    `log_hub` (the process's `LogHub`, or `None` to forward no logs) answers each
+    connection's `log_forward` hello request.
+
     Returns the `EventBus` used by the server (the same object passed in via
-    `events`, or a freshly created one).
+    `events`, or a freshly created one). Raises `RuntimeError` on a Python build
+    without `socket.AF_UNIX` or `socket.MSG_DONTWAIT` (the bounded event write
+    needs the latter; see `events.py`).
     """
     if not hasattr(socket, "AF_UNIX"):
         raise RuntimeError(
             "This Python build lacks AF_UNIX support; Windows 10 1803+ with a "
             "modern CPython is required."
+        )
+    if not hasattr(socket, "MSG_DONTWAIT"):
+        raise RuntimeError(
+            "This Python build lacks socket.MSG_DONTWAIT, which the AF_UNIX "
+            "transport's bounded event write needs; use the 'ws' transport."
         )
 
     bus = events if events is not None else EventBus()
@@ -196,7 +212,7 @@ def run_frame_server(
         events=bus,
         get_health_snapshot=get_health_snapshot,
     )
-    handler_cls = _build_handler(ctx, pool, bus, backend_version)
+    handler_cls = _build_handler(ctx, pool, bus, backend_version, log_hub)
     server = FrameUnixServer(os.fspath(socket_path), handler_cls)
 
     # Watch the stop event and trigger an orderly shutdown of serve_forever.

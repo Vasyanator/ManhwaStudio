@@ -33,7 +33,10 @@ Main responsibilities:
 - the transformer LoRA (`LoraRunTests`, protocol 29): the run keys, loads and
   scales it, `status` and the remembered paths find that handle, a toggle
   re-keys the transformer without re-encoding, a LoRA of another variant is
-  refused before anything loads, the load action builds the LoRA handle.
+  refused before anything loads, the load action builds the LoRA handle;
+- the memory record (`MemoryRecordTests`, protocol 31): an answer failing after
+  the run is one `failed` record, and the record's forecast is the profiles
+  answer's `run` with and without an encode.
 
 Notes:
 Module attributes are patched on the module that defines them (`hardware`,
@@ -56,6 +59,8 @@ from PIL import Image
 from modules.ai_backend.inpaint import flux2_klein as svc
 from modules.ai_backend.inpaint import region_imaging
 from modules.ai_backend.inpaint.flux2_klein import components, hardware, large_model
+from modules.ai_backend.runtime.large_models.run_report import MemoryReportSink
+from modules.ai_backend.runtime.large_models.tiers import RamStep, Steps, VramStep
 from modules.ai_backend.runtime.model_manager import SmallModelManager
 
 from ._test_fixtures import TINY_TRANSFORMER_CONFIG, _ManagedRunFixture, _TempTreeCase, _png_bytes, _write_bfl_gguf_transformer, _write_flux2_lora, seed_memory
@@ -1155,3 +1160,41 @@ class StatusTests(_TempTreeCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MemoryRecordTests(_RunCase):
+    """The run's memory record (protocol 31) over the real manager: one per admitted run, finished with the request's outcome (the answer is built inside the scope), its forecast the profiles answer's `run`."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.records: list[dict[str, Any]] = []
+
+    def _record_run(self, **overrides: object) -> dict[str, Any]:
+        region, mask = _region()
+        sink = MemoryReportSink(method="inpaint.flux2_klein", emit=self.records.append)
+        return self.service.inpaint_image_bytes(_png_bytes(region, "RGB"), _png_bytes(mask, "L"), params=self.params(**{"prompt": "a cat", **overrides}), memory_report=sink)
+
+    def _profiles_run(self, record: dict[str, Any], prompt: str) -> dict[str, Any]:
+        """The profiles answer's `run` for `prompt` in the request shape of `record` (the panel's figure), planned NOW."""
+        request = record["request"]
+        shape = large_model.request_shape(request["width"], request["height"], with_reference=False, max_sequence_length=request["prompt_tokens"], steps=request["steps"])
+        steps = Steps(VramStep(record["steps"]["requested"]["vram"]), RamStep(record["steps"]["requested"]["ram"]))
+        return self.service.large_model_profiles(self.params(prompt=prompt), shape, format=None, steps=steps)["run"]
+
+    def test_a_failing_answer_after_the_run_is_one_failed_record(self) -> None:
+        with patch.object(svc.service, "encode_png_rgb", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "disk full"):
+            self._record_run()
+        (record,) = self.records
+        self.assertEqual((record["outcome"], record["error"], record["request"]["whole_region"]), ("failed", "disk full", False))
+
+    def test_the_admitted_forecast_is_the_panels_run_with_and_without_an_encode(self) -> None:
+        """Planned right before each run, as the panel plans it: a cached prompt (no encoder session, the resident encoder counted) and a new one (encoded)."""
+        self._record_run()
+        warm = self.records[-1]
+        for prompt, encodes in (("a cat", False), ("a dog", True)):
+            with self.subTest(prompt=prompt):
+                expected = self._profiles_run(warm, prompt)
+                self._record_run(prompt=prompt)
+                record = self.records[-1]
+                self.assertEqual((record["request"]["encodes"], record["request"]["encoder_counted"]), (encodes, True))
+                self.assertEqual(record["forecast"]["admitted"], expected)

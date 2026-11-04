@@ -4,7 +4,8 @@ File: modules/ai_backend/inpaint/fibo2_edit/test_region.py
 Purpose:
 `region.py` over the real service (`ServiceRig`): `grey_out`, what the encoders
 receive with and without a mask, the raw answer, the refusals before any load, the
-progress frames and a cancel.
+progress frames and a cancel, the memory record (one per admitted run, the
+request's outcome, the panel's forecast also on an encode-cache hit).
 """
 
 from __future__ import annotations
@@ -12,12 +13,15 @@ from __future__ import annotations
 import io
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 
+from ...runtime.large_models.run_report import MemoryReportSink
+from ...runtime.large_models.tiers import RamStep, Steps, VramStep
 from ..edit_engine.region_host import progress_stages
-from . import region
+from . import large_model, region
 from ._service_test_fixtures import SIZE, ServiceRig
 from .service import Fibo2Canceled
 
@@ -139,3 +143,48 @@ class EditTests(unittest.TestCase):
         with self.assertRaises(Fibo2Canceled):
             self.edit(should_cancel=lambda: True)
         self.assertEqual(self.rig.dits, [])
+
+
+class MemoryRecordTests(unittest.TestCase):
+    """The memory record of a region edit over the real service: one per admitted run, finished with the REQUEST's outcome, its forecast the panel's `run` figure."""
+
+    def setUp(self) -> None:
+        self.rig = ServiceRig(self)
+        self.records: list[dict[str, Any]] = []
+
+    def edit(self, **params: Any) -> dict[str, Any]:
+        sink = MemoryReportSink(method="inpaint.fibo2_edit", emit=self.records.append)
+        return region.edit_region_bytes(self.rig.service, png(checker(), "RGB"), png(box_mask(), "L"), (), self.rig.params(**params), memory_report=sink)
+
+    def _profiles_run(self, record: dict[str, Any], prompt: str) -> dict[str, Any]:
+        """The profiles answer's `run` for `prompt` in the steps of `record` (the panel's figure), planned NOW."""
+        params = self.rig.params(prompt=prompt)
+        steps = Steps(VramStep(record["steps"]["requested"]["vram"]), RamStep(record["steps"]["requested"]["ram"]))
+        shape = large_model.request_shape(SIZE, SIZE, instruction=prompt)
+        return self.rig.service.large_model_profiles(params, shape, format=None, steps=steps)["run"]
+
+    def test_a_failing_answer_after_the_run_is_one_failed_record_before_the_error(self) -> None:
+        with patch.object(region, "edit_answer", side_effect=ValueError("размер не тот")), self.assertRaisesRegex(ValueError, "размер не тот"):
+            self.edit(seed=1)
+        (record,) = self.records
+        self.assertEqual((record["outcome"], record["error"], record["request"]["whole_region"]), ("failed", "размер не тот", False))
+
+    def test_a_cancel_is_a_canceled_record_and_a_refusal_has_none(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Пустой запрос"):
+            self.edit(prompt=" ")
+        self.assertEqual(self.records, [])
+        self.edit(seed=1)
+        self.assertEqual([record["outcome"] for record in self.records], ["ok"])
+
+    def test_the_admitted_forecast_is_the_panels_run_also_for_an_encode_cache_hit(self) -> None:
+        """Planned right before each run, as the panel plans it: an encode-cache hit (no encoder session) and a new prompt (encoded)."""
+        self.edit(seed=1)
+        warm = self.records[-1]
+        self.assertIsNotNone(warm["encoder_key"])
+        for prompt, session in (("a red door", False), ("a blue door", True)):
+            with self.subTest(prompt=prompt):
+                expected = self._profiles_run(warm, prompt)
+                self.edit(seed=2, prompt=prompt)
+                record = self.records[-1]
+                self.assertEqual((record["encoder_key"] is not None, record["request"]["encoder_counted"]), (session, True))
+                self.assertEqual(record["forecast"]["admitted"], expected)

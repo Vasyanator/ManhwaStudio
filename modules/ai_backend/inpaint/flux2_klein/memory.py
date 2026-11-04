@@ -189,10 +189,11 @@ FLUX2_PAIR = PairPhases(pipeline=(large_model.PHASE_DENOISE, large_model.PHASE_D
 def combined_device_peak(pipeline: Forecast, encoder: Forecast | None) -> int:
     """The device peak of one FLUX.2 run of both handles (bytes): `paired.combined_device_peak` over `FLUX2_PAIR`.
 
-    The pipeline's denoise / decode peaks, and the encode moment (the
-    pipeline's denoise-state device weights plus the encoder's `encode` peak;
-    `encoder=None` = nothing is encoded). Equal to `forecast_memory`'s
-    `vram_bytes` for the same two plans.
+    The pipeline's denoise / decode peaks with a retained encoder's device
+    weights beside them, and the encode moment (the pipeline's denoise-state
+    device weights plus the encoder's `encode` peak; `encoder=None` = nothing
+    is encoded). Equal to `forecast_memory`'s `vram_bytes` for the same two
+    plans.
     """
     return paired.combined_device_peak(pipeline, encoder, FLUX2_PAIR)
 
@@ -250,9 +251,12 @@ def forecast_memory(
 
     Returns `{"vram_bytes", "ram_bytes", "phases", "resident", "breakdown",
     "fits", "calibrated"}` plus the `steps_fields` keys (effective = the
-    pipeline's plan, `None` when it does not fit); `phases` maps
+    pipeline's plan, `None` when it does not fit); `vram_bytes` is the run's
+    device peak (`paired.run_forecast` of the two plans, encoding whenever an
+    encoder is installed); `phases` maps
     `encode`, `encode_standalone`, `denoise`, `decode` to `{"vram_bytes",
-    "ram_bytes"}`; `breakdown` names the weight bytes per component, the
+    "ram_bytes"}` (denoise / decode include the encoder's between-runs device
+    and host weights, a retained encoder sitting beside them); `breakdown` names the weight bytes per component, the
     activations and the per-phase device peaks (+ `attention_mask` while that
     term is non-zero).
 
@@ -309,14 +313,20 @@ def forecast_memory(
     resting_pipeline = pipe_full.phases[large_model.PHASE_DENOISE].device_weights if pipe_full is not None else 0
     resting_pipeline_host = pipe_full.phases[large_model.PHASE_DENOISE].host_weights if pipe_full is not None else 0
     encoder_idle_host = int(enc_full.phases["idle"].host_weights) if enc_full is not None else 0
+    # A retained encoder (its between-runs tier on the card) stays beside the
+    # denoise and decode phases after its release (`paired.run_forecast`).
+    encoder_idle_device = int(enc_full.phases["idle"].device_weights) if enc_full is not None else 0
     phases = {
         # The encoder runs while the pipeline already sits in its denoise state
         # (the paired encode moment: a CPU encoder adds only the device context).
         "encode": {"vram_bytes": (paired.encode_moment_device(pipe_full, enc_full, FLUX2_PAIR) if pipe_full is not None else int(alone_vram)) if enc_full else 0, "ram_bytes": int(resting_pipeline_host + alone_ram) if enc_full else 0},
         "encode_standalone": {"vram_bytes": alone_vram, "ram_bytes": alone_ram},
-        "denoise": {"vram_bytes": denoise_vram, "ram_bytes": denoise_ram + encoder_idle_host},
-        "decode": {"vram_bytes": decode_vram, "ram_bytes": decode_ram + encoder_idle_host},
+        "denoise": {"vram_bytes": denoise_vram + encoder_idle_device, "ram_bytes": denoise_ram + encoder_idle_host},
+        "decode": {"vram_bytes": decode_vram + encoder_idle_device, "ram_bytes": decode_ram + encoder_idle_host},
     }
+    # The run's device peak has one owner (`paired.run_forecast`); the phase
+    # entries above are its terms, so their maximum is the same figure.
+    vram_bytes = paired.run_forecast(pipe_full, enc_full, FLUX2_PAIR, encodes=enc_full is not None).device_peak if pipe_full is not None else max(entry["vram_bytes"] for entry in phases.values())
 
     pipe_inventories = _inventories(pipeline_spec, options)
     transformer_bytes = pipe_inventories[large_model.TRANSFORMER].bytes_total
@@ -343,7 +353,7 @@ def forecast_memory(
         breakdown["attention_mask"] = int(attention_mask_bytes)
     calibrated = all(part.full.calibrated for part in (pipeline, encoder) if part is not None and part.full is not None)
     return {
-        "vram_bytes": max(entry["vram_bytes"] for entry in phases.values()),
+        "vram_bytes": vram_bytes,
         "ram_bytes": max(entry["ram_bytes"] for entry in phases.values()),
         "phases": phases,
         "resident": {"pipeline_device": int(resting_pipeline), "text_encoder_host": int(encoder_idle_host)},

@@ -652,8 +652,15 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
 - **i18n** (`ms-i18n`) — UI text only via `t!` / `tf!` / `tp!`; the editable on-disk catalog is
   reconciled at startup by `ms_config::locale_store` (adds missing keys, never overwrites or
   deletes).
-- **Log** (`ms-log`) — session log `last.log` / `previous.log` and opt-in trace log, each with
-  its own writer thread; callers pass the directory in.
+- **Log** (`ms-log`) — session log `last.log` / `previous.log`, opt-in trace log and the memory
+  log `memory-last.log` / `memory-previous.log`, each with its own writer thread over one rotation
+  helper (`rotating.rs`), rotated once per app process start; callers pass the directory in. The
+  memory log holds one entry per admitted large-model generation: the backend measures and judges
+  (`runtime/large_models/run_report.py`, thresholds there only) and sends the record as a
+  `memory_report` progress frame before the terminal; `ms_local_ai::memory_report` renders it and
+  puts one line in `last.log` on a miss. An external backend's `logging` records (not spawned by
+  this app, identified by the per-spawn `--launch-id`) reach `last.log` as `AI_BACKEND [remote]`
+  lines through the hello-negotiated `log` frames (`ipc/log_stream.py`, `ms_backend_ipc::remote_log`).
 - **Credentials** — secrets live only in the platform credential store, never in a config file
   (desktop: the OS keyring; Android: the Keystore-backed `ms_platform::credentials` store over the
   Kotlin `CredentialBridge`, where an undecryptable value is an error, never "no key"): AI API keys

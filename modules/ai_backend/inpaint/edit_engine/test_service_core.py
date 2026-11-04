@@ -3,7 +3,10 @@ File: modules/ai_backend/inpaint/edit_engine/test_service_core.py
 
 Purpose:
 Unit tests for `edit_engine/service_core.py` over a stand-in manager and sessions:
-the seams, the admission order, the failure path of a run and the encode steps.
+the seams, the admission order, the failure path of a run, the observer's run
+figures (`_forecast_info` over `paired.run_forecast`), the encode steps and the
+memory recorder (`memory_recorder`; begun after the admissions, measured until
+the sessions finished on every outcome; the caller's scope finishes it).
 The real manager and FLUX.3's exact traces are pinned by `flux3_klein/test_service.py`,
 `test_characterization.py` and `test_refactor_goldens.py`.
 """
@@ -74,7 +77,8 @@ class _Quiet(unittest.TestCase):
     """Stands in for the two-handle arithmetic the stand-in forecasts cannot answer."""
 
     def setUp(self) -> None:
-        for name, value in (("combined_device_peak", 0), ("host_baseline", 0), ("live_ceilings", None), ("encoder_cap_beside", 1)):
+        run = SimpleNamespace(device_peak=0, host_peak=0, calibrated=True)
+        for name, value in (("run_forecast", run), ("host_baseline", 0), ("live_ceilings", None), ("encoder_cap_beside", 1)):
             patcher = patch.object(paired, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -201,6 +205,19 @@ class RunTests(_Quiet):
         sessions.encoder.set_load_progress.assert_called_once_with(sink)
 
 
+class ForecastInfoTests(_Quiet):
+    def test_the_run_figures_are_the_paired_run_forecast_encoding_with_an_encoder_session(self) -> None:
+        """`_forecast_info` reads the run's three figures from `paired.run_forecast` over the sessions' forecasts; the run encodes exactly when it holds an encoder session."""
+        figures = SimpleNamespace(device_peak=11, host_peak=22, calibrated=False)
+        for with_encoder in (False, True):
+            with self.subTest(encoder=with_encoder), patch.object(paired, "run_forecast", return_value=figures) as run_forecast:
+                sessions = self._sessions(encoder=with_encoder)
+                info = self.service._forecast_info(sessions, Phase.DENOISE)
+                encoder = sessions.encoder.forecast if sessions.encoder is not None else None
+                run_forecast.assert_called_once_with(sessions.pipeline.forecast, encoder, PAIR, encodes=with_encoder)
+                self.assertEqual((info["forecast_run_device_peak"], info["forecast_run_host_peak"], info["forecast_calibrated"]), (11, 22, False))
+
+
 class EncodeStepsTests(_Quiet):
     def test_the_steps_run_in_order(self) -> None:
         sessions = self._sessions(encoder=True)
@@ -243,3 +260,69 @@ class EncodeStepsTests(_Quiet):
         self.assertEqual(begins[0][1]["action"], "cached")
         self.assertIsNone(begins[0][1]["forecast_device_peak"])
         self.assertEqual(begins[2][1]["text_tokens"], 80)
+
+
+class MemoryRecordTests(_Quiet):
+    """The run's memory recorder (`run_report.RunRecorder`) begins after the admissions and takes its end readings, exactly once, after the sessions finished, on every outcome; its `RecordScope` (the caller) finishes it."""
+
+    def _run(self, outcome: BaseException | None) -> tuple[MagicMock, list[str], Sessions]:
+        sessions = self._sessions(encoder=True)
+        order: list[str] = []
+        recorder = MagicMock()
+        recorder.begin.side_effect = lambda *args, **kwargs: order.append("begin")
+        recorder.end_measure.side_effect = lambda: order.append("end readings")
+        sessions.pipeline.load.side_effect = lambda *args: order.append("load")
+        sessions.pipeline.finish.side_effect = lambda *args: order.append("pipeline.finish")
+
+        def run() -> str:
+            if outcome is not None:
+                raise outcome
+            return "image"
+
+        try:
+            result = self.service.run_admitted_locked(sessions, _held(sessions.pipeline), PLAN, None, None, run, recorder=recorder)
+            self.assertEqual(result, "image")
+        except BaseException as exc:  # noqa: BLE001 - the test inspects what was re-raised
+            self.assertIs(exc, outcome)
+        order.append("returned")
+        recorder.finish.assert_not_called()
+        return recorder, order, sessions
+
+    def test_a_success_is_measured_until_the_pipeline_finished(self) -> None:
+        recorder, order, sessions = self._run(None)
+        recorder.begin.assert_called_once_with(sessions.pipeline, sessions.encoder, admission_degrade=None)
+        recorder.end_measure.assert_called_once_with()
+        self.assertEqual(order[0], "begin")
+        self.assertEqual(order[-3:], ["pipeline.finish", "end readings", "returned"])
+
+    def test_a_failure_is_measured_after_the_failure_path(self) -> None:
+        with self.assertLogs(service_core.log, "ERROR"):
+            recorder, order, _sessions = self._run(RuntimeError("no"))
+        recorder.end_measure.assert_called_once_with()
+        self.assertEqual(order[-3:], ["pipeline.finish", "end readings", "returned"])
+
+    def test_a_cancel_is_measured_too(self) -> None:
+        recorder, order, _sessions = self._run(Canceled("стоп"))
+        recorder.end_measure.assert_called_once_with()
+        self.assertEqual(order[-2:], ["end readings", "returned"])
+
+    def test_no_scope_means_no_recorder_and_a_scope_gets_one_with_the_plans_facts(self) -> None:
+        from ...runtime.large_models.paired import EncoderNeed
+        from ...runtime.large_models.run_report import EncoderCount, MemoryReportSink, RecordScope, RunRecorder
+        from ...runtime.large_models.spec import RequestShape
+
+        plan = EditPlan(device="cpu", pipeline=HandleRequest("model.pipeline", None, "q4"), encoder=HandleRequest("model.encoder", None, "bf16"), shape=RequestShape(64, 32, references=((64, 32),), prompt_tokens=7), resource_steps=AUTO_STEPS, info={"steps": 4, "encoder_mode": "vl"})
+        need = EncoderNeed(encodes=False, resident=True)
+        self.assertIsNone(self.service.memory_recorder(plan, None, encoder_on_cpu=True, need=need, opens_session=False, encoder_key="encoder-key"))
+        self.assertIsNone(self.service.memory_recorder(plan, RecordScope(None), encoder_on_cpu=True, need=need, opens_session=False, encoder_key="encoder-key"))
+        self.manager.is_host_device.return_value = True
+        scope = RecordScope(MemoryReportSink(method="inpaint.model", emit=lambda record: None))
+        with patch.object(service_core, "encoder_count", return_value=EncoderCount(need, "encoder-key")) as count:
+            recorder = self.service.memory_recorder(plan, scope, encoder_on_cpu=True, need=need, opens_session=False, encoder_key="encoder-key")
+        count.assert_called_once_with(self.manager, plan.pipeline, plan.encoder, plan.shape, plan.device, plan.resource_steps, PAIR, need, key="encoder-key", opens_session=False, owner="Model")
+        self.assertIsInstance(recorder, RunRecorder)
+        assert recorder is not None
+        facts = recorder._request
+        self.assertEqual((facts.width, facts.height, facts.references, facts.prompt_tokens, facts.steps), (64, 32, ((64, 32),), 7, 4))
+        self.assertEqual((facts.weight_format, facts.encoder_format, facts.encoder_on_cpu, facts.encoder_mode, facts.lora), ("q4", "bf16", True, "vl", False))
+        self.assertFalse(scope.attach(recorder), "the recorder is the scope's one record")

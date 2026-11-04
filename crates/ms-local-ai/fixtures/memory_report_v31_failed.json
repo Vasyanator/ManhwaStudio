@@ -1,0 +1,199 @@
+{
+  "schema": 1,
+  "ts": 1793712902.403,
+  "run_id": 3,
+  "first_run_in_process": false,
+  "method": "inpaint.flux3_klein",
+  "owner": "FLUX.3 klein",
+  "model": "flux3_klein",
+  "pipeline_key": "flux3_klein:bf16|cuda:0|auto|float32|/models/flux3_klein",
+  "encoder_key": "flux3_klein_text_encoder:bf16|cuda:0|text|/models/flux3_klein|host_pin=encoder",
+  "outcome": "failed",
+  "error": "HIP out of memory. Tried to allocate 1.25 GiB. GPU 0 has a total capacity of 31.86 GiB of which 1.02 GiB is free.",
+  "failure": {
+    "kind": "device_oom",
+    "step": {
+      "vram": "phase",
+      "ram": "keep"
+    },
+    "phase": "denoise",
+    "deficit_bytes": 1342177280
+  },
+  "device": {
+    "name": "AMD Radeon AI PRO R9700",
+    "label": "cuda:0",
+    "gcn_arch": "gfx1201",
+    "capability": "12.0",
+    "total_bytes": 34208743424,
+    "host_device": false
+  },
+  "torch": {
+    "flavour": "rocm",
+    "version": "2.13.0+rocm10.1.0",
+    "hip_version": "10.1.0",
+    "cuda_version": null
+  },
+  "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.42",
+  "tables": {
+    "device_class": "rocm_gfx1201",
+    "calibrated": true,
+    "source": "fitted by tools/large_model_calibration fit from 2 report(s) (fibo2, qwen), AMD Radeon AI PRO R9700, torch 2.13.0+rocm10.1.0"
+  },
+  "request": {
+    "width": 1536,
+    "height": 1024,
+    "references": [
+      [
+        1536,
+        1024
+      ]
+    ],
+    "prompt_tokens": 33,
+    "steps": 4,
+    "weight_format": "bf16",
+    "encoder_format": "bf16",
+    "encoder_on_cpu": true,
+    "encoder_mode": "text",
+    "lora": false,
+    "encoder_counted": true,
+    "encodes": true,
+    "whole_region": false
+  },
+  "steps": {
+    "requested": {
+      "vram": "max",
+      "ram": "keep"
+    },
+    "pipeline_admitted": {
+      "vram": "max",
+      "ram": "keep"
+    },
+    "pipeline_effective": {
+      "vram": "phase",
+      "ram": "keep"
+    },
+    "encoder_admitted": {
+      "vram": "min",
+      "ram": "keep"
+    },
+    "encoder_effective": {
+      "vram": "min",
+      "ram": "keep"
+    }
+  },
+  "forecast": {
+    "admitted": {
+      "device_peak": 27917287424,
+      "host_peak": 12884901888,
+      "host_baseline": 3328599654,
+      "peak_phase": "denoise",
+      "device_overhead": 600834048,
+      "calibrated": true,
+      "device_calibrated": true,
+      "time": {
+        "load_cold_s": 44.6,
+        "load_warm_s": 6.2,
+        "per_step_s": 2.9,
+        "total_s": 61.7
+      },
+      "encoder_counted": true,
+      "encodes": true,
+      "vram": "max",
+      "ram": "keep"
+    },
+    "final": {
+      "device_peak": 16106127360,
+      "host_peak": 22548578304,
+      "host_baseline": 3328599654,
+      "peak_phase": "denoise",
+      "device_overhead": 600834048,
+      "calibrated": true,
+      "device_calibrated": true,
+      "time": {
+        "load_cold_s": 44.6,
+        "load_warm_s": 6.2,
+        "per_step_s": 3.6,
+        "total_s": 64.5
+      },
+      "encoder_counted": true,
+      "encodes": true,
+      "vram": "phase",
+      "ram": "keep"
+    },
+    "guarded_device_peak": 28454158336,
+    "relaxed": false
+  },
+  "measured": {
+    "device_torch_before": 0,
+    "device_torch_peak": 30064771072,
+    "device_used_before": 1073741824,
+    "device_used_peak": 33285996544,
+    "others_device_start": 0,
+    "others_device_end": 0,
+    "device_overhead_assumed": 600834048,
+    "host_rss_before": 18253611008,
+    "host_rss_peak": 23622320128,
+    "host_rss_end": 19864223744,
+    "others_host_start": 0,
+    "others_host_end": 0,
+    "samples": 1530,
+    "sample_interval_s": 0.05,
+    "concurrent_keys": []
+  },
+  "degrade": {
+    "degraded": true,
+    "reason": "device_oom",
+    "retries": 2,
+    "admission_degrade": null,
+    "rungs": [
+      {
+        "kind": "tighter_device",
+        "step": {
+          "vram": "max",
+          "ram": "keep"
+        },
+        "failure_kind": "device_oom",
+        "deficit_bytes": 966367641,
+        "steps_after": {
+          "vram": "max",
+          "ram": "keep"
+        }
+      },
+      {
+        "kind": "next_vram_step",
+        "step": {
+          "vram": "max",
+          "ram": "keep"
+        },
+        "failure_kind": "device_oom",
+        "deficit_bytes": 1073741824,
+        "steps_after": {
+          "vram": "phase",
+          "ram": "keep"
+        }
+      }
+    ],
+    "floor_recorded": true,
+    "hints": [
+      "vram_step_lower"
+    ]
+  },
+  "verdict": {
+    "device": {
+      "status": "under",
+      "severity": "error",
+      "forecast": 27917287424,
+      "actual": null,
+      "delta": null,
+      "note": "device_oom at phase/keep in denoise after 2 retries"
+    },
+    "host": {
+      "status": "not_judged",
+      "severity": "info",
+      "forecast": 12884901888,
+      "actual": null,
+      "delta": null,
+      "note": "memory failure on the device axis"
+    }
+  }
+}

@@ -13,7 +13,12 @@ Key functions:
 - `progress_stages()` — the stable `stage` ids of the progress frames, in run order;
 - `file_component_id()` / `file_label()` — the `file_component` id and the
   `file_label` of one disk-read frame;
-- `decode_references()`, `require_generated_size()`, `edit_answer()`.
+- `decode_references()`, `require_generated_size()`, `edit_answer()`;
+- `record_scope()` — the request's memory-record boundary
+  (`run_report.RecordScope`) over the caller's sink, with the wire's
+  `whole_region` recorded (the service does not know the wire switch); a
+  model's `edit_region_bytes` opens it around the service call AND the answer,
+  so the record's outcome is the request's.
 
 Progress frames (`progress_callback(phase, step, total, label, *, stage=)`):
 `phase:"load"` for every step but the denoise — `stage` = `"prepare"` (step 0)
@@ -42,8 +47,10 @@ numpy and PIL are imported inside the functions.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+
+from ...runtime.large_models.run_report import MemoryReportSink, RecordScope
 
 from .phases import Phase, PhaseObserver
 from .spec_parts import COMPONENT_AE, COMPONENT_DIT, COMPONENT_ENCODER
@@ -197,6 +204,12 @@ def progress_sinks(
         check_cancel()
 
     return ProgressSinks(observer=observer, on_read=on_read if progress_callback is not None else None, on_step=on_step, prepare=prepare)
+
+
+def record_scope(memory_report: MemoryReportSink | None, *, whole_region: bool, canceled: type[BaseException]) -> RecordScope:
+    """The request's memory-record scope over `memory_report` (`None` = no record asked: a scope that emits nothing), recording the wire's `whole_region`; `canceled` is the model's cancel exception."""
+    sink = replace(memory_report, whole_region=bool(whole_region)) if memory_report is not None else None
+    return RecordScope(sink, canceled=(canceled,))
 
 
 def decode_references(pngs: Sequence[bytes], *, max_references: int, owner: str) -> list[Any]:

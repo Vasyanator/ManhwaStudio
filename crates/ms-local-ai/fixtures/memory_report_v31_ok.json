@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "ts": 1793712345.12,
+  "run_id": 1,
+  "first_run_in_process": true,
+  "method": "inpaint.flux3_klein",
+  "owner": "FLUX.3 klein",
+  "model": "flux3_klein",
+  "pipeline_key": "flux3_klein:bf16|cuda:0|auto|float32|/models/flux3_klein",
+  "encoder_key": "flux3_klein_text_encoder:bf16|cuda:0|text|/models/flux3_klein|host_pin=encoder",
+  "outcome": "ok",
+  "error": null,
+  "failure": null,
+  "device": {
+    "name": "AMD Radeon AI PRO R9700",
+    "label": "cuda:0",
+    "gcn_arch": "gfx1201",
+    "capability": "12.0",
+    "total_bytes": 34208743424,
+    "host_device": false
+  },
+  "torch": {
+    "flavour": "rocm",
+    "version": "2.13.0+rocm10.1.0",
+    "hip_version": "10.1.0",
+    "cuda_version": null
+  },
+  "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.42",
+  "tables": {
+    "device_class": "rocm_gfx1201",
+    "calibrated": true,
+    "source": "fitted by tools/large_model_calibration fit from 2 report(s) (fibo2, qwen), AMD Radeon AI PRO R9700, torch 2.13.0+rocm10.1.0"
+  },
+  "request": {
+    "width": 768,
+    "height": 768,
+    "references": [[768, 768]],
+    "prompt_tokens": 41,
+    "steps": 4,
+    "weight_format": "bf16",
+    "encoder_format": "bf16",
+    "encoder_on_cpu": true,
+    "encoder_mode": "text",
+    "lora": false,
+    "encoder_counted": true,
+    "encodes": true,
+    "whole_region": false
+  },
+  "steps": {
+    "requested": {"vram": "auto", "ram": "auto"},
+    "pipeline_admitted": {"vram": "phase", "ram": "keep"},
+    "pipeline_effective": {"vram": "phase", "ram": "keep"},
+    "encoder_admitted": {"vram": "min", "ram": "keep"},
+    "encoder_effective": {"vram": "min", "ram": "keep"}
+  },
+  "forecast": {
+    "admitted": {
+      "device_peak": 13421772800,
+      "host_peak": 22548578304,
+      "host_baseline": 3328599654,
+      "peak_phase": "denoise",
+      "device_overhead": 600834048,
+      "calibrated": true,
+      "device_calibrated": true,
+      "time": {"load_cold_s": 44.6, "load_warm_s": 6.2, "per_step_s": 1.35, "total_s": 54.1},
+      "encoder_counted": true,
+      "encodes": true,
+      "vram": "phase",
+      "ram": "keep"
+    },
+    "final": {
+      "device_peak": 13421772800,
+      "host_peak": 22548578304,
+      "host_baseline": 3328599654,
+      "peak_phase": "denoise",
+      "device_overhead": 600834048,
+      "calibrated": true,
+      "device_calibrated": true,
+      "time": {"load_cold_s": 44.6, "load_warm_s": 6.2, "per_step_s": 1.35, "total_s": 54.1},
+      "encoder_counted": true,
+      "encodes": true,
+      "vram": "phase",
+      "ram": "keep"
+    },
+    "guarded_device_peak": 13824425984,
+    "relaxed": false
+  },
+  "measured": {
+    "device_torch_before": 0,
+    "device_torch_peak": 12348030976,
+    "device_used_before": 1073741824,
+    "device_used_peak": 13958643712,
+    "others_device_start": 0,
+    "others_device_end": 0,
+    "device_overhead_assumed": 600834048,
+    "host_rss_before": 3221225472,
+    "host_rss_peak": 21474836480,
+    "host_rss_end": 20401094656,
+    "others_host_start": 0,
+    "others_host_end": 0,
+    "samples": 1082,
+    "sample_interval_s": 0.05,
+    "concurrent_keys": []
+  },
+  "degrade": {
+    "degraded": false,
+    "reason": null,
+    "retries": 0,
+    "admission_degrade": null,
+    "rungs": [],
+    "floor_recorded": false,
+    "hints": []
+  },
+  "verdict": {
+    "device": {"status": "ok", "severity": "info", "forecast": 13421772800, "actual": 12948865024, "delta": -472907776, "note": "within tolerance"},
+    "host": {"status": "ok", "severity": "info", "forecast": 22548578304, "actual": 21474836480, "delta": -1073741824, "note": "within tolerance"}
+  }
+}
