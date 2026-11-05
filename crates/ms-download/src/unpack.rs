@@ -16,6 +16,9 @@ Key items:
   multi-member staging step.
 - `list_members()`: the regular files of an archive with their sizes, for a consumer that
   learns the member names from the archive itself.
+- `zip_entry_name()` / `ZipEntryName`: the decoded name of a zip entry and its enclosed output
+  path, the shared path-safety rule of extractors that derive output paths from entry names
+  (installer, waifu2x package).
 - `UnpackError`, `ListError`: the typed failures of `stage_members` / `list_members` (each variant names its operation so a
   consumer can map it onto its own localized text).
 
@@ -335,9 +338,11 @@ fn stage_all(archive: &Path, kind: ArchiveKind, wanted: &[WantedMember<'_>]) -> 
             let mut zip = ZipArchive::new(open()?).map_err(|source| UnpackError::ZipRead { source })?;
             for index in 0..zip.len() {
                 let mut file_in_zip = zip.by_index(index).map_err(|source| UnpackError::ZipEntry { index, source })?;
-                let name = file_in_zip.name().to_string();
+                let name = file_in_zip.name().map_err(|source| UnpackError::ZipEntry { index, source })?.into_owned();
                 if let Some(dest) = lookup.get(name.as_str()) {
-                    if file_in_zip.is_dir() {
+                    // Only the real regular file is wanted, as in the tar branches: a symlink entry
+                    // (unix mode `S_IFLNK`) holds its target path, not the library.
+                    if file_in_zip.is_dir() || file_in_zip.is_symlink() {
                         continue;
                     }
                     let digest = write_stream(&mut file_in_zip, &staging_path(dest))?;
@@ -387,7 +392,8 @@ pub fn list_members(archive: &Path, kind: ArchiveKind) -> Result<Vec<(String, u6
                 let entry = zip.by_index_raw(index).map_err(|source| UnpackError::ZipEntry { index, source })?;
                 // `is_file` is false for directories and for symlinks stored with unix modes.
                 if entry.is_file() {
-                    members.push(checked_member(entry.name(), entry.size())?);
+                    let name = entry.name().map_err(|source| UnpackError::ZipEntry { index, source })?;
+                    members.push(checked_member(&name, entry.size())?);
                 }
             }
             Ok(members)
@@ -436,6 +442,71 @@ fn checked_member(name: &str, size: u64) -> Result<(String, u64), ListError> {
 /// because Windows treats `\` as one whatever the archive's origin.
 fn is_safe_member_path(name: &str) -> bool {
     !name.is_empty() && !name.starts_with(['/', '\\']) && !name.contains(':') && !name.split(['/', '\\']).any(|component| component == "..")
+}
+
+/// The decoded name of a zip entry and the path it may be extracted to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipEntryName {
+    /// The entry name as stored (UTF-8, else CP437), for messages and logs.
+    pub name: String,
+    /// The output path relative to the extraction root, or `None` when the name is unsafe and
+    /// the entry must not be written (see [`zip_entry_name`]).
+    pub enclosed: Option<PathBuf>,
+}
+
+/// Decodes the name of `entry` and decides where an extractor that derives output paths from
+/// entry names may write it. The decision is [`enclosed_member_path`]'s and does not depend on
+/// the host OS.
+///
+/// # Errors
+/// The name cannot be decoded (the zip error of `ZipFile::name`).
+pub fn zip_entry_name<R: Read + ?Sized>(entry: &zip::read::ZipFile<'_, R>) -> Result<ZipEntryName, zip::result::ZipError> {
+    let name = entry.name()?.into_owned();
+    let enclosed = enclosed_member_path(&name);
+    Ok(ZipEntryName { name, enclosed })
+}
+
+/// The output path of the archive member `name` relative to the extraction root, or `None` when
+/// the name would leave that root on some supported OS. Host-independent: `/` and `\` both
+/// separate components on every host, `.` and empty components are dropped, `..` is resolved
+/// against the components before it.
+///
+/// Refused: a NUL; a ROOTED name (leading `/` or `\`, also UNC and `\\?\` forms); a drive
+/// prefix (`C:`) as the first component of the name or of the resolved path; a `..` above the
+/// root; a component of only dots and spaces other than `.` / `..` (Win32 strips trailing dots
+/// and spaces, so `.. ` would climb a level there).
+///
+/// Accepted as written, deliberately: components Windows cannot hold as a file name (`:` after
+/// the first component, `<>"|?*`, a trailing dot, `CON` and the other device names). They do
+/// not leave the root; making them representable on Windows is the extractor's job (the
+/// installer's `sanitize_windows_archive_path_component`), and zip 9's own `enclosed_name`,
+/// which refuses them on Windows hosts, is therefore not used.
+fn enclosed_member_path(name: &str) -> Option<PathBuf> {
+    if name.contains('\0') || name.starts_with(['/', '\\']) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for (index, component) in name.split(['/', '\\']).enumerate() {
+        match component {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ if component.trim_end_matches(['.', ' ']).is_empty() => return None,
+            _ if index == 0 && is_drive_prefix(component) => return None,
+            _ => parts.push(component),
+        }
+    }
+    // `a/../c:x` resolves to a path that starts with a drive prefix.
+    if parts.first().is_some_and(|first| is_drive_prefix(first)) {
+        return None;
+    }
+    Some(PathBuf::from(parts.join("/")))
+}
+
+/// Whether `component` starts with a Windows drive prefix: an ASCII letter and `:`.
+fn is_drive_prefix(component: &str) -> bool {
+    matches!(component.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
 /// The tar key of `path`: `\` -> `/`, a leading `./` stripped. GNU-tar-packed archives store

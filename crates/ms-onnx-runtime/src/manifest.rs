@@ -55,7 +55,7 @@ use std::sync::OnceLock;
 /// [`ManifestEntry::version`] (CPU / CoreML / WebGPU on 1.27.0, DirectML on 1.24.4,
 /// CUDA 12 / OpenVINO on 1.24.1, CUDA 13 on 1.27.0). It survives only as the floor
 /// callers fall back to when a build has no entry on the current platform. ONNX
-/// Runtime must stay `>= 1.18` because the pinned `ort` (`2.0.0-rc.12`, `api-18`)
+/// Runtime must stay `>= 1.18` because the pinned `ort` (`2.0.0-rc.15`, `api-18`)
 /// hard-errors on older libraries.
 pub const ORT_VERSION: &str = "1.20.1";
 

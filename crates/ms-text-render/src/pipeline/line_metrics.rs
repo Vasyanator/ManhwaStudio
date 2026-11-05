@@ -169,7 +169,7 @@ impl InlineHeightRoom {
                         let key = (hash_font_id(glyph.font_id), glyph.font_size.to_bits());
                         *face_ascents.entry(key).or_insert_with(|| {
                             font_system
-                                .get_font(glyph.font_id)
+                                .get_font(glyph.font_id, glyph.font_weight)
                                 .map(|font| {
                                     font.as_swash()
                                         .metrics(&[])

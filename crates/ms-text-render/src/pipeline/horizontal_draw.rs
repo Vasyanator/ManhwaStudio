@@ -18,7 +18,7 @@ keep the `raster.rs` bitmap blit.
 
 use crate::glyph_blit::{
     GlyphBox, glyph_needs_bitmap_fallback, glyph_outline_transform, glyph_subpixel_offset,
-    resolve_outline_for_glyph,
+    raster_physical, resolve_outline_for_glyph,
 };
 use crate::raster::{
     RgbaCanvasView, RgbaView, SwashGlyphView, build_glyph_rgba_buffer, draw_scaled_glyph_rgba,
@@ -85,7 +85,7 @@ pub(super) fn build_horizontal_placement(
 ) -> Option<HorizontalGlyphPlacement> {
     let [pos_x, pos_y] = pos;
     let GlyphStyle { scale, faux } = style;
-    let physical = glyph.physical((pos_x, pos_y), 1.0);
+    let physical = raster_physical(glyph, (pos_x, pos_y), 1.0);
     let image = caches.swash.get_image(font_system, physical.cache_key).as_ref()?;
     let glyph_w = image.placement.width as usize;
     let glyph_h = image.placement.height as usize;

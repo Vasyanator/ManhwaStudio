@@ -935,6 +935,7 @@ fn align_seed(
             start: 0,
             end: 1,
             font_size: 10.0,
+            font_weight: fontdb::Weight::NORMAL,
             line_height_opt: None,
             font_id: fontdb::ID::dummy(),
             glyph_id: 0,
@@ -1302,11 +1303,11 @@ fn formula_seeds_for(
         &mut font_system,
         Metrics::new(font_size_px, font_size_px * 1.2),
     );
-    buffer.set_size(&mut font_system, None, None);
+    buffer.set_size(None, None);
     let attrs = Attrs::new()
         .family(Family::Name(family.as_str()))
         .metrics(Metrics::new(font_size_px, font_size_px));
-    buffer.set_text(&mut font_system, text, &attrs, Shaping::Advanced);
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(&mut font_system, false);
 
     let run = buffer.layout_runs().next().expect("one layout run");
@@ -2199,11 +2200,11 @@ fn seed_characterization_matrix() -> Vec<crate::characterization::MatrixRow> {
                         }
                         let font_system = &mut font.font_system;
                         let mut buffer = Buffer::new(font_system, Metrics::new(em, em * 1.2));
-                        buffer.set_size(font_system, None, None);
+                        buffer.set_size(None, None);
                         let attrs = Attrs::new()
                             .family(Family::Name(font.family.as_str()))
                             .metrics(Metrics::new(em, em));
-                        buffer.set_text(font_system, text.text, &attrs, Shaping::Advanced);
+                        buffer.set_text(text.text, &attrs, Shaping::Advanced, None);
                         buffer.shape_until_scroll(font_system, false);
                         let run = buffer.layout_runs().next().expect("one layout run");
                         let mut seeds = seeds_from_run(&run, |glyph| {

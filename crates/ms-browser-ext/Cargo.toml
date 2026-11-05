@@ -22,8 +22,8 @@ thiserror.workspace = true
 
 [build-dependencies]
 # `manifest.json` `key` (base64 DER public key) -> extension id. Only this crate decodes
-# base64 at build time, so the version stays local (Cargo.lock already carries 0.22).
-base64 = "0.22"
+# base64 at build time, so the version stays local (Cargo.lock already carries 0.23).
+base64 = "0.23"
 # Bundle `build_id` = truncated sha256 over the bundled files; extension id = sha256 of the key.
 hex.workspace = true
 sha2.workspace = true
@@ -32,7 +32,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 # The id test re-decodes the manifest key independently of the build script.
-base64 = "0.22"
+base64 = "0.23"
 hex.workspace = true
 sha2.workspace = true
 # Unique, self-removing scratch directories for the install tests.

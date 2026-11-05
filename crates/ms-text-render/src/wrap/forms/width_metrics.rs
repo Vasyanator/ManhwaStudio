@@ -267,8 +267,8 @@ fn measure_pair_units(
     advances: &HashMap<char, u32>,
 ) -> PairUnits {
     let mut buffer = Buffer::new(font_system, Metrics::new(WIDTH_METRIC_EM, WIDTH_METRIC_EM));
-    buffer.set_size(font_system, None, None);
-    buffer.set_text(font_system, pair, attrs, Shaping::Advanced);
+    buffer.set_size(None, None);
+    buffer.set_text(pair, attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
     let model = PairAdvanceModel::new(kerning.custom_kerning);
     let mut width = 0.0f32;
@@ -381,8 +381,8 @@ fn measure_units(font_system: &mut FontSystem, attrs: &Attrs<'_>, text: &str) ->
         return 0;
     }
     let mut buffer = Buffer::new(font_system, Metrics::new(WIDTH_METRIC_EM, WIDTH_METRIC_EM));
-    buffer.set_size(font_system, None, None);
-    buffer.set_text(font_system, text, attrs, Shaping::Advanced);
+    buffer.set_size(None, None);
+    buffer.set_text(text, attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
     buffer
         .layout_runs()

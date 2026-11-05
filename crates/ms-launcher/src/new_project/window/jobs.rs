@@ -954,36 +954,52 @@ pub(super) fn check_test_chapter_site_availability(chapter_url: String) -> TestC
     }
 }
 
+/// The availability probe's agent: every phase (name lookup, connect, each read and write) is
+/// bounded by `TEST_CHAPTER_SITE_CHECK_TIMEOUT` (ureq 3 times the lookup apart from the
+/// connect). 4xx / 5xx come back as responses so the log can quote the body; redirects keep
+/// ureq 2's default of 5 and no proxy is read from the environment.
+#[cfg(not(target_arch = "wasm32"))]
+fn site_check_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_resolve(Some(TEST_CHAPTER_SITE_CHECK_TIMEOUT))
+        .timeout_connect(Some(TEST_CHAPTER_SITE_CHECK_TIMEOUT))
+        .timeout_per_read(Some(TEST_CHAPTER_SITE_CHECK_TIMEOUT))
+        .timeout_per_write(Some(TEST_CHAPTER_SITE_CHECK_TIMEOUT))
+        .max_redirects(5)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .new_agent()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn check_test_chapter_site_availability(chapter_url: String) -> TestChapterAvailabilityResult {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(TEST_CHAPTER_SITE_CHECK_TIMEOUT)
-        .timeout_read(TEST_CHAPTER_SITE_CHECK_TIMEOUT)
-        .timeout_write(TEST_CHAPTER_SITE_CHECK_TIMEOUT)
-        .build();
-    let request = agent.get("https://comic.naver.com/").set(
+    let agent = site_check_agent();
+    let request = agent.get("https://comic.naver.com/").header(
         "User-Agent",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
          (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
     );
     match request.call() {
+        Ok(mut response) if response.status().as_u16() >= 400 => {
+            let status = response.status().as_u16();
+            // The status decides; an unreadable body is named in the log instead of quoted.
+            let body = response.body_mut().read_to_string().unwrap_or_else(|err| format!("<unreadable: {err}>"));
+            TestChapterAvailabilityResult {
+                available: false,
+                chapter_url,
+                log_message: Some(format!("comic.naver.com returned status {status}; body={body}")),
+            }
+        }
         Ok(_) => TestChapterAvailabilityResult {
             available: true,
             chapter_url,
             log_message: None,
         },
-        Err(ureq::Error::Status(status, response)) => TestChapterAvailabilityResult {
+        Err(error) => TestChapterAvailabilityResult {
             available: false,
             chapter_url,
-            log_message: Some(format!(
-                "comic.naver.com returned status {status}; body={}",
-                response.into_string().unwrap_or_default()
-            )),
-        },
-        Err(ureq::Error::Transport(transport)) => TestChapterAvailabilityResult {
-            available: false,
-            chapter_url,
-            log_message: Some(format!("comic.naver.com transport error: {transport}")),
+            log_message: Some(format!("comic.naver.com transport error: {error}")),
         },
     }
 }
@@ -1067,5 +1083,17 @@ pub(super) fn stitch_mode_start_status(mode: StitchSplitMode) -> &'static str {
         StitchSplitMode::ManualCutPreview => t!("launcher.new_project.stitching_manual_progress"),
         StitchSplitMode::AutoCut => t!("launcher.new_project.stitching_auto_progress"),
         StitchSplitMode::HeterogeneousBottoms => t!("launcher.new_project.stitching_uneven_progress"),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod site_check_tests {
+    use super::{TEST_CHAPTER_SITE_CHECK_TIMEOUT, site_check_agent};
+
+    #[test]
+    fn the_probe_agent_bounds_the_name_lookup_and_the_connect() {
+        let timeouts = site_check_agent().config().timeouts();
+        assert_eq!(timeouts.resolve, Some(TEST_CHAPTER_SITE_CHECK_TIMEOUT));
+        assert_eq!(timeouts.connect, Some(TEST_CHAPTER_SITE_CHECK_TIMEOUT));
     }
 }

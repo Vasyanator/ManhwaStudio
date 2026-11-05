@@ -19,8 +19,10 @@ Behavior notes:
   429 still counts); JSON codes 403 / 404 / 408 (daily request, daily / monthly character
   limits) -> `Blocked` with `retry_after` = the service's `Retry-After` cap, so the route cools
   past every in-place wait and the run stops at once instead of re-probing an exhausted quota;
-  a full success -> `Ok`; anything else -> `Neutral`. Nothing here sleeps
-  or retries: waits and cooldowns belong to the limiter.
+  a full success -> `Ok`; anything else -> `Neutral`. Nothing here sleeps; waits and
+  cooldowns belong to the limiter. The only re-send: a detect GET that failed on a closed
+  connection is sent once more under a NEW permit (`http::resend_once_if_stale`, ureq 2's
+  stale-pooled-connection re-send); a translate POST is never re-sent.
 - The translate endpoint answers one `text` entry per `text` form field, in order (verified
   live), so several texts share a request and are mapped back by position; a count mismatch
   fails the whole request's texts.
@@ -133,13 +135,20 @@ struct YandexReply {
     body: String,
 }
 
+/// A transport failure of one request: its localized message and whether the connection was
+/// found closed under it (`http::is_stale_connection`), the one case a GET is re-sent for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct YandexTransportError {
+    message: String,
+    stale_connection: bool,
+}
+
 /// The transport seam: `UreqYandexHttp` in production, a scripted fake in tests.
 trait YandexHttp {
-    /// GET `url` with `query`. `Err` = transport failure (localized message); every HTTP status
-    /// is an `Ok` reply.
-    fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<YandexReply, String>;
+    /// GET `url` with `query`. `Err` = transport failure; every HTTP status is an `Ok` reply.
+    fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<YandexReply, YandexTransportError>;
     /// POST `form` (url-encoded; a name may repeat) to `url` with `query`. Errors as `get`.
-    fn post_form(&self, url: &str, query: &[(&str, &str)], form: &[(&str, &str)]) -> Result<YandexReply, String>;
+    fn post_form(&self, url: &str, query: &[(&str, &str)], form: &[(&str, &str)]) -> Result<YandexReply, YandexTransportError>;
 }
 
 /// The production transport: one `ureq` agent with the shared MT timeouts (STATE S-082),
@@ -155,50 +164,65 @@ impl UreqYandexHttp {
 }
 
 /// Appends every `query` pair to `request`.
-fn with_query(request: ureq::Request, query: &[(&str, &str)]) -> ureq::Request {
+fn with_query<B>(request: ureq::RequestBuilder<B>, query: &[(&str, &str)]) -> ureq::RequestBuilder<B> {
     query.iter().fold(request, |request, (name, value)| request.query(name, value))
 }
 
 impl YandexHttp for UreqYandexHttp {
-    fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<YandexReply, String> {
+    fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<YandexReply, YandexTransportError> {
         read_response(with_query(self.agent.get(url), query).call())
     }
 
-    fn post_form(&self, url: &str, query: &[(&str, &str)], form: &[(&str, &str)]) -> Result<YandexReply, String> {
-        read_response(with_query(self.agent.post(url), query).send_form(form))
+    fn post_form(&self, url: &str, query: &[(&str, &str)], form: &[(&str, &str)]) -> Result<YandexReply, YandexTransportError> {
+        read_response(with_query(self.agent.post(url), query).send_form(form.iter().copied()))
     }
 }
 
-/// Turns a `ureq` outcome into a reply: any HTTP status is `Ok`; a transport failure or an
-/// unreadable SUCCESS body is a localized `Err`. An unreadable ERROR body is logged and replaced
-/// by an empty one, because the status alone classifies such a reply.
-fn read_response(response: Result<ureq::Response, ureq::Error>) -> Result<YandexReply, String> {
-    match response {
-        Ok(resp) => {
-            let status = resp.status();
-            let retry_after = http::retry_after(&resp);
-            let body = resp
-                .into_string()
-                .map_err(|err| tf!("translation.mt.yandex.read_body_error", err = err))?;
-            Ok(YandexReply { status, retry_after, body })
-        }
-        Err(ureq::Error::Status(status, resp)) => {
-            let retry_after = http::retry_after(&resp);
-            let body = resp.into_string().unwrap_or_else(|err| {
-                runtime_log::log_warn(format!("Yandex MT: could not read the body of an HTTP {status} answer (the error is reported without it): {err}"));
-                String::new()
-            });
-            Ok(YandexReply { status, retry_after, body })
-        }
-        Err(ureq::Error::Transport(err)) => Err(tf!("translation.mt.yandex.network_error", err = err)),
-    }
+/// Turns a `ureq` outcome into a reply: any HTTP status is `Ok` (the agent returns 4xx / 5xx as
+/// responses, `http::build_agent`); a transport failure or an unreadable SUCCESS body is a
+/// localized `Err`, marked stale when the connection was found closed. An unreadable ERROR body
+/// (status >= 400) is logged and replaced by an empty one, because the status alone classifies
+/// such a reply.
+fn read_response(response: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<YandexReply, YandexTransportError> {
+    let mut resp = response.map_err(|err| YandexTransportError {
+        message: tf!("translation.mt.yandex.network_error", err = err),
+        stale_connection: http::is_stale_connection(&err),
+    })?;
+    let status = resp.status().as_u16();
+    let retry_after = http::retry_after(&resp);
+    let text = resp.body_mut().read_to_string();
+    let body = if status >= 400 {
+        text.unwrap_or_else(|err| {
+            runtime_log::log_warn(format!("Yandex MT: could not read the body of an HTTP {status} answer (the error is reported without it): {err}"));
+            String::new()
+        })
+    } else {
+        text.map_err(|err| YandexTransportError {
+            message: tf!("translation.mt.yandex.read_body_error", err = err),
+            stale_connection: http::is_stale_connection(&err),
+        })?
+    };
+    Ok(YandexReply { status, retry_after, body })
 }
 
 /// Which endpoint an answer came from (for its "invalid JSON" message).
 #[derive(Debug, Clone, Copy)]
 enum Endpoint {
+    /// The language detection GET.
     Detect,
+    /// The translate POST.
     Translate,
+}
+
+impl Endpoint {
+    /// Whether a request to this endpoint is an idempotent GET, which alone may be re-sent
+    /// after a closed connection.
+    fn is_idempotent(self) -> bool {
+        match self {
+            Self::Detect => true,
+            Self::Translate => false,
+        }
+    }
 }
 
 /// The JSON answers of both endpoints carry a Yandex status `code`.
@@ -380,15 +404,30 @@ impl<H: YandexHttp> YandexSession<H> {
         results.into_iter().map(|result| result.unwrap_or_else(|| Err(MtItemError::failed(t!("translation.mt.yandex.translate_empty_error").to_string())))).collect()
     }
 
-    /// One permit-guarded request: acquire, send, classify, finish the permit.
-    fn exchange<T: YandexAnswer>(&self, call: &MtCall<'_>, endpoint: Endpoint, send: impl FnOnce(&H) -> Result<YandexReply, String>) -> Result<T, MtItemError> {
-        let permit = call.acquire(MtRoute::Yandex).map_err(|err| MtItemError::from_acquire(err, MtService::Yandex))?;
-        let (signal, outcome) = match send(&self.http) {
-            Ok(reply) => classify_reply::<T>(&reply, endpoint),
-            Err(message) => (MtSignal::Neutral, Err(message)),
+    /// One permit-guarded request: acquire, send, classify, finish the permit. A GET endpoint
+    /// (`Endpoint::is_idempotent`) whose request failed on a closed connection is sent once
+    /// more, under a new permit (so cancel, cooldowns and the request budget apply to it).
+    fn exchange<T: YandexAnswer>(&self, call: &MtCall<'_>, endpoint: Endpoint, send: impl Fn(&H) -> Result<YandexReply, YandexTransportError>) -> Result<T, MtItemError> {
+        // The error carries whether it may be re-sent: a stale connection on a GET.
+        let attempt = || -> Result<T, (MtItemError, bool)> {
+            let permit = call.acquire(MtRoute::Yandex).map_err(|err| (MtItemError::from_acquire(err, MtService::Yandex), false))?;
+            let (signal, outcome, stale) = match send(&self.http) {
+                Ok(reply) => {
+                    let (signal, outcome) = classify_reply::<T>(&reply, endpoint);
+                    (signal, outcome, false)
+                }
+                Err(err) => {
+                    let stale = err.stale_connection && endpoint.is_idempotent();
+                    if stale {
+                        runtime_log::log_info(format!("Yandex MT: a {endpoint:?} request lost its connection: {}", err.message));
+                    }
+                    (MtSignal::Neutral, Err(err.message), stale)
+                }
+            };
+            permit.finish(signal);
+            outcome.map_err(|message| (MtItemError::failed(message), stale))
         };
-        permit.finish(signal);
-        outcome.map_err(MtItemError::failed)
+        http::resend_once_if_stale(attempt, |(_, stale)| *stale).map_err(|(err, _)| err)
     }
 
     /// The source language of `text` (lower-case base code, `auto` when Yandex names none).
@@ -600,17 +639,17 @@ mod tests {
     /// sets a cancel flag after the first request.
     struct FakeHttp<'c> {
         clock: &'c FakeClock,
-        replies: RefCell<VecDeque<Result<YandexReply, String>>>,
+        replies: RefCell<VecDeque<Result<YandexReply, YandexTransportError>>>,
         sent: RefCell<Vec<Sent>>,
         cancel_after_first: Option<&'c AtomicBool>,
     }
 
     impl<'c> FakeHttp<'c> {
-        fn new(clock: &'c FakeClock, replies: Vec<Result<YandexReply, String>>) -> Self {
+        fn new(clock: &'c FakeClock, replies: Vec<Result<YandexReply, YandexTransportError>>) -> Self {
             Self { clock, replies: RefCell::new(replies.into()), sent: RefCell::new(Vec::new()), cancel_after_first: None }
         }
 
-        fn record(&self, url: &str, query: &[(&str, &str)], form: &[(&str, &str)]) -> Result<YandexReply, String> {
+        fn record(&self, url: &str, query: &[(&str, &str)], form: &[(&str, &str)]) -> Result<YandexReply, YandexTransportError> {
             let owned = |pairs: &[(&str, &str)]| pairs.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect();
             self.sent.borrow_mut().push(Sent { url: url.to_string(), query: owned(query), form: owned(form), at: self.clock.now() });
             if let Some(cancel) = self.cancel_after_first {
@@ -621,24 +660,28 @@ mod tests {
     }
 
     impl YandexHttp for FakeHttp<'_> {
-        fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<YandexReply, String> {
+        fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<YandexReply, YandexTransportError> {
             self.record(url, query, &[])
         }
 
-        fn post_form(&self, url: &str, query: &[(&str, &str)], form: &[(&str, &str)]) -> Result<YandexReply, String> {
+        fn post_form(&self, url: &str, query: &[(&str, &str)], form: &[(&str, &str)]) -> Result<YandexReply, YandexTransportError> {
             self.record(url, query, form)
         }
     }
 
-    fn reply(status: u16, body: &str) -> Result<YandexReply, String> {
+    fn reply(status: u16, body: &str) -> Result<YandexReply, YandexTransportError> {
         Ok(YandexReply { status, retry_after: None, body: body.to_string() })
     }
 
-    fn detected(lang: &str) -> Result<YandexReply, String> {
+    fn network_error(message: &str, stale_connection: bool) -> Result<YandexReply, YandexTransportError> {
+        Err(YandexTransportError { message: message.to_string(), stale_connection })
+    }
+
+    fn detected(lang: &str) -> Result<YandexReply, YandexTransportError> {
         reply(200, &format!(r#"{{"code":200,"lang":"{lang}"}}"#))
     }
 
-    fn translated(texts: &[&str]) -> Result<YandexReply, String> {
+    fn translated(texts: &[&str]) -> Result<YandexReply, YandexTransportError> {
         let body = serde_json::json!({ "code": 200, "lang": "en-ru", "text": texts });
         reply(200, &body.to_string())
     }
@@ -801,12 +844,76 @@ mod tests {
         let (clock, registry) = FakeClock::registry();
         let cancel = AtomicBool::new(false);
         let call = MtCall::for_run(&registry, &cancel, &ignore_wait);
-        let session = YandexSession { http: FakeHttp::new(&clock, vec![Err("network down".to_string()), translated(&["ok"])]) };
+        let session = YandexSession { http: FakeHttp::new(&clock, vec![network_error("network down", true), translated(&["ok"])]) };
         let failed = run(&session, &call, "en", &["one"]);
         assert_eq!(failed, [Err(MtItemError::failed("network down".to_string()))]);
         assert_eq!(run(&session, &call, "en", &["two"]), [Ok("ok".to_string())]);
         let sent = session.http.sent.borrow();
         assert_eq!(sent[1].at - sent[0].at, Duration::from_secs(1));
+    }
+
+    /// A detect GET that lost its connection is sent once more, under a second permit (the
+    /// limiter's one-second spacing shows between the two sends); the translate follows.
+    #[test]
+    fn a_detect_on_a_closed_connection_is_resent_once_under_a_new_permit() {
+        let (clock, registry) = FakeClock::registry();
+        let cancel = AtomicBool::new(false);
+        let call = MtCall::for_run(&registry, &cancel, &ignore_wait);
+        let session = YandexSession { http: FakeHttp::new(&clock, vec![network_error("reset", true), detected("en"), translated(&["ok"])]) };
+        assert_eq!(run(&session, &call, "auto", &["one"]), [Ok("ok".to_string())]);
+        let sent = session.http.sent.borrow();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[0].url.ends_with("/detect") && sent[1].url.ends_with("/detect"), "{sent:?}");
+        assert_eq!(sent[1].at - sent[0].at, Duration::from_secs(1));
+    }
+
+    /// Only a closed connection on the GET is re-sent: another network error of a detect, and
+    /// a closed connection under the translate POST, fail at once.
+    #[test]
+    fn other_failures_and_posts_are_not_resent() {
+        let (clock, registry) = FakeClock::registry();
+        let cancel = AtomicBool::new(false);
+        let call = MtCall::for_run(&registry, &cancel, &ignore_wait);
+        let session = YandexSession { http: FakeHttp::new(&clock, vec![network_error("timed out", false), network_error("reset", true)]) };
+        assert_eq!(run(&session, &call, "auto", &["one"]), [Err(MtItemError::failed("timed out".to_string()))]);
+        assert_eq!(run(&session, &call, "en", &["two"]), [Err(MtItemError::failed("reset".to_string()))]);
+        assert_eq!(session.http.sent.borrow().len(), 2);
+    }
+
+    /// A Stop between the lost detect and its re-send ends the call: the second acquire is
+    /// refused, nothing more is sent.
+    #[test]
+    fn the_resend_respects_cancel() {
+        let (clock, registry) = FakeClock::registry();
+        let cancel = AtomicBool::new(false);
+        let call = MtCall::for_run(&registry, &cancel, &ignore_wait);
+        let mut http = FakeHttp::new(&clock, vec![network_error("reset", true)]);
+        http.cancel_after_first = Some(&cancel);
+        let session = YandexSession { http };
+        let results = run(&session, &call, "auto", &["one"]);
+        assert_eq!(kinds(&results), [Some(MtItemErrorKind::Cancelled)]);
+        assert_eq!(session.http.sent.borrow().len(), 1);
+    }
+
+    /// The real transport marks a connection the server drops after reading the request as
+    /// stale (so the detect is re-sent), on a loopback socket.
+    #[test]
+    fn the_ureq_transport_marks_a_dropped_connection_stale() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|err| panic!("bind loopback: {err}"));
+        let address = listener.local_addr().unwrap_or_else(|err| panic!("local addr: {err}"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap_or_else(|err| panic!("accept: {err}"));
+            let mut request = [0_u8; 2048];
+            let read = std::io::Read::read(&mut stream, &mut request).unwrap_or_else(|err| panic!("read request: {err}"));
+            assert!(read > 0, "the client sent a request");
+            // Dropped without an answer.
+        });
+        let outcome = UreqYandexHttp::new().get(&format!("http://{address}/detect"), &[("text", "hi")]);
+        server.join().unwrap_or_else(|_| panic!("server thread panicked"));
+        match outcome {
+            Err(err) => assert!(err.stale_connection, "{err:?}"),
+            Ok(reply) => panic!("a dropped connection must fail, got HTTP {}", reply.status),
+        }
     }
 
     #[test]

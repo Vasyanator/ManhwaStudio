@@ -7,7 +7,8 @@ signed (the root `build.rs` signs only the `manhwastudio_rs` binary).
 
 ## Architecture
 Each example is its own crate root that links the `ms-text-render` library and the
-package's `[dev-dependencies]` (`eframe`, `ms-theme`, `ms-platform`, `anyhow`); the
+package's `[dev-dependencies]` (`eframe`, `ms-theme`, `ms-platform`, `anyhow`; `font_corpus`
+also `ms-custom-fonts`, `serde`, `sha2`, `ttf-parser`); the
 library itself stays GUI-free. Heavy rendering in a GUI example runs on a worker thread,
 as it would in the application.
 
@@ -15,6 +16,10 @@ as it would in the application.
 - `render_gallery/`: deterministic golden-image regression harness over the REAL renderer
   (`render_text_to_image`); `test = true` on its `[[example]]` table, so its self-check
   tests run under `cargo test -p ms-text-render`. See `render_gallery/MODULE_README.md`.
+- `font_corpus/`: seeded visual-regression corpus over the REAL renderer across dependency
+  upgrades: every font of `fonts/` (plus `fonts/ui` faces and frozen hybrid custom fonts) x
+  eight layout kinds, `generate` once, `render` per run label, `compare` two runs on decoded
+  pixels; `test = true` on its `[[example]]` table. See `font_corpus/MODULE_README.md`.
 - `text_render_test.rs` + `text_render_test/`: egui tester for cosmic-text rendering and
   text effects over an example-local experimental renderer (`text_render_test/render.rs`,
   mounted with `#[path]`). See `text_render_test/MODULE_README.md`.

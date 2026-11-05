@@ -106,13 +106,13 @@ and `Name("canvas-bubble-unicode")`; the last two names are the constants
   appended as last-resort fallbacks, but a broad-coverage face placed early in `core/`
   would take over text meant for another face. That is exactly the bug the numbering fixes —
   `NotoSerifHentaigana` covers all of ASCII and used to swallow the whole UI.
-- **A file whose PostScript name contains `Emoji` is special to the RENDERER.** cosmic-text's
-  face filter short-circuits to "matches" for such a face regardless of style and stretch
-  (`cosmic-text-0.14.2/src/attrs.rs:322-327`), so `ext/12-NotoEmoji-Regular.ttf` sits in the
-  match set of literally every request. Consequence: a request no other bundled face can
-  serve resolves to Noto Emoji and renders as `.notdef` tofu instead of failing loudly. The
-  renderer guards against that (`crates/ms-text-render/src/font_registry.rs`,
-  `family_has_matching_face`); do not "fix" it by renaming the emoji file.
+- **A file whose PostScript name contains `Emoji` is special to the RENDERER.** cosmic-text
+  sorts such a face FIRST among its last-resort candidates (`not_emoji` heads its match key,
+  `cosmic-text-0.19.0/src/font/system.rs:21-30`), and the renderer's real-style rule admits
+  it for any style (`font_registry::face_serves_real_style`). The renderer therefore serves
+  every non-forbidden `ext` font through its own `NN-`-ordered common chain
+  (`font_base.rs`) and checks real styles per FAMILY (`family_has_matching_face`); do not
+  "fix" either by renaming the emoji file.
 - Keep `core/` small. It is loaded by every window in the app, including the installer.
 - The folders are shipped: the root `.gitignore` is a publication allowlist and
   `!fonts/ui/**` is on it, so anything added here becomes part of the release.

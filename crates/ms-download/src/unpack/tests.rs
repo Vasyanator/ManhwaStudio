@@ -9,7 +9,11 @@ destination, and the busy guard on a shared destination. Unit tests of `stage_me
 zip / tar.gz / tar.zst staging with sizes and digests in `wanted` order, the all-or-nothing
 rule (a missing member removes every temporary), `./` tar-key normalization with symlink and
 directory entries skipped, and the open / read error variants. Unit tests of `list_members`:
-regular files only, keys usable by `stage_members`, unsafe names refused. tar.xz: staging and
+regular files only, keys usable by `stage_members`, unsafe names refused. Unit tests of
+`zip_entry_name` / `enclosed_member_path`: enclosed paths for safe names (Windows-unrepresentable
+ones included), `None` for rooted, drive-prefixed and parent-escaping ones; zip symlink entries
+are not staged.
+tar.xz: staging and
 listing, a truncated or corrupt stream refused after the tar end marker, the decoder memory
 limit.
 
@@ -358,6 +362,101 @@ fn member_path_safety() {
     for unsafe_name in ["", "/etc/passwd", r"\\share\x", r"C:\x", "C:/x", "../x", "a/../../x", r"a\..\x", ".."] {
         assert!(!is_safe_member_path(unsafe_name), "{unsafe_name}");
     }
+}
+
+/// The [`zip_entry_name`] answers for each member name of a zip written at `path`, in order.
+fn entry_names(path: &Path, names: &[&str]) -> Vec<ZipEntryName> {
+    let members: Vec<(&str, &[u8])> = names.iter().map(|name| (*name, b"x".as_slice())).collect();
+    make_zip(path, &members);
+    let file = std::fs::File::open(path).unwrap_or_else(|err| panic!("open {}: {err}", path.display()));
+    let mut zip = ZipArchive::new(file).unwrap_or_else(|err| panic!("read zip: {err}"));
+    // Entry 0 is the `dir/` directory `make_zip` always adds.
+    (1..zip.len())
+        .map(|index| {
+            let entry = zip.by_index(index).unwrap_or_else(|err| panic!("entry {index}: {err}"));
+            zip_entry_name(&entry).unwrap_or_else(|err| panic!("name of entry {index}: {err}"))
+        })
+        .collect()
+}
+
+#[test]
+fn zip_entry_names_are_enclosed_or_refused() {
+    let root = temp_root("ms-download-names-");
+    let safe = ["model.pth", "dir/model.pth", "a/../b.bin", "./c.bin", "bin/a:b.txt", "CON.txt", "dir./x"];
+    let answers = entry_names(&root.path().join("safe.zip"), &safe);
+    let enclosed: Vec<Option<PathBuf>> = answers.iter().map(|answer| answer.enclosed.clone()).collect();
+    let expected = ["model.pth", "dir/model.pth", "b.bin", "c.bin", "bin/a:b.txt", "CON.txt", "dir./x"];
+    assert_eq!(enclosed, expected.iter().map(|path| Some(PathBuf::from(path))).collect::<Vec<_>>());
+    assert_eq!(answers.iter().map(|answer| answer.name.as_str()).collect::<Vec<_>>(), safe);
+
+    // Rooted names (which zip 9 alone would relativize) and parent escapes are refused.
+    let unsafe_names = ["/etc/passwd", r"\\share\x", r"C:\x", "C:/x", "./c:x", "../x", "a/../../x"];
+    let answers = entry_names(&root.path().join("unsafe.zip"), &unsafe_names);
+    for (answer, name) in answers.iter().zip(unsafe_names) {
+        assert_eq!(answer.name, name);
+        assert_eq!(answer.enclosed, None, "{name} must be refused");
+    }
+}
+
+#[test]
+fn enclosed_member_paths() {
+    let accepted = [
+        ("x", "x"),
+        ("a/b", "a/b"),
+        (r"a\b", "a/b"),
+        ("a//b/./c", "a/b/c"),
+        ("a/b/../c", "a/c"),
+        ("dir/", "dir"),
+        ("1: Лента", "1: Лента"),
+        ("ab:x", "ab:x"),
+        ("a/D:x", "a/D:x"),
+        ("bad<name>|?.", "bad<name>|?."),
+        ("dir./x", "dir./x"),
+        ("LPT1/CON.txt", "LPT1/CON.txt"),
+        ("...a", "...a"),
+    ];
+    for (name, path) in accepted {
+        assert_eq!(enclosed_member_path(name), Some(PathBuf::from(path)), "{name}");
+    }
+    for refused in ["/x", r"\x", r"\\server\share\x", r"\\?\C:\x", "C:", "c:x", r"C:\x", "./c:x", "a/../c:x", "..", "a/../..", "../x", "...", "a/.. /b", "a/ /b", "a\0b"] {
+        assert_eq!(enclosed_member_path(refused), None, "{refused:?}");
+    }
+}
+
+#[test]
+fn zip_symlink_entries_are_not_staged() {
+    let root = temp_root("ms-download-stage-");
+    let archive = root.path().join("links.zip");
+    {
+        let file = std::fs::File::create(&archive).unwrap_or_else(|err| panic!("create: {err}"));
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        if let Err(err) = writer.start_file("lib/libreal.so.1", options) {
+            panic!("start_file: {err}");
+        }
+        if let Err(err) = writer.write_all(b"real library") {
+            panic!("write: {err}");
+        }
+        if let Err(err) = writer.add_symlink("lib/libreal.so", "libreal.so.1", options) {
+            panic!("add_symlink: {err}");
+        }
+        if let Err(err) = writer.finish() {
+            panic!("finish: {err}");
+        }
+    }
+    let out = root.path().join("out");
+
+    // A wanted path that only exists as a symlink is missing, like in a tar archive.
+    let link_pairs = [("lib/libreal.so", out.join("libreal.so"))];
+    let err = stage_members(&archive, ArchiveKind::Zip, &wanted(&link_pairs)).err();
+    assert!(matches!(&err, Some(UnpackError::MemberMissing { member }) if member == "lib/libreal.so"), "{err:?}");
+    assert_no_staging(&out);
+
+    // The regular file next to it stages normally.
+    let real_pairs = [("lib/libreal.so.1", out.join("libreal.so.1"))];
+    let staged = stage_members(&archive, ArchiveKind::Zip, &wanted(&real_pairs)).unwrap_or_else(|err| panic!("stage: {err}"));
+    assert_eq!(staged.len(), 1);
+    assert_eq!(read(&staging_path(&out.join("libreal.so.1"))), b"real library");
 }
 
 #[test]

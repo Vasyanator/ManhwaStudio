@@ -11,17 +11,22 @@ edition = "2024"
 # no application config, paths, or download logic — the caller passes in the
 # dylib path and the execution provider.
 [dependencies]
-# `ort` pinned to 2.0.0-rc.12 in load-dynamic mode. `default-features = false`
+# `ort` pinned to 2.0.0-rc.15 in load-dynamic mode. `default-features = false`
 # drops the build-time binary download/link (`download-binaries`, `copy-dylibs`)
 # and the ndarray/tracing extras; the `load-dynamic` feature sets
 # `ort-sys/disable-linking` and makes `ort::init_from(path)` dlopen the
 # onnxruntime library at runtime.
-# `api-18` is the LOWEST api level ort rc.12 compiles at: its built-in EP modules
-# unconditionally reference `OrtApi` fields gated behind `api-18` (e.g. VitisAI),
-# so a lower level fails to build. This sets `ort_sys::ORT_API_VERSION = 18`, i.e.
-# the runtime onnxruntime dylib must be ONNX Runtime >= 1.18.x (an older dylib is
-# rejected by ort's version check; a newer one only warns).
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dynamic", "api-18"] }
+# `api-18` sets `ort_sys::ORT_API_VERSION = 18`, i.e. the runtime onnxruntime dylib
+# must be ONNX Runtime >= 1.18.x (an older dylib is rejected by ort's version check;
+# a newer one only logs). Every pinned row (`ms-onnx-runtime` `ort_manifest.json`,
+# 1.24.1-1.27.0, Android AAR rows included) is newer. Raising it to `api-22`+ would
+# switch ort to canonical EP names (`CUDAExecutionProvider`, ...) at registration.
+# Since rc.13 every `ort::ep::*` struct is compiled only behind its cargo feature: the
+# list below is exactly the EPs `OrtRuntime` registers (CUDA, TensorRT, DirectML,
+# CoreML, OpenVINO, WebGPU, XNNPACK). Under `disable-linking` the ort-sys build script
+# returns before linking or downloading, so these features add no build-time binary;
+# platform gating stays in `OrtRuntime::load`.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-18", "cuda", "tensorrt", "directml", "coreml", "openvino", "webgpu", "xnnpack"] }
 ms-log = { path = "../ms-log" }
 # Matches the root crate's image version; used by the Phase 1 inference
 # pre/post-processing that this foundation crate is being set up for.

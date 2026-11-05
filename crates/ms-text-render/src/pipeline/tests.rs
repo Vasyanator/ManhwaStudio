@@ -498,11 +498,11 @@ fn fixture_run_layout_with_custom_kerning(
 
     let em = params.font_size_px;
     let mut buffer = Buffer::new(&mut font_system, Metrics::new(em, em * 1.2));
-    buffer.set_size(&mut font_system, None, None);
+    buffer.set_size(None, None);
     let attrs = Attrs::new()
         .family(Family::Name(family.as_str()))
         .metrics(Metrics::new(em, em));
-    buffer.set_text(&mut font_system, text, &attrs, Shaping::Advanced);
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(&mut font_system, false);
 
     let mut caches = super::GlyphCaches::new();
@@ -2065,11 +2065,11 @@ fn inline_height_room_follows_the_stretched_glyphs_own_face() {
     // measured the way `InlineHeightRoom::measure` measures it.
     let ink_rise = |font_system: &mut FontSystem, family: &str, text: &str| -> f32 {
         let mut probe = Buffer::new(font_system, Metrics::new(em, em));
-        probe.set_size(font_system, None, None);
+        probe.set_size(None, None);
         let attrs = Attrs::new()
             .family(Family::Name(family))
             .metrics(Metrics::new(em, em));
-        probe.set_text(font_system, text, &attrs, Shaping::Advanced);
+        probe.set_text(text, &attrs, Shaping::Advanced, None);
         probe.shape_until_scroll(font_system, false);
         let glyphs: Vec<_> = probe
             .layout_runs()
@@ -2113,9 +2113,8 @@ fn inline_height_room_follows_the_stretched_glyphs_own_face() {
         .family(Family::Name(families[1].as_str()))
         .metrics(Metrics::new(em, em));
     let mut buffer = Buffer::new(&mut font_system, Metrics::new(em, em));
-    buffer.set_size(&mut font_system, None, None);
+    buffer.set_size(None, None);
     buffer.set_rich_text(
-        &mut font_system,
         [("Ab", opening_attrs.clone()), ("Cd", stretched_attrs)],
         &opening_attrs,
         Shaping::Advanced,
@@ -2309,8 +2308,8 @@ fn inline_height_room_grows_by_real_ink_not_face_ascent() {
     );
     assert_eq!(parsed.plain_text, "xx");
     let mut buffer = Buffer::new(&mut font_system, Metrics::new(em, em));
-    buffer.set_size(&mut font_system, None, None);
-    buffer.set_text(&mut font_system, parsed.plain_text.as_str(), &attrs, Shaping::Advanced);
+    buffer.set_size(None, None);
+    buffer.set_text(parsed.plain_text.as_str(), &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(&mut font_system, false);
 
     // The two candidate measurements for the same glyph, side by side.
@@ -2329,7 +2328,7 @@ fn inline_height_room_grows_by_real_ink_not_face_ascent() {
     .map(|outline| (-outline.local_bbox().0[1]).max(0.0))
     .expect("`x` has an outline");
     let face_ascent = font_system
-        .get_font(glyph.font_id)
+        .get_font(glyph.font_id, glyph.font_weight)
         .map(|font| font.as_swash().metrics(&[]).scale(em).ascent)
         .expect("fixture face metrics");
     assert!(
@@ -3312,16 +3311,12 @@ fn extra_info_centers_stay_in_bounds_under_formula_rotation() {
 /// explicit faux slant — on a font that ships no italic face must render,
 /// not panic.
 ///
-/// Before the guard this reached cosmic-text with `Style::Italic` in the
-/// attrs. `Style` is a HARD `Attrs::matches` filter
-/// (`cosmic-text-0.14.2/src/attrs.rs:322-327`) and the whole fallback
-/// iteration is built from that filtered set, so the upright-only fixture and
-/// the upright-only bundled base left it EMPTY and
-/// `shape.rs:274 .expect("no default font found")` panicked. (With the
-/// shipped `fonts/ui/ext/12-NotoEmoji-Regular.ttf` present the set is not
-/// empty — the emoji exemption keeps that one face in — and the failure mode
-/// is a full-run `.notdef` tofu render instead; see
-/// `font_registry::the_emoji_exemption_makes_a_database_wide_match_check_useless`.)
+/// Without the guard the shaper receives `Style::Italic` for a family that has
+/// no italic face. Depending on how the shaper matches faces that has meant an
+/// empty match set and a panic, a full-run `.notdef` tofu render, or (today) the
+/// upright face marked `FAKE_ITALIC`, which the renderer strips, i.e. silently
+/// upright text. The guard (`font_registry::family_has_matching_face`) routes the
+/// request to the renderer's own faux italic instead.
 /// A panic here is doubly bad: `with_leased_font_system` has no Drop guard,
 /// so it also leaks the leased `FontSystem` out of the pool.
 #[test]
@@ -3782,11 +3777,11 @@ fn tracked_font_run_layout(
     let font_system = &mut font.font_system;
     let em = params.font_size_px;
     let mut buffer = Buffer::new(font_system, Metrics::new(em, em * 1.2));
-    buffer.set_size(font_system, None, None);
+    buffer.set_size(None, None);
     let attrs = Attrs::new()
         .family(Family::Name(font.family.as_str()))
         .metrics(Metrics::new(em, em));
-    buffer.set_text(font_system, text, &attrs, Shaping::Advanced);
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
 
     let mut caches = super::GlyphCaches::new();
@@ -4411,3 +4406,84 @@ fn tracking_basis_is_floored_at_half_the_em_on_the_pen() {
     );
 }
 
+/// A text ending in `\n` renders exactly like the same text without it, in every layout
+/// family: Normal, vertical, Formula and CustomVectorLines.
+///
+/// `trim_extra_spaces` keeps a trailing line feed, and cosmic-text (since 0.19)
+/// `Buffer::set_text` appends an EMPTY last line for a text that ends in one, where 0.14
+/// did not. That empty line must not reach the image: same size, same content origin,
+/// same pixels, same extra-info centers.
+#[test]
+fn a_trailing_line_feed_changes_nothing_in_any_layout_mode() {
+    let mut normal = base_params();
+    normal.text = "Hello\nworld".to_string();
+    normal.width_px = 320;
+    normal.extra_info = RenderExtraInfoRequest {
+        mean_center: true,
+        median_center: true,
+    };
+
+    let mut vertical = normal.clone();
+    vertical.text_line_mode = TextLineMode::Vertical;
+
+    let mut formula = normal.clone();
+    formula.text_layout_mode = TextLayoutMode::Formula;
+    formula.formula_layout = TextFormulaLayoutParams {
+        x_expr: "t * w".to_string(),
+        y_expr: "0".to_string(),
+        rotation_expr: "0".to_string(),
+        use_tangent_rotation: false,
+        ..TextFormulaLayoutParams::default()
+    };
+
+    let mut vector_lines = normal.clone();
+    vector_lines.text_layout_mode = TextLayoutMode::CustomVectorLines;
+    vector_lines.vector_lines_layout = TextVectorLinesLayoutParams {
+        width_px: 320,
+        height_px: 160,
+        lines: [50.0f32, 110.0]
+            .into_iter()
+            .map(|y| TextVectorLine {
+                points: vec![
+                    TextVectorPoint { x: 8.0, y },
+                    TextVectorPoint { x: 160.0, y },
+                    TextVectorPoint { x: 312.0, y },
+                ],
+                corner_smoothing_px: 16.0,
+                text_direction: TextVectorLineTextDirection::LeftToRight,
+                distance_mode: TextVectorLineDistanceMode::ByLineLength,
+                flip_text: false,
+            })
+            .collect(),
+        ..TextVectorLinesLayoutParams::default()
+    };
+
+    for (mode, params) in [
+        ("normal", normal),
+        ("vertical", vertical),
+        ("formula", formula),
+        ("vector_lines", vector_lines),
+    ] {
+        let mut with_lf = params.clone();
+        with_lf.text.push('\n');
+        let plain = render_text_to_image(&params, None)
+            .unwrap_or_else(|err| panic!("{mode}: plain render failed: {err}"));
+        let trailing = render_text_to_image(&with_lf, None)
+            .unwrap_or_else(|err| panic!("{mode}: trailing-LF render failed: {err}"));
+        assert!(
+            alpha_box(plain.width, plain.height, &plain.rgba).is_some(),
+            "{mode}: precondition, the render must ink pixels"
+        );
+        assert_eq!(
+            (plain.width, plain.height, plain.content_origin_x, plain.content_origin_y),
+            (trailing.width, trailing.height, trailing.content_origin_x, trailing.content_origin_y),
+            "{mode}: a trailing line feed must not change the canvas"
+        );
+        assert!(plain.rgba == trailing.rgba, "{mode}: a trailing line feed must not change the pixels");
+        assert_eq!(
+            (plain.extra.mean_center, plain.extra.median_center),
+            (trailing.extra.mean_center, trailing.extra.median_center),
+            "{mode}: a trailing line feed must not change the extra-info centers"
+        );
+    }
+}

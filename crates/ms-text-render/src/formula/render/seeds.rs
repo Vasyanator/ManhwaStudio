@@ -14,6 +14,7 @@ Key functions:
 */
 
 use crate::font_registry::CustomKerningMap;
+use crate::glyph_blit::raster_physical;
 use crate::vector::OutlineCache;
 use crate::inline_styles::InlineGlyphOffset;
 use crate::pair_advance::{
@@ -481,7 +482,7 @@ fn glyph_ink_profile(
     glyph: &LayoutGlyph,
     font_size_px: f32,
 ) -> GlyphInkProfile {
-    let physical = glyph.physical((-glyph.x, font_size_px), 1.0);
+    let physical = raster_physical(glyph, (-glyph.x, font_size_px), 1.0);
     let Some(image) = cache.get_image(font_system, physical.cache_key) else {
         return GlyphInkProfile::fallback(glyph.w.max(font_size_px * 0.5), font_size_px);
     };

@@ -21,7 +21,9 @@ Key functions:
 Notes:
 Native only (not compiled on wasm). Blocking: worker threads only. A request already in flight
 cannot be aborted. Requests that carry a key never follow redirects (a custom key header would
-otherwise travel to the redirect target); unauthenticated requests do. Timeouts, caps, the
+otherwise travel to the redirect target); unauthenticated requests do (up to 5 hops). Both
+agents return every HTTP status as a response (`http_status_as_error(false)`), read no proxy
+from the environment, and never re-send a request themselves (ureq 3 has no built-in retry). Timeouts, caps, the
 retry loop, polling and the key-origin decision per request belong to the caller (the
 image-edit executor); this file never logs and never sees a key it was not handed.
 */
@@ -59,8 +61,12 @@ pub trait HttpTransport {
     fn send(&self, request: &HttpRequestSpec, auth: Option<(AuthScheme, &str)>, options: SendOptions) -> Result<HttpResponse, HttpError>;
 }
 
+/// Redirect hops the anonymous agent follows (the default of `ureq` 2, kept).
+const ANONYMOUS_REDIRECTS: u32 = 5;
+
 /// The production transport over two `ureq` agents: one that never follows redirects (for
-/// requests carrying a key) and one that does (unauthenticated downloads).
+/// requests carrying a key) and one that does (unauthenticated downloads). Both return every
+/// HTTP status as a response and read no proxy from the environment.
 #[derive(Debug)]
 pub struct UreqTransport {
     keyed: ureq::Agent,
@@ -72,7 +78,13 @@ impl UreqTransport {
     /// `SendOptions::timeout`).
     #[must_use]
     pub fn new(connect: Duration) -> Self {
-        Self { keyed: ureq::AgentBuilder::new().timeout_connect(connect).redirects(0).build(), anonymous: ureq::AgentBuilder::new().timeout_connect(connect).build() }
+        // `HttpTransport` hands every status to the caller, so no status is an error here.
+        // ureq 3 reads the proxy environment by default; these agents never did (a plain-http
+        // user endpoint would otherwise hand its key to the proxy).
+        let base = || ureq::Agent::config_builder().timeout_connect(Some(connect)).http_status_as_error(false).proxy(None);
+        // The keyed agent returns a 3xx as the response (a custom key header would otherwise
+        // travel to the redirect target; `max_redirects(0)` never follows and never errors).
+        Self { keyed: base().max_redirects(0).build().new_agent(), anonymous: base().max_redirects(ANONYMOUS_REDIRECTS).build().new_agent() }
     }
 }
 
@@ -80,37 +92,59 @@ impl HttpTransport for UreqTransport {
     fn send(&self, request: &HttpRequestSpec, auth: Option<(AuthScheme, &str)>, options: SendOptions) -> Result<HttpResponse, HttpError> {
         let agent = if auth.is_some() { &self.keyed } else { &self.anonymous };
         let method = match request.method {
-            HttpMethod::Get => "GET",
-            HttpMethod::Post => "POST",
-            HttpMethod::Put => "PUT",
-            HttpMethod::Delete => "DELETE",
+            HttpMethod::Get => ureq::http::Method::GET,
+            HttpMethod::Post => ureq::http::Method::POST,
+            HttpMethod::Put => ureq::http::Method::PUT,
+            HttpMethod::Delete => ureq::http::Method::DELETE,
         };
-        let mut builder = agent.request(method, &request.url).timeout(options.timeout);
-        for (name, value) in &request.headers {
-            builder = builder.set(name, value);
+        let mut builder = ureq::http::Request::builder().method(method).uri(request.url.as_str());
+        let mut headers: Vec<(&str, String)> = request.headers.iter().map(|(name, value)| (*name, value.clone())).collect();
+        match auth {
+            Some((AuthScheme::Bearer, key)) => headers.push(("Authorization", format!("Bearer {key}"))),
+            Some((AuthScheme::Header(name), key)) => headers.push((name, key.to_string())),
+            Some((AuthScheme::KeyPrefix(prefix), key)) => headers.push(("Authorization", format!("{prefix} {key}"))),
+            None => {}
         }
-        builder = match auth {
-            Some((AuthScheme::Bearer, key)) => builder.set("Authorization", &format!("Bearer {key}")),
-            Some((AuthScheme::Header(name), key)) => builder.set(name, key),
-            Some((AuthScheme::KeyPrefix(prefix), key)) => builder.set("Authorization", &format!("{prefix} {key}")),
-            None => builder,
-        };
-        let result = match &request.body {
-            HttpBody::Empty => builder.call(),
+        let body = match &request.body {
+            HttpBody::Empty => None,
             HttpBody::Json(value) => {
                 let bytes = serde_json::to_vec(value).map_err(|error| HttpError::RequestBuild { detail: error.to_string() })?;
-                builder.set("Content-Type", "application/json").send_bytes(&bytes)
+                headers.push(("Content-Type", "application/json".to_string()));
+                Some(bytes)
             }
-            HttpBody::Multipart(form) => builder.set("Content-Type", &form.content_type).send_bytes(&form.bytes),
+            HttpBody::Multipart(form) => {
+                headers.push(("Content-Type", form.content_type.clone()));
+                Some(form.bytes.clone())
+            }
         };
-        let response = match result {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(transport)) => return Err(transport_error(&transport, options.stage)),
+        // An unusable URL or header is `Network`, as ureq reported it when sending (only a
+        // body that cannot be serialized is `RequestBuild`).
+        let invalid = |detail: String| HttpError::Network { detail };
+        // A later header replaces an earlier one of the same name (any letter case), as the
+        // auth and content type did over the caller's headers with ureq 2's `set`.
+        // `headers_mut` is `None` only when the URL was already rejected; `body` reports that.
+        if let Some(map) = builder.headers_mut() {
+            for (name, value) in &headers {
+                let name = ureq::http::HeaderName::try_from(*name).map_err(|error| invalid(error.to_string()))?;
+                let value = ureq::http::HeaderValue::try_from(value.as_str()).map_err(|error| invalid(error.to_string()))?;
+                map.insert(name, value);
+            }
+        }
+        // `timeout_global` bounds the whole exchange, body read included (ureq 2's per-request
+        // `timeout`). POST / PUT without a body still send `Content-Length: 0`.
+        let result = match body {
+            Some(bytes) => agent.run(agent.configure_request(builder.body(bytes).map_err(|error| invalid(error.to_string()))?).timeout_global(Some(options.timeout)).build()),
+            None if matches!(request.method, HttpMethod::Post | HttpMethod::Put) => {
+                agent.run(agent.configure_request(builder.body(Vec::new()).map_err(|error| invalid(error.to_string()))?).timeout_global(Some(options.timeout)).build())
+            }
+            None => agent.run(agent.configure_request(builder.body(()).map_err(|error| invalid(error.to_string()))?).timeout_global(Some(options.timeout)).build()),
         };
-        let status = response.status();
-        let content_type = response.header("Content-Type").map(str::to_string);
+        let response = result.map_err(|error| transport_error(&error, options.stage))?;
+        let status = response.status().as_u16();
+        let content_type = response.headers().get("Content-Type").and_then(|value| value.to_str().ok()).map(str::to_string);
         let mut body = Vec::new();
-        response.into_reader().take(options.cap.saturating_add(1)).read_to_end(&mut body).map_err(|error| io_error(&error, options.stage))?;
+        // `into_reader` is unlimited; the caller's cap is applied here.
+        response.into_body().into_reader().take(options.cap.saturating_add(1)).read_to_end(&mut body).map_err(|error| io_error(&error, options.stage))?;
         if u64::try_from(body.len()).map_or(true, |len| len > options.cap) {
             return Err(HttpError::BodyTooLarge { limit_bytes: options.cap });
         }
@@ -118,18 +152,25 @@ impl HttpTransport for UreqTransport {
     }
 }
 
-/// Maps a `ureq` transport failure: a timed-out socket is `Timeout`, the rest `Network`.
-fn transport_error(transport: &ureq::Transport, stage: &'static str) -> HttpError {
-    let timed_out = std::error::Error::source(transport).and_then(|source| source.downcast_ref::<std::io::Error>()).is_some_and(|error| matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock));
-    if timed_out { HttpError::Timeout { stage: stage.to_string() } } else { HttpError::Network { detail: transport.to_string() } }
-}
-
-/// Maps a body read failure the same way.
-fn io_error(error: &std::io::Error, stage: &'static str) -> HttpError {
-    match error.kind() {
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => HttpError::Timeout { stage: stage.to_string() },
+/// Maps a failed `ureq` call: any timeout is `Timeout`, everything else `Network`.
+fn transport_error(error: &ureq::Error, stage: &'static str) -> HttpError {
+    match error {
+        ureq::Error::Timeout(_) => HttpError::Timeout { stage: stage.to_string() },
+        ureq::Error::Io(io) if is_timeout_kind(io.kind()) => HttpError::Timeout { stage: stage.to_string() },
         _ => HttpError::Network { detail: error.to_string() },
     }
+}
+
+/// Maps a body read failure the same way. ureq's body reader reports its own errors (a
+/// timeout among them) as an `io::Error` wrapping the `ureq::Error`.
+fn io_error(error: &std::io::Error, stage: &'static str) -> HttpError {
+    let wrapped_timeout = error.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()).is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)));
+    if wrapped_timeout || is_timeout_kind(error.kind()) { HttpError::Timeout { stage: stage.to_string() } } else { HttpError::Network { detail: error.to_string() } }
+}
+
+/// Socket timeout kinds (unix reports `WouldBlock`, Windows `TimedOut`).
+fn is_timeout_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(kind, std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
 }
 
 /// Whether a failed request with `method` may be sent again. Only GET (status polls,
@@ -238,7 +279,123 @@ pub fn log_body(body: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{auth_allowed, log_body};
+    use super::{HttpTransport, SendOptions, UreqTransport, auth_allowed, log_body};
+    use crate::http::{AuthScheme, HttpBody, HttpError, HttpMethod, HttpRequestSpec};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    /// Serves `replies` (raw HTTP, one per connection, each written after the request head and
+    /// any `Content-Length` body were read) on a loopback port; returns the base URL and a
+    /// handle yielding each request (head and body, lossy text).
+    fn serve(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|err| panic!("bind loopback: {err}"));
+        let address = listener.local_addr().unwrap_or_else(|err| panic!("local addr: {err}"));
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap_or_else(|err| panic!("accept: {err}"));
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if raw.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    let read = stream.read(&mut chunk).unwrap_or_else(|err| panic!("read request: {err}"));
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                }
+                seen.push(String::from_utf8_lossy(&raw).to_string());
+                if reply.is_empty() {
+                    // An empty reply stalls: hold the connection past the client's timeout.
+                    std::thread::sleep(Duration::from_millis(1500));
+                } else {
+                    stream.write_all(reply.as_bytes()).unwrap_or_else(|err| panic!("write: {err}"));
+                }
+            }
+            seen
+        });
+        (format!("http://{address}"), server)
+    }
+
+    fn options(timeout: Duration, cap: u64) -> SendOptions {
+        SendOptions { timeout, cap, stage: "test" }
+    }
+
+    fn spec(method: HttpMethod, url: String, body: HttpBody, auth: Option<AuthScheme>) -> HttpRequestSpec {
+        HttpRequestSpec { method, url, headers: vec![("Accept", "application/json".to_string())], body, auth }
+    }
+
+    /// A keyed request never follows a redirect: the 3xx comes back as the response, so the
+    /// key header can never reach the redirect target; error statuses are responses too.
+    #[test]
+    fn keyed_requests_return_redirects_and_error_statuses_unfollowed() {
+        let (base, server) = serve(vec![
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"error\":\"no\"}".to_string(),
+        ]);
+        let transport = UreqTransport::new(Duration::from_secs(5));
+        let body = HttpBody::Json(serde_json::json!({"prompt": "x"}));
+        let redirect = transport
+            .send(&spec(HttpMethod::Post, format!("{base}/v1/edit"), body, Some(AuthScheme::Header("x-api-key"))), Some((AuthScheme::Header("x-api-key"), "sk-test")), options(Duration::from_secs(5), 1024))
+            .unwrap_or_else(|err| panic!("a 302 is a response: {err}"));
+        let refused = transport
+            .send(&spec(HttpMethod::Get, format!("{base}/v1/status"), HttpBody::Empty, Some(AuthScheme::Bearer)), Some((AuthScheme::Bearer, "sk-test")), options(Duration::from_secs(5), 1024))
+            .unwrap_or_else(|err| panic!("a 401 is a response: {err}"));
+        let seen = server.join().unwrap_or_else(|_| panic!("server thread panicked"));
+        assert_eq!(redirect.status, 302);
+        assert_eq!(refused.status, 401);
+        assert_eq!(refused.content_type.as_deref(), Some("application/json"));
+        assert_eq!(refused.body, br#"{"error":"no"}"#);
+        assert_eq!(seen.len(), 2, "the redirect must not be followed: {seen:?}");
+        let post = seen[0].to_ascii_lowercase();
+        assert!(post.starts_with("post /v1/edit "), "{post}");
+        assert!(post.contains("\r\nx-api-key: sk-test\r\n"), "{post}");
+        assert!(post.contains("\r\ncontent-type: application/json\r\n"), "{post}");
+        assert!(post.ends_with(r#"{"prompt":"x"}"#), "{post}");
+        let get = seen[1].to_ascii_lowercase();
+        assert!(get.contains("\r\nauthorization: bearer sk-test\r\n"), "{get}");
+        assert!(!get.contains("content-length"), "a GET without a body sends none: {get}");
+    }
+
+    /// An unauthenticated download follows a redirect and is capped by the caller's limit.
+    #[test]
+    fn anonymous_requests_follow_redirects_and_respect_the_cap() {
+        let (base, server) = serve(vec![
+            "HTTP/1.1 302 Found\r\nLocation: /file.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".to_string(),
+        ]);
+        let transport = UreqTransport::new(Duration::from_secs(5));
+        let followed = transport.send(&spec(HttpMethod::Get, format!("{base}/signed"), HttpBody::Empty, None), None, options(Duration::from_secs(5), 10)).unwrap_or_else(|err| panic!("the download completes: {err}"));
+        let capped = transport.send(&spec(HttpMethod::Get, format!("{base}/big"), HttpBody::Empty, None), None, options(Duration::from_secs(5), 9));
+        let seen = server.join().unwrap_or_else(|_| panic!("server thread panicked"));
+        assert_eq!(followed.status, 200);
+        assert_eq!(followed.body, b"0123456789");
+        assert!(seen[1].starts_with("GET /file.png "), "{seen:?}");
+        assert!(matches!(capped, Err(HttpError::BodyTooLarge { limit_bytes: 9 })), "{capped:?}");
+    }
+
+    /// The per-request timeout ends a stalled exchange as `Timeout`; a PUT without a body
+    /// still announces `Content-Length: 0`.
+    #[test]
+    fn a_stalled_exchange_is_a_timeout_and_empty_puts_send_a_zero_length() {
+        let (base, server) = serve(vec![String::new()]);
+        let transport = UreqTransport::new(Duration::from_secs(5));
+        let result = transport.send(&spec(HttpMethod::Put, format!("{base}/cancel"), HttpBody::Empty, None), None, options(Duration::from_millis(300), 1024));
+        let seen = server.join().unwrap_or_else(|_| panic!("server thread panicked"));
+        assert!(matches!(&result, Err(HttpError::Timeout { stage }) if stage == "test"), "{result:?}");
+        assert!(seen[0].to_ascii_lowercase().contains("\r\ncontent-length: 0\r\n"), "{seen:?}");
+    }
 
     #[test]
     fn the_key_goes_only_to_the_base_url_origin() {

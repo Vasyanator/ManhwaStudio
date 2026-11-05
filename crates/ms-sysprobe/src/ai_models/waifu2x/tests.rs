@@ -281,6 +281,34 @@ fn extraction_rejects_unsafe_entries_and_publishes_nothing() {
 }
 
 #[test]
+fn extraction_rejects_absolute_entries() {
+    let root = temp_root();
+    let archive = root.path().join("pkg.zip");
+    fs::write(&archive, zip_bytes(&[("Lin/lib.so", b"library"), ("/Lin/evil.so", b"x")])).unwrap_or_else(|err| panic!("{err}"));
+    let error = extract_package(&archive, root.path(), "gen-test", &AtomicBool::new(false), &mut no_progress);
+    assert!(matches!(&error, Err(Waifu2xInstallError::UnsafeEntry { entry, .. }) if entry == "/Lin/evil.so"), "{error:?}");
+    assert!(!root.path().join("gen-test").exists());
+    assert!(!root.path().join(ACTIVE_MARKER).exists());
+}
+
+#[test]
+fn extraction_rejects_symlink_entries() {
+    let root = temp_root();
+    let archive = root.path().join("pkg.zip");
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    writer.start_file("Lin/lib.so.1", options).unwrap_or_else(|err| panic!("{err}"));
+    writer.write_all(b"library").unwrap_or_else(|err| panic!("{err}"));
+    writer.add_symlink("Lin/lib.so", "lib.so.1", options).unwrap_or_else(|err| panic!("{err}"));
+    fs::write(&archive, writer.finish().unwrap_or_else(|err| panic!("{err}")).into_inner()).unwrap_or_else(|err| panic!("{err}"));
+    let error = extract_package(&archive, root.path(), "gen-test", &AtomicBool::new(false), &mut no_progress);
+    assert!(matches!(&error, Err(Waifu2xInstallError::UnsafeEntry { entry, .. }) if entry == "Lin/lib.so"), "{error:?}");
+    assert!(fs::symlink_metadata(root.path().join(".staging/Lin/lib.so")).is_err(), "the link is not written");
+    assert!(!root.path().join("gen-test").exists());
+    assert!(!root.path().join(ACTIVE_MARKER).exists());
+}
+
+#[test]
 fn extraction_honours_cancel() {
     let root = temp_root();
     let archive = root.path().join("pkg.zip");

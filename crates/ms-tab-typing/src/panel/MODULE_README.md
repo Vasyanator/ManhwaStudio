@@ -1512,19 +1512,20 @@ session long before this call.
   style geometrically). Changing one side without the other silently sizes the enumerated
   forms against a face that is never rendered. That request is ADDITIONALLY gated by
   availability (`metric_real_face_availability`): this path's `FontSystem` is a throwaway
-  with an EMPTY fontdb holding only the selected font FILE, so it probes that db (the exact
-  set cosmic-text can match) and SKIPS an override the file cannot satisfy, keeping the
-  selected face and logging a `runtime_log` warning naming the font and the requested
-  style. The metric therefore never requests a face the loaded file does not provide and
-  CANNOT panic — cosmic-text 0.14.2 treats weight as a ranking key but STYLE as an exact
-  `Attrs::matches` filter, so an unsatisfiable Italic request used to leave the fallback
-  iterator empty and abort the GUI thread (`shape.rs` `expect("no default font found")`).
-  The probe mirrors `Attrs::matches` (style + stretch, emoji faces always admitted) and
-  runs the weight check under the style that will actually be requested, since cosmic-text
-  filters by style before ranking by weight. REMAINING divergence from the renderer: the
-  renderer's pooled `FontSystem` carries the whole system font database and can match a
-  same-family Bold/Italic face living in ANOTHER file, which this empty-db metric cannot
-  see; likewise a file whose heaviest face is Semibold reports no Bold. In those cases the
+  with an EMPTY fontdb holding only the selected font FILE, so it probes that db and SKIPS
+  an override the file cannot satisfy, keeping the selected face and logging a
+  `runtime_log` warning naming the font and the requested style. The probe decides with
+  the renderer's own real-style rule, `ms_text_render::face_serves_real_style` (exact
+  style + stretch, emoji faces admitted), the rule of the renderer's
+  `family_has_matching_face` / `family_has_face_of_requested_weight` guards, so the two
+  cannot drift; it runs the weight check under the style that will actually be requested.
+  Why it matters: cosmic-text (since 0.17) ranks style instead of filtering it, so an
+  unsatisfiable Italic request would quietly measure the upright face while the renderer
+  synthesizes faux italic. (Only an empty database can still reach cosmic-text's
+  `shape.rs` `expect`; this one always holds the selected file.) REMAINING divergence: the
+  renderer's pooled `FontSystem` (bundled `fonts/ui` stack + registered fonts) can match a
+  same-family Bold/Italic face living in ANOTHER registered file, which this one-file
+  metric cannot see; likewise a file whose heaviest face is Semibold reports no Bold. In those cases the
   metric measures the selected face, so its widths are a lower-fidelity approximation for
   real-face bold/italic (never a crash, and faux styles stay exact).
 - The built-in formula-preset NAMES in `presets_io.rs::default_text_tab_formula_presets`

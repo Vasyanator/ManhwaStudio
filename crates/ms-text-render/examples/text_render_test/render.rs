@@ -25,8 +25,8 @@ FILE OVERVIEW: crates/ms-text-render/examples/text_render_test/render.rs
 */
 
 use cosmic_text::{
-    Align, Attrs, Buffer, Family, FontSystem, LayoutGlyph, Metrics, Shaping, Stretch, Style,
-    SwashCache, SwashContent, Weight, fontdb,
+    Align, Attrs, Buffer, CacheKeyFlags, Family, FontSystem, LayoutGlyph, Metrics, PhysicalGlyph,
+    Shaping, Stretch, Style, SwashCache, SwashContent, Weight, fontdb,
 };
 use hyphenation::{Hyphenator, Language, Load, Standard};
 use image::RgbaImage;
@@ -37,6 +37,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const SOFT_HYPHEN: char = '\u{00AD}';
+
+/// `glyph.physical(offset, scale)` without cosmic-text's synthetic 14° skew
+/// (`CacheKeyFlags::FAKE_ITALIC`), the same rule as the renderer's crate-private
+/// `glyph_blit::raster_physical`: production never draws that skew, so this harness
+/// must not either.
+fn raster_physical(glyph: &LayoutGlyph, offset: (f32, f32), scale: f32) -> PhysicalGlyph {
+    let mut physical = glyph.physical(offset, scale);
+    physical.cache_key.flags.remove(CacheKeyFlags::FAKE_ITALIC);
+    physical
+}
 
 #[derive(Debug, Clone)]
 pub struct TextRenderParams {
@@ -160,7 +170,7 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
         &mut font_system,
         Metrics::new(font_size_px, base_line_height_px),
     );
-    buffer.set_size(&mut font_system, Some(width_px as f32), None);
+    buffer.set_size(Some(width_px as f32), None);
     let mut attrs = Attrs::new();
     if let Some(name) = selected_face.family_name.as_deref() {
         attrs = attrs.family(Family::Name(name));
@@ -174,11 +184,10 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
     if let Some(stretch) = selected_face.stretch {
         attrs = attrs.stretch(stretch);
     }
-    // `Style::Italic` is a HARD `Attrs::matches` filter in cosmic-text, and the
-    // render base above ships only UPRIGHT faces. Asking for an italic no
-    // registered family can serve therefore does not degrade — it takes the
-    // selected font out of the run entirely (tofu, or an empty match set and the
-    // `shape.rs` "no default font found" panic). This diagnostic has no
+    // The render base above ships only UPRIGHT faces, and cosmic-text keeps an
+    // upright face for an italic request it cannot serve, marked `FAKE_ITALIC` —
+    // a skew this harness strips (`raster_physical`), exactly like production. So
+    // the request would silently render upright. This diagnostic has no
     // faux-italic synthesis of its own (the production renderer degrades to
     // `faux_italic_slant_deg` instead), so the honest answer here is a visible
     // error rather than a silently wrong picture.
@@ -191,8 +200,8 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
             params.font_path.display()
         )
     };
-    // The WEIGHT half of the same guard. Weight never empties the `Attrs::matches`
-    // set, but cosmic-text's primary pick requires `font_weight_diff == 0` and does
+    // The WEIGHT half of the same guard. cosmic-text's primary pick requires
+    // `font_weight_diff == 0` (or a variable `wght` axis covering it) and does
     // not rank down inside the family, so `Weight::BOLD` on a family without a 700
     // face silently jumps the run into whatever family HAS one (on the bundled base:
     // `Noto Sans Bold`) and, because the weight-filtered fallback passes drop every
@@ -287,7 +296,6 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
                 Some((text_slice, span_attrs))
             });
             buffer.set_rich_text(
-                &mut font_system,
                 spans_iter,
                 &attrs,
                 Shaping::Advanced,
@@ -295,10 +303,10 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
             );
         } else {
             buffer.set_text(
-                &mut font_system,
                 layout_text.as_str(),
                 &attrs,
                 Shaping::Advanced,
+                None,
             );
             if let Some(alignment) = justify_alignment {
                 for line in buffer.lines.iter_mut() {
@@ -309,10 +317,10 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
         }
     } else {
         buffer.set_text(
-            &mut font_system,
             layout_text.as_str(),
             &attrs,
             Shaping::Advanced,
+            None,
         );
         if let Some(alignment) = justify_alignment {
             for line in buffer.lines.iter_mut() {
@@ -334,7 +342,7 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
         let line_offset_y = line_idx as f32 * extra_line_spacing_px;
 
         for glyph in run.glyphs.iter() {
-            let physical = glyph.physical((line_offset_x as f32, run.line_y + line_offset_y), 1.0);
+            let physical = raster_physical(glyph, (line_offset_x as f32, run.line_y + line_offset_y), 1.0);
             let Some(image) = cache.get_image(&mut font_system, physical.cache_key) else {
                 continue;
             };
@@ -353,7 +361,7 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
         {
             let hyphen_offset_x = line_offset_x as f32 + trailing_hyphen_x(&run);
             let hyphen_physical =
-                hyphen_glyph.physical((hyphen_offset_x, run.line_y + line_offset_y), 1.0);
+                raster_physical(hyphen_glyph, (hyphen_offset_x, run.line_y + line_offset_y), 1.0);
             if let Some(image) = cache.get_image(&mut font_system, hyphen_physical.cache_key) {
                 let x = hyphen_physical.x + image.placement.left;
                 let y = hyphen_physical.y - image.placement.top;
@@ -410,7 +418,7 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
         let line_offset_y = line_idx as f32 * extra_line_spacing_px;
 
         for glyph in run.glyphs.iter() {
-            let physical = glyph.physical((line_offset_x as f32, run.line_y + line_offset_y), 1.0);
+            let physical = raster_physical(glyph, (line_offset_x as f32, run.line_y + line_offset_y), 1.0);
             let Some(image) = cache.get_image(&mut font_system, physical.cache_key) else {
                 continue;
             };
@@ -459,7 +467,7 @@ pub fn render_text_to_image(params: &TextRenderParams) -> Result<RenderedTextIma
         {
             let hyphen_offset_x = line_offset_x as f32 + trailing_hyphen_x(&run);
             let hyphen_physical =
-                hyphen_glyph.physical((hyphen_offset_x, run.line_y + line_offset_y), 1.0);
+                raster_physical(hyphen_glyph, (hyphen_offset_x, run.line_y + line_offset_y), 1.0);
             if let Some(image) = cache.get_image(&mut font_system, hyphen_physical.cache_key) {
                 let draw_x = hyphen_physical.x + image.placement.left + x_offset;
                 let draw_y = hyphen_physical.y - image.placement.top + y_offset;
@@ -1441,8 +1449,8 @@ fn measure_word_width_px(
         font_system,
         Metrics::new(font_size_px.max(1.0), line_height_px.max(1.0)),
     );
-    measure.set_size(font_system, None, None);
-    measure.set_text(font_system, word, attrs, Shaping::Advanced);
+    measure.set_size(None, None);
+    measure.set_text(word, attrs, Shaping::Advanced, None);
     measure.shape_until_scroll(font_system, false);
     measure
         .layout_runs()
@@ -1597,8 +1605,8 @@ fn build_hard_hyphen_glyph(
         font_system,
         Metrics::new(font_size_px.max(1.0), line_height_px.max(1.0)),
     );
-    buffer.set_size(font_system, None, None);
-    buffer.set_text(font_system, "-", attrs, Shaping::Advanced);
+    buffer.set_size(None, None);
+    buffer.set_text("-", attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
     buffer
         .layout_runs()

@@ -74,10 +74,11 @@ pub enum Waifu2xInstallError {
     /// The downloaded archive is not a readable zip.
     #[error("failed to parse waifu2x zip archive '{}': {source}", path.display())]
     ReadArchive { path: PathBuf, source: ZipError },
-    /// Entry number `index` could not be read.
+    /// Entry number `index` could not be read, or its name not decoded.
     #[error("failed to access entry {index} in '{}': {source}", path.display())]
     ReadEntry { index: usize, path: PathBuf, source: ZipError },
-    /// An entry would land outside the archive root.
+    /// An entry would land outside the archive root, its name is absolute, or it is a
+    /// symbolic link.
     #[error("unsafe waifu2x zip entry '{entry}' in '{}'", path.display())]
     UnsafeEntry { entry: String, path: PathBuf },
     /// The staging tree could not be prepared.
@@ -173,7 +174,8 @@ pub(super) fn download_package(
 ///
 /// The active generation is never written: a stale `.staging/` is incomplete by definition and is
 /// deleted at the next start, and nothing becomes available before the marker switch. Entries
-/// escaping the archive root are rejected.
+/// escaping the archive root or carrying an absolute name are rejected
+/// (`ms_download::unpack::zip_entry_name`), and so are symbolic-link entries.
 ///
 /// # Errors
 /// A [`Waifu2xInstallError`] for an unreadable archive, an unsafe entry, a filesystem failure, or
@@ -196,8 +198,16 @@ pub(super) fn extract_package(archive_path: &Path, root: &Path, generation: &str
             return Err(Waifu2xInstallError::Cancelled);
         }
         let mut entry = archive.by_index(index).map_err(|source| Waifu2xInstallError::ReadEntry { index, path: archive_path.to_path_buf(), source })?;
-        let Some(relative_path) = entry.enclosed_name() else {
-            return Err(Waifu2xInstallError::UnsafeEntry { entry: entry.name().to_owned(), path: archive_path.to_path_buf() });
+        let entry_name = ms_download::unpack::zip_entry_name(&entry).map_err(|source| Waifu2xInstallError::ReadEntry { index, path: archive_path.to_path_buf(), source })?;
+        // A symlink entry holds its target path as data; written as a file it would replace a
+        // library with that text, and nothing validates the tree before the generation switch,
+        // so the archive is refused (the pinned package holds none).
+        if entry.is_symlink() {
+            ms_log::runtime_log::log_error(format!("{LOG_TAG} waifu2x archive '{}' entry {index} ('{}') is a symbolic link; refused", archive_path.display(), entry_name.name));
+            return Err(Waifu2xInstallError::UnsafeEntry { entry: entry_name.name, path: archive_path.to_path_buf() });
+        }
+        let Some(relative_path) = entry_name.enclosed else {
+            return Err(Waifu2xInstallError::UnsafeEntry { entry: entry_name.name, path: archive_path.to_path_buf() });
         };
         let output_path = staging.join(relative_path);
         if entry.is_dir() {
@@ -208,7 +218,7 @@ pub(super) fn extract_package(archive_path: &Path, root: &Path, generation: &str
             }
             let write_error = |source: io::Error| Waifu2xInstallError::WriteFile { path: output_path.clone(), source };
             let mut output = File::create(&output_path).map_err(write_error)?;
-            io::copy(&mut entry, &mut output).map_err(|source| Waifu2xInstallError::ExtractFile { entry: entry.name().to_owned(), path: output_path.clone(), source })?;
+            io::copy(&mut entry, &mut output).map_err(|source| Waifu2xInstallError::ExtractFile { entry: entry_name.name.clone(), path: output_path.clone(), source })?;
             // Durable before the publishing rename below.
             output.sync_all().map_err(write_error)?;
         }

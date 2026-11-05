@@ -1940,7 +1940,13 @@ fn scan_zip_archive(
         if !entry.is_file() {
             continue;
         }
-        let name = entry.name().replace('\\', "/");
+        let name = entry
+            .name()
+            .map_err(|err| WorkerError {
+                user_message: t!("launcher.psd_import.read_zip_error").to_string(),
+                log_message: format!("failed to decode the name of zip entry {index}: {err}"),
+            })?
+            .replace('\\', "/");
         // Archive members are plain strings; reuse the same extension rule as the
         // filesystem paths so ZIP does not drift from the other three scanners.
         if !is_importable_source_path(Path::new(&name)) {

@@ -4,7 +4,7 @@ File: crates/ms-ai-api/src/http/multipart.rs
 Purpose:
 A pure `multipart/form-data` body builder (RFC 7578) for the crate's REST clients whose API
 takes form uploads (image-edit `OpenAI`-shaped `/images/edits`, Ideogram). The HTTP client in
-use (`ureq` 2) has none.
+use (`ureq` 3) builds multipart bodies only behind a feature this workspace does not enable.
 
 Key structures:
 - MultipartForm (builder), MultipartBody (finished bytes + content type)

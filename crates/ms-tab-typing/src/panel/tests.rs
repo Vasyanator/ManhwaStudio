@@ -4758,8 +4758,8 @@ paths change.
         );
 
         // Real bold: the metric FontSystem holds an empty fontdb plus the one selected
-        // FILE, so a Regular-only file has no Bold face to match and cosmic-text falls
-        // back to it (weight is a ranking key, not a `Attrs::matches` filter). The
+        // FILE, so a Regular-only file has no Bold face and the availability probe keeps
+        // the Regular request (`ms_text_render::face_serves_real_style` + exact weight). The
         // widths are therefore the Regular ones here too — documented, not asserted as
         // desirable; see this module's note on the metric FontSystem.
         state.faux_bold = false;
@@ -4773,9 +4773,9 @@ paths change.
         );
     }
 
-    /// Regression: a REAL italic request against an upright-only font FILE used to reach
-    /// cosmic-text with an empty match set (style is an `Attrs::matches` filter, unlike
-    /// weight) and panic on the GUI thread at `shape.rs` `expect("no default font found")`.
+    /// Regression: a REAL italic request against an upright-only font FILE must not reach
+    /// the metric's shaper (it once emptied the match set and panicked); the availability
+    /// probe keeps it off, so the metric measures the face the renderer draws.
     #[test]
     fn advanced_form_glyph_widths_survive_real_italic_on_upright_only_font() {
         use forms::LineWidthMetric;

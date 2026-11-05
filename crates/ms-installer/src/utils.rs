@@ -23,7 +23,10 @@ Main responsibilities:
 - provision ONLY the Python environment for the installer's environment-repair mode
   (`run_environment_repair_worker`): no app archive, executable, icon, shortcut, registry or
   elevation work, and no destruction of an existing working environment;
-- sanitize ZIP entry path components that are invalid on Windows before writing files;
+- sanitize ZIP entry path components that are invalid on Windows before writing files, skip
+  unsafe entry names (rule: `ms_download::unpack::zip_entry_name`), refuse an archive holding a
+  symlink entry, and apply only the `0o777` bits of an entry's unix mode (a failed chmod fails
+  the extraction);
 - sequence the Windows integration inside install and uninstall (`finalize_windows_post_install`,
   `run_windows_uninstall_worker`): the records themselves (registry entries, shortcuts,
   elevation probe and UAC relaunch) are owned by `ms_os_integration::windows`; this file only
@@ -2048,15 +2051,29 @@ fn copy_launcher_to_install_dir(
         tf!("installer.utils.copy_exe_error", source = source.display(), target = target.display(), e = e)
     })?;
 
-    if let Ok(meta) = fs::metadata(&source) {
-        let _ = fs::set_permissions(&target, meta.permissions());
-    }
+    // `fs::copy` already carries the permission bits over; re-applying them is a second
+    // attempt, so a failure here only costs a warning (the copy itself succeeded).
+    carry_permissions_best_effort(&source, &target);
 
     send_console_line(
         tx,
         tf!("installer.utils.copied_exe_log", source = source.display(), target = target.display()),
     );
     Ok(())
+}
+
+/// Re-applies the permissions of `source` to its fresh copy `target`, logging (never
+/// returning) a failure to read or apply them. Only for copies made with `fs::copy`, which
+/// already carried the permission bits over, so a failure leaves the copy usable.
+fn carry_permissions_best_effort(source: &Path, target: &Path) {
+    let applied = fs::metadata(source).and_then(|meta| fs::set_permissions(target, meta.permissions()));
+    if let Err(e) = applied {
+        ms_log::runtime_log::log_warn(format!(
+            "[installer] could not carry the permissions of '{}' over to '{}': {e}",
+            source.display(),
+            target.display()
+        ));
+    }
 }
 
 fn paths_point_to_same_file(left: &Path, right: &Path) -> bool {
@@ -2299,10 +2316,9 @@ pub(super) fn replace_executable_with_local_file(source: &Path, target: &Path) -
         return Err(tf!("installer.utils.replace_stage_copy_error", source = source.display(), staged = staged.display(), e = e));
     }
     // Carry the source's mode over so a Unix copy stays executable. On Windows permissions
-    // come from the directory ACL, so a failure here changes nothing and is not worth an abort.
-    if let Ok(metadata) = fs::metadata(source) {
-        let _ = fs::set_permissions(&staged, metadata.permissions());
-    }
+    // come from the directory ACL, so a failure here changes nothing and is not worth an abort
+    // (on Unix `fs::copy` already copied the bits); it is logged.
+    carry_permissions_best_effort(source, &staged);
 
     if let Err(e) = fs::rename(&staged, target) {
         // Same reasoning as above: drop the staging file, keep the rename error.
@@ -3676,9 +3692,27 @@ fn extract_zip(
         let mut entry = zip
             .by_index(i)
             .map_err(|e| tf!("installer.utils.read_zip_entry_error", i = i, e = e))?;
-        let rel = match entry.enclosed_name() {
-            Some(path) => path.to_path_buf(),
-            None => continue,
+        let entry_name = ms_download::unpack::zip_entry_name(&entry)
+            .map_err(|e| tf!("installer.utils.read_zip_entry_error", i = i, e = e))?;
+        // A symlink entry holds its target path as data: written as a file it could replace a
+        // required executable or library with that text. Nothing after the extraction checks
+        // the release tree file by file, so the archive is refused instead of skipping it.
+        if entry.is_symlink() {
+            ms_log::runtime_log::log_error(format!(
+                "[installer] extract_zip: '{}' entry {i} ('{}') is a symbolic link; archive refused",
+                archive_path.display(),
+                entry_name.name
+            ));
+            return Err(tf!(
+                "installer.utils.read_zip_entry_error",
+                i = i,
+                e = zip::result::ZipError::UnsupportedArchive("symbolic link entries are not supported")
+            ));
+        }
+        // An unsafe name (absolute, drive-prefixed, escaping with `..`) is skipped, never
+        // written outside `target_dir`; the rule is `zip_entry_name`'s.
+        let Some(rel) = entry_name.enclosed else {
+            continue;
         };
         let out_path = target_dir.join(archive_entry_relative_output_path(&rel));
 
@@ -3698,12 +3732,8 @@ fn extract_zip(
         }
 
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Some(mode) = entry.unix_mode() {
-                let perms = fs::Permissions::from_mode(mode);
-                let _ = fs::set_permissions(&out_path, perms);
-            }
+        if let Some(mode) = entry.unix_mode() {
+            apply_extracted_unix_mode(&out_path, mode)?;
         }
 
         let stage = i as f32 / total as f32;
@@ -3725,6 +3755,29 @@ fn extract_zip(
     );
 
     Ok(())
+}
+
+/// Applies the permission bits of an extracted zip entry's unix `mode` to `out_path`.
+///
+/// Only the `0o777` bits are kept: set-user-ID, set-group-ID and sticky bits from an archive
+/// never reach the installed tree (the type bits are dropped as well; `chmod` ignores them).
+/// A failure fails the extraction: the release archive carries the executable bits of the
+/// program and its helpers, and an install that lost them cannot start.
+///
+/// # Errors
+/// The localized `installer.utils.extract_out_path_error` naming `out_path` and the OS error;
+/// the failure is logged with the mode.
+#[cfg(unix)]
+fn apply_extracted_unix_mode(out_path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let permission_bits = mode & 0o777;
+    fs::set_permissions(out_path, fs::Permissions::from_mode(permission_bits)).map_err(|e| {
+        ms_log::runtime_log::log_error(format!(
+            "[installer] extract_zip: set_permissions({permission_bits:o}) on '{}' failed: {e}",
+            out_path.display()
+        ));
+        tf!("installer.utils.extract_out_path_error", out_path = out_path.display(), e = e)
+    })
 }
 
 fn archive_entry_relative_output_path(path: &Path) -> PathBuf {
@@ -4511,5 +4564,120 @@ mod tests {
     fn powershell_single_quotes_are_doubled() {
         assert_eq!(super::escape_ps_single_quote("a'b''c"), "a''b''''c");
         assert_eq!(super::escape_ps_single_quote("plain"), "plain");
+    }
+
+    /// A stored zip of `(name, unix permissions, bytes)` files.
+    fn zip_with_modes(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, mode, bytes) in entries {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .unix_permissions(*mode);
+            writer.start_file(*name, options).expect("start_file");
+            writer.write_all(bytes).expect("write entry");
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    /// Rewrites the unix mode of every central-directory record of `zip` to `mode` (regular
+    /// file type bits included). `unix_permissions` masks to `0o777`, so special bits can only
+    /// be planted in the bytes, like a hostile archive would carry them.
+    #[cfg(unix)]
+    fn plant_unix_mode(zip: &mut [u8], mode: u32) {
+        const CENTRAL_SIGNATURE: [u8; 4] = [b'P', b'K', 1, 2];
+        let mut planted = 0;
+        let mut pos = 0;
+        while pos + 46 <= zip.len() {
+            if zip[pos..pos + 4] == CENTRAL_SIGNATURE {
+                // "Version made by" high byte 3 = Unix; external attributes at +38, mode in the
+                // high 16 bits.
+                zip[pos + 5] = 3;
+                zip[pos + 38..pos + 42].copy_from_slice(&((0o100_000 | mode) << 16).to_le_bytes());
+                planted += 1;
+                pos += 46;
+            } else {
+                pos += 1;
+            }
+        }
+        assert!(planted > 0, "no central directory record found");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_zip_entries_never_keep_special_mode_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("release.zip");
+        let mut bytes = zip_with_modes(&[("bin/tool", 0o755, b"#!/bin/sh\n")]);
+        plant_unix_mode(&mut bytes, 0o4755);
+        std::fs::write(&archive, &bytes).expect("write archive");
+        let target = dir.path().join("out");
+        let (tx, _rx) = std::sync::mpsc::channel();
+
+        super::extract_zip(&archive, &target, &tx, "test", 0.0, 1.0).expect("extraction must succeed");
+
+        let mode = std::fs::metadata(target.join("bin/tool")).expect("extracted file").permissions().mode();
+        assert_eq!(mode & 0o7777, 0o755, "SUID must be dropped, the executable bits kept (mode {mode:o})");
+    }
+
+    #[test]
+    fn rooted_and_escaping_zip_entries_are_not_extracted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("release.zip");
+        let bytes = zip_with_modes(&[("/abs.txt", 0o644, b"a"), ("../up.txt", 0o644, b"u"), ("ok.txt", 0o644, b"k")]);
+        std::fs::write(&archive, &bytes).expect("write archive");
+        let target = dir.path().join("out");
+        let (tx, _rx) = std::sync::mpsc::channel();
+
+        super::extract_zip(&archive, &target, &tx, "test", 0.0, 1.0).expect("extraction must succeed");
+
+        assert_eq!(std::fs::read(target.join("ok.txt")).expect("safe entry"), b"k");
+        assert!(!target.join("abs.txt").exists(), "an absolute entry must not be relocated into the target");
+        assert!(!dir.path().join("up.txt").exists(), "a parent-escaping entry must not be written");
+    }
+
+    /// Names Windows cannot hold are extracted, under their sanitized form on Windows and as
+    /// written elsewhere; only traversal, rooted and drive-prefixed names are refused.
+    #[test]
+    fn windows_unrepresentable_zip_entries_are_extracted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("release.zip");
+        let bytes = zip_with_modes(&[("bin/a:b.txt", 0o644, b"colon"), ("CON.txt", 0o644, b"device"), ("dir./x", 0o644, b"dot")]);
+        std::fs::write(&archive, &bytes).expect("write archive");
+        let target = dir.path().join("out");
+        let (tx, _rx) = std::sync::mpsc::channel();
+
+        super::extract_zip(&archive, &target, &tx, "test", 0.0, 1.0).expect("extraction must succeed");
+
+        let expected: [(&str, &[u8]); 3] = if cfg!(target_os = "windows") {
+            [("bin/a_b.txt", b"colon"), ("CON.txt_", b"device"), ("dir/x", b"dot")]
+        } else {
+            [("bin/a:b.txt", b"colon"), ("CON.txt", b"device"), ("dir./x", b"dot")]
+        };
+        for (path, content) in expected {
+            assert_eq!(std::fs::read(target.join(path)).expect(path), content, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_zip_with_a_symlink_entry_is_refused_and_the_link_not_written() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("release.zip");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("bin/real", options).expect("start_file");
+        writer.write_all(b"binary").expect("write entry");
+        writer.add_symlink("bin/tool", "real", options).expect("add_symlink");
+        let bytes = writer.finish().expect("finish zip").into_inner();
+        std::fs::write(&archive, &bytes).expect("write archive");
+        let target = dir.path().join("out");
+        let (tx, _rx) = std::sync::mpsc::channel();
+
+        let result = super::extract_zip(&archive, &target, &tx, "test", 0.0, 1.0);
+
+        assert!(result.is_err(), "a symlink entry must refuse the archive");
+        assert!(std::fs::symlink_metadata(target.join("bin/tool")).is_err(), "the link must not be written in any form");
     }
 }

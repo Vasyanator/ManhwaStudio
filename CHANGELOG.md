@@ -30,6 +30,8 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Cloud region editor uses «Post-processing»** — the «Blending into the page» section of «AI editing (API)» is replaced by the same «Post-processing» as the local region editor: an inward soft edge on the painted mask and colour matching, an empty mask changing the whole region with colours matched to its edges. The old «Widen mask» and «Soften edge» values are not carried over.
 - **The «AI removal (AOT)» tool is gone** — AOT now lives in the AI region editor's «No prompt» section, with its working-size setting kept between sessions. As with LaMa, «Process» stays off until a mask is painted.
 - **Memory forecast of FLUX and the other large models** — the RAM / VRAM line in «Memory and speed» now shows exactly the forecast the run is checked against. The VRAM figure is usually lower than before (the text encoder's and the model's peaks no longer add up, as they never occur together), but with «Maximum speed» it is higher by the size of the text encoder kept on the card, which was missing before.
+- **Downloads and certificate errors** — a model, runtime or chapter download that fails on an invalid TLS certificate now reports the error at once instead of retrying for several minutes. Model downloads also honour `NO_PROXY` next to `HTTP_PROXY` / `HTTPS_PROXY`.
+- **File dialogs on Linux** — open / save / folder dialogs go through the desktop portal via the system D-Bus library and fall back to `zenity` when the portal is unavailable.
 
 ### Fixes
 
@@ -42,11 +44,15 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Thickness of region-frame marks** — the marks brush size is now the stroke width: size 1 draws one pixel, and a Ctrl+drag rectangle has walls exactly that thick (they were more than twice as thick, and small dots looked like crosses). The brush ring shows the real width.
 - **Quick chapter download from sites behind Cloudflare** — when a site answers with a Cloudflare bot check, the quick downloader now says so and suggests a mirror or the advanced downloader instead of showing a bare "error 403". Chapters from nelomanga, natomanga, manganato and mangakakalot are fetched from another mirror of the same site automatically when one of them is behind such a check.
 - **List of supported sites** — the quick downloader's list of supported sites is always current after an update; it used to stay as it was on the first launch. The list is now sorted by name and also opens from a new «Supported sites» line with a help icon under the link field; it stays open while the mouse is over it, scrolls when it is long, and its text can be selected and copied.
+- **WebGPU adapter choice for built-in OCR** — the graphics card and the D3D12 / Vulkan backend chosen for the WebGPU accelerator are now actually used; before, the built-in ONNX runtime silently ignored them and always took the default adapter.
+- **Missing characters in italic and condensed fonts** — symbols a selected italic, bold-italic or condensed font lacks (₽, arrows, Greek, Korean, Chinese, ★♪) are now drawn from the bundled fallback fonts instead of empty boxes or gaps. On bold and other non-regular weights, some symbols such as ❤ now come from the emoji font.
+- **Rare characters in the text renderer** — Armenian, Greek, Hebrew and Oriya characters added in Unicode 17, and the Jurchen and Proto-Cuneiform scripts, are drawn from the bundled fallback fonts instead of empty boxes.
 
 ### Technical
 
 - **Memory forecast log** — after every FLUX.2 Klein, FLUX.3 Klein, Fibo and Qwen Image generation, `memory-last.log` (the previous session in `memory-previous.log`) records the RAM and VRAM forecast, the memory actually used, the graphics card, the PyTorch build, the model and its formats, the memory steps and the region size. A forecast that was too low, or far too high, is marked as an error there, and `last.log` gets one short line about it.
 - **AI backend log from an external backend** — when the AI backend was started outside this copy of the program (by hand or by another open copy), its log lines now reach `last.log` and the backend panel, marked `[remote]`.
+- **Dependency update** — libraries updated, closing known vulnerabilities in TLS, HTTP/2, zstd and ZIP handling; the bundled SQLite is 3.54, the built-in ONNX runtime binding gets over 30 memory-safety fixes, and archive extraction refuses absolute paths, path escapes and symbolic links and never keeps setuid bits.
 
 ---
 
@@ -82,6 +88,8 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Облачный редактор области использует «Постобработку»** — раздел «Вклейка в страницу» в «ИИ редактировании (API)» заменён той же «Постобработкой», что и в локальном редакторе области: мягкий край внутрь закрашенной маски и подбор цвета, а пустая маска меняет всю область с подбором цвета по её краям. Прежние значения расширения маски и растушёвки не переносятся.
 - **Инструмент «AI удаление (AOT)» убран** — AOT теперь в разделе «Без промпта» ИИ-редактора области, а его рабочий размер сохраняется между сеансами. Как и у LaMa, «Обработать» недоступна, пока маска не нарисована.
 - **Прогноз памяти FLUX и других больших моделей** — строка RAM / VRAM в «Память и скорость» теперь показывает ровно тот прогноз, с которым сверяется запуск. VRAM обычно ниже прежнего (пики текстового энкодера и модели больше не складываются: они никогда не бывают одновременно), но при «Максимум скорости» выше на размер оставленного на видеокарте энкодера, которого раньше в прогнозе не было.
+- **Загрузки и ошибки сертификата** — загрузка модели, рантайма или главы, упавшая на недействительном TLS-сертификате, теперь сразу сообщает об ошибке, а не повторяет попытки несколько минут. Загрузка моделей также учитывает `NO_PROXY` рядом с `HTTP_PROXY` / `HTTPS_PROXY`.
+- **Диалоги файлов в Linux** — окна открытия, сохранения и выбора папки работают через портал рабочего стола с помощью системной библиотеки D-Bus, а если портала нет, через `zenity`.
 
 ### Исправления
 
@@ -94,8 +102,12 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Толщина меток в рамке редактора области** — размер кисти меток теперь равен ширине штриха: размер 1 рисует один пиксель, а у прямоугольника по Ctrl+перетаскиванию стенки ровно такой толщины (раньше они были больше чем вдвое толще, а мелкие точки выглядели крестиками). Кольцо кисти показывает настоящую ширину.
 - **Быстрая загрузка главы с сайтов за Cloudflare** — если сайт отвечает проверкой Cloudflare (защитой от ботов), быстрый выкачиватель теперь так и пишет и предлагает зеркало или продвинутый выкачиватель вместо голой «ошибки 403». Главы с nelomanga, natomanga, manganato и mangakakalot автоматически скачиваются с другого зеркала того же сайта, если одно из них закрыто такой проверкой.
 - **Список поддерживаемых сайтов** — список сайтов быстрого выкачивателя после обновления всегда актуален; раньше он оставался таким, каким был при первом запуске. Теперь список отсортирован по названию и открывается также со строки «Поддерживаемые сайты» со значком подсказки под полем ссылки; он не исчезает, пока на нём курсор, прокручивается, если длинный, а его текст можно выделить и скопировать.
+- **Выбор WebGPU-адаптера для встроенного OCR** — выбранная видеокарта и бэкенд D3D12 / Vulkan для ускорителя WebGPU теперь действительно применяются; раньше встроенный ONNX-рантайм молча их игнорировал и всегда брал адаптер по умолчанию.
+- **Недостающие символы в курсивных и узких шрифтах** — символы, которых нет в выбранном курсивном, жирном курсивном или узком шрифте (₽, стрелки, греческие, корейские, китайские, ★♪), теперь рисуются встроенными запасными шрифтами, а не пустыми квадратами или пропусками. На жирном и других нестандартных начертаниях часть символов, например ❤, теперь берётся из шрифта эмодзи.
+- **Редкие символы в рендере текста** — добавленные в Unicode 17 армянские, греческие, еврейские символы и символы ория, а также письменности чжурчжэней и протоклинопись рисуются из встроенных запасных шрифтов, а не пустыми квадратами.
 
 ### Техническое
 
 - **Лог прогноза памяти** — после каждой генерации FLUX.2 Klein, FLUX.3 Klein, Fibo и Qwen Image в `memory-last.log` (прошлый сеанс — в `memory-previous.log`) записываются прогноз RAM и VRAM, фактически занятая память, видеокарта, сборка PyTorch, модель и её форматы, шаги памяти и размер области. Слишком низкий или сильно завышенный прогноз отмечается там как ошибка, а в `last.log` попадает одна короткая строка об этом.
 - **Лог ИИ бэкенда, запущенного извне** — если ИИ бэкенд запущен не этой копией программы (вручную или другой открытой копией), его строки лога теперь попадают в `last.log` и в панель бэкенда с пометкой `[remote]`.
+- **Обновление зависимостей** — обновлены библиотеки, закрыты известные уязвимости в TLS, HTTP/2, zstd и обработке ZIP; встроенный SQLite — версии 3.54, привязка встроенного ONNX-рантайма получила более 30 исправлений безопасности памяти, а распаковка архивов отклоняет абсолютные пути, выход за пределы папки и символические ссылки и никогда не сохраняет setuid-биты.

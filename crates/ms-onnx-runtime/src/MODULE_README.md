@@ -196,7 +196,7 @@ binaries render bare keys).
   entry and NO execution provider: the QNN EP is a Windows-on-ARM (Snapdragon) backend
   and is not runnable on x86_64.
 - Version floor: onnxruntime must be `>= 1.18` because the pinned `ort`
-  (`2.0.0-rc.12`, `api-18`) hard-errors on older libraries. Versions are per-build (see
+  (`2.0.0-rc.15`, `api-18`) hard-errors on older libraries. Versions are per-build (see
   Architecture). `build_version(build)` reports the version a build resolves at on the
   current platform; `provider_version(provider)` is a compat shim over the provider's
   default build.

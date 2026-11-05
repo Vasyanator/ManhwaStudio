@@ -16,7 +16,7 @@ and on-path/formula (`formula/render/`). `SwashCache::get_image` is kept only
 for color/emoji glyphs, the bitmap placement/bounds box that pins the outline
 pivot, and bitmap ink measurement.
 Shaping/layout/font matching stay on cosmic-text. History, the deferred
-direct-`rustybuzz` Phase 4, and the decision not to build a `TextDocument` facade
+direct-HarfRust (`cosmic_text::harfrust`) Phase 4, and the decision not to build a `TextDocument` facade
 are recorded in `VECTOR_ENGINE_REFACTOR.md`.
 
 ## Architecture
@@ -93,8 +93,9 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   `FontSystem` does not accumulate duplicate faces. Owns `displace_bundled_faces`,
   which makes the caller's own font win over a bundled face of the same family, and
   the two guards every attrs MODIFICATION must pass — `family_has_matching_face`
-  (style/stretch) and `family_has_face_of_requested_weight` (weight), see the
-  UNSERVICEABLE-ATTRS GUARD contract below; both are `pub` so out-of-crate render
+  (style/stretch) and `family_has_face_of_requested_weight` (weight), both over the one
+  real-style rule `face_serves_real_style`, see the
+  UNSERVICEABLE-ATTRS GUARD contract below; all three are `pub` so out-of-crate render
   harnesses can apply the same rules. It also owns `CustomKerningMap`, the
   per-render `fontdb::ID` -> `CustomKerningTable` index: it is built from the load
   cache's face ids right after each `load_font_content`, and is the ONLY bridge from
@@ -145,7 +146,7 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   `resolve_outline_for_glyph`, `glyph_outline_transform` over a Copy `GlyphBox`) used by the horizontal
   path (`pipeline/`), the vertical path (`layout/vertical.rs`), and the
   on-path/formula path (`formula/render/`) so the outline->world pivot lives in
-  one place.
+  one place; and `raster_physical`, the only `LayoutGlyph::physical` caller.
 - `drawn_lines.rs`: raster layout-line tracing and vector-line path normalization for
   custom line layout modes.
 - `glyph_contour.rs`: representation and placement (affine transform + AABB) of glyph
@@ -291,42 +292,44 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
     of "Noto Sans", or of any of the ~40 bundled families), the bundled faces are
     REMOVED from that system's database. Without it the user's file is loaded, matched
     by name and then never used: cosmic-text resolves `Family::Name` to the first
-    `weight_diff == 0` face of the family in face-id order, the base is registered
-    first, so its ids always win — silently, with the wrong metrics. fontdb cannot
+    `weight_diff == 0` face of the family in its match order (fontdb's `db.query` pick,
+    ties by face id — both prefer the lowest id), the base is registered first, so its
+    ids always win — silently, with the wrong metrics. fontdb cannot
     reorder ids, so removal (`remove_face`) is the only lever. The scope is exactly
     the faces the system held BEFORE this cache loaded anything
     (`FontFaceCache::capture_preexisting_faces`), never a face an earlier render
     added. The system is then tainted and dropped (see the pool contract below):
     it no longer holds the base it was cloned from.
   - FALLBACK WEIGHT — every face of the base EXCEPT the `bold` tier is registered at
-    `Weight::NORMAL`, whatever its `OS/2` table declares (`FALLBACK_FACE_WEIGHT`,
-    applied by `load_source_at_fallback_weight`; fontdb cannot edit a registered face,
-    so such a face is removed and pushed back re-weighted, which keeps its position —
-    pinned by `base_face_order_follows_the_registration_order`). This is not
-    cosmetic: cosmic-text admits a candidate into the script and common fallback
-    passes only when `font_weight_diff == 0`, i.e. only at the exact weight the run is
-    shaped at, and `90-HanaMinB`/`91-HanaMinA` declare `usWeightClass = 500`. Left as
-    declared they are unreachable at every normal-weight run AND unreachable through
-    the final pass (they are forbidden), i.e. dead weight in the bundle. Only the
-    `bold` tier keeps its declared weight — telling it from its regular sibling by
-    weight is its entire purpose.
+    `Weight::NORMAL`, whatever its `OS/2` table declares (`FALLBACK_FACE_WEIGHT`; such a
+    face is removed and pushed back re-weighted, keeping its position — pinned by
+    `base_face_order_follows_the_registration_order`). cosmic-text admits a candidate
+    into the script and common passes only when `font_weight_diff == 0` (or a variable
+    `wght` axis covers it), and `90-HanaMinB`/`91-HanaMinA` declare 500: as declared they
+    would be unreachable at every normal-weight run AND through the final pass (they are
+    forbidden). Only `bold` keeps its declared weight — that is its entire purpose.
   - `MsFallback` pins the three cosmic-text fallback lists. `common_fallback` is the
-    `core` chain in `NN-` order. `script_fallback` maps a writing system to the ONE
+    whole permitted stack in `NN-` order (`core`, then every non-forbidden `ext`
+    family), so at weight 400 the bundle serves a missing character in OUR order, not
+    in the final pass's, which since 0.17 sorts emoji faces FIRST (pinned by
+    `a_neutral_character_shipped_by_math_and_emoji_resolves_to_math`); on a run shaped
+    at another weight the final pass still decides (accepted residual). `script_fallback` maps a writing system to the ONE
     bundled font that serves it (Han/Hiragana/Katakana -> Source Han Sans K, then
     the rare-plane fonts; Hangul -> Source Han Sans K; Arabic -> Noto Sans Arabic;
     and so on), which is what keeps the on-demand mapping targeted instead of a
     scan. `forbidden_fallback` holds the four large rare-CJK fonts (Plangothic
     P1/P2, HanaMin A/B, ~73 MB together) so cosmic-text's final "try every face in
     the database" pass can never mmap them; they stay reachable through the script
-    chains only. The chain is LOCALE-BLIND and the system locale is replaced by a
+    chains only (a non-400 run's variable-`wght` probe maps every file face, forbidden
+    ones included, transiently: ~0.4 ms per attrs set). The chain is LOCALE-BLIND and the system locale is replaced by a
     fixed `en-US`, for the same reproducibility reason.
   - The family names in those tables are matched against the bundled files' `name`
     tables, so they are a real coupling to `fonts/ui`. A name the resolved stack
     does not ship is dropped with one warning, and the unit test
     `the_shipped_bundle_backs_every_family_the_fallback_tables_name` fails on drift.
     A script NOT named in the table still works AS LONG AS a non-forbidden font
-    covers it — it falls through to the core chain and then to the final database
-    pass — so dropping a new `30-NotoSans<Script>` file into `fonts/ui/ext` needs no
+    covers it — it falls through to the common chain, which lists every such font —
+    so dropping a new `30-NotoSans<Script>` file into `fonts/ui/ext` needs no
     code change; naming it only makes the choice precise and cheap.
   - A script whose ONLY coverage sits in a FORBIDDEN font is the exception, and it is
     unreachable (tofu, no diagnostic) until `SCRIPT_FAMILIES` names it, because the
@@ -335,27 +338,35 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
     every one of those writing systems now has an entry — Han and the kana through the
     rare-plane chains, the `91-HanaMinA` group (Runic, Old Turkic, Carian, Lisu, Old
     Italic, Lycian, Lydian, part of Coptic and Linear B), and the Plangothic group
-    (Tangut ~7 000 codepoints, SignWriting, Khitan Small Script, Nushu, Cuneiform,
-    Egyptian Hieroglyphs, Old Hungarian, Glagolitic and ~55 more). Any font added to
+    (Tangut ~7 000 codepoints, SignWriting, Khitan Small Script, Jurchen, Nushu,
+    Cuneiform, Proto-Cuneiform, Egyptian Hieroglyphs, Old Hungarian, Glagolitic and ~55
+    more). Any font added to
     `FORBIDDEN_FAMILIES` must come with the script entries that keep its exclusive
     coverage reachable; the exhaustive guard
     `every_forbidden_only_codepoint_is_reachable_through_a_script_chain` walks the
     shipped `cmap` tables and fails on the first writing system that loses its chain.
   - A writing system that ALREADY had a profile face keeps it FIRST when a rare-plane
-    font is appended (Arabic, Balinese, Cyrillic, Devanagari, Ethiopic, Kannada, Lao,
-    Mongolian, Myanmar, Syriac, Tamil, Telugu — recent block extensions the profile
-    Noto Sans has not caught up with). Ordinary text of those scripts is therefore
+    font is appended (Arabic, Armenian, Balinese, Cyrillic, Devanagari, Ethiopic, Greek,
+    Hebrew, Kannada, Lao, Mongolian, Myanmar, Oriya, Syriac, Tamil, Telugu — recent
+    block extensions the profile Noto Sans has not caught up with). Ordinary text of those scripts is therefore
     unchanged and only the genuinely missing codepoints reach Plangothic; pinned by
     `appending_a_rare_plane_font_keeps_the_profile_face_first`.
+  - Armenian, Greek, Hebrew, Oriya, Jurchen and Proto-Cuneiform (forbidden-only
+    codepoints that appeared with Unicode 17) get their rare-plane font through
+    `SCRIPT_TAILS`, not `SCRIPT_FAMILIES`: the builder puts the whole permitted stack
+    (the common chain) between the script's own face and the tail. The script chain runs BEFORE the common chain, so a tail placed right after
+    the profile face would capture the run's `Common` / `Inherited` characters (seen:
+    `!?` in Hebrew text moving from `Noto Sans` to `Plangothic P2`); pinned by
+    `a_tail_after_the_permitted_stack_keeps_neutral_characters_where_they_were`.
   - FOUR SCRIPT CLASSES CANNOT BE ADDRESSED THROUGH `SCRIPT_FAMILIES` AT ALL.
     cosmic-text derives a run's scripts from its characters and drops `Common`
     (`Zyyy`), `Inherited` (`Zinh`), `Latin` and `Unknown` while doing so
-    (`cosmic-text-0.14.2/src/shape.rs:249-257`), so `script_fallback` is never called
+    (`cosmic-text-0.19.0/src/shape.rs:289-298`), so `script_fallback` is never called
     with any of them. Such characters are looked up through the OTHER scripts of the
     run they sit in — a combining mark or a shared punctuation sign inside an Arabic
     run goes through the Arabic chain — and in a run that has no other script they go
-    straight to the core chain and then to the final whole-database pass, which cannot
-    reach a forbidden font. The bundle has 1 120 `Common`, 355 `Inherited`, 17 `Latin`
+    straight to the common chain and then to the final whole-database pass, neither of
+    which can reach a forbidden font. The bundle has 1 120 `Common`, 355 `Inherited`, 17 `Latin`
     and 2 370 `Unknown` (unassigned or newer than `unicode-script` 0.5.8) codepoints
     that only a forbidden font ships; they render when surrounded by text of a script
     whose chain reaches that font and stay tofu on their own. This is structural, not
@@ -365,24 +376,20 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
     installed system font used to cover it by accident. The fix is to extend
     `fonts/ui`. Coverage inside the named scripts is also PARTIAL by nature — the
     rare-plane fonts ship what they ship, and the rest of each block stays tofu.
-  - UNSERVICEABLE-ATTRS GUARD (`font_registry::family_has_matching_face`) — cosmic-text
-    admits a face into the match set only on EXACT `style` and `stretch` equality
-    (`Attrs::matches`), and the WHOLE fallback iteration runs over that set. The
-    bundle ships only upright, normal-stretch faces, so an attrs modification that
-    asks for a style nobody registered does not degrade — it removes the caller's
-    font from the run. Both outcomes are total losses: with the bundle resolved the
-    request lands on `ext/12-NotoEmoji-Regular` (cosmic-text's `matches` short-
-    circuits to true for ANY face whose PostScript name contains "Emoji") and the
-    run renders as `.notdef` tofu; without a resolvable stack the set is EMPTY and
-    cosmic-text panics (`shape.rs:274 .expect("no default font found")`), which also
-    leaks the leased `FontSystem` (`with_leased_font_system` has no Drop guard).
-    Therefore: NO attrs modification may be applied unless the family it names still
-    has a face passing `Attrs::matches`. Checking "some face in the database matches"
-    is NOT enough — the emoji exemption makes that always true. `stretch` needs no
-    guard in practice because it is only ever copied FROM a registered face, never
-    synthesized. WEIGHT needs a guard of its own kind (`family_has_face_of_requested_weight`,
-    below): it cannot empty the match set, but it can empty the set of USABLE
-    candidates.
+  - UNSERVICEABLE-ATTRS GUARD (`font_registry::family_has_matching_face`) — a style the
+    caller's family does not ship must never reach the shaper: cosmic-text ranks style,
+    keeps the upright face and marks it `FAKE_ITALIC`, which the renderer strips (below),
+    so the run would silently render upright. NO attrs modification is applied unless the
+    family still has a face passing `font_registry::face_serves_real_style` (exact
+    `style` + `stretch`; emoji faces admitted only to keep decisions byte-identical, so
+    the FAMILY condition is mandatory). `stretch` is only ever copied FROM a registered
+    face. WEIGHT has its own guard (below). The typing width metric uses the same rule.
+  - FAKE-ITALIC SEAM (`glyph_blit::raster_physical`, the only `.physical(` caller,
+    source-guarded) clears `FAKE_ITALIC`, which cosmic-text sets on any upright face
+    under italic attrs (`shape.rs:616-626`), fallback glyphs of a real-italic run
+    included; the swash bitmap would be skewed 14° and, as its box pins the outline,
+    move the ink. The only slant is the renderer's faux italic; such fallback glyphs
+    render upright.
     - Real ITALIC is the one modification the renderer synthesizes out of thin air, so
       it is the one that has to degrade. When the selected family (or an inline
       `<font=...>` family) ships no italic face, the request is rewritten into FAUX
@@ -395,14 +402,14 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
       `RenderedTextImage.warnings`. Loading the family's own Italic FILE, or setting an
       explicit `<i=slant>`, still wins over the synthesized default.
     - Real BOLD is guarded too, by the WEIGHT predicate
-      `font_registry::family_has_face_of_requested_weight` (family + `Attrs::matches` +
+      `font_registry::family_has_face_of_requested_weight` (family + `face_serves_real_style` +
       EXACT weight equality). A `force_bold`/bare `<b>` request on a family that ships
       no face at `Weight::BOLD` costs twice, both silently: cosmic-text's primary pick
       requires `font_weight_diff == 0` and does NOT rank down inside the family
-      (`font/fallback/mod.rs:275-283`), so the run jumps to whatever family DOES have a
+      (`font/fallback/mod.rs:279-287`), so the run jumps to whatever family DOES have a
       700 face — on the bundled base that is `Noto Sans Bold`, a different typeface;
       and the script/common fallback passes filter candidates the same way
-      (`font_match_keys_iter(false)`, `fallback/mod.rs:410-417`), so at weight 700
+      (`font_match_keys_iter(false)`, `fallback/mod.rs:299-303`), so at weight 700
       EVERY bundled fallback font (all `Weight::NORMAL`) drops out of the run and a
       rare glyph in the same text renders as tofu. The request is therefore rewritten
       into FAUX bold at `FauxBoldParams::default()` (the `<b=default>` strength, 3 % of
@@ -411,9 +418,7 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
       inline case in `pipeline::faux::degrade_unavailable_inline_bold` — with one
       `runtime_log::log_warn` and one user-visible `RenderedTextImage.warnings` entry.
       Loading the family's own Bold FILE, or setting explicit faux bold parameters,
-      still wins over the synthesized default. VISIBLE CHANGE this introduced: text
-      that used to be silently restyled into `Noto Sans Bold` now keeps the selected
-      typeface and is thickened synthetically instead.
+      still wins over the synthesized default.
     - Residual, by construction: a family that DOES ship a Bold face keeps the real
       face, and at weight 700 the weight-filtered fallback passes still cannot reach
       the bundle's 400-weight fallback fonts — a rare-plane CJK character inside such a
@@ -929,7 +934,9 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   (`ms-tab-typing/src/tab/render_store.rs`) uses it to skip variants that look like the current one.
 
 ## External Dependencies
-- `cosmic-text` provides font database, shaping, layout runs, and swash cache access.
+- `cosmic-text` 0.19 provides shaping (HarfRust, `cosmic_text::harfrust`), layout runs,
+  font matching over a `fontdb` 0.23 database, and swash cache access. A version bump
+  re-derives every `cosmic-text-*/fontdb-*` citation in this crate and `ms-fonts`.
 - `ms-fonts` owns the bundled `fonts/ui` stack (paths, `NN-` order, family names,
   `'static` bytes) that `font_base.rs` turns into the render database. The renderer
   never resolves that directory itself.
@@ -952,7 +959,8 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   change, not a code change; naming its family in `SCRIPT_FAMILIES` is the optional
   follow-up that makes the choice precise — optional EXCEPT for a font that is also
   added to `FORBIDDEN_FAMILIES`, where the entries are the only thing that keeps its
-  exclusive coverage reachable. Run
+  exclusive coverage reachable. The common chain follows the bundle's `NN-` order by
+  construction (`build_fallback_tables`). Run
   `every_forbidden_only_codepoint_is_reachable_through_a_script_chain` after any such
   change: it re-derives the answer from the shipped `cmap` tables.
 - To change what the fallback diagnostic reports (what counts as "the caller's
@@ -1129,8 +1137,8 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
     `WrapScoringContext` without a font system measures no px at all: its "width" is
     a unit count.
   - REJECTED: patching the font BINARY. A legacy `kern` table is consulted by
-    rustybuzz ONLY when the font has no GPOS `kern` feature
-    (`rustybuzz-0.14.1/src/hb/ot_shape.rs:244`), so injecting one would silently do
+    HarfRust ONLY when the font has no GPOS `kern` feature (and not at all in Indic /
+    USE / Khmer / Myanmar / Thai runs; `harfrust-0.5.2/src/hb/ot_shape.rs:237-243`), so injecting one would silently do
     nothing on most modern fonts; patching GPOS instead means growing the table and
     rewriting the LookupList/FeatureList offsets; and no font-WRITING dependency
     exists in the tree (`ttf-parser`/`read-fonts`/`skrifa` are read-only). That is
@@ -1274,7 +1282,8 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   em sizes, stored in `tests/fixtures/pair_advance_{pen,seed}_matrix.json` (shared
   axes and compare: `characterization.rs`). They use only TRACKED fonts of the
   `fonts/ui` stack (Noto Sans, Noto Sans Hebrew). A refactor must keep them green;
-  a deliberate behaviour change regenerates them with
+  a deliberate behaviour change (including a cosmic-text / HarfRust bump that moves
+  rows, after the user reviewed the corpus diff) regenerates them with
   `MS_TEXT_RENDER_REGEN_CHARACTERIZATION=1 cargo test -p ms-text-render
   recorded_characterization` and names the rows it moved. Without that opt-in the
   tests only read the fixtures. The right-to-left contract they contain is also

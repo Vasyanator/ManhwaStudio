@@ -20,7 +20,7 @@ use crate::extra_info::ExtraInfoAccumulator;
 use crate::inline_styles::InlineGlyphOffset;
 use crate::glyph_blit::{
     GlyphBox, glyph_needs_bitmap_fallback, glyph_outline_transform, glyph_subpixel_offset,
-    resolve_outline_for_glyph,
+    raster_physical, resolve_outline_for_glyph,
 };
 use crate::raster::{
     PixelBounds, RgbaCanvasView, RgbaView, RigidPlacement, RotatedGlyphPose, RotatedRect,
@@ -100,7 +100,7 @@ fn build_rotated_placement(
 ) -> Option<RotatedGlyphPlacement> {
     let [pos_x, pos_y] = pos;
     let GlyphStyle { scale, faux } = style;
-    let physical = glyph.physical((pos_x, pos_y), 1.0);
+    let physical = raster_physical(glyph, (pos_x, pos_y), 1.0);
     let Some(image) = caches.swash.get_image(font_system, physical.cache_key) else {
         return None;
     };

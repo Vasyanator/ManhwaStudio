@@ -15,7 +15,7 @@ Key functions:
 */
 
 use crate::glyph_blit::{
-    GlyphBox, glyph_outline_transform, glyph_subpixel_offset, hash_font_id,
+    GlyphBox, glyph_outline_transform, glyph_subpixel_offset, hash_font_id, raster_physical,
     resolve_outline_for_glyph,
 };
 use crate::glyph_contour::PlacedContour;
@@ -99,7 +99,7 @@ pub(super) fn faux_floored_advance(base_advance: f32, faux_extra: f32) -> f32 {
 /// own advance cannot walk the pen backwards and cannot make the alignment
 /// width disagree with the accumulated pen. The optical branch instead
 /// measures ink from the offset outlines and adds only the normalization
-/// delta. A `LayoutRun` is one whole laid-out line in cosmic-text 0.14, so
+/// delta. A `LayoutRun` is one whole laid-out line in cosmic-text, so
 /// per-run accumulation already spans every inline size/font/style boundary.
 ///
 /// Custom kerning: a pair listed in the glyph font's
@@ -156,7 +156,7 @@ pub(super) fn horizontal_run_layout(
     // faux bold is off anywhere in the run). The step from glyph `i-1` to `i`
     // grows by the PREVIOUS glyph's extra: thickening a glyph widens its own
     // ink, so it pushes the following glyph away. No cross-run carry is
-    // needed: a cosmic-text 0.14 `LayoutRun` is one WHOLE laid-out line
+    // needed: a cosmic-text `LayoutRun` is one WHOLE laid-out line
     // (`LayoutRun.glyphs` spans every attrs/size/font boundary of the line,
     // see cosmic-text `buffer.rs`), so this accumulation already covers inline
     // boundaries; the trailing glyph's extra is folded into `line_width_px`
@@ -575,7 +575,7 @@ fn place_optical_horizontal_contour(
         scale: glyph_scale,
         faux,
     } = style;
-    let physical = glyph.physical((pen_x, 0.0), 1.0);
+    let physical = raster_physical(glyph, (pen_x, 0.0), 1.0);
     let cache_key = physical.cache_key;
     // Copy the bitmap placement box out before the swash image borrow ends.
     let (glyph_w, glyph_h, placement_left, placement_top, src_left, src_top) = {

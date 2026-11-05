@@ -15,7 +15,7 @@ Key functions:
 */
 
 use crate::drawn_lines::DrawnLinePath;
-use crate::glyph_blit::{GlyphBox, glyph_outline_transform, glyph_subpixel_offset};
+use crate::glyph_blit::{GlyphBox, glyph_outline_transform, glyph_subpixel_offset, raster_physical};
 use crate::glyph_contour::{GlyphContour, PlacedContour, min_placed_distance, placed_aabb_gap};
 use crate::vector::{OutlineCache, glyph_contour_from_outline};
 use crate::pair_gap::{GapAxis, directional_pair_gap};
@@ -56,7 +56,8 @@ pub(super) fn seed_ink_geometry(
     font_system: &mut FontSystem,
     caches: &mut OnPathInkCaches,
 ) -> Option<SeedInkGeometry> {
-    let physical = seed.glyph.physical(
+    let physical = raster_physical(
+        &seed.glyph,
         (
             seed.origin_x + seed.glyph_offset_px[0],
             seed.origin_y + seed.glyph_offset_px[1],

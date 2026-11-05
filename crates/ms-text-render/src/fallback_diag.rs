@@ -137,8 +137,8 @@ fn family_name_of(font_system: &FontSystem, id: fontdb::ID) -> String {
 /// Adds the characters of one shaped cluster to `out`.
 ///
 /// `start`/`end` are byte offsets into the ORIGINAL line text, which is exactly
-/// `LayoutRun::text` (`cosmic-text-0.14.2/src/layout.rs:13-16`,
-/// `src/buffer.rs:19-20`). A cluster is normally a single character; a ligature or a
+/// `LayoutRun::text` (`cosmic-text-0.19.0/src/layout.rs:16-20`,
+/// `src/buffer.rs:36-40`). A cluster is normally a single character; a ligature or a
 /// base+mark cluster spans several, and all of them were drawn by the same font, so
 /// all of them are recorded. Control characters are skipped — they have no visible
 /// shape, so naming them would be noise in the user-facing list. An out-of-bounds or
@@ -170,8 +170,8 @@ mod tests {
         let mut font_system = test_bundle::font_system()?;
         let attrs = Attrs::new().family(Family::Name(family));
         let mut buffer = Buffer::new(&mut font_system, Metrics::new(32.0, 32.0));
-        buffer.set_size(&mut font_system, None, None);
-        buffer.set_text(&mut font_system, text, &attrs, Shaping::Advanced);
+        buffer.set_size(None, None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut font_system, false);
         let report = collect_font_fallback_report(&font_system, &buffer, &[family]);
         Some((report, font_system))
@@ -244,8 +244,8 @@ mod tests {
         };
         let attrs = Attrs::new();
         let mut buffer = Buffer::new(&mut font_system, Metrics::new(32.0, 32.0));
-        buffer.set_size(&mut font_system, None, None);
-        buffer.set_text(&mut font_system, "text", &attrs, Shaping::Advanced);
+        buffer.set_size(None, None);
+        buffer.set_text("text", &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut font_system, false);
 
         let no_reference =

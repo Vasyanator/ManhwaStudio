@@ -91,7 +91,7 @@ pub struct StackFont {
     ///
     /// `'static` is a hard requirement of the shaper side: the cosmic-text `Fallback`
     /// trait returns `&[&'static str]` and has no other way to name a family
-    /// (`cosmic-text-0.14.2/src/font/fallback/mod.rs:68-77`).
+    /// (`cosmic-text-0.19.0/src/font/fallback/mod.rs:68-77`).
     pub family_name: &'static str,
     /// Tier the file was found in.
     pub tier: Tier,
@@ -223,7 +223,7 @@ fn describe_tier(sorted_paths: &[PathBuf], tier: Tier) -> Vec<StackFont> {
 /// A file whose `name` table cannot be read is skipped rather than given a name derived
 /// from its file name: a fabricated family name would be silently unreachable in every
 /// fallback chain. `fontdb` rejects such a file the same way
-/// (`LoadError::UnnamedFont`, `fontdb-0.16.2/src/lib.rs:950`).
+/// (`LoadError::UnnamedFont`, `fontdb-0.23.0/src/lib.rs:1036`).
 fn describe_font(path: &Path, tier: Tier) -> Option<StackFont> {
     let family = family_name::read_family_name(path)?;
     // The shaper side can only name a family through `&'static str` (see

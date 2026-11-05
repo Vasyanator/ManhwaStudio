@@ -426,10 +426,12 @@ fn resident_ids_in(font_system: &FontSystem, bytes: &[u8]) -> Option<Vec<fontdb:
 /// were removed.
 ///
 /// Why it must happen at all: cosmic-text resolves `Family::Name` to the FIRST
-/// `font_weight_diff == 0` face of that family in face-id order
-/// (`FontFallbackIter::default_font_match_key`, `font/fallback/mod.rs:275-283`). Face
-/// ids are handed out in registration order and the bundled base is always registered
-/// first, so a bundled face of the same family wins over the caller's font every time.
+/// `font_weight_diff == 0` face of that family in its match order
+/// (`FontFallbackIter::default_font_match_key`, `font/fallback/mod.rs:279-287`), whose
+/// head is fontdb's `db.query` pick (`font/system.rs:383-407`) and whose ties fall to
+/// face id. Among equal faces of one family both prefer the lowest id, ids are handed
+/// out in registration order and the bundled base is always registered first, so a
+/// bundled face of the same family wins over the caller's font every time.
 /// The user then picks "Noto Sans" (or any of the ~40 bundled families), the panel
 /// resolves THEIR file, the loader registers it — and the render still uses the
 /// bundled face, with different metrics and no diagnostic. fontdb cannot reorder ids,
@@ -543,29 +545,47 @@ fn resolve_registered_face(
     selected
 }
 
-/// Whether the family `attrs` name still has a face that passes cosmic-text's
-/// HARD match filters, i.e. whether `attrs` can be served by the font the caller
-/// actually selected.
+/// Whether `face` can serve a REAL (non-synthesized) request for `style` and
+/// `stretch`: the renderer's own rule — exact style and stretch, the hard filter
+/// cosmic-text applied before 0.17.
+///
+/// True iff the face has exactly `style` and exactly `stretch`, OR its PostScript
+/// name contains "Emoji". The emoji clause is kept ONLY so every real-style
+/// decision stays byte-identical to the pre-0.17 renderer; cosmic-text itself no
+/// longer applies it (since 0.17 it ranks every face by
+/// `(not_emoji, weight_diff, stretch_diff, style_diff, …)`, `font/system.rs:21-69`,
+/// and filters on nothing but weight). The clause is why every caller pairs this
+/// predicate with a family condition.
+///
+/// Public (re-exported from the crate root) so the typing tab's real-face metric
+/// probe decides with the SAME rule instead of keeping a copy.
+#[must_use]
+pub fn face_serves_real_style(face: &fontdb::FaceInfo, style: Style, stretch: Stretch) -> bool {
+    face.post_script_name.contains("Emoji") || (face.style == style && face.stretch == stretch)
+}
+
+/// Whether the family `attrs` names ships a face that serves `attrs`' style and
+/// stretch for real ([`face_serves_real_style`]), i.e. whether `attrs` can be served
+/// by the font the caller actually selected without any synthesis.
 ///
 /// This is the guard every attrs MODIFICATION must pass before it is applied.
-/// `Attrs::matches` (`cosmic-text-0.14.2/src/attrs.rs:322-327`) filters faces on
-/// EXACT `style` and `stretch` equality, and `FontSystem::get_font_matches`
-/// (`system.rs:323-332`) builds the whole fallback iteration from that filtered
-/// set. Setting a style the selected family does not ship therefore does not
-/// "degrade" — it removes the selected font from the run entirely.
+/// cosmic-text 0.19 no longer filters faces on style or stretch: it ranks them
+/// (`FontSystem::get_font_matches`, `font/system.rs:359-418`, with fontdb's
+/// `db.query` best match moved to the front) and its primary pick
+/// (`FontFallbackIter::default_font_match_key`, `font/fallback/mod.rs:279-287`)
+/// takes the first face OF THE FAMILY at the requested weight, whatever its style.
+/// Setting a style the selected family does not ship therefore keeps its upright
+/// face and marks every glyph `CacheKeyFlags::FAKE_ITALIC`
+/// (`shape.rs:616-626`) — a bitmap skew the renderer strips
+/// (`glyph_blit::raster_physical`), so the run would silently render upright. The
+/// renderer instead synthesizes ITS OWN faux italic when this answers `false`.
 ///
-/// The family condition is NOT optional, and a plain
-/// `db.faces().any(|face| attrs.matches(face))` is NOT a sufficient guard:
-/// `Attrs::matches` short-circuits to `true` for ANY face whose PostScript name
-/// contains "Emoji", and the bundled base ships `12-NotoEmoji-Regular`
-/// (`fonts/ui/ext`). So the match set is never empty in production, yet a request
-/// the selected family cannot serve resolves to Noto Emoji and renders the whole
-/// run as `.notdef` tofu. Requiring a face OF THE REQUESTED FAMILY is what
-/// actually reproduces cosmic-text's primary-face pick
-/// (`FontFallbackIter::default_font_match_key`, `font/fallback/mod.rs:275-283`).
+/// The family condition is NOT optional: [`face_serves_real_style`] keeps the
+/// emoji exemption, and the bundled base ships `12-NotoEmoji-Regular`
+/// (`fonts/ui/ext`), so a database-wide check would pass for ANY attrs.
 ///
-/// Weight is deliberately NOT part of the predicate: it is a ranking key inside
-/// `matches`-passing faces, not a filter, so it can never empty the set.
+/// Weight is deliberately NOT part of the predicate; it has its own guard,
+/// [`family_has_face_of_requested_weight`].
 ///
 /// Public (re-exported from the crate root) so out-of-crate render harnesses that
 /// build their own `FontSystem` — today the `examples/text_render_test.rs` example — can apply the
@@ -575,7 +595,7 @@ pub fn family_has_matching_face(font_system: &FontSystem, attrs: &Attrs<'_>) -> 
     let db = font_system.db();
     let family_name = db.family_name(&attrs.family);
     db.faces().any(|face| {
-        attrs.matches(face)
+        face_serves_real_style(face, attrs.style, attrs.stretch)
             && face
                 .families
                 .iter()
@@ -586,13 +606,13 @@ pub fn family_has_matching_face(font_system: &FontSystem, attrs: &Attrs<'_>) -> 
 /// Whether the family `attrs` names ships a face of EXACTLY the weight `attrs`
 /// requests, i.e. whether a real-weight request can be served by the caller's own font.
 ///
-/// The weight analog of [`family_has_matching_face`], and it exists for a different
-/// reason. Weight never empties the `Attrs::matches` set — it is a ranking key — but
-/// cosmic-text's PRIMARY face pick still requires `font_weight_diff == 0`
-/// (`FontFallbackIter::default_font_match_key`, `font/fallback/mod.rs:275-283`) and
-/// does not rank down inside the family, and the script/common fallback passes filter
-/// candidates the same way (`font_match_keys_iter(false)`, `fallback/mod.rs:410-417`).
-/// So asking for a weight the selected family does not ship costs twice:
+/// The weight analog of [`family_has_matching_face`]. cosmic-text's PRIMARY face
+/// pick requires `font_weight_diff == 0` (or a variable `wght` axis covering the
+/// weight) (`FontFallbackIter::default_font_match_key`, `font/fallback/mod.rs:279-287`)
+/// and does not rank down inside the family, and the script/common fallback passes
+/// filter candidates the same way (`font_match_keys_iter(false)`,
+/// `fallback/mod.rs:299-303`). So asking for a weight the selected family does not
+/// ship costs twice:
 /// - the run jumps to whatever OTHER family happens to have a face at that exact
 ///   weight (on the bundled base: `Noto Sans Bold`), i.e. a different typeface;
 /// - every fallback font of the bundle is a `Weight::NORMAL` face, so the script
@@ -602,9 +622,9 @@ pub fn family_has_matching_face(font_system: &FontSystem, attrs: &Attrs<'_>) -> 
 /// into the attrs and synthesizes faux bold instead when the answer is `false`
 /// (`pipeline::faux::synthesized_bold_params`).
 ///
-/// The family condition is required for the same reason as in
-/// [`family_has_matching_face`]: `Attrs::matches` short-circuits to `true` for any
-/// face whose PostScript name contains "Emoji".
+/// The face must also pass [`face_serves_real_style`] (the selected face's own
+/// style and stretch), and the family condition is required for the same reason as
+/// in [`family_has_matching_face`]: the emoji exemption.
 ///
 /// Public (re-exported from the crate root) so out-of-crate render harnesses that
 /// build their own `FontSystem` can apply the same rule as production.
@@ -613,7 +633,7 @@ pub fn family_has_face_of_requested_weight(font_system: &FontSystem, attrs: &Att
     let db = font_system.db();
     let family_name = db.family_name(&attrs.family);
     db.faces().any(|face| {
-        attrs.matches(face)
+        face_serves_real_style(face, attrs.style, attrs.stretch)
             && face.weight == attrs.weight
             && face
                 .families
@@ -701,7 +721,7 @@ pub fn build_inline_font_registry(
 #[cfg(test)]
 mod tests {
     use super::{
-        EllipsisLigatureMode, RegisteredFontFace, apply_default_families,
+        EllipsisLigatureMode, RegisteredFontFace, apply_default_families, face_serves_real_style,
         family_has_face_of_requested_weight, family_has_matching_face, load_font_content,
     };
     use crate::font_base;
@@ -1082,30 +1102,26 @@ mod tests {
         );
     }
 
-    /// The naive guard — "some face in the database matches" — is NOT enough,
-    /// because `Attrs::matches` short-circuits to `true` for any face whose
-    /// PostScript name contains "Emoji" and the bundled base ships
+    /// The naive guard — "some face in the database serves the style" — is NOT
+    /// enough, because [`face_serves_real_style`] keeps the emoji exemption (any
+    /// face whose PostScript name contains "Emoji") and the bundled base ships
     /// `12-NotoEmoji-Regular`. Without the family condition the italic request
-    /// above would look serviceable and then render the whole run as Noto Emoji
-    /// `.notdef` tofu. Reads the repository bundle directly, because a test
-    /// binary's working directory never resolves `ms_fonts::stack()`.
+    /// above would look serviceable. Reads the repository bundle directly, because
+    /// a test binary's working directory never resolves `ms_fonts::stack()`.
     #[test]
-    fn the_emoji_exemption_makes_a_database_wide_match_check_useless() {
+    fn the_real_style_rule_keeps_the_emoji_exemption() {
         let emoji_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fonts/ui/ext/12-NotoEmoji-Regular.ttf");
         let Ok(emoji_bytes) = std::fs::read(&emoji_path) else {
             eprintln!(
-                "skipping the_emoji_exemption_makes_a_database_wide_match_check_useless: {} \
+                "skipping the_real_style_rule_keeps_the_emoji_exemption: {} \
                  is not present next to this checkout",
                 emoji_path.display()
             );
             return;
         };
         let Some((mut system, face)) = system_with_fixture() else {
-            eprintln!(
-                "skipping the_emoji_exemption_makes_a_database_wide_match_check_useless: \
-                 fixture missing"
-            );
+            eprintln!("skipping the_real_style_rule_keeps_the_emoji_exemption: fixture missing");
             return;
         };
         let ids = system
@@ -1116,13 +1132,49 @@ mod tests {
         let italic = face
             .apply_to_attrs(Attrs::new().metrics(Metrics::new(32.0, 32.0)))
             .style(Style::Italic);
+        let emoji_face = ids
+            .iter()
+            .find_map(|id| system.db().face(*id))
+            .expect("a face id the database just returned resolves");
+        assert_eq!(emoji_face.style, Style::Normal, "the bundled emoji face is upright");
         assert!(
-            system.db().faces().any(|db_face| italic.matches(db_face)),
-            "the emoji face makes a database-wide `matches` check pass for ANY attrs"
+            face_serves_real_style(emoji_face, Style::Italic, italic.stretch),
+            "the emoji face passes the real-style rule for ANY style"
         );
         assert!(
             !family_has_matching_face(&system, &italic),
             "the family condition must still reject the request the selected font cannot serve"
+        );
+    }
+
+    /// Builds a face record with the given style and stretch for the predicate tests.
+    fn face_info(post_script_name: &str, style: Style, stretch: Stretch) -> fontdb::FaceInfo {
+        fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: fontdb::Source::Binary(Arc::new(Vec::<u8>::new())),
+            index: 0,
+            families: vec![("Probe".to_string(), fontdb::Language::English_UnitedStates)],
+            post_script_name: post_script_name.to_string(),
+            style,
+            weight: Weight::NORMAL,
+            stretch,
+            monospaced: false,
+        }
+    }
+
+    #[test]
+    fn the_real_style_rule_requires_the_exact_style_and_stretch() {
+        let upright = face_info("Probe-Regular", Style::Normal, Stretch::Normal);
+        assert!(face_serves_real_style(&upright, Style::Normal, Stretch::Normal));
+        assert!(!face_serves_real_style(&upright, Style::Italic, Stretch::Normal));
+        assert!(!face_serves_real_style(&upright, Style::Oblique, Stretch::Normal));
+        assert!(!face_serves_real_style(&upright, Style::Normal, Stretch::Condensed));
+
+        let italic = face_info("Probe-Italic", Style::Italic, Stretch::Normal);
+        assert!(face_serves_real_style(&italic, Style::Italic, Stretch::Normal));
+        assert!(
+            !face_serves_real_style(&italic, Style::Oblique, Stretch::Normal),
+            "italic and oblique are distinct real styles"
         );
     }
 

@@ -43,10 +43,25 @@ ms-theme = { path = "../ms-theme" }
 ms-platform = { path = "../ms-platform" }
 # `text_render_test`: aggregated error of its `main`.
 anyhow.workspace = true
+# `font_corpus`: hybrid custom fonts compiled once and frozen into the corpus.
+ms-custom-fonts = { path = "../ms-custom-fonts" }
+# `font_corpus`: the manifest mirror of the render parameters (derive) and its JSON.
+serde.workspace = true
+# `font_corpus`: SHA-256 of every font the corpus renders with (a changed font skips its cases).
+sha2.workspace = true
+# `font_corpus`: PostScript / family names of the subjects (manifest metadata only).
+ttf-parser.workspace = true
 
 # The golden-image harness carries self-check `#[test]`s (`rgba_diff`); examples are not
 # test targets by default, so `cargo test -p ms-text-render` runs them only with this.
 [[example]]
 name = "render_gallery"
 path = "examples/render_gallery/main.rs"
+test = true
+
+# The visual-regression corpus (generate / render / compare); its self-check tests run under
+# `cargo test -p ms-text-render`.
+[[example]]
+name = "font_corpus"
+path = "examples/font_corpus/main.rs"
 test = true

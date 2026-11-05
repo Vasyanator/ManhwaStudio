@@ -450,7 +450,7 @@ impl PooledFontSystem {
     /// The first call in a process resolves the `fonts/ui` manifest and reads the
     /// resident tiers (blocking I/O — see `prewarm_font_system_pool`); later calls
     /// only clone the shared `fontdb::Database`, which copies `Arc`s and name
-    /// strings but no font bytes (`fontdb-0.16.2/src/lib.rs:151-159`).
+    /// strings but no font bytes (`fontdb-0.23.0/src/lib.rs:151-159`).
     ///
     /// `mode` is fixed for the life of the system: it decides how every face
     /// loaded into it is preprocessed, so it can never be changed on a system that

@@ -30,10 +30,13 @@ type that is part of its own contract (`image_edit::protocol`, `image_edit::mult
 
 ## Contracts and invariants
 - A non-2xx status is an `Ok(HttpResponse)`; only transport failures are `HttpError`.
-- The body is read up to `cap + 1` bytes; more than `cap` is `BodyTooLarge`. A timed-out socket
-  (connect or read) is `Timeout { stage }`, every other transport / IO failure `Network`.
+- The body is read up to `cap + 1` bytes; more than `cap` is `BodyTooLarge`. Any timeout
+  (connect, or the per-request `SendOptions::timeout` over the whole exchange, body included)
+  is `Timeout { stage }`, every other transport / IO failure `Network`, an unusable URL or
+  header included; only an unserializable body is `RequestBuild`.
 - Keyed requests never follow redirects (a key header would travel to the target);
-  unauthenticated requests do. The key arrives only through `send`'s `auth` argument, already
+  unauthenticated requests do (5 hops). Neither agent reads the proxy environment (a plain-http
+  user endpoint would hand its key to the proxy) or re-sends a request by itself. The key arrives only through `send`'s `auth` argument, already
   vetted by the caller with `auth_allowed` (exact origin of the base URL, or https:443 on a
   dot-boundary trusted suffix).
 - `retry_allowed`: only GET may be retried; a POST is a paid request and is never re-sent.

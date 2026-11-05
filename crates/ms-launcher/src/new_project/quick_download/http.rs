@@ -19,7 +19,8 @@ Key functions:
 - http_agent() - the process-wide `ureq` agent, i.e. the connection pool (native only)
 - install_on_download_pool() - runs the parallel image download on the downloader's own pool
 - execute_request() - the single request builder (headers + optional JSON body) all others use
-- make_request(), fetch_text(), fetch_json_value()
+- get_text() - a text GET with the one stale-connection re-send (`is_stale_connection`)
+- fetch_text(), fetch_json_value()
 - fetch_text_with_headers(), fetch_json_with_headers(), post_json_value()
 - fetch_page() - text GET returning the final URL and a classified failure
 - fetch_image_bytes() - one image GET whose failure says whether a retry may help
@@ -31,7 +32,13 @@ Notes:
 The native path uses `ureq`, which is not compiled for wasm; the wasm stubs return a clear
 error instead of a fake response. Keep the `cfg` pairs in sync when editing.
 All requests share ONE agent, so TCP/TLS connections (and the cookie jar) are reused across
-the pages of a chapter instead of being renegotiated per image.
+the pages of a chapter instead of being renegotiated per image. The agent returns 4xx / 5xx as
+responses (`http_status_as_error(false)`); `send_request` turns them into
+`RequestFailure::Status`, keeping headers and body for the Cloudflare check. It reads no proxy
+from the environment, and ureq never re-sends a request itself: an image retry is the
+controller's (`Transient`); a text GET (`get_text`: pages, JSON) is re-sent ONCE, at once, when
+the connection was found closed (`is_stale_connection`), which is what ureq 2 did for a request
+on a reused pooled connection. No other failure of a text GET is retried; POSTs never are.
 */
 
 use super::plan::QuickDownloadError;
@@ -50,6 +57,18 @@ pub(crate) const DOWNLOAD_PARALLELISM: usize = 16;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36";
 
+/// Idle pooled connections kept over all hosts (the default of `ureq` 2; ureq 3's is 10,
+/// fewer than one chapter's fan-out to its image host).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_IDLE_CONNECTIONS: usize = 100;
+/// Redirect hops followed per request (the default of `ureq` 2, kept).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_REDIRECTS: u32 = 5;
+
+/// A response of the shared agent.
+#[cfg(not(target_arch = "wasm32"))]
+type HttpResponse = ureq::http::Response<ureq::Body>;
+
 /// Process-wide HTTP agent of the quick downloader, i.e. its connection pool.
 #[cfg(not(target_arch = "wasm32"))]
 static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -57,18 +76,26 @@ static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 /// Returns the shared agent, building it on first use.
 ///
 /// A per-request agent would renegotiate TCP+TLS for every page of a chapter; one shared
-/// agent keeps the connections alive. `ureq` caps idle connections at ONE per host by
-/// default, which would defeat the reuse exactly in the parallel case, so the cap is raised
-/// to the download fan-out.
+/// agent keeps the connections alive. The per-host idle cap is raised to the download
+/// fan-out (ureq's default of 3 would defeat the reuse exactly in the parallel case) and the
+/// overall cap kept above it. Error statuses come back as responses (see `send_request`).
 #[cfg(not(target_arch = "wasm32"))]
 fn http_agent() -> &'static ureq::Agent {
     HTTP_AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(REQUEST_TIMEOUT)
-            .timeout_read(REQUEST_TIMEOUT)
-            .timeout_write(REQUEST_TIMEOUT)
+        ureq::Agent::config_builder()
+            // ureq 3 times the name lookup apart from the connect: bound both.
+            .timeout_resolve(Some(REQUEST_TIMEOUT))
+            .timeout_connect(Some(REQUEST_TIMEOUT))
+            .timeout_per_read(Some(REQUEST_TIMEOUT))
+            .timeout_per_write(Some(REQUEST_TIMEOUT))
+            .max_idle_connections(MAX_IDLE_CONNECTIONS)
             .max_idle_connections_per_host(DOWNLOAD_PARALLELISM)
+            .max_redirects(MAX_REDIRECTS)
+            .http_status_as_error(false)
+            // ureq 3 reads the proxy environment by default; this agent never did.
+            .proxy(None)
             .build()
+            .new_agent()
     })
 }
 
@@ -129,13 +156,8 @@ where
 /// Returns `QuickDownloadError` on a transport/HTTP failure or if the body is not readable.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fetch_text(url: &str, referer: Option<&str>) -> Result<String, QuickDownloadError> {
-    let response = make_request(url, referer)?
-        .into_string()
-        .map_err(|err| QuickDownloadError {
-            user_message: t!("launcher.new_project.quick_dl.read_response_error").to_string(),
-            log_message: format!("failed to read text response from '{url}': {err}"),
-        })?;
-    Ok(response)
+    let headers: Vec<(&str, &str)> = referer.map(|value| ("Referer", value)).into_iter().collect();
+    get_text(url, &headers).map(|page| page.body).map_err(|failure| failure.into_error(url))
 }
 
 /// Web stub: the direct downloader uses a native HTTP client (`ureq`) that is not
@@ -191,16 +213,10 @@ impl From<PageFetchFailure> for QuickDownloadError {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fetch_page(url: &str, referer: Option<&str>) -> Result<FetchedPage, PageFetchFailure> {
     let headers: Vec<(&str, &str)> = referer.map(|value| ("Referer", value)).into_iter().collect();
-    let response = send_request(url, &headers, None).map_err(|err| classify_request_error(url, err))?;
-    let final_url = response.get_url().to_string();
-    let body = response.into_string().map_err(|err| PageFetchFailure {
-        kind: PageFetchFailureKind::Other,
-        error: QuickDownloadError {
-            user_message: t!("launcher.new_project.quick_dl.read_response_error").to_string(),
-            log_message: format!("failed to read text response from '{url}': {err}"),
-        },
-    })?;
-    Ok(FetchedPage { body, final_url })
+    get_text(url, &headers).map_err(|failure| match failure {
+        TextGetFailure::Request(err) => classify_request_error(url, err),
+        TextGetFailure::Read(err) => PageFetchFailure { kind: PageFetchFailureKind::Other, error: read_text_error(url, &err) },
+    })
 }
 
 /// Web stub twin of `fetch_page`; see `fetch_text`.
@@ -228,12 +244,7 @@ pub(crate) fn fetch_text_with_headers(
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<String, QuickDownloadError> {
-    execute_request(url, headers, None)?
-        .into_string()
-        .map_err(|err| QuickDownloadError {
-            user_message: t!("launcher.new_project.quick_dl.read_response_error").to_string(),
-            log_message: format!("failed to read text response from '{url}': {err}"),
-        })
+    get_text(url, headers).map(|page| page.body).map_err(|failure| failure.into_error(url))
 }
 
 /// Web stub twin of `fetch_text_with_headers`; see `fetch_text`.
@@ -278,29 +289,28 @@ fn classify_status(status: u16) -> FetchFailureKind {
     }
 }
 
-/// Retry verdict for a `ureq` transport error: connection/DNS/IO/protocol-garbage failures are
-/// network weather and transient; a malformed request (URL, scheme, HTTPS-only, redirect loop,
-/// proxy configuration or credentials) fails identically every time and is permanent.
-/// TLS handshake and certificate errors arrive as `Io` and are therefore retried too; telling
-/// them apart would mean inspecting error sources, and the cost is one short backoff.
+/// Retry verdict for a failed `ureq` call (no HTTP answer): DNS, connect, any timeout, a
+/// garbled response (`Protocol`) and socket I/O such as a reset are network weather and
+/// transient. I/O of kind `InvalidData` is a TLS failure (rustls reports certificate and
+/// handshake errors that way; nothing else on this agent's TCP + rustls transport does), as are
+/// `Tls` / `TlsRequired`: deterministic for the network path, so permanent. Everything else —
+/// a malformed URL or header, a redirect loop, a proxy setting — and any variant not named
+/// here is permanent: `ureq::Error` is `#[non_exhaustive]`, and a wrong permanent verdict only
+/// skips retries the user can repeat, while a wrong transient one spends the retry budget.
 #[cfg(not(target_arch = "wasm32"))]
-fn classify_transport(kind: ureq::ErrorKind) -> FetchFailureKind {
-    match kind {
-        ureq::ErrorKind::Dns
-        | ureq::ErrorKind::ConnectionFailed
-        | ureq::ErrorKind::BadStatus
-        | ureq::ErrorKind::BadHeader
-        | ureq::ErrorKind::Io
-        | ureq::ErrorKind::ProxyConnect => FetchFailureKind::Transient,
-        ureq::ErrorKind::InvalidUrl
-        | ureq::ErrorKind::UnknownScheme
-        | ureq::ErrorKind::InsecureRequestHttpsOnly
-        | ureq::ErrorKind::TooManyRedirects
-        | ureq::ErrorKind::InvalidProxyUrl
-        | ureq::ErrorKind::ProxyUnauthorized => FetchFailureKind::Permanent,
-        // `HTTP` is the kind of `ureq::Error::Status`, which never reaches this function;
-        // classifying it by its status is `classify_status`'s job.
-        ureq::ErrorKind::HTTP => FetchFailureKind::Permanent,
+fn classify_transport(error: &ureq::Error) -> FetchFailureKind {
+    match error {
+        ureq::Error::StatusCode(status) => classify_status(*status),
+        // Assumption (ureq 3.5.1 + rustls 0.23): TLS failures arrive as `Io(InvalidData)`, not
+        // `Error::Rustls` (pinned by ms-download `ureq_tests::a_tls_failure_is_permanent`).
+        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidData => FetchFailureKind::Permanent,
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::ConnectProxyFailed(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::Protocol(_)
+        | ureq::Error::Io(_) => FetchFailureKind::Transient,
+        _ => FetchFailureKind::Permanent,
     }
 }
 
@@ -321,16 +331,18 @@ pub(crate) fn fetch_image_bytes(
 ) -> Result<Vec<u8>, ImageFetchFailure> {
     let headers: Vec<(&str, &str)> = referer.map(|value| ("Referer", value)).into_iter().collect();
     let response = send_request(url, &headers, None).map_err(|err| {
-        let kind = match err.as_ref() {
-            ureq::Error::Status(status, _) => classify_status(*status),
-            ureq::Error::Transport(transport) => classify_transport(transport.kind()),
+        let kind = match &err {
+            RequestFailure::Status(response) => classify_status(response.status().as_u16()),
+            RequestFailure::Transport(error) => classify_transport(error),
         };
         ImageFetchFailure {
             kind,
             error: request_error(url, err),
         }
     })?;
-    let mut reader = response.into_reader();
+    // Unlimited reader (ureq's 10 MB cap applies only to `read_to_vec`); the per-read timeout
+    // bounds a stalled image.
+    let mut reader = response.into_body().into_reader();
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(|err| ImageFetchFailure {
         kind: FetchFailureKind::Transient,
@@ -409,7 +421,8 @@ pub(crate) fn post_json_value(
     headers: &[(&str, &str)],
 ) -> Result<Value, QuickDownloadError> {
     let text = execute_request(url, headers, Some(body))?
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .map_err(|err| QuickDownloadError {
             user_message: t!("launcher.new_project.quick_dl.read_response_error").to_string(),
             log_message: format!("failed to read text response from '{url}': {err}"),
@@ -433,20 +446,93 @@ pub(crate) fn post_json_value(
     })
 }
 
-/// Performs the single GET used by the `Referer`-based fetch helpers: shared timeouts, a
-/// desktop-browser `User-Agent`, and the optional `Referer` some CDNs require.
-///
-/// Thin wrapper over `execute_request`; the `Referer` is just a header.
+/// Why `get_text` produced no text.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+enum TextGetFailure {
+    /// The request failed (status or transport), see `RequestFailure`.
+    Request(RequestFailure),
+    /// The response arrived but its body could not be read as text.
+    Read(ureq::Error),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TextGetFailure {
+    /// The error when the failure is a closed connection (`is_stale_connection`): the request
+    /// or the body read died because the peer had dropped the (typically pooled) connection.
+    fn stale_connection_error(&self) -> Option<&ureq::Error> {
+        match self {
+            Self::Request(RequestFailure::Transport(err)) | Self::Read(err) => Some(err).filter(|err| is_stale_connection(err)),
+            Self::Request(RequestFailure::Status(_)) => None,
+        }
+    }
+
+    /// The module's user/log message pair for this failure of a GET of `url`.
+    fn into_error(self, url: &str) -> QuickDownloadError {
+        match self {
+            Self::Request(err) => request_error(url, err),
+            Self::Read(err) => read_text_error(url, &err),
+        }
+    }
+}
+
+/// The message pair of a text body of `url` that could not be read.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_text_error(url: &str, err: &ureq::Error) -> QuickDownloadError {
+    QuickDownloadError {
+        user_message: t!("launcher.new_project.quick_dl.read_response_error").to_string(),
+        log_message: format!("failed to read text response from '{url}': {err}"),
+    }
+}
+
+/// Whether `err` means the peer closed the connection under the request (reset, abort, broken
+/// pipe, or an end of stream before the answer / body was complete). On the shared agent that is
+/// typically a pooled connection the server dropped between ureq 3's pre-reuse probe and the
+/// send — the case ureq 2 re-sent once by itself. Timeouts, DNS / connect failures, TLS and
+/// protocol errors are not this case.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_stale_connection(err: &ureq::Error) -> bool {
+    matches!(
+        err,
+        ureq::Error::Io(io) if matches!(
+            io.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    )
+}
+
+/// One text GET of `url` with the caller's `headers`: the body as text and the URL that served
+/// it after redirects.
+#[cfg(not(target_arch = "wasm32"))]
+fn get_text_once(url: &str, headers: &[(&str, &str)]) -> Result<FetchedPage, TextGetFailure> {
+    let mut response = send_request(url, headers, None).map_err(TextGetFailure::Request)?;
+    let final_url = ureq::ResponseExt::get_uri(&response).to_string();
+    let body = response.body_mut().read_to_string().map_err(TextGetFailure::Read)?;
+    Ok(FetchedPage { body, final_url })
+}
+
+/// The text GET every page / JSON fetch of this module goes through: `get_text_once`, re-sent
+/// ONCE and at once when it failed on a closed connection (`is_stale_connection`), restoring
+/// ureq 2's re-send of an idempotent request on a dropped pooled connection. The re-send has no
+/// wait, so there is nothing for a cancel to interrupt; any other failure (status, timeout,
+/// DNS, TLS, unreadable text) is returned as is.
 ///
 /// # Errors
-/// Returns `QuickDownloadError` with the HTTP status (and body excerpt in the log) for a
-/// status error, or the transport error otherwise.
+/// The `TextGetFailure` of the last attempt.
 #[cfg(not(target_arch = "wasm32"))]
-fn make_request(url: &str, referer: Option<&str>) -> Result<ureq::Response, QuickDownloadError> {
-    match referer {
-        Some(referer) => execute_request(url, &[("Referer", referer)], None),
-        None => execute_request(url, &[], None),
-    }
+fn get_text(url: &str, headers: &[(&str, &str)]) -> Result<FetchedPage, TextGetFailure> {
+    let failure = match get_text_once(url, headers) {
+        Ok(page) => return Ok(page),
+        Err(failure) => failure,
+    };
+    let Some(err) = failure.stale_connection_error() else {
+        return Err(failure);
+    };
+    ms_log::runtime_log::log_info(format!("[quick-download] GET '{url}' lost its connection, sending it once more: {err}"));
+    get_text_once(url, headers)
 }
 
 /// Performs a request through `send_request` and maps its failure with `request_error`.
@@ -459,8 +545,19 @@ fn execute_request(
     url: &str,
     headers: &[(&str, &str)],
     json_body: Option<&Value>,
-) -> Result<ureq::Response, QuickDownloadError> {
+) -> Result<HttpResponse, QuickDownloadError> {
     send_request(url, headers, json_body).map_err(|err| request_error(url, err))
+}
+
+/// Why `send_request` produced no usable response.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+enum RequestFailure {
+    /// The server answered with a 4xx / 5xx status; the response is kept (boxed: it is large)
+    /// so its headers and body can be classified and logged.
+    Status(Box<HttpResponse>),
+    /// No HTTP answer: transport, protocol, TLS or request-building failure.
+    Transport(ureq::Error),
 }
 
 /// Builds and performs the single request every helper in this file goes through: shared
@@ -471,40 +568,44 @@ fn execute_request(
 /// defaults, so a header the caller supplies (`User-Agent`, `Content-Type`, ...) wins.
 ///
 /// # Errors
-/// Returns the raw `ureq::Error` (boxed: it is several hundred bytes), so a caller can
-/// classify it before mapping it.
+/// Returns `RequestFailure` — the 4xx / 5xx response itself, or the `ureq::Error` of a call
+/// that got no answer — so a caller can classify it before mapping it.
 #[cfg(not(target_arch = "wasm32"))]
 fn send_request(
     url: &str,
     headers: &[(&str, &str)],
     json_body: Option<&Value>,
-) -> Result<ureq::Response, Box<ureq::Error>> {
+) -> Result<HttpResponse, RequestFailure> {
     let agent = http_agent();
     // A JSON body implies a POST; every other request in this module is a plain GET.
-    let mut request = if json_body.is_some() {
-        agent.post(url)
-    } else {
-        agent.get(url)
-    };
-    // `ureq::Request::set` only replaces a previously set header when the names match
-    // byte-for-byte, so a caller header spelled `user-agent` would be sent *in addition* to the
-    // default. Skip the default when the caller already brings one under any spelling.
+    // `send_json` serializes the value and sets `Content-Type: application/json` unless the
+    // caller already set that header.
+    let response = match json_body {
+        Some(body) => with_headers(agent.post(url), headers).send_json(body),
+        None => with_headers(agent.get(url), headers).call(),
+    }
+    .map_err(RequestFailure::Transport)?;
+    if response.status().as_u16() >= 400 {
+        return Err(RequestFailure::Status(Box::new(response)));
+    }
+    Ok(response)
+}
+
+/// `request` with the default `User-Agent` and then the caller's `headers`. `header` appends,
+/// so the default is skipped when the caller brings a `User-Agent` under any spelling (it
+/// would otherwise be sent twice).
+#[cfg(not(target_arch = "wasm32"))]
+fn with_headers<B>(mut request: ureq::RequestBuilder<B>, headers: &[(&str, &str)]) -> ureq::RequestBuilder<B> {
     if !headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("User-Agent"))
     {
-        request = request.set("User-Agent", DEFAULT_USER_AGENT);
+        request = request.header("User-Agent", DEFAULT_USER_AGENT);
     }
     for (name, value) in headers {
-        request = request.set(name, value);
+        request = request.header(*name, *value);
     }
-    // `send_json` serializes the value and sets `Content-Type: application/json` unless the
-    // caller already set that header above.
-    match json_body {
-        Some(body) => request.send_json(body),
-        None => request.call(),
-    }
-    .map_err(Box::new)
+    request
 }
 
 /// Longest error-response body excerpt kept in a log message, in bytes. Image retries log
@@ -560,18 +661,28 @@ fn is_cloudflare_challenge(status: u16, cf_mitigated: Option<&str>, server: Opti
 /// - any other status error -> `site_error_status`;
 /// - a transport error -> `connect_error`.
 ///
-/// Status logs carry a body excerpt cut to `ERROR_BODY_LOG_LIMIT`. The headers are read before
+/// Status logs carry a body excerpt cut to `ERROR_BODY_LOG_LIMIT` (or the error that kept the
+/// body from being read). The headers are read before
 /// the body is consumed, since reading the body takes the response.
 #[cfg(not(target_arch = "wasm32"))]
-fn classify_request_error(url: &str, err: Box<ureq::Error>) -> PageFetchFailure {
-    match *err {
-        ureq::Error::Status(status, response) => {
-            let cf_mitigated = response.header("cf-mitigated").map(str::to_string);
-            let server = response.header("server").map(str::to_string);
-            // A body that cannot be read only weakens the secondary signal; the log still
-            // names the status, so the empty fallback hides nothing.
-            let full_body = response.into_string().unwrap_or_default();
-            let body = body_excerpt(&full_body, ERROR_BODY_LOG_LIMIT);
+fn classify_request_error(url: &str, err: RequestFailure) -> PageFetchFailure {
+    match err {
+        RequestFailure::Status(mut response) => {
+            let status = response.status().as_u16();
+            let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_string);
+            let cf_mitigated = header("cf-mitigated");
+            let server = header("server");
+            // A body that cannot be read only weakens the secondary signal; the log names the
+            // status and the read error.
+            let (full_body, body) = match response.body_mut().read_to_string() {
+                Ok(full_body) => {
+                    let body = body_excerpt(&full_body, ERROR_BODY_LOG_LIMIT);
+                    (full_body, body)
+                }
+                // The Cloudflare check then rests on the headers alone; the log says the body
+                // was not seen, so a missed challenge is explainable.
+                Err(err) => (String::new(), format!("<unreadable: {err}>")),
+            };
             if is_cloudflare_challenge(status, cf_mitigated.as_deref(), server.as_deref(), &full_body) {
                 PageFetchFailure {
                     kind: PageFetchFailureKind::CloudflareChallenge,
@@ -598,11 +709,11 @@ fn classify_request_error(url: &str, err: Box<ureq::Error>) -> PageFetchFailure 
                 }
             }
         }
-        ureq::Error::Transport(transport) => PageFetchFailure {
+        RequestFailure::Transport(error) => PageFetchFailure {
             kind: PageFetchFailureKind::Other,
             error: QuickDownloadError {
                 user_message: t!("launcher.new_project.quick_dl.connect_error").to_string(),
-                log_message: format!("request '{url}' failed: {transport}"),
+                log_message: format!("request '{url}' failed: {error}"),
             },
         },
     }
@@ -610,40 +721,44 @@ fn classify_request_error(url: &str, err: Box<ureq::Error>) -> PageFetchFailure 
 
 /// `classify_request_error` for callers that need only the user/log message pair.
 #[cfg(not(target_arch = "wasm32"))]
-fn request_error(url: &str, err: Box<ureq::Error>) -> QuickDownloadError {
+fn request_error(url: &str, err: RequestFailure) -> QuickDownloadError {
     classify_request_error(url, err).error
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{
-        FetchFailureKind, PageFetchFailureKind, body_excerpt, classify_status, classify_transport, fetch_image_bytes,
-        fetch_page, is_cloudflare_challenge,
+        FetchFailureKind, PageFetchFailureKind, REQUEST_TIMEOUT, body_excerpt, classify_status, classify_transport, fetch_image_bytes,
+        fetch_page, fetch_text, http_agent, is_cloudflare_challenge,
     };
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
     #[test]
     fn classify_transport_retries_network_weather_only() {
-        for kind in [
-            ureq::ErrorKind::Dns,
-            ureq::ErrorKind::ConnectionFailed,
-            ureq::ErrorKind::Io,
-            ureq::ErrorKind::BadStatus,
-            ureq::ErrorKind::BadHeader,
-            ureq::ErrorKind::ProxyConnect,
+        for error in [
+            ureq::Error::HostNotFound,
+            ureq::Error::ConnectionFailed,
+            ureq::Error::ConnectProxyFailed("refused".to_string()),
+            ureq::Error::Timeout(ureq::Timeout::PerRead),
+            ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+            ureq::Error::StatusCode(503),
         ] {
-            assert_eq!(classify_transport(kind), FetchFailureKind::Transient, "{kind:?}");
+            assert_eq!(classify_transport(&error), FetchFailureKind::Transient, "{error:?}");
         }
-        for kind in [
-            ureq::ErrorKind::InvalidUrl,
-            ureq::ErrorKind::UnknownScheme,
-            ureq::ErrorKind::InsecureRequestHttpsOnly,
-            ureq::ErrorKind::TooManyRedirects,
-            ureq::ErrorKind::InvalidProxyUrl,
-            ureq::ErrorKind::ProxyUnauthorized,
+        for error in [
+            ureq::Error::BadUri("x".to_string()),
+            ureq::Error::RequireHttpsOnly("x".to_string()),
+            ureq::Error::TooManyRedirects,
+            ureq::Error::InvalidProxyUrl,
+            ureq::Error::Tls("handshake"),
+            // How rustls certificate / handshake failures reach the caller.
+            ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid peer certificate")),
+            ureq::Error::Other("unknown".into()),
+            ureq::Error::StatusCode(404),
         ] {
-            assert_eq!(classify_transport(kind), FetchFailureKind::Permanent, "{kind:?}");
+            assert_eq!(classify_transport(&error), FetchFailureKind::Permanent, "{error:?}");
         }
     }
 
@@ -764,6 +879,75 @@ mod tests {
         server.join().expect("the loopback server thread finishes");
         assert_eq!(page.body, "ok");
         assert_eq!(page.final_url, url);
+    }
+
+    /// Serves `replies` to consecutive connections, one each, after reading that connection's
+    /// request head (an empty reply closes the connection without an answer). Returns the base
+    /// URL, the listener address and a handle yielding how many connections were served.
+    fn serve_each(replies: Vec<&'static str>) -> (String, std::net::SocketAddr, std::thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let address = listener.local_addr().expect("loopback listener has an address");
+        let server = std::thread::spawn(move || {
+            let mut served = 0;
+            for reply in replies {
+                let (mut stream, _) = listener.accept().expect("a client connects");
+                let mut request = [0_u8; 2048];
+                // A release connection (see the tests) sends nothing; its read returns 0.
+                if stream.read(&mut request).expect("read the request") == 0 {
+                    break;
+                }
+                served += 1;
+                stream.write_all(reply.as_bytes()).expect("write the canned response");
+            }
+            served
+        });
+        (format!("http://{address}"), address, server)
+    }
+
+    #[test]
+    fn the_shared_agent_bounds_the_name_lookup() {
+        assert_eq!(http_agent().config().timeouts().resolve, Some(REQUEST_TIMEOUT));
+        assert_eq!(http_agent().config().timeouts().connect, Some(REQUEST_TIMEOUT));
+    }
+
+    /// The first connection is dropped after the request (no answer), as a server does with a
+    /// stale pooled connection: the GET is sent once more and succeeds.
+    #[test]
+    fn a_text_get_is_resent_once_after_a_dropped_connection() {
+        let (base, _, server) = serve_each(vec!["", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"]);
+        let text = fetch_text(&format!("{base}/chapter"), None).expect("the re-sent GET succeeds");
+        assert_eq!(text, "ok");
+        assert_eq!(server.join().expect("the loopback server thread finishes"), 2);
+    }
+
+    /// A body cut short is the same closed-connection case: the GET is sent once more.
+    #[test]
+    fn a_text_body_cut_short_is_resent_once() {
+        let (base, _, server) = serve_each(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfull",
+        ]);
+        assert_eq!(fetch_text(&format!("{base}/chapter"), None).expect("the re-sent GET succeeds"), "full");
+        assert_eq!(server.join().expect("the loopback server thread finishes"), 2);
+    }
+
+    /// An error status is an answer, never re-sent; two dropped connections in a row fail (one
+    /// re-send only).
+    #[test]
+    fn statuses_are_not_resent_and_the_resend_happens_once() {
+        let (base, address, server) =
+            serve_each(vec!["HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"]);
+        let err = fetch_text(&format!("{base}/missing"), None).expect_err("a 404 fails");
+        assert!(err.log_message.contains("status 404"), "{}", err.log_message);
+        // Releases the server's wait for a second connection the client never made.
+        drop(std::net::TcpStream::connect(address).expect("connect the release connection"));
+        assert_eq!(server.join().expect("the loopback server thread finishes"), 1);
+
+        let (base, address, server) = serve_each(vec!["", "", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"]);
+        let err = fetch_text(&format!("{base}/flaky"), None).expect_err("two dropped connections fail");
+        assert!(err.log_message.contains("/flaky"), "{}", err.log_message);
+        drop(std::net::TcpStream::connect(address).expect("connect the release connection"));
+        assert_eq!(server.join().expect("the loopback server thread finishes"), 2);
     }
 
     #[test]

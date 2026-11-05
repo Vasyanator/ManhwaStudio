@@ -13,6 +13,8 @@ Key structures:
   of `glyph_outline_transform`.
 
 Key functions:
+- raster_physical: the ONE way the renderer turns a laid-out glyph into a
+  `PhysicalGlyph` for swash; strips cosmic-text's synthetic `FAKE_ITALIC` skew.
 - hash_font_id: stable `u64` identity for a `fontdb::ID` (slotmap key with no
   public numeric accessor) to key the `OutlineCache`.
 - resolve_outline_for_glyph: per-render cached outline lookup for a laid-out
@@ -38,8 +40,29 @@ per-glyph scale is applied later as a transform, never baked into the outline.
 
 use super::pipeline::GlyphScaleSettings;
 use super::vector::{FauxOutlineParams, GlyphTransform, Outline, OutlineCache, OutlineKey};
-use cosmic_text::{CacheKey, FontSystem, LayoutGlyph};
+use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, LayoutGlyph, PhysicalGlyph};
 use std::sync::Arc;
+
+/// The physical placement of a laid-out glyph for every swash raster the renderer
+/// takes (`SwashCache::get_image` bitmaps, bounds and the bitmap box that pins the
+/// vector outline): `glyph.physical(offset, scale)` with
+/// `CacheKeyFlags::FAKE_ITALIC` removed.
+///
+/// Contract: cosmic-text's synthetic 14° skew never reaches a renderer raster; the
+/// only slant is the renderer's OWN faux italic, applied to the vector outline
+/// (`GlyphBox::shear_x`). Since 0.17 cosmic-text marks every glyph whose
+/// face is upright while the attrs ask for italic / oblique (`shape.rs:616-626`),
+/// which now also reaches fallback glyphs inside an italic run. Left in place,
+/// `get_image` would skew those bitmaps (`swash.rs:70-77`), and because the bitmap
+/// box is also the placement reference of the outline, the vector ink would move
+/// too. Every `.physical(` call of the crate goes through here
+/// (`no_physical_call_bypasses_raster_physical` guards it).
+#[must_use]
+pub(crate) fn raster_physical(glyph: &LayoutGlyph, offset: (f32, f32), scale: f32) -> PhysicalGlyph {
+    let mut physical = glyph.physical(offset, scale);
+    physical.cache_key.flags.remove(CacheKeyFlags::FAKE_ITALIC);
+    physical
+}
 
 /// The per-glyph subpixel fraction (`[x_bin, y_bin]` in device px) that the
 /// swash bitmap coverage was baked with, for a physical glyph placement.
@@ -92,7 +115,7 @@ pub(crate) fn resolve_outline_for_glyph(
     let font_id = glyph.font_id;
     let glyph_id = glyph.glyph_id;
     let em_px = glyph.font_size;
-    let font = font_system.get_font(font_id)?;
+    let font = font_system.get_font(font_id, glyph.font_weight)?;
     let key = OutlineKey::new(hash_font_id(font_id), glyph_id, em_px);
     outline_cache.get_or_extract_with_faux(key, &font.as_swash(), glyph_id, em_px, faux)
 }
@@ -113,7 +136,7 @@ pub(crate) fn glyph_outline_has_counter(
     outline_cache: &mut OutlineCache,
     glyph: &LayoutGlyph,
 ) -> bool {
-    let Some(font) = font_system.get_font(glyph.font_id) else {
+    let Some(font) = font_system.get_font(glyph.font_id, glyph.font_weight) else {
         return false;
     };
     let key = OutlineKey::new(hash_font_id(glyph.font_id), glyph.glyph_id, glyph.font_size);
@@ -160,7 +183,7 @@ pub(crate) fn nominal_glyph_advance_px(
     font_system: &mut FontSystem,
     glyph: &LayoutGlyph,
 ) -> Option<f32> {
-    let font = font_system.get_font(glyph.font_id)?;
+    let font = font_system.get_font(glyph.font_id, glyph.font_weight)?;
     let advance = font
         .as_swash()
         .glyph_metrics(&[])
@@ -325,5 +348,134 @@ mod tests {
         assert_eq!(base.pos, sheared.pos, "shear must not move the pen anchor");
         assert_eq!(sheared.shear_x, 0.4);
         assert_eq!(base.shear_x, 0.0);
+    }
+
+    /// Shapes `text` in the tracked upright Latin fixture with `style` and returns the glyphs.
+    fn shaped_in_upright_fixture(
+        loaded: &mut crate::characterization::LoadedFont,
+        text: &str,
+        style: cosmic_text::Style,
+    ) -> Vec<LayoutGlyph> {
+        use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping};
+        let attrs = Attrs::new().family(Family::Name(&loaded.family)).style(style);
+        let mut buffer = Buffer::new(&mut loaded.font_system, Metrics::new(48.0, 48.0));
+        buffer.set_size(None, None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut loaded.font_system, false);
+        buffer.layout_runs().flat_map(|run| run.glyphs.iter().cloned()).collect()
+    }
+
+    /// Why [`raster_physical`] exists: cosmic-text (since 0.17) keeps an upright face
+    /// for an italic request and marks its glyphs `FAKE_ITALIC` instead of refusing it.
+    /// The fixture database holds ONLY the upright face, so the glyphs must come from
+    /// it (not tofu) and carry the flag.
+    #[test]
+    fn fake_italic_is_set_upstream_for_an_upright_face_under_italic_attrs() {
+        let mut loaded = crate::characterization::TrackedFont::Latin.load();
+        let glyphs = shaped_in_upright_fixture(&mut loaded, "Hi", cosmic_text::Style::Italic);
+        assert_eq!(glyphs.len(), 2, "two glyphs for `Hi`");
+        for glyph in &glyphs {
+            assert_eq!(glyph.font_id, loaded.face_id, "the upright fixture face draws the run");
+            assert_ne!(glyph.glyph_id, 0, "the fixture covers `Hi`, no tofu");
+            assert!(
+                glyph.cache_key_flags.contains(CacheKeyFlags::FAKE_ITALIC),
+                "cosmic-text marks an upright face under italic attrs"
+            );
+        }
+    }
+
+    #[test]
+    fn raster_physical_strips_fake_italic() {
+        let mut loaded = crate::characterization::TrackedFont::Latin.load();
+        let glyphs = shaped_in_upright_fixture(&mut loaded, "H", cosmic_text::Style::Italic);
+        let glyph = glyphs.first().expect("one glyph for `H`");
+        let raw = glyph.physical((3.25, 40.0), 1.0);
+        let stripped = raster_physical(glyph, (3.25, 40.0), 1.0);
+        assert!(raw.cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC));
+        assert!(!stripped.cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC));
+        // Everything but the flag is cosmic-text's own placement.
+        let mut expected_key = raw.cache_key;
+        expected_key.flags.remove(CacheKeyFlags::FAKE_ITALIC);
+        assert_eq!(stripped.cache_key, expected_key);
+        assert_eq!((stripped.x, stripped.y), (raw.x, raw.y));
+    }
+
+    /// The seam's bitmap of an upright glyph under italic attrs is pixel-identical to
+    /// the same glyph shaped upright, while the raw (flagged) bitmap is the skewed one.
+    #[test]
+    fn the_seam_bitmap_of_a_fake_italic_glyph_equals_the_upright_bitmap() {
+        let mut loaded = crate::characterization::TrackedFont::Latin.load();
+        let italic = shaped_in_upright_fixture(&mut loaded, "H", cosmic_text::Style::Italic);
+        let upright = shaped_in_upright_fixture(&mut loaded, "H", cosmic_text::Style::Normal);
+        let (italic, upright) = (
+            italic.first().expect("one italic glyph"),
+            upright.first().expect("one upright glyph"),
+        );
+        let mut cache = cosmic_text::SwashCache::new();
+        let mut image_of = |physical: cosmic_text::PhysicalGlyph| {
+            cache
+                .get_image_uncached(&mut loaded.font_system, physical.cache_key)
+                .map(|image| {
+                    let placement = image.placement;
+                    ((placement.left, placement.top, placement.width, placement.height), image.data)
+                })
+                .expect("the fixture `H` rasterizes")
+        };
+        let seam = image_of(raster_physical(italic, (0.0, 40.0), 1.0));
+        let plain = image_of(raster_physical(upright, (0.0, 40.0), 1.0));
+        let skewed = image_of(italic.physical((0.0, 40.0), 1.0));
+        assert_eq!(seam, plain, "the seam must render the upright bitmap");
+        assert_ne!(skewed, plain, "precondition: cosmic-text's flag really skews the bitmap");
+    }
+
+    /// Every `.physical(` call in the crate's sources goes through [`raster_physical`];
+    /// a direct call would let cosmic-text's synthetic skew back into a raster.
+    #[test]
+    fn no_physical_call_bypasses_raster_physical() {
+        /// Walks `dir`, collecting `.physical(` call sites into `offenders` and every
+        /// unreadable directory, entry or file into `io_errors` (reported, never skipped).
+        fn visit(dir: &std::path::Path, offenders: &mut Vec<String>, io_errors: &mut Vec<String>) {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    io_errors.push(format!("read_dir {}: {err}", dir.display()));
+                    return;
+                }
+            };
+            for entry in entries {
+                let path = match entry {
+                    Ok(entry) => entry.path(),
+                    Err(err) => {
+                        io_errors.push(format!("entry of {}: {err}", dir.display()));
+                        continue;
+                    }
+                };
+                if path.is_dir() {
+                    visit(&path, offenders, io_errors);
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && path.file_name().is_none_or(|name| name != "glyph_blit.rs")
+                {
+                    match std::fs::read_to_string(&path) {
+                        Ok(source) => {
+                            for (line_idx, line) in source.lines().enumerate() {
+                                if line.contains(".physical(") {
+                                    offenders.push(format!("{}:{}", path.display(), line_idx + 1));
+                                }
+                            }
+                        }
+                        Err(err) => io_errors.push(format!("read {}: {err}", path.display())),
+                    }
+                }
+            }
+        }
+        let mut offenders = Vec::new();
+        let mut io_errors = Vec::new();
+        visit(
+            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut offenders,
+            &mut io_errors,
+        );
+        assert!(io_errors.is_empty(), "the source guard could not read the crate sources: {io_errors:?}");
+        assert!(offenders.is_empty(), "use `glyph_blit::raster_physical`: {offenders:?}");
     }
 }

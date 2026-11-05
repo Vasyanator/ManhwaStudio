@@ -17,7 +17,7 @@ Notes:
 Only a few kilobytes per file are read, which is what lets the manifest describe the
 large `ext` tier without paying for its ~80 MB. `fontdb` does the same when registering
 a `Source::File` — it maps the file only to read this table
-(`fontdb-0.16.2/src/lib.rs:264-274`).
+(`fontdb-0.23.0/src/lib.rs:203-228`, `900-922`).
 */
 
 use std::fs::File;
@@ -44,7 +44,7 @@ const MAX_NAME_TABLE_LEN: usize = 4 * 1024 * 1024;
 
 /// Returns the family name of the first face in `path`, or `None` with a logged reason.
 ///
-/// The selection rule mirrors `fontdb::parse_names` (`fontdb-0.16.2/src/lib.rs:971-1006`):
+/// The selection rule mirrors `fontdb::parse_names` (`fontdb-0.23.0/src/lib.rs:1057-1094`):
 /// the typographic family (name ID 16) if the font has one, otherwise the family (name
 /// ID 1), preferring the US-English record. Matching that rule is what makes the returned
 /// name usable as a cosmic-text fallback family for the very same file.

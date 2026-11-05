@@ -500,9 +500,9 @@ mod tests {
     /// Shapes `text` in `family` at `em` as one line; returns the run's glyphs and text.
     fn shape(font_system: &mut FontSystem, family: &str, text: &str, em: f32) -> (Vec<LayoutGlyph>, String) {
         let mut buffer = Buffer::new(font_system, Metrics::new(em, em * 1.2));
-        buffer.set_size(font_system, None, None);
+        buffer.set_size(None, None);
         let attrs = Attrs::new().family(Family::Name(family)).metrics(Metrics::new(em, em));
-        buffer.set_text(font_system, text, &attrs, Shaping::Advanced);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(font_system, false);
         let run = buffer.layout_runs().next().expect("one layout run");
         (run.glyphs.to_vec(), run.text.to_string())

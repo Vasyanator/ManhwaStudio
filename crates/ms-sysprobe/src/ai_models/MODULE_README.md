@@ -169,8 +169,8 @@ Download flow for one spec (`<side_models>/<spec.dir>`; marker and staging per `
 Transient-failure retry (`RetryPolicy::standard`, implemented once in `ms_download::resumable` and
 used by both downloaders): connect / DNS / I/O transport errors
 (timeouts, resets), any error while reading a body, a body that ends before the pinned size
-(ureq reports a short Content-Length body as `UnexpectedEof`, a cut chunked body as a clean
-EOF — both land here), and HTTP 408 / 429 / 5xx are retried up to 5 times in a row, waiting
+(ureq reports both a short Content-Length body and a cut chunked body as an
+`UnexpectedEof` read error; a clean early EOF is caught by the size check — all land here), and HTTP 408 / 429 / 5xx are retried up to 5 times in a row, waiting
 2, 4, 8, 16, 30 s (a delta-seconds `Retry-After` is honoured up to 60 s). Each retry resumes
 the `.part` with `Range` from its staged length; the counter resets whenever an attempt
 staged new bytes. The wait sleeps in 100 ms slices, polls cancel between them and reports

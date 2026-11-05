@@ -97,11 +97,15 @@ list with `PlannedImage::from_urls`.
   (`QuickDownloadError`); no silent fallbacks and no placeholder pages.
 - Images are decoded from the downloaded bytes, never from the URL extension
   (`looks_like_image_url` is only a link filter).
+- **Text GETs** (pages, JSON: `http::get_text`) are sent once more, at once, only when the
+  connection was found closed under them (`is_stale_connection`; ureq 2 did this by itself for
+  a reused pooled connection); any other failure of a text GET, and every POST, is final.
 - **Per-page retry and fallback** (project "Network downloads" rule, applied to whole small
   images): `fetch_page_with_fallbacks` walks a page's URLs in order. A `Transient` failure
-  (transport error incl. TLS, body cut short, HTTP 408/429/5xx) is retried on the same URL with
-  exponential backoff — 2 attempts while another URL remains, 3 on the last one (so the longest
-  wait is 1 s); a `Permanent` failure (404, other 4xx, bad URL), a SHA-256 mismatch, or
+  (DNS / connect / timeout / reset, garbled response, body cut short, HTTP 408/429/5xx) is
+  retried on the same URL with exponential backoff — 2 attempts while another URL remains, 3 on
+  the last one (so the longest wait is 1 s); a `Permanent` failure (404, other 4xx, bad URL, a
+  TLS failure such as a rejected certificate, an unknown ureq error), a SHA-256 mismatch, or
   undecodable bytes moves to the next URL immediately. Every retry/fallback is logged (page
   number, URL, error; error bodies cut to 512 bytes); the final error keeps the last failure's
   user message and its log message lists every attempt and skip. No HTTP `Range` resume: pages

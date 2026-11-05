@@ -20,6 +20,7 @@ use crate::drawn_lines::DrawnLinePath;
 use crate::extra_info::{ExtraInfoAccumulator, rotated_box_samples};
 use crate::glyph_blit::{
     GlyphBox, glyph_needs_bitmap_fallback, glyph_outline_transform, glyph_subpixel_offset,
+    raster_physical,
 };
 use crate::vector::{
     MeshWarpContext, OutlinePaint, RasterScratch, build_aa_lut, rasterize_outline_into,
@@ -147,7 +148,7 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
     let base_height_mul = (params.glyph_height_percent / 100.0).clamp(0.01, 3.0);
     let ascent_scaled = seeds
         .first()
-        .and_then(|seed| font_system.get_font(seed.glyph.font_id))
+        .and_then(|seed| font_system.get_font(seed.glyph.font_id, seed.glyph.font_weight))
         .map(|font| font.as_swash().metrics(&[]).scale(font_size_px).ascent)
         .unwrap_or(font_size_px)
         * base_height_mul;
@@ -190,7 +191,8 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
             sum_x += cx;
             sum_y += cy;
             count += 1;
-            let physical = seed.glyph.physical(
+            let physical = raster_physical(
+                &seed.glyph,
                 (
                     seed.origin_x + seed.glyph_offset_px[0],
                     seed.origin_y + seed.glyph_offset_px[1],
@@ -258,7 +260,8 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
         let Some(transform) = transform else {
             continue;
         };
-        let physical = seed.glyph.physical(
+        let physical = raster_physical(
+            &seed.glyph,
             (
                 seed.origin_x + seed.glyph_offset_px[0],
                 seed.origin_y + seed.glyph_offset_px[1],
@@ -403,7 +406,8 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
         let Some(transform) = transform else {
             continue;
         };
-        let physical = seed.glyph.physical(
+        let physical = raster_physical(
+            &seed.glyph,
             (
                 seed.origin_x + seed.glyph_offset_px[0],
                 seed.origin_y + seed.glyph_offset_px[1],

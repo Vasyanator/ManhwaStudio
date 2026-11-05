@@ -876,17 +876,22 @@ impl BatchExecutor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn download_images_blocking(url: &str) -> Result<Vec<RgbaImage>, ExecError> {
-        // Attempt HTTP download with browser-like headers.
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(30))
-            .build();
+        // Attempt HTTP download with browser-like headers. The whole exchange, body included,
+        // is bounded by one 30 s budget; redirects (up to ureq 2's default of 5) are followed,
+        // no proxy is read from the environment, and a 4xx / 5xx status is an error.
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .max_redirects(5)
+            .proxy(None)
+            .build()
+            .new_agent();
         let response = agent
             .get(url)
-            .set(
+            .header(
                 "User-Agent",
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             )
-            .set(
+            .header(
                 "Accept",
                 "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
             )
@@ -899,7 +904,8 @@ impl BatchExecutor {
             })?;
 
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut response.into_reader(), &mut bytes).map_err(|err| {
+        // Unlimited reader (ureq's 10 MB cap applies only to `read_to_vec`); the 30 s budget bounds it.
+        std::io::Read::read_to_end(&mut response.into_body().into_reader(), &mut bytes).map_err(|err| {
             ExecError::new(
                 t!("launcher.batch.exec.read_downloaded_data_error"),
                 format!("quick_downloader: read body: {err}"),

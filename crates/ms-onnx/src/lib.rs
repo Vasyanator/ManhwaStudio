@@ -12,16 +12,16 @@ Key types:
   (CPU/DirectML/CoreML/CUDA/WebGPU/OpenVINO/TensorRT/XNNPACK)
 - NativeDeviceSelection : accelerator selection (default / numeric index /
   OpenVINO device-type string) applied to the EP when a session is built
-- OrtError              : typed error surface for load/warmup and inference failures
-- OrtRuntime        : a loaded, dylib-backed ort environment handle
+- OrtError              : typed error surface for load and inference failures
+- OrtRuntime        : a loaded, dylib-backed handle on the process's ort environment
 - MangaOcrEngine    : native MangaOCR encoder+decoder inference (see `manga_ocr`)
 - BaberuOcrEngine   : native Baberu OCR vision + KV-cached decoder inference: vision on
   the selected EP, decoders on CPU (see `baberu_ocr`)
 - PaddleOcrEngine   : native PaddleOCR detection+recognition (see `paddle_ocr`)
 
 Key functions:
-- OrtRuntime::load          : dlopen the onnxruntime library and commit the ort environment options
-- OrtRuntime::warmup        : create the ort environment (executes real onnxruntime code)
+- OrtRuntime::load          : dlopen the onnxruntime library and create the process's ort environment
+  (executes real onnxruntime code: version check + `CreateEnv`)
 - OrtRuntime::build_session : build an inference session applying the committed execution provider
 - OrtRuntime::build_session_on : the same, on another EP of the loaded build (Baberu vision under TensorRT -> CUDA)
 - OrtRuntime::build_session_cpu_only : the same session options with no execution provider (CPU)
@@ -31,8 +31,10 @@ Pure inference infrastructure: no egui/eframe, no application config, no paths,
 and no download logic. The caller owns dylib resolution and provider selection.
 Session threading has one owner, `SessionThreads::for_provider` (Android pins the
 intra-op pools; desktop keeps onnxruntime's defaults).
-The ort environment is a process-global singleton owned by the `ort` crate; an
-`OrtRuntime` is the app-side handle for the committed, dylib-backed environment.
+The ort environment is process-global: ort allows ONE `Environment` per process,
+ever (a dropped one cannot be replaced). This crate owns it in the private
+`PROCESS_ENVIRONMENT` slot, created by the first successful `OrtRuntime::load` and
+never dropped; every `OrtRuntime` carries a clone, and every session is built on it.
 */
 
 #![warn(clippy::all)]
@@ -58,8 +60,11 @@ pub use paddle_ocr::{
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use ms_log::trace::cat;
+use ort::environment::Environment;
+use ort::ep::ExecutionProviderDispatch;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 
@@ -270,15 +275,11 @@ pub enum OrtError {
     #[error("Библиотека ONNX Runtime не найдена по пути: {0}")]
     LibraryNotFound(PathBuf),
 
-    /// Loading the shared library or committing the ort environment failed.
+    /// Loading the shared library (dlopen, missing `OrtGetApiBase`, a library older
+    /// than the `api-*` floor) or creating the process's ort environment failed.
     /// Wraps the underlying `ort` error text.
     #[error("Не удалось загрузить ONNX Runtime: {0}")]
     LoadFailed(String),
-
-    /// Creating/initializing the ort environment during warmup failed.
-    /// Wraps the underlying `ort` error text.
-    #[error("Не удалось инициализировать ONNX Runtime: {0}")]
-    WarmupFailed(String),
 
     /// The requested execution provider is not available on this platform.
     #[error("Провайдер выполнения ONNX Runtime «{0}» недоступен на этой платформе")]
@@ -365,49 +366,114 @@ pub enum OrtError {
     },
 }
 
-/// A loaded, dylib-backed ONNX Runtime environment handle.
+/// The process's one ort environment and the onnxruntime library it was created over.
+#[derive(Debug)]
+struct ProcessEnvironment {
+    /// The environment every session of the process is built on (an `Arc` handle).
+    environment: Environment,
+    /// Path the onnxruntime library was dlopened from (the first successful load's).
+    dylib_path: PathBuf,
+}
+
+/// The one owner of the process's ort environment.
 ///
-/// Construct with [`OrtRuntime::load`], then call [`OrtRuntime::warmup`] to force
-/// real onnxruntime environment initialization. The underlying ort environment is
-/// a process-global singleton owned by the `ort` crate; this handle records the
-/// dylib path and provider that were committed.
+/// ort allows a single `Environment` per process, ever: once one was built, a later
+/// `EnvironmentBuilder::build` fails even after the first was dropped, and the dlopened
+/// library is likewise fixed for the process. So the first successful
+/// [`OrtRuntime::load`] stores the environment here and it is never taken out or
+/// dropped; later loads reuse it. The mutex is held across the first dlopen +
+/// `CreateEnv` so that concurrent first loads create exactly one environment; it is
+/// taken only by `load` (worker threads), never per session or per inference.
+static PROCESS_ENVIRONMENT: Mutex<Option<ProcessEnvironment>> = Mutex::new(None);
+
+/// Returns the process's ort environment, creating it over `dylib_path` on first use.
+///
+/// First call: dlopens `dylib_path` (`ort::init_from`: ABI and `api-*` version check),
+/// then builds the environment (onnxruntime `CreateEnv`) and stores it in
+/// [`PROCESS_ENVIRONMENT`]. Later calls return the stored environment; a different
+/// `dylib_path` does not replace the library already loaded (logged), which is why a
+/// different onnxruntime build needs an app restart. A failed first call stores
+/// nothing, so a later call retries.
+///
+/// # Errors
+/// [`OrtError::LoadFailed`] if the library cannot be loaded, is too old, or the
+/// environment cannot be created.
+fn process_environment(dylib_path: &Path) -> Result<Environment, OrtError> {
+    // A poisoned lock is recovered: the slot is written by ONE assignment after a fully
+    // successful build, so a panic while it was held cannot leave a half-written value.
+    let mut slot = PROCESS_ENVIRONMENT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = slot.as_ref() {
+        if existing.dylib_path != dylib_path {
+            ms_log::trace_log!(
+                cat::STARTUP,
+                "ms-onnx load: ort environment already created over {}; ignoring {}",
+                existing.dylib_path.display(),
+                dylib_path.display()
+            );
+        }
+        return Ok(existing.environment.clone());
+    }
+
+    // load-dynamic: dlopen the onnxruntime library from `dylib_path` and verify its
+    // `OrtGetApiBase`/version (any ABI/version mismatch fails here), then create the
+    // environment, which runs real onnxruntime code (`CreateEnv`) — where a
+    // CPU-feature-dispatch SIGILL on an unsupported CPU would surface. The caller's
+    // crash guard brackets this whole call.
+    let environment = ort::init_from(dylib_path)
+        .map_err(|e| OrtError::LoadFailed(e.to_string()))?
+        .with_name("manhwastudio")
+        .build()
+        .map_err(|e| OrtError::LoadFailed(e.to_string()))?;
+    *slot = Some(ProcessEnvironment {
+        environment: environment.clone(),
+        dylib_path: dylib_path.to_path_buf(),
+    });
+    Ok(environment)
+}
+
+/// A loaded, dylib-backed handle on the process's ONNX Runtime environment.
+///
+/// Construct with [`OrtRuntime::load`]; holding one proves the library was loaded and
+/// the environment created. The environment itself is process-global (see
+/// `PROCESS_ENVIRONMENT`); this handle records the provider and device its sessions use.
 #[derive(Debug)]
 pub struct OrtRuntime {
-    /// Path the onnxruntime library was loaded from (kept for diagnostics).
-    dylib_path: PathBuf,
+    /// The process's ort environment (shared `Arc` handle); every session is built on it.
+    environment: Environment,
     /// Execution provider this runtime was loaded for; applied to sessions later.
     provider: ExecutionProvider,
     /// Accelerator selection applied to the EP when it is registered.
     ///
     /// Meaningful only for the index-based EPs (DirectML/CUDA/TensorRT/WebGPU, which
     /// read [`NativeDeviceSelection::Index`]) and OpenVINO (which reads
-    /// [`NativeDeviceSelection::OpenVinoDeviceType`]); ignored by CPU/CoreML.
+    /// [`NativeDeviceSelection::OpenVinoDeviceType`]); ignored by CPU/CoreML/XNNPACK.
     /// [`NativeDeviceSelection::Default`] requests each provider's default device.
     device: NativeDeviceSelection,
 }
 
 impl OrtRuntime {
-    /// Loads onnxruntime from `dylib_path` and commits the ort environment options.
+    /// Loads onnxruntime from `dylib_path` and creates the process's ort environment.
     ///
     /// `dylib_path` must point to the onnxruntime shared library (`libonnxruntime.so`
-    /// / `onnxruntime.dll` / `libonnxruntime.dylib`). The library is dlopened here
-    /// and its ABI/version is verified, but the environment itself is created lazily
-    /// in [`OrtRuntime::warmup`]. This never panics on a missing or invalid library:
-    /// every failure is mapped to an [`OrtError`].
+    /// / `onnxruntime.dll` / `libonnxruntime.dylib`). The first successful call in the
+    /// process dlopens it, verifies its ABI/version and creates the ort environment
+    /// (real onnxruntime code); later calls reuse that environment, and a different
+    /// `dylib_path` does not replace the library already loaded. This never panics on
+    /// a missing or invalid library: every failure is mapped to an [`OrtError`].
     ///
     /// `device` selects the accelerator applied to the execution provider when the
     /// session is built (see [`OrtRuntime::build_session`]). It is honored only by
     /// the index-based EPs (DirectML/CUDA/TensorRT/WebGPU, via
     /// [`NativeDeviceSelection::Index`]) and OpenVINO (via
-    /// [`NativeDeviceSelection::OpenVinoDeviceType`]); it is ignored by CPU/CoreML.
+    /// [`NativeDeviceSelection::OpenVinoDeviceType`]); it is ignored by CPU/CoreML/XNNPACK.
     /// [`NativeDeviceSelection::Default`] selects each provider's default device. The
     /// value is stored on the returned runtime and does not affect dylib loading here.
     ///
     /// # Errors
     /// - [`OrtError::UnsupportedProvider`] if `provider` cannot run on this platform.
     /// - [`OrtError::LibraryNotFound`] if `dylib_path` does not exist.
-    /// - [`OrtError::LoadFailed`] if the library cannot be loaded or its ABI/version
-    ///   is incompatible.
+    /// - [`OrtError::LoadFailed`] if the library cannot be loaded, its ABI/version
+    ///   is incompatible, or the environment cannot be created.
     pub fn load(
         dylib_path: &Path,
         provider: ExecutionProvider,
@@ -434,27 +500,11 @@ impl OrtRuntime {
             return Err(OrtError::LibraryNotFound(dylib_path.to_path_buf()));
         }
 
-        // load-dynamic: dlopen the onnxruntime library from `dylib_path`, verify
-        // its `OrtGetApiBase`/version, then commit the environment options. This
-        // runs real loader code (any ABI/version mismatch fails here) but does NOT
-        // yet create the ort environment — that happens in `warmup`.
-        let committed = ort::init_from(dylib_path)
-            .map_err(|e| OrtError::LoadFailed(e.to_string()))?
-            .with_name("manhwastudio")
-            .commit();
-        if !committed {
-            // ort's environment options are a process-global set: a prior `load`
-            // already committed them. The dylib is loaded, but the earlier options
-            // (name/providers) stay in effect. Record it for diagnostics.
-            ms_log::trace_log!(
-                cat::STARTUP,
-                "ms-onnx load: ort environment already committed; reusing existing options"
-            );
-        }
+        let environment = process_environment(dylib_path)?;
 
         ms_log::trace_log!(cat::STARTUP, "ms-onnx load done provider={}", provider.id());
         Ok(OrtRuntime {
-            dylib_path: dylib_path.to_path_buf(),
+            environment,
             provider,
             device,
         })
@@ -482,18 +532,6 @@ impl OrtRuntime {
     #[must_use]
     pub fn device_id(&self) -> Option<i32> {
         self.device.index()
-    }
-
-    /// Test-only constructor building an `OrtRuntime` handle without touching a
-    /// dylib, so accessor contracts (`provider`/`device`) can be asserted
-    /// deterministically without a real onnxruntime binary.
-    #[cfg(test)]
-    fn for_test(provider: ExecutionProvider, device: NativeDeviceSelection) -> Self {
-        OrtRuntime {
-            dylib_path: PathBuf::from("/test/only/no-dylib"),
-            provider,
-            device,
-        }
     }
 
     /// Builds an inference session from `model_path` for this runtime's provider.
@@ -529,20 +567,17 @@ impl OrtRuntime {
     ///
     /// WebGPU additionally pins the Dawn backend to the platform's native GPU API
     /// (D3D12 on Windows, Vulkan on Linux); on macOS no backend is set and Dawn
-    /// defaults to Metal (rc.12 exposes no `Metal` `DawnBackendType` variant).
+    /// defaults to Metal (ort exposes no `Metal` `DawnBackendType` variant).
     ///
-    /// The EP registration wrappers (`ort::ep::*`) are available under the
-    /// `load-dynamic` cargo feature alone; the per-EP cargo features
-    /// (`directml`/`coreml`/`cuda`/`openvino`/`tensorrt`) are intentionally NOT
-    /// enabled (they conflict with load-dynamic's `disable-linking`). The provider
-    /// was already gated to the current platform by [`OrtRuntime::load`], so no
-    /// re-check is done here.
+    /// Each EP wrapper (`ort::ep::*`) is compiled only behind its ort cargo feature,
+    /// all enabled in this crate's manifest. The provider was already gated to the
+    /// current platform by [`OrtRuntime::load`], so no re-check is done here.
     ///
     /// # Errors
     /// [`OrtError::SessionBuild`] if the builder cannot be created, the execution
     /// provider registration fails, or the model file is missing/unreadable.
     pub fn build_session(&self, model_path: &Path) -> Result<Session, OrtError> {
-        build_session_with(model_path, self.provider, self.execution_provider_dispatch(self.provider))
+        build_session_with(&self.environment, model_path, self.provider, execution_provider_dispatch(self.provider, &self.device))
     }
 
     /// Builds a session on `provider` instead of the committed one, with the same options,
@@ -559,7 +594,7 @@ impl OrtRuntime {
         if !provider.is_available_on_current_platform() {
             return Err(OrtError::UnsupportedProvider(provider.id()));
         }
-        build_session_with(model_path, provider, self.execution_provider_dispatch(provider))
+        build_session_with(&self.environment, model_path, provider, execution_provider_dispatch(provider, &self.device))
     }
 
     /// Builds an inference session from `model_path` on ONNX Runtime's built-in CPU
@@ -578,130 +613,99 @@ impl OrtRuntime {
     /// [`OrtError::SessionBuild`] if the builder cannot be created or the model file is
     /// missing/unreadable.
     pub fn build_session_cpu_only(&self, model_path: &Path) -> Result<Session, OrtError> {
-        build_session_with(model_path, ExecutionProvider::Cpu, None)
+        build_session_with(&self.environment, model_path, ExecutionProvider::Cpu, None)
     }
+}
 
-    /// Builds the ort execution-provider dispatch for `provider` (the committed one, or
-    /// the one [`OrtRuntime::build_session_on`] asks for) with this runtime's device.
-    ///
-    /// Returns `None` for [`ExecutionProvider::Cpu`] (no EP is registered, so ONNX
-    /// Runtime uses its built-in CPU backend). For every other provider it returns
-    /// the matching `ort::ep::*` dispatch with `error_on_failure()` set and the
-    /// runtime's [`NativeDeviceSelection`] applied per the provider's device model
-    /// (numeric `Index` for DirectML/CUDA/TensorRT/WebGPU, device-TYPE string for
-    /// OpenVINO). See [`OrtRuntime::build_session`] for the full contract. The match
-    /// is exhaustive: a new provider variant must force a decision here.
-    fn execution_provider_dispatch(&self, provider: ExecutionProvider) -> Option<ort::ep::ExecutionProviderDispatch> {
-        match provider {
-            ExecutionProvider::Cpu => None,
-            ExecutionProvider::DirectMl => {
-                // `with_device_id` selects a specific adapter via the `_DML` append
-                // path; `default()` alone keeps the `_DML2` device-filter path, so
-                // only set the id when the caller requested a concrete adapter.
-                Some(match self.device.index() {
-                    Some(id) => ort::ep::DirectMLExecutionProvider::default()
-                        .with_device_id(id)
-                        .build()
-                        .error_on_failure(),
-                    None => ort::ep::DirectMLExecutionProvider::default().build().error_on_failure(),
-                })
-            }
-            ExecutionProvider::CoreMl => {
-                Some(ort::ep::CoreMLExecutionProvider::default().build().error_on_failure())
-            }
-            ExecutionProvider::Cuda => {
-                // CUDA takes the adapter as its `device_id` provider option; leave it
-                // unset (`default()`) to fall back to onnxruntime's default device 0.
-                Some(match self.device.index() {
-                    Some(id) => ort::ep::CUDAExecutionProvider::default()
-                        .with_device_id(id)
-                        .build()
-                        .error_on_failure(),
-                    None => ort::ep::CUDAExecutionProvider::default().build().error_on_failure(),
-                })
-            }
-            ExecutionProvider::TensorRt => {
-                // TensorRT takes the adapter as its `device_id` provider option; leave
-                // it unset (`default()`) to fall back to onnxruntime's default device.
-                // Registered alone: onnxruntime falls back per-node to CPU for ops
-                // TensorRT does not support (that is not an EP-registration failure).
-                Some(match self.device.index() {
-                    Some(id) => ort::ep::TensorRT::default()
-                        .with_device_id(id)
-                        .build()
-                        .error_on_failure(),
-                    None => ort::ep::TensorRT::default().build().error_on_failure(),
-                })
-            }
-            ExecutionProvider::OpenVino => {
-                // OpenVINO selects its device by a device-TYPE string, not a numeric
-                // index; apply it only when the caller provided one, otherwise leave
-                // OpenVINO to choose its own default device.
-                Some(match &self.device {
-                    NativeDeviceSelection::OpenVinoDeviceType(device_type) => {
-                        ort::ep::OpenVINO::default()
-                            .with_device_type(device_type)
-                            .build()
-                            .error_on_failure()
-                    }
-                    NativeDeviceSelection::Default | NativeDeviceSelection::Index(_) => {
-                        ort::ep::OpenVINO::default().build().error_on_failure()
-                    }
-                })
-            }
-            ExecutionProvider::WebGpu => {
-                let mut ep = ort::ep::WebGPUExecutionProvider::default();
-                // WebGPU takes the adapter as its `deviceId` provider option; leave
-                // it unset (`default()`) to fall back to the default adapter.
-                if let Some(id) = self.device.index() {
-                    ep = ep.with_device_id(id);
-                }
-                // Pin the Dawn backend to the platform's native GPU API. On macOS no
-                // backend is set: rc.12's `DawnBackendType` has only `Vulkan`/`D3D12`
-                // (no `Metal`), and Dawn defaults to Metal there.
-                #[cfg(target_os = "windows")]
-                {
-                    ep = ep.with_dawn_backend_type(ort::ep::webgpu::DawnBackendType::D3D12);
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    ep = ep.with_dawn_backend_type(ort::ep::webgpu::DawnBackendType::Vulkan);
-                }
-                Some(ep.build().error_on_failure())
-            }
-            ExecutionProvider::Xnnpack => {
-                // XNNPACK has no device; its pool size comes from the one thread-policy
-                // owner, which also shrinks the session's own intra-op pool to match.
-                let mut ep = ort::ep::XNNPACK::default();
-                if let Some(threads) = SessionThreads::for_provider(provider).xnnpack_threads {
-                    ep = ep.with_intra_op_num_threads(threads);
-                }
-                Some(ep.build().error_on_failure())
-            }
+/// Builds the ort execution-provider dispatch for `provider` (an [`OrtRuntime`]'s
+/// committed one, or the one [`OrtRuntime::build_session_on`] asks for) with `device`.
+///
+/// Returns `None` for [`ExecutionProvider::Cpu`] (no EP is registered, so ONNX
+/// Runtime uses its built-in CPU backend). For every other provider it returns
+/// the matching `ort::ep::*` dispatch with `error_on_failure()` set and `device`
+/// applied per the provider's device model (numeric `Index` for
+/// DirectML/CUDA/TensorRT/WebGPU, device-TYPE string for OpenVINO). See
+/// [`OrtRuntime::build_session`] for the full contract. Pure: it only fills option
+/// maps, no onnxruntime call happens before registration. The match is exhaustive:
+/// a new provider variant must force a decision here.
+fn execution_provider_dispatch(provider: ExecutionProvider, device: &NativeDeviceSelection) -> Option<ExecutionProviderDispatch> {
+    match provider {
+        ExecutionProvider::Cpu => None,
+        ExecutionProvider::DirectMl => {
+            // `with_device_id` selects a specific adapter via the `_DML` append
+            // path; `default()` alone keeps the `_DML2` device-filter path, so
+            // only set the id when the caller requested a concrete adapter.
+            Some(match device.index() {
+                Some(id) => ort::ep::DirectML::default().with_device_id(id).build().error_on_failure(),
+                None => ort::ep::DirectML::default().build().error_on_failure(),
+            })
         }
-    }
-
-    /// Forces ONNX Runtime environment initialization, executing real onnxruntime code.
-    ///
-    /// # Errors
-    /// [`OrtError::WarmupFailed`] if the ort environment cannot be created.
-    pub fn warmup(&self) -> Result<(), OrtError> {
-        ms_log::trace_log!(
-            cat::STARTUP,
-            "ms-onnx warmup start provider={} path={}",
-            self.provider.id(),
-            self.dylib_path.display()
-        );
-
-        // Phase 0: force creation of the ort environment (onnxruntime `CreateEnv`
-        // + default allocator). This executes real onnxruntime code — this is
-        // where CPU-feature-dispatch SIGILL on an unsupported CPU would trigger.
-        // Phase 1 will extend this to a real minimal 1x1 inference so the compute
-        // kernels (MLAS dispatch) are exercised too, not just environment setup.
-        ort::environment::current().map_err(|e| OrtError::WarmupFailed(e.to_string()))?;
-
-        ms_log::trace_log!(cat::STARTUP, "ms-onnx warmup done provider={}", self.provider.id());
-        Ok(())
+        ExecutionProvider::CoreMl => Some(ort::ep::CoreML::default().build().error_on_failure()),
+        ExecutionProvider::Cuda => {
+            // CUDA takes the adapter as its `device_id` provider option; leave it
+            // unset (`default()`) to fall back to onnxruntime's default device 0.
+            Some(match device.index() {
+                Some(id) => ort::ep::CUDA::default().with_device_id(id).build().error_on_failure(),
+                None => ort::ep::CUDA::default().build().error_on_failure(),
+            })
+        }
+        ExecutionProvider::TensorRt => {
+            // TensorRT takes the adapter as its `device_id` provider option; leave
+            // it unset (`default()`) to fall back to onnxruntime's default device.
+            // Registered alone: onnxruntime falls back per-node to CPU for ops
+            // TensorRT does not support (that is not an EP-registration failure).
+            Some(match device.index() {
+                Some(id) => ort::ep::TensorRT::default().with_device_id(id).build().error_on_failure(),
+                None => ort::ep::TensorRT::default().build().error_on_failure(),
+            })
+        }
+        ExecutionProvider::OpenVino => {
+            // OpenVINO selects its device by a device-TYPE string, not a numeric
+            // index; apply it only when the caller provided one, otherwise leave
+            // OpenVINO to choose its own default device.
+            Some(match device {
+                NativeDeviceSelection::OpenVinoDeviceType(device_type) => {
+                    ort::ep::OpenVINO::default().with_device_type(device_type).build().error_on_failure()
+                }
+                NativeDeviceSelection::Default | NativeDeviceSelection::Index(_) => {
+                    ort::ep::OpenVINO::default().build().error_on_failure()
+                }
+            })
+        }
+        ExecutionProvider::WebGpu => {
+            // ort passes these as bare WebGPU option names (`deviceId`,
+            // `dawnBackendType`); onnxruntime prefixes them with
+            // `ep.webgpuexecutionprovider.` itself. (ort before rc.14 passed the
+            // already-prefixed names, which onnxruntime then prefixed again, so both
+            // options were silently ignored.)
+            let mut ep = ort::ep::WebGPU::default();
+            // WebGPU takes the adapter as its `deviceId` provider option; leave
+            // it unset (`default()`) to fall back to the default adapter.
+            if let Some(id) = device.index() {
+                ep = ep.with_device_id(id);
+            }
+            // Pin the Dawn backend to the platform's native GPU API. On macOS no
+            // backend is set: `DawnBackendType` has only `Vulkan`/`D3D12` (no
+            // `Metal`), and Dawn defaults to Metal there.
+            #[cfg(target_os = "windows")]
+            {
+                ep = ep.with_dawn_backend_type(ort::ep::webgpu::DawnBackendType::D3D12);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                ep = ep.with_dawn_backend_type(ort::ep::webgpu::DawnBackendType::Vulkan);
+            }
+            Some(ep.build().error_on_failure())
+        }
+        ExecutionProvider::Xnnpack => {
+            // XNNPACK has no device; its pool size comes from the one thread-policy
+            // owner, which also shrinks the session's own intra-op pool to match.
+            let mut ep = ort::ep::XNNPACK::default();
+            if let Some(threads) = SessionThreads::for_provider(provider).xnnpack_threads {
+                ep = ep.with_intra_op_num_threads(threads);
+            }
+            Some(ep.build().error_on_failure())
+        }
     }
 }
 
@@ -709,20 +713,22 @@ impl OrtRuntime {
 /// [`OrtRuntime::build_session_on`] and [`OrtRuntime::build_session_cpu_only`]: all graph
 /// optimizations, the thread policy of `provider` ([`SessionThreads::for_provider`]), then
 /// `ep` when given (`None` = ONNX Runtime's built-in CPU backend), then the model file.
-/// `provider` is the EP `ep` was built for (`Cpu` when `ep` is `None`).
+/// `provider` is the EP `ep` was built for (`Cpu` when `ep` is `None`); `environment` is
+/// the process's ort environment the session is created in.
 ///
 /// # Errors
 /// [`OrtError::SessionBuild`] if the builder cannot be created, a thread option or the
 /// execution provider registration fails, or the model file is missing/unreadable.
 fn build_session_with(
+    environment: &Environment,
     model_path: &Path,
     provider: ExecutionProvider,
-    ep: Option<ort::ep::ExecutionProviderDispatch>,
+    ep: Option<ExecutionProviderDispatch>,
 ) -> Result<Session, OrtError> {
     // The ort builder methods return DISTINCT error generics (`ort::Error<T>`), so each
     // fallible step maps its own error inline (Display -> String) rather than sharing one
     // closure — a single closure would fix `T` and not typecheck.
-    let builder = Session::builder().map_err(|e| OrtError::SessionBuild {
+    let builder = Session::builder(environment).map_err(|e| OrtError::SessionBuild {
         path: model_path.to_path_buf(),
         reason: e.to_string(),
     })?;
@@ -792,45 +798,31 @@ mod tests {
     }
 
     #[test]
-    fn device_accessor_round_trips_stored_selection() {
-        // `device()` must return exactly what was stored for every variant, and the
-        // `device_id()` convenience must project only `Index` to a numeric adapter.
-        let cpu = OrtRuntime::for_test(ExecutionProvider::Cpu, NativeDeviceSelection::Default);
-        assert_eq!(cpu.device(), &NativeDeviceSelection::Default);
-        assert_eq!(cpu.device_id(), None);
-
-        let cuda =
-            OrtRuntime::for_test(ExecutionProvider::Cuda, NativeDeviceSelection::Index(2));
-        assert_eq!(cuda.device(), &NativeDeviceSelection::Index(2));
-        assert_eq!(cuda.device_id(), Some(2));
-
-        // A negative index is stored verbatim (interpretation is the EP's concern).
-        let dml = OrtRuntime::for_test(ExecutionProvider::DirectMl, NativeDeviceSelection::Index(-1));
-        assert_eq!(dml.device_id(), Some(-1));
-        assert_eq!(dml.provider(), ExecutionProvider::DirectMl);
-
-        // OpenVINO's device-type string round-trips through `device()` and does NOT
-        // project to a numeric adapter id.
-        let ov = OrtRuntime::for_test(
-            ExecutionProvider::OpenVino,
+    fn dispatch_registers_the_matching_ort_ep_for_every_provider() {
+        // Pure: building a dispatch only fills option maps, so no onnxruntime library
+        // is needed. CPU registers nothing; every other provider maps to exactly its
+        // own ort EP, whatever device selection is stored.
+        let devices = [
+            NativeDeviceSelection::Default,
+            NativeDeviceSelection::Index(1),
             NativeDeviceSelection::OpenVinoDeviceType("GPU.0".to_string()),
-        );
-        assert_eq!(
-            ov.device(),
-            &NativeDeviceSelection::OpenVinoDeviceType("GPU.0".to_string())
-        );
-        assert_eq!(ov.device_id(), None);
-    }
-
-    #[test]
-    fn tensorrt_round_trips_numeric_index() {
-        // TensorRT is an index-based provider: its adapter selection projects through
-        // the `device_id()` convenience like DirectML/CUDA.
-        let trt =
-            OrtRuntime::for_test(ExecutionProvider::TensorRt, NativeDeviceSelection::Index(1));
-        assert_eq!(trt.device(), &NativeDeviceSelection::Index(1));
-        assert_eq!(trt.device_id(), Some(1));
-        assert_eq!(trt.provider(), ExecutionProvider::TensorRt);
+        ];
+        let expected: [(ExecutionProvider, Option<&str>); 8] = [
+            (ExecutionProvider::Cpu, None),
+            (ExecutionProvider::DirectMl, Some("DmlExecutionProvider")),
+            (ExecutionProvider::CoreMl, Some("CoreMLExecutionProvider")),
+            (ExecutionProvider::Cuda, Some("CUDAExecutionProvider")),
+            (ExecutionProvider::WebGpu, Some("WebGpuExecutionProvider")),
+            (ExecutionProvider::OpenVino, Some("OpenVINOExecutionProvider")),
+            (ExecutionProvider::TensorRt, Some("TensorrtExecutionProvider")),
+            (ExecutionProvider::Xnnpack, Some("XnnpackExecutionProvider")),
+        ];
+        for device in &devices {
+            for (provider, name) in expected {
+                let dispatch = execution_provider_dispatch(provider, device);
+                assert_eq!(dispatch.as_ref().map(ExecutionProviderDispatch::name), name, "{provider:?} {device:?}");
+            }
+        }
     }
 
     #[test]

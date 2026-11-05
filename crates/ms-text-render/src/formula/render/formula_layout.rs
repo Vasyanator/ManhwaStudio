@@ -17,6 +17,7 @@ use crate::formula::{FormulaEvalInput, FormulaProgramBundle};
 use crate::extra_info::{ExtraInfoAccumulator, rotated_box_samples};
 use crate::glyph_blit::{
     GlyphBox, glyph_needs_bitmap_fallback, glyph_outline_transform, glyph_subpixel_offset,
+    raster_physical,
 };
 use crate::vector::{
     MeshWarpContext, OutlineCache, OutlinePaint, RasterScratch, build_aa_lut,
@@ -183,7 +184,8 @@ pub(super) fn render_text_with_formula_layout_once(
             sum_x += cx;
             sum_y += cy;
             count += 1;
-            let physical = seed.glyph.physical(
+            let physical = raster_physical(
+                &seed.glyph,
                 (
                     seed.origin_x + seed.glyph_offset_px[0],
                     seed.origin_y + seed.glyph_offset_px[1],
@@ -248,7 +250,8 @@ pub(super) fn render_text_with_formula_layout_once(
 
     let mut bounds = PixelBounds::empty();
     for (seed, transform) in seeds.iter().zip(transforms.iter()) {
-        let physical = seed.glyph.physical(
+        let physical = raster_physical(
+            &seed.glyph,
             (
                 seed.origin_x + seed.glyph_offset_px[0],
                 seed.origin_y + seed.glyph_offset_px[1],
@@ -360,7 +363,8 @@ pub(super) fn render_text_with_formula_layout_once(
     let mut rgba = vec![0u8; out_width as usize * out_height as usize * 4];
 
     for (seed, transform) in seeds.drain(..).zip(transforms.drain(..)) {
-        let physical = seed.glyph.physical(
+        let physical = raster_physical(
+            &seed.glyph,
             (
                 seed.origin_x + seed.glyph_offset_px[0],
                 seed.origin_y + seed.glyph_offset_px[1],

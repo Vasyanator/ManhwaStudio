@@ -823,10 +823,19 @@ fn load_images_from_zip(
                 path.display()
             ),
         })?;
-        if file.name().ends_with('/') {
+        let name = file
+            .name()
+            .map_err(|err| SourceLoadError {
+                user_message: t!("launcher.new_project.source.read_zip_error").to_string(),
+                log_message: format!(
+                    "failed to decode the name of zip entry {index} in '{}': {err}",
+                    path.display()
+                ),
+            })?
+            .into_owned();
+        if name.ends_with('/') {
             continue;
         }
-        let name = file.name().to_string();
         let mut bytes = Vec::new();
         if file.read_to_end(&mut bytes).is_ok() && guess_image_format_from_prefix(&bytes).is_some()
         {

@@ -246,17 +246,15 @@ impl GoogleHttp for UreqHttp {
         let request = query
             .iter()
             .fold(self.agent.post(url), |request, (name, value)| request.query(name, value));
-        let response = match request.send_form(form) {
-            Ok(response) => response,
-            // ureq reports 4xx / 5xx as an error that still carries the response.
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(err)) => return Err(err.to_string()),
-        };
-        let status = response.status();
-        let location = response.header("location").map(str::to_string);
+        // The agent returns 4xx / 5xx (and, with redirects off, 3xx) as responses
+        // (`mt_http::build_agent`): an `Err` is a transport failure only.
+        let mut response = request.send_form(form.iter().copied()).map_err(|err| err.to_string())?;
+        let status = response.status().as_u16();
+        let location = mt_http::header_str(&response, "location").map(str::to_string);
         let retry_after = mt_http::retry_after(&response);
         let body = response
-            .into_string()
+            .body_mut()
+            .read_to_string()
             .map_err(|err| format!("reading the HTTP {status} response body failed: {err}"))?;
         Ok(HttpReply { status, location, retry_after, body })
     }

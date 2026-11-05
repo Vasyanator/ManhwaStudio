@@ -22,9 +22,11 @@ The advanced-form width metric must describe the text the RENDERER draws, so
 `apply_metric_real_bold_italic` mirrors `ms_text_render`'s
 `base_attrs_real_bold_italic` (real Bold/Italic face only when forced WITHOUT
 faux). Its `FontSystem` holds an empty fontdb plus the one selected font FILE, so
-the request is additionally gated by `metric_real_face_availability`: a face that
-file does not contain is never requested (cosmic-text would otherwise find no
-match at all and panic). See `panel/MODULE_README.md` for the fidelity trade-off.
+the request is additionally gated by `metric_real_face_availability`, which decides
+with the renderer's own real-style rule (`ms_text_render::face_serves_real_style`): a
+face that file does not contain is never requested, so the metric never measures a
+face the renderer would not draw. See `panel/MODULE_README.md` for the fidelity
+trade-off.
 
 THE METRIC'S FONT BYTES ARE OBTAINED OFF THE GUI THREAD. `poll_advanced_form_font`
 dispatches a `FontProvider::resolve` (a cache miss is an `fs::read`, forbidden here —
@@ -1302,10 +1304,10 @@ pub(super) fn build_advanced_form_glyph_widths_from_spec(
     // The metric must measure the SAME face the renderer draws, so the
     // real-face request is gated exactly like the renderer's
     // `ms_text_render::pipeline::base_attrs_real_bold_italic`, AND by what this
-    // database can actually provide: it holds only the selected font FILE, and
-    // cosmic-text treats style as a hard `Attrs::matches` filter, so requesting a
-    // face the file does not contain would leave the fallback iterator empty and
-    // panic (`shape.rs`: `expect("no default font found")`).
+    // database can actually provide: it holds only the selected font FILE. A face
+    // the file does not contain must not be requested: cosmic-text would keep the
+    // upright / Regular face (ranked, not filtered, since 0.17) and the renderer, which
+    // refuses such a request by the same rule, synthesizes faux instead.
     let wants_real_bold = wants_metric_real_face(spec.force_bold, spec.faux_bold);
     let wants_real_italic = wants_metric_real_face(spec.force_italic, spec.faux_italic);
     let available = metric_real_face_availability(
@@ -2538,12 +2540,13 @@ impl TypingCreatePanelState {
 ///
 /// Only for the built-in interface font (`FontEntryKind::BundledUiStack`). That entry
 /// points at `core[0]` as its selected face and gets everything else from the renderer's
-/// `MsFallback::common_fallback`, which IS the `core` chain
+/// `MsFallback::common_fallback`, which STARTS with the `core` chain
 /// (`dev-docs/unicode_base_font_plan.md`, layers 2 and 3). The metric's throwaway
 /// `FontSystem` has no `MsFallback`, but cosmic-text's last fallback stage tries every
-/// remaining face of the database (`cosmic-text-0.14.2/src/font/fallback/mod.rs:445-457`),
-/// so registering the chain in `NN-` order reproduces the renderer's advances for the
-/// scripts `core` covers.
+/// remaining face of the database (`cosmic-text-0.19.0/src/font/fallback/mod.rs:467-481`;
+/// the core faces share weight, style and stretch and none is an emoji face, so its
+/// sort leaves them in face-id order), so registering the chain in `NN-` order
+/// reproduces the renderer's advances for the scripts `core` covers.
 ///
 /// `selected_path` is the file already registered as the selected face and is skipped, so
 /// no face is duplicated.
@@ -2606,8 +2609,8 @@ pub(super) const fn wants_metric_real_face(force: bool, faux: bool) -> bool {
 pub(super) struct MetricRealFaceAvailability {
     /// A face at `Weight::BOLD` exists among the faces the resolved style admits.
     pub(super) bold: bool,
-    /// A face with `Style::Italic` (or an emoji face, which cosmic-text matches
-    /// regardless of style) exists in the database.
+    /// A face with `Style::Italic` (or an emoji face, which the renderer's real-style
+    /// rule admits regardless of style) exists in the database.
     pub(super) italic: bool,
 }
 
@@ -2621,26 +2624,17 @@ impl MetricRealFaceAvailability {
     };
 }
 
-/// Mirrors `cosmic_text::Attrs::matches` (cosmic-text 0.14.2, `attrs.rs:323-327`): a face
-/// enters the match set only when its style AND stretch equal the request, except emoji
-/// faces, which are admitted regardless. Weight is NOT a filter here — cosmic-text uses it
-/// only to rank the faces that already passed this test (`font/system.rs:328`).
-fn metric_face_matches_style(
-    face: &fontdb::FaceInfo,
-    style: cosmic_text::Style,
-    stretch: cosmic_text::Stretch,
-) -> bool {
-    face.post_script_name.contains("Emoji") || (face.style == style && face.stretch == stretch)
-}
-
 /// Probes the metric's font database for the REAL Bold/Italic faces it can satisfy.
 ///
 /// `db` is the throwaway database holding only the selected font file (possibly a
-/// multi-face collection), which is exactly the set cosmic-text can match. `base_style`
-/// and `stretch` are the selected face's own attributes, i.e. what the request falls back
-/// to. `italic_requested` selects the style the weight probe runs under, because
-/// cosmic-text filters by style/stretch FIRST and only then ranks by weight: a file whose
-/// only Bold face is italic must not report Bold as available for an upright request.
+/// multi-face collection). A face counts only when it serves the style for real by the
+/// renderer's own rule (`ms_text_render::face_serves_real_style`, exact style and
+/// stretch), so this probe and the renderer's guards
+/// (`family_has_matching_face` / `family_has_face_of_requested_weight`) cannot drift.
+/// `base_style` and `stretch` are the selected face's own attributes, i.e. what the
+/// request falls back to. `italic_requested` selects the style the weight probe runs
+/// under: a file whose only Bold face is italic must not report Bold as available for an
+/// upright request.
 ///
 /// Bold availability requires an EXACT `Weight::BOLD` face; a file whose heaviest face is,
 /// say, Semibold reports `bold: false`, so the metric keeps the selected face rather than
@@ -2654,7 +2648,7 @@ pub(super) fn metric_real_face_availability(
 ) -> MetricRealFaceAvailability {
     let italic = db
         .faces()
-        .any(|face| metric_face_matches_style(face, cosmic_text::Style::Italic, stretch));
+        .any(|face| ms_text_render::face_serves_real_style(face, cosmic_text::Style::Italic, stretch));
     // The style the request will actually carry decides which faces the weight search sees.
     let resolved_style = if italic_requested && italic {
         cosmic_text::Style::Italic
@@ -2662,7 +2656,7 @@ pub(super) fn metric_real_face_availability(
         base_style
     };
     let bold = db.faces().any(|face| {
-        metric_face_matches_style(face, resolved_style, stretch)
+        ms_text_render::face_serves_real_style(face, resolved_style, stretch)
             && face.weight == cosmic_text::Weight::BOLD
     });
     MetricRealFaceAvailability { bold, italic }
@@ -2683,10 +2677,10 @@ pub(super) fn metric_real_face_availability(
 /// The request is ADDITIONALLY conditioned on `available`: a face the metric's font
 /// database does not contain is never requested, and the selected face's attributes are
 /// kept instead. Unlike the renderer's pooled `FontSystem`, this database holds only the
-/// selected font file, and cosmic-text treats style as an exact `Attrs::matches` filter —
-/// an unsatisfiable Italic request would leave the fallback iterator empty and panic
-/// (`shape.rs`: `expect("no default font found")`). Callers report the skipped request;
-/// this function only enforces it.
+/// selected font file; an unsatisfiable Italic request would make cosmic-text keep the
+/// upright face (it ranks style since 0.17, `font/system.rs:21-69`, instead of filtering
+/// it), i.e. measure something the renderer never draws under that request. Callers
+/// report the skipped request; this function only enforces it.
 #[must_use]
 pub(super) fn apply_metric_real_bold_italic<'a>(
     mut attrs: Attrs<'a>,

@@ -69,7 +69,7 @@ Source:
 use crate::extra_info::{ExtraInfoAccumulator, rotated_box_samples};
 use crate::glyph_blit::{
     GlyphBox, glyph_needs_bitmap_fallback, glyph_outline_transform, glyph_subpixel_offset,
-    hash_font_id, resolve_outline_for_glyph,
+    hash_font_id, raster_physical, resolve_outline_for_glyph,
 };
 use crate::glyph_contour::PlacedContour;
 use crate::inline_styles::InlineStyleSpan;
@@ -273,7 +273,7 @@ pub(crate) fn render_vertical_text(
                 + glyph_offset_px[1];
             let origin_x = column_x + ((column.visual_width_px - glyph.w).max(0.0) * 0.5) - glyph.x
                 + glyph_offset_px[0];
-            let physical = glyph.physical((origin_x, baseline_y), 1.0);
+            let physical = raster_physical(glyph, (origin_x, baseline_y), 1.0);
             let Some(image) = caches.swash.get_image(font_system, physical.cache_key) else {
                 continue;
             };
@@ -421,7 +421,7 @@ pub(crate) fn render_vertical_text(
                 + glyph_offset_px[1];
             let origin_x = column_x + ((column.visual_width_px - glyph.w).max(0.0) * 0.5) - glyph.x
                 + glyph_offset_px[0];
-            let physical = glyph.physical((origin_x, baseline_y), 1.0);
+            let physical = raster_physical(glyph, (origin_x, baseline_y), 1.0);
             let Some(image) = caches.swash.get_image(font_system, physical.cache_key) else {
                 continue;
             };
@@ -687,7 +687,7 @@ fn vertical_layout_centroid(
                 + glyph_offset_px[1];
             let origin_x = column_x + ((column.visual_width_px - glyph.w).max(0.0) * 0.5) - glyph.x
                 + glyph_offset_px[0];
-            let physical = glyph.physical((origin_x, baseline_y), 1.0);
+            let physical = raster_physical(glyph, (origin_x, baseline_y), 1.0);
             let Some(image) = caches.swash.get_image(font_system, physical.cache_key) else {
                 continue;
             };
@@ -883,7 +883,7 @@ fn measure_vertical_glyph_visual_width(
     glyph_scale: GlyphScaleSettings,
     faux: FauxGlyphStyle,
 ) -> f32 {
-    let physical = glyph.physical((-glyph.x, font_size_px), 1.0);
+    let physical = raster_physical(glyph, (-glyph.x, font_size_px), 1.0);
     if let Some(image) = cache.get_image(font_system, physical.cache_key) {
         let (scaled_width, scaled_height) =
             glyph_scale.scaled_size(image.placement.width as f32, image.placement.height as f32);
@@ -1207,7 +1207,7 @@ fn place_optical_vertical_contour(
     // Mirror the draw pass's `origin_x` minus the shared per-column `column_x`:
     // center the glyph in the column and honor the cell's inline x offset.
     let pen_x = ((visual_width_px - glyph.w).max(0.0) * 0.5) - glyph.x + glyph_offset_x;
-    let physical = glyph.physical((pen_x, baseline_y), 1.0);
+    let physical = raster_physical(glyph, (pen_x, baseline_y), 1.0);
     let cache_key = physical.cache_key;
     // Copy the bitmap placement box out before the swash image borrow ends.
     let (glyph_w, glyph_h, placement_left, placement_top, src_left, src_top) = {
@@ -1276,7 +1276,7 @@ fn glyph_ink_profile(
     glyph: &LayoutGlyph,
     font_size_px: f32,
 ) -> GlyphInkProfile {
-    let physical = glyph.physical((-glyph.x, font_size_px), 1.0);
+    let physical = raster_physical(glyph, (-glyph.x, font_size_px), 1.0);
     let Some(image) = cache.get_image(font_system, physical.cache_key) else {
         return GlyphInkProfile::fallback(font_size_px);
     };

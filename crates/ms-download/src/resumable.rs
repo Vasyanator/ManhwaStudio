@@ -33,6 +33,10 @@ Notes:
   `/api/resolve-cache/…` redirect), never to another host (the LFS / xet CDN).
 - `UreqFetcher` follows redirects itself so a response can carry its `RemoteIdentity`
   (`X-Linked-Etag` of a Hugging Face LFS redirect, else the final `ETag`).
+- Its agent returns error statuses as responses (`http_status_as_error(false)`), so a 416's
+  `Content-Range` and a `Retry-After` are read where the status is classified; a failed call
+  is classified by `classify_transport_error` (unknown ureq errors and TLS failures are
+  permanent). ureq 3 never retries a request itself: every retry is this engine's.
 */
 
 use std::io::{Read, Write};
@@ -592,7 +596,7 @@ pub struct FetcherConfig {
     /// Extra request headers (name, value), sent on every request after the built-in ones.
     /// Values may be secrets: they are never logged and `Debug` prints only the names.
     pub headers: Vec<(String, String)>,
-    /// Upper bound of DNS + TCP/TLS connect.
+    /// Upper bound of the DNS lookup, and separately of TCP connect + TLS handshake.
     pub connect_timeout: Duration,
     /// Upper bound of one socket read; a stalled body fails (transiently) after it.
     pub read_timeout: Duration,
@@ -624,12 +628,12 @@ impl std::fmt::Debug for FetcherConfig {
     }
 }
 
-/// Redirect hops [`UreqFetcher`] follows per request (ureq's own default).
+/// Redirect hops [`UreqFetcher`] follows per request (the default of ureq 2, kept).
 const MAX_REDIRECTS: usize = 5;
 
 /// The production [`RangeFetcher`] over a ureq agent.
 ///
-/// Redirects are followed HERE, not by ureq (the agent is built with `redirects(0)`), because
+/// Redirects are followed HERE, not by ureq (the agent is built with `max_redirects(0)`), because
 /// the response identity of a Hugging Face LFS file (`X-Linked-Etag`) is a header of the
 /// redirect hop that ureq would discard. Hop rules: at most [`MAX_REDIRECTS`] hops, targets
 /// resolved per RFC 3986, only same-scheme or `http` -> `https` (an `https` -> `http`
@@ -646,60 +650,76 @@ pub struct UreqFetcher {
 }
 
 impl UreqFetcher {
-    /// An agent with a 15 s connect and 60 s read timeout that honours the proxy
+    /// An agent with a 15 s connect and 60 s per-read timeout that honours the proxy
     /// environment; `bearer` is an access token (e.g. the Hugging Face token), if the caller uses one.
     pub fn new(bearer: Option<String>) -> Self {
         Self::with_config(FetcherConfig { bearer, ..FetcherConfig::default() })
     }
 
-    /// An agent built from `config` that honours the proxy environment.
+    /// An agent built from `config` that honours the proxy environment (`ALL_PROXY` /
+    /// `HTTPS_PROXY` / `HTTP_PROXY`, and `NO_PROXY`).
     pub fn with_config(config: FetcherConfig) -> Self {
         let FetcherConfig { user_agent, bearer, headers, connect_timeout, read_timeout } = config;
-        let mut builder = ureq::AgentBuilder::new()
-            .timeout_connect(connect_timeout)
-            .timeout_read(read_timeout)
-            .try_proxy_from_env(true)
+        let mut builder = ureq::Agent::config_builder()
+            // `connect_timeout` bounds the name lookup and, separately, connect + TLS handshake
+            // (ureq 3 budgets the two phases apart).
+            .timeout_resolve(Some(connect_timeout))
+            .timeout_connect(Some(connect_timeout))
+            // Per socket read, never a total body budget: a multi-GB model streams for hours.
+            .timeout_per_read(Some(read_timeout))
+            .proxy(ureq::Proxy::try_from_env())
             // 3xx answers come back as responses; `fetch` follows them itself (type comment).
-            .redirects(0);
+            .max_redirects(0)
+            // 416 (`Content-Range`) and 408 / 429 / 5xx (`Retry-After`) are classified from
+            // their headers in `send`, so error statuses must come back as responses.
+            .http_status_as_error(false);
         if let Some(user_agent) = &user_agent {
             builder = builder.user_agent(user_agent);
         }
-        Self { agent: builder.build(), bearer, headers }
+        Self { agent: builder.build().new_agent(), bearer, headers }
     }
 
     /// Sends one GET of `url` and maps a failure; `authorize` adds the bearer token (the
-    /// caller decides per hop, see [`bearer_allowed`]).
-    fn send(&self, url: &str, offset: u64, authorize: bool) -> Result<ureq::Response, FetchError> {
+    /// caller decides per hop, see [`bearer_allowed`]). Returns every status below 400 as a
+    /// response (`fetch` handles 2xx and 3xx); 4xx / 5xx become a classified [`FetchError`].
+    fn send(&self, url: &str, offset: u64, authorize: bool) -> Result<ureq::http::Response<ureq::Body>, FetchError> {
         // Identity encoding: byte offsets and Content-Length must describe the file itself
         // (see the file header).
-        let mut request = self.agent.get(url).set("Accept-Encoding", "identity");
+        let mut request = set_header(self.agent.get(url), "Accept-Encoding", "identity");
         if offset > 0 {
-            request = request.set("Range", &format!("bytes={offset}-"));
+            request = set_header(request, "Range", &format!("bytes={offset}-"));
         }
         if authorize
             && let Some(token) = &self.bearer
         {
-            request = request.set("Authorization", &format!("Bearer {token}"));
+            request = set_header(request, "Authorization", &format!("Bearer {token}"));
         }
         for (name, value) in &self.headers {
-            request = request.set(name, value);
+            request = set_header(request, name, value);
         }
-        match request.call() {
-            Ok(response) => Ok(response),
-            Err(ureq::Error::Status(416, response)) if offset > 0 => {
-                Err(FetchError::RangeNotSatisfiable { total: response.header("Content-Range").and_then(content_range_total) })
-            }
-            Err(ureq::Error::Status(code, response)) => Err(classify_status(code, response.header("Retry-After"))),
-            Err(ureq::Error::Transport(transport)) => {
-                let detail = transport.to_string();
-                Err(if transport_is_transient(transport.kind()) {
-                    FetchError::Transient { detail, retry_after: None }
-                } else {
-                    FetchError::Permanent { detail, status: None }
-                })
-            }
+        let response = request.call().map_err(|error| classify_transport_error(&error))?;
+        match response.status().as_u16() {
+            416 if offset > 0 => Err(FetchError::RangeNotSatisfiable { total: header_str(&response, "Content-Range").and_then(content_range_total) }),
+            code if code >= 400 => Err(classify_status(code, header_str(&response, "Retry-After"))),
+            _ => Ok(response),
         }
     }
+}
+
+/// `request` with `name` set to `value`, replacing any value already set under that name in
+/// any letter case (ureq's `header` appends, so a configured extra header would otherwise be
+/// sent next to the built-in one).
+fn set_header<B>(mut request: ureq::RequestBuilder<B>, name: &str, value: &str) -> ureq::RequestBuilder<B> {
+    // `None` means the builder already holds an invalid header; `call` reports that error.
+    if let Some(headers) = request.headers_mut() {
+        headers.remove(name);
+    }
+    request.header(name, value)
+}
+
+/// The value of header `name` of `response` as text; `None` when absent or not visible ASCII.
+fn header_str<'a>(response: &'a ureq::http::Response<ureq::Body>, name: &str) -> Option<&'a str> {
+    response.headers().get(name).and_then(|value| value.to_str().ok())
 }
 
 impl RangeFetcher for UreqFetcher {
@@ -711,12 +731,13 @@ impl RangeFetcher for UreqFetcher {
             // gated repository through a same-host hop) but never leaves for another host.
             let response = self.send(&current, offset, hop == 0 || bearer_allowed(url, &current))?;
             if linked_etag.is_none() {
-                linked_etag = response.header("X-Linked-Etag").map(str::to_owned);
+                linked_etag = header_str(&response, "X-Linked-Etag").map(str::to_owned);
             }
-            if (300..400).contains(&response.status()) {
-                let location = response.header("Location").ok_or_else(|| FetchError::Permanent {
-                    detail: format!("HTTP status {} without a Location header", response.status()),
-                    status: Some(response.status()),
+            let code = response.status().as_u16();
+            if (300..400).contains(&code) {
+                let location = header_str(&response, "Location").ok_or_else(|| FetchError::Permanent {
+                    detail: format!("HTTP status {code} without a Location header"),
+                    status: Some(code),
                 })?;
                 current = resolve_location(&current, location).map_err(|detail| {
                     // Never logs the target URL itself (a signed CDN URL); the reason is enough.
@@ -725,13 +746,13 @@ impl RangeFetcher for UreqFetcher {
                 })?;
                 continue;
             }
-            let (status, total_len) = match response.status() {
+            let (status, total_len) = match code {
                 // ureq removes Content-Length when it decompresses a body, so a size read here
                 // always counts the bytes the reader yields.
-                200 => (FetchStatus::Full, response.header("Content-Length").and_then(|value| value.trim().parse::<u64>().ok())),
+                200 => (FetchStatus::Full, header_str(&response, "Content-Length").and_then(|value| value.trim().parse::<u64>().ok())),
                 206 => {
                     // A 206 for another range would silently corrupt the resumed file.
-                    let range = response.header("Content-Range").unwrap_or_default();
+                    let range = header_str(&response, "Content-Range").unwrap_or_default();
                     if !range.starts_with(&format!("bytes {offset}-")) {
                         return Err(FetchError::Permanent { detail: format!("unexpected Content-Range '{range}' for offset {offset}"), status: None });
                     }
@@ -739,9 +760,11 @@ impl RangeFetcher for UreqFetcher {
                 }
                 other => return Err(FetchError::Permanent { detail: format!("unexpected HTTP status {other}"), status: Some(other) }),
             };
-            let identity = RemoteIdentity::from_headers(linked_etag.as_deref(), response.header("ETag"));
-            let content_type = response.header("Content-Type").map(str::to_owned);
-            return Ok(FetchResponse { status, total_len, identity, content_type, body: Box::new(response.into_reader()) });
+            let identity = RemoteIdentity::from_headers(linked_etag.as_deref(), header_str(&response, "ETag"));
+            let content_type = header_str(&response, "Content-Type").map(str::to_owned);
+            // `into_reader` has no size limit (unlike `read_to_vec`, capped at 10 MB): model
+            // files are streamed whole; the size rule above bounds them instead.
+            return Ok(FetchResponse { status, total_len, identity, content_type, body: Box::new(response.into_body().into_reader()) });
         }
         Err(FetchError::Permanent { detail: format!("more than {MAX_REDIRECTS} redirects"), status: None })
     }
@@ -868,23 +891,42 @@ fn bearer_allowed(first_url: &str, target: &str) -> bool {
     }
 }
 
-/// Whether a ureq transport failure may pass on its own: network-level failures (DNS,
-/// connect, I/O including timeouts and resets, a garbled status line or header from a flaky
-/// proxy) are retried; configuration problems and redirect loops are not.
-fn transport_is_transient(kind: ureq::ErrorKind) -> bool {
-    use ureq::ErrorKind;
-
-    match kind {
-        ErrorKind::Dns | ErrorKind::ConnectionFailed | ErrorKind::Io | ErrorKind::BadStatus | ErrorKind::BadHeader | ErrorKind::ProxyConnect => true,
-        ErrorKind::InvalidUrl
-        | ErrorKind::UnknownScheme
-        | ErrorKind::InsecureRequestHttpsOnly
-        | ErrorKind::TooManyRedirects
-        | ErrorKind::InvalidProxyUrl
-        | ErrorKind::ProxyUnauthorized
-        | ErrorKind::HTTP => false,
+/// Classifies a failed `call` (the agent returns error statuses as responses, so this sees
+/// transport, protocol and configuration failures only).
+///
+/// Transient (network weather, retried with resume): DNS (`HostNotFound`), connect
+/// (`ConnectionFailed`, `ConnectProxyFailed`), any timeout, a garbled response from a flaky
+/// server or proxy (`Protocol`), and socket I/O such as a reset or a connection closed early —
+/// EXCEPT I/O of kind `InvalidData`, which on this agent's transport (TCP, rustls; no SOCKS)
+/// only rustls produces: a TLS failure (certificate rejected, handshake alert). A TLS failure is
+/// deterministic for a given network path (interception, captive portal, wrong clock), so it
+/// is permanent and named at once instead of after minutes of retries; the same holds for
+/// ureq's own `Tls` / `Rustls` / `TlsRequired`.
+///
+/// Permanent: everything else, including any variant this match does not name. ureq's `Error`
+/// is `#[non_exhaustive]`, so the wildcard arm is the default for future variants, and
+/// permanent is the safe default: it keeps the staged `.part` (only proven-wrong bytes are ever
+/// deleted) and reports the error, while a wrongly transient verdict would spend the whole
+/// retry schedule on a failure that cannot pass. A stray `StatusCode` (not produced by this
+/// agent) is classified by its code like any other status.
+fn classify_transport_error(error: &ureq::Error) -> FetchError {
+    let detail = error.to_string();
+    match error {
+        ureq::Error::StatusCode(code) => classify_status(*code, None),
+        // Assumption (ureq 3.5.1 + rustls 0.23): TLS failures arrive as `Io(InvalidData)`, not
+        // `Error::Rustls`; `ureq_tests::a_tls_failure_is_permanent` fails if a ureq upgrade changes it.
+        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidData => FetchError::Permanent { detail, status: None },
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::ConnectProxyFailed(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::Protocol(_)
+        | ureq::Error::Io(_) => FetchError::Transient { detail, retry_after: None },
+        _ => FetchError::Permanent { detail, status: None },
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ureq_tests;

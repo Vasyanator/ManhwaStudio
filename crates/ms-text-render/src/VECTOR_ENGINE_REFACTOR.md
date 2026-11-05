@@ -5,11 +5,11 @@ draw path for monochrome glyphs on all three modes — on-path/formula,
 horizontal, and vertical. Phase 3 was reduced to consolidation + docs (see
 "Implemented" below);
 the formal `TextDocument`/positioner facade was intentionally NOT built. Phase 4
-(dropping cosmic-text for direct `rustybuzz`) remains deferred.
+(dropping cosmic-text for direct HarfRust) remains deferred.
 
 Decision on scope: **keep cosmic-text for shaping / per-run styling / font
 matching; replace only the raster back-end with a vector intermediate model.**
-Direct-`rustybuzz` shaping (dropping cosmic-text entirely) is explicitly
+Direct-HarfRust shaping (dropping cosmic-text entirely) is explicitly
 deferred to a gated Phase 4 and is NOT part of the committed plan.
 
 This document describes the target architecture and the migration that was
@@ -268,7 +268,7 @@ Almost no new crates:
   feature on). `cosmic_text::{Command, Placement, Transform}` path vocab is
   re-exported if useful.
 - Shaping stays `cosmic-text` (`Buffer::layout_runs()` for glyph ids + positions
-  + byte ranges). `cosmic_text::rustybuzz` exists if Phase 4 ever happens.
+  + byte ranges). `cosmic_text::harfrust` exists if Phase 4 ever happens.
 No `resvg`/`usvg`/`lyon`/`kurbo`/`tiny-skia` direct dep required.
 
 ## 6. Phased migration
@@ -299,7 +299,7 @@ per-run size, emoji/color glyph, soft-hyphen wrap).
   for color glyphs, the placement/bounds box, and ink measurement (see
   section 0).
 - **Phase 4 — DEFERRED / gated.** Evaluate replacing cosmic-text shaping with
-  direct `rustybuzz` + an app-owned per-run/justify/fallback layer. Only if
+  direct HarfRust (`cosmic_text::harfrust`) + an app-owned per-run/justify/fallback layer. Only if
   0–3 prove the IR and a concrete need appears. Highest risk (per-run styling,
   justify, byte-offset stability, fallback) — do not start without a fresh
   decision.

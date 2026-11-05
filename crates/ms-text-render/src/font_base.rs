@@ -55,7 +55,7 @@ use unicode_script::Script;
 const RENDER_LOCALE: &str = "en-US";
 
 /// Bundled fonts that must never be reached by cosmic-text's final "try every face
-/// in the database" pass (`cosmic-text-0.14.2/src/font/fallback/mod.rs:445-457`).
+/// in the database" pass (`cosmic-text-0.19.0/src/font/fallback/mod.rs:467-481`).
 ///
 /// These four are the rare-CJK planes and weigh ~73 MB together. Because that final
 /// pass calls `get_font` — and therefore mmaps — every candidate in turn, a single
@@ -64,6 +64,14 @@ const RENDER_LOCALE: &str = "en-US";
 /// writing systems they actually serve — which is why every writing system whose
 /// bundled coverage is exclusive to one of them needs an entry there
 /// (pinned by `every_forbidden_only_codepoint_is_reachable_through_a_script_chain`).
+///
+/// Accepted residual: on a run shaped at a weight other than [`FALLBACK_FACE_WEIGHT`],
+/// building cosmic-text's match list probes every face of another weight for a
+/// variable `wght` axis (`FontMatchKey::new`, `font/system.rs:33-44`), which maps a
+/// `Source::File` face for the duration of the probe (`fontdb-0.23.0/src/lib.rs:900-922`).
+/// Forbidden fonts included: the mapping is transient and reads only the table
+/// directory and `fvar`, so they are never kept resident by it. Measured at ~0.4 ms per
+/// distinct attrs set per render.
 const FORBIDDEN_FAMILIES: &[&str] = &[
     "Plangothic P1",
     "Plangothic P2",
@@ -128,15 +136,15 @@ const PLANGOTHIC_CHAIN: &[&str] = &["Plangothic P1", "Plangothic P2"];
 /// font for the script at hand instead of walking the database, so exactly that file
 /// is mapped. Names are the family names the fonts declare in their `name` table
 /// (mirrored by `ms_fonts::StackFont::family_name`), never file names — cosmic-text
-/// can only address a font by family (`fallback/mod.rs:405-416`).
+/// can only address a font by family (`fallback/mod.rs:426-451`, `face_contains_family`).
 ///
-/// A script that is NOT listed here falls through to [`FallbackTables::common`] and
-/// then to the final whole-database pass. That pass reaches every NON-FORBIDDEN
-/// bundled font, so dropping a new `30-NotoSans<Script>` file into `fonts/ui/ext`
-/// keeps working without a code change (`fonts/ui/MODULE_README.md`); listing the
-/// script only makes the choice precise and cheap.
+/// A script that is NOT listed here falls through to [`FallbackTables::common`], which
+/// lists every NON-FORBIDDEN bundled family (and then to the final whole-database
+/// pass), so dropping a new `30-NotoSans<Script>` file into `fonts/ui/ext` keeps working
+/// without a code change (`fonts/ui/MODULE_README.md`); listing the script only makes
+/// the choice precise and cheap.
 ///
-/// It does NOT reach a [`FORBIDDEN_FAMILIES`] font (`fallback/mod.rs:449-452`).
+/// It does NOT reach a [`FORBIDDEN_FAMILIES`] font (`fallback/mod.rs:469-481`).
 /// A writing system whose only glyphs in the bundle live in a forbidden font is
 /// therefore UNREACHABLE — tofu, with no diagnostic — until it is named here. That is
 /// why the rare-plane blocks below exist, and why any font added to
@@ -145,7 +153,7 @@ const PLANGOTHIC_CHAIN: &[&str] = &["Plangothic P1", "Plangothic P2"];
 ///
 /// FOUR SCRIPT CLASSES CAN NEVER BE ADDRESSED HERE. cosmic-text derives the scripts of
 /// a shaping run from its characters and DROPS `Common`, `Inherited`, `Latin` and
-/// `Unknown` while doing so (`cosmic-text-0.14.2/src/shape.rs:249-257`), so
+/// `Unknown` while doing so (`cosmic-text-0.19.0/src/shape.rs:289-298`), so
 /// `script_fallback` is never called with any of them and an entry for one would be
 /// dead weight. Characters of those classes ride on the scripts of the rest of their
 /// run instead: a Latin or `Inherited` codepoint inside, say, an Arabic run is looked
@@ -293,6 +301,34 @@ const SCRIPT_FAMILIES: &[(Script, &[&str])] = &[
     (Script::Zanabazar_Square, PLANGOTHIC_P2_CHAIN),
 ];
 
+/// Writing system -> forbidden families consulted only AFTER everything the permitted
+/// stack could have offered.
+///
+/// [`build_fallback_tables`] turns each entry into a chain of: the script's own
+/// [`SCRIPT_FAMILIES`] entry (if any), then the whole permitted stack — exactly
+/// [`FallbackTables::common`] (`core`, then the non-forbidden `ext` tier, `NN-`
+/// order) — then these families. A run of the script
+/// therefore resolves every character the bundle could already draw to the SAME face
+/// as without the entry — punctuation in a Hebrew word still comes from `Noto Sans`,
+/// an emoji from `Noto Emoji` — and only what no permitted font ships reaches the
+/// rare-plane font. A plain [`SCRIPT_FAMILIES`] tail cannot give that guarantee: the
+/// script chain is tried before the common chain, so a forbidden font placed right
+/// after the profile face captures the `Common` / `Inherited` characters of the run.
+///
+/// Used for the scripts whose forbidden-only codepoints appeared with Unicode 17
+/// (`unicode-script` 0.5.9): before that the codepoints were `Unknown`, which
+/// cosmic-text never asks a chain for, and the scripts resolved through the common
+/// chain and the final pass alone. Pinned by
+/// `a_tail_after_the_permitted_stack_keeps_neutral_characters_where_they_were`.
+const SCRIPT_TAILS: &[(Script, &[&str])] = &[
+    (Script::Armenian, PLANGOTHIC_P2_CHAIN), // U+0558, U+058B..=U+058C
+    (Script::Greek, PLANGOTHIC_P2_CHAIN),    // U+1DFF3..=U+1DFF4
+    (Script::Hebrew, PLANGOTHIC_P2_CHAIN),   // U+05C8..=U+05C9
+    (Script::Jurchen, PLANGOTHIC_CHAIN),     // U+18E00.. (P2; a few also in P1)
+    (Script::Oriya, PLANGOTHIC_P2_CHAIN),    // U+0B53..=U+0B54
+    (Script::Proto_Cuneiform, PLANGOTHIC_P2_CHAIN), // U+12550..
+];
+
 /// The three fallback lists of [`MsFallback`], resolved against the font stack that
 /// this process actually found.
 ///
@@ -301,7 +337,17 @@ const SCRIPT_FAMILIES: &[(Script, &[&str])] = &[
 /// manifest. Built once; borrowed by every `FontSystem`.
 #[derive(Debug, Default)]
 struct FallbackTables {
-    /// The `core` chain in `NN-` order, consulted after the script chain.
+    /// The permitted stack in `NN-` order, consulted after the script chain: the
+    /// `core` tier, then every `ext` family that is not [`FORBIDDEN_FAMILIES`].
+    ///
+    /// Contract: at the shaped weight every bundled fallback face is pinned to
+    /// ([`FALLBACK_FACE_WEIGHT`]), the order in which the bundle serves a character
+    /// the primary face and its script chain lack is THIS list, independent of the
+    /// sort of cosmic-text's final whole-database pass (since 0.17 that pass ranks
+    /// emoji faces first, `font/system.rs:21-30`). The final pass is left only for
+    /// caller-registered faces and for runs shaped at another weight, where the
+    /// weight-filtered common pass (`font/fallback/mod.rs:453-465`) admits no
+    /// bundled face.
     common: Vec<&'static str>,
     /// Families excluded from the final whole-database pass.
     forbidden: Vec<&'static str>,
@@ -313,7 +359,7 @@ struct FallbackTables {
 /// from the bundled `fonts/ui` stack.
 ///
 /// It is deliberately LOCALE-BLIND. `PlatformFallback` picks a Han variant from the
-/// system locale (`cosmic-text-0.14.2/src/font/fallback/unix.rs:56-69`); doing the
+/// system locale (`cosmic-text-0.19.0/src/font/fallback/unix.rs:56-69`); doing the
 /// same here would make one project render differently for a translator and an
 /// editor, which is exactly what this base exists to prevent. The bundle ships a
 /// single CJK face, so there is nothing to choose between anyway.
@@ -344,9 +390,9 @@ impl Fallback for MsFallback {
 /// is its entire purpose.
 ///
 /// Why the declared weight is overridden: cosmic-text admits a candidate into the
-/// script and common fallback passes only when `font_weight_diff == 0`
-/// (`font/fallback/mod.rs:410-417`), i.e. only when the face's weight EQUALS the
-/// weight the run is shaped at. A fallback face exists to supply glyphs the selected
+/// script and common fallback passes only when `font_weight_diff == 0` or a variable
+/// `wght` axis covers the weight (`font/fallback/mod.rs:299-303`), i.e. only when the
+/// static face's weight EQUALS the weight the run is shaped at. A fallback face exists to supply glyphs the selected
 /// font lacks, at whatever weight the text happens to be — but `90-HanaMinB.ttf` and
 /// `91-HanaMinA.ttf` declare `usWeightClass = 500`, which put them 100 away from every
 /// normal-weight run and therefore out of reach of both weight-filtered passes. The
@@ -398,7 +444,7 @@ static FALLBACK_TABLES: OnceLock<FallbackTables> = OnceLock::new();
 /// render database is the bundled stack plus whatever font the caller registers for
 /// this render, and nothing else. The database clone is cheap — `fontdb::Database`
 /// clones `Arc`s and name strings, never font bytes
-/// (`fontdb-0.16.2/src/lib.rs:151-159`) — and the `ext` tier is stored as
+/// (`fontdb-0.23.0/src/lib.rs:151-159`) — and the `ext` tier is stored as
 /// `Source::File`, so its bytes enter the address space only when a glyph lookup
 /// reaches that file.
 ///
@@ -478,18 +524,19 @@ fn fallback_tables() -> &'static FallbackTables {
 
 /// Registers the three tiers into a fresh database, in `NN-` fallback order.
 ///
-/// Registration order is meaningful: cosmic-text's final whole-database pass walks
-/// faces by `(weight distance, weight, id)` and `id`s are handed out in insertion
-/// order, so `core` -> `bold` -> `ext` makes that pass follow the curated order too.
+/// Registration order is meaningful: `id`s are handed out in insertion order and are
+/// the last tie-break of cosmic-text's match sort (`font/system.rs:21-30`), so
+/// `core` -> `bold` -> `ext` keeps equal-ranked faces in the curated order. The
+/// order the bundle actually serves fallback glyphs in is [`FallbackTables::common`].
 ///
 /// Tier storage differs on purpose:
 /// - `core`/`bold` become `Source::Binary` over the `'static` bytes `ms-fonts` already
 ///   holds, so the renderer shares ONE copy with the egui UI instead of reading the
 ///   files again;
 /// - `ext` becomes `Source::File`. fontdb maps such a file only to read its `name`
-///   table and drops the mapping immediately (`fontdb-0.16.2/src/lib.rs:264-274`);
-///   the bytes appear in the address space at the first `FontSystem::get_font`
-///   (`cosmic-text-0.14.2/src/font/system.rs:252-272`). That IS the on-demand
+///   table and drops the mapping immediately (`fontdb-0.23.0/src/lib.rs:203-228`,
+///   `900-922`); the bytes stay in the address space from the first
+///   `FontSystem::get_font` (`cosmic-text-0.19.0/src/font/system.rs:301-321`). That IS the on-demand
 ///   loading this tier needs — do not reimplement it.
 ///
 /// Weight handling differs by tier as well: every tier except `bold` is registered at
@@ -561,7 +608,7 @@ fn build_base_database(
     }
 
     // fontdb seeds the generic families with names of fonts nobody here ships
-    // ("Arial", "Times New Roman", ... — `fontdb-0.16.2/src/lib.rs:167-188`). Point
+    // ("Arial", "Times New Roman", ... — `fontdb-0.23.0/src/lib.rs:178-192`). Point
     // them at the first core face instead, so the pool's pristine-default restore
     // (`FontFaceCache::for_system`) restores a family that actually exists.
     if let Some(first) = core.first() {
@@ -605,11 +652,11 @@ fn load_source_at_fallback_weight(
 /// weight, and returns the id the face has afterwards.
 ///
 /// fontdb offers no way to edit a registered face, so the face is removed and pushed
-/// back as a copy with the corrected weight (`remove_face` + `push_face_info`,
-/// `fontdb-0.16.2/src/lib.rs:501-517`). The freed slot is reused by the push, so the
-/// face keeps its POSITION among the faces — which matters, because face-id order is
-/// the order of cosmic-text's final whole-database pass and therefore the curated
-/// `NN-` fallback order. `base_face_order_follows_the_registration_order` pins that.
+/// back as a copy with the corrected weight (`remove_face` + `push_face_info`, which
+/// returns the id it allocates, `fontdb-0.23.0/src/lib.rs:586-602`). The freed slot is
+/// reused by the push, so the face keeps its POSITION among the faces — which matters,
+/// because face-id order is the tie-break of cosmic-text's final whole-database pass.
+/// `base_face_order_follows_the_registration_order` pins that.
 fn repin_face_weight(db: &mut fontdb::Database, id: fontdb::ID) -> fontdb::ID {
     let Some(face) = db.face(id) else {
         return id;
@@ -625,22 +672,8 @@ fn repin_face_weight(db: &mut fontdb::Database, id: fontdb::ID) -> fontdb::ID {
     // documented placeholder for that.
     info.id = fontdb::ID::dummy();
 
-    let known: HashSet<fontdb::ID> = db.faces().map(|face| face.id).collect();
     db.remove_face(id);
-    db.push_face_info(info);
-    let Some(new_id) = db
-        .faces()
-        .map(|face| face.id)
-        .find(|face_id| !known.contains(face_id))
-    else {
-        // Unreachable with fontdb 0.16.2 (`push_face_info` always inserts); reported
-        // rather than ignored so a future fontdb change cannot silently drop a font.
-        runtime_log::log_warn(format!(
-            "[ms_text_render] fontdb did not re-register fallback face '{post_script_name}' after \
-             its weight was pinned; the font is missing from the render fallback chain this session"
-        ));
-        return id;
-    };
+    let new_id = db.push_face_info(info);
     runtime_log::log_info(format!(
         "[ms_text_render] fallback face '{post_script_name}' declares weight {}; registered at {} \
          so cosmic-text's weight-filtered script/common passes can reach it",
@@ -652,11 +685,13 @@ fn repin_face_weight(db: &mut fontdb::Database, id: fontdb::ID) -> fontdb::ID {
 
 /// Resolves the static fallback tables against the fonts the stack actually ships.
 ///
-/// `common` is the `core` tier in `NN-` order (duplicates collapsed, since the bold
-/// face shares its family name with its regular sibling and is selected by WEIGHT,
-/// not by name). `forbidden` and the per-script chains keep only families present in
+/// `common` is the permitted stack in `NN-` order: the `core` tier, then every `ext`
+/// family not in [`FORBIDDEN_FAMILIES`] (duplicates collapsed, since the bold face
+/// shares its family name with its regular sibling and is selected by WEIGHT, not by
+/// name; see [`FallbackTables::common`]). `forbidden` and the per-script chains keep only families present in
 /// the stack, so a name that drifted out of the bundle turns into one logged warning
-/// instead of a silent, never-matching entry.
+/// instead of a silent, never-matching entry. A [`SCRIPT_TAILS`] entry extends its
+/// script's chain with the whole permitted stack and then its forbidden families.
 fn build_fallback_tables(
     core: &[StackFont],
     bold: &[StackFont],
@@ -669,9 +704,18 @@ fn build_fallback_tables(
         .map(|font| font.family_name)
         .collect();
 
-    let mut common: Vec<&'static str> = Vec::with_capacity(core.len());
+    // The permitted stack in `NN-` order: `core`, then the non-forbidden `ext`
+    // families; `bold` shares its family with the first core face and is collapsed
+    // into it.
+    let mut common: Vec<&'static str> = Vec::with_capacity(core.len() + ext.len());
     for font in core {
         if !common.contains(&font.family_name) {
+            common.push(font.family_name);
+        }
+    }
+    for font in ext {
+        if !FORBIDDEN_FAMILIES.contains(&font.family_name) && !common.contains(&font.family_name)
+        {
             common.push(font.family_name);
         }
     }
@@ -694,11 +738,25 @@ fn build_fallback_tables(
     let forbidden = keep_present(FORBIDDEN_FAMILIES);
 
     let mut script: HashMap<Script, Vec<&'static str>> =
-        HashMap::with_capacity(SCRIPT_FAMILIES.len());
+        HashMap::with_capacity(SCRIPT_FAMILIES.len() + SCRIPT_TAILS.len());
     for (writing_system, names) in SCRIPT_FAMILIES {
         let kept = keep_present(names);
         if !kept.is_empty() {
             script.insert(*writing_system, kept);
+        }
+    }
+
+    // A tail follows the whole permitted stack, i.e. `common` (see `SCRIPT_TAILS`).
+    for (writing_system, tail) in SCRIPT_TAILS {
+        let tail = keep_present(tail);
+        if tail.is_empty() {
+            continue;
+        }
+        let chain = script.entry(*writing_system).or_default();
+        for family in common.iter().chain(tail.iter()) {
+            if !chain.contains(family) {
+                chain.push(*family);
+            }
         }
     }
 
@@ -860,7 +918,7 @@ pub(crate) mod test_bundle {
     /// laid-out glyph.
     ///
     /// `glyph_id == 0` is `.notdef`, i.e. the tofu box a reader sees
-    /// (`cosmic-text-0.14.2/src/shape.rs:506-507`), so this is how a reachability
+    /// (`cosmic-text-0.19.0/src/shape.rs:640-642`), so this is how a reachability
     /// test tells "rendered by font X" from "rendered as a box".
     pub(crate) fn shaped_glyphs(
         font_system: &mut FontSystem,
@@ -868,8 +926,8 @@ pub(crate) mod test_bundle {
         attrs: &Attrs<'_>,
     ) -> Vec<(u16, String)> {
         let mut buffer = Buffer::new(font_system, Metrics::new(32.0, 32.0));
-        buffer.set_size(font_system, None, None);
-        buffer.set_text(font_system, text, attrs, Shaping::Advanced);
+        buffer.set_size(None, None);
+        buffer.set_text(text, attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(font_system, false);
         let names: Vec<(u16, String)> = buffer
             .layout_runs()
@@ -890,8 +948,8 @@ pub(crate) mod test_bundle {
 #[cfg(test)]
 mod tests {
     use super::{
-        FORBIDDEN_FAMILIES, FallbackTables, MsFallback, SCRIPT_FAMILIES, build_base_database,
-        build_fallback_tables, new_render_font_system, test_bundle,
+        FORBIDDEN_FAMILIES, FallbackTables, MsFallback, SCRIPT_FAMILIES, SCRIPT_TAILS,
+        build_base_database, build_fallback_tables, new_render_font_system, test_bundle,
     };
     use cosmic_text::{Attrs, Fallback, fontdb};
     use ms_fonts::{StackFont, Tier};
@@ -927,12 +985,13 @@ mod tests {
         }
     }
 
-    /// The core chain must reach `common_fallback` complete and in `NN-` order:
-    /// cosmic-text consults it verbatim after the script chain
-    /// (`cosmic-text-0.14.2/src/font/fallback/mod.rs:429-441`), so the order here IS
-    /// the documented `fonts/ui` fallback order.
+    /// The permitted stack must reach `common_fallback` complete and in `NN-` order:
+    /// the core chain, then every non-forbidden `ext` family. cosmic-text consults it
+    /// verbatim after the script chain (`cosmic-text-0.19.0/src/font/fallback/mod.rs:453-465`),
+    /// so the order here IS the documented `fonts/ui` fallback order, and no forbidden
+    /// family may appear in it.
     #[test]
-    fn common_fallback_is_the_core_chain_in_prefix_order() {
+    fn common_fallback_is_the_core_then_ext_chain_in_prefix_order() {
         let path = fixture_font_path();
         let core = [
             stack_font(0, "Noto Sans", Tier::Core, &path),
@@ -943,8 +1002,18 @@ mod tests {
         // The bold face declares the SAME family as its regular sibling; it must not
         // appear twice in the chain (it is picked by weight, not by name).
         let bold = [stack_font(0, "Noto Sans", Tier::Bold, &path)];
+        let ext = [
+            stack_font(10, "Noto Sans Math", Tier::Ext, &path),
+            stack_font(11, "Noto Music", Tier::Ext, &path),
+            stack_font(12, "Noto Emoji", Tier::Ext, &path),
+            stack_font(30, "Noto Sans Hebrew", Tier::Ext, &path),
+            stack_font(80, "Plangothic P1", Tier::Ext, &path),
+            stack_font(81, "Plangothic P2", Tier::Ext, &path),
+            stack_font(90, "HanaMinB", Tier::Ext, &path),
+            stack_font(91, "HanaMinA", Tier::Ext, &path),
+        ];
 
-        let tables = build_fallback_tables(&core, &bold, &[]);
+        let tables = build_fallback_tables(&core, &bold, &ext);
 
         assert_eq!(
             tables.common,
@@ -953,8 +1022,40 @@ mod tests {
                 "Source Han Sans K",
                 "Noto Sans Symbols",
                 "Noto Sans Symbols 2",
+                "Noto Sans Math",
+                "Noto Music",
+                "Noto Emoji",
+                "Noto Sans Hebrew",
             ]
         );
+    }
+
+    /// A script-neutral character the core lacks but both `10-NotoSansMath` and
+    /// `12-NotoEmoji` ship resolves to Math, the earlier `NN-` entry. Without the `ext`
+    /// families in the common chain it would reach cosmic-text's final pass, which
+    /// since 0.17 ranks emoji faces FIRST (`font/system.rs:21-30`) and would hand it to
+    /// Noto Emoji. U+21A9 / U+21AA are the only two such codepoints in the bundle.
+    #[test]
+    fn a_neutral_character_shipped_by_math_and_emoji_resolves_to_math() {
+        let Some(mut system) = test_bundle::font_system() else {
+            eprintln!(
+                "skipping a_neutral_character_shipped_by_math_and_emoji_resolves_to_math: \
+                 fonts/ui is not present next to this checkout"
+            );
+            return;
+        };
+        let attrs = Attrs::new().family(cosmic_text::Family::Name("Noto Sans"));
+        for sample in ['\u{21A9}', '\u{21AA}'] {
+            let shaped = test_bundle::shaped_glyphs(&mut system, &format!("a{sample}"), &attrs);
+            let Some((glyph_id, family)) = shaped.last() else {
+                panic!("U+{:04X} shaped to no glyph", u32::from(sample));
+            };
+            assert!(
+                *glyph_id != 0 && family.as_str() == "Noto Sans Math",
+                "U+{:04X} must come from 'Noto Sans Math', got {shaped:?}",
+                u32::from(sample)
+            );
+        }
     }
 
     /// The four rare-CJK fonts must be excluded from the final whole-database pass,
@@ -1143,11 +1244,11 @@ mod tests {
     /// Every family name the static tables promise must actually be shipped in
     /// `fonts/ui`, and each tier must be stored the way its size demands.
     ///
-    /// This is the drift guard for [`SCRIPT_FAMILIES`]/[`FORBIDDEN_FAMILIES`]: those
+    /// This is the drift guard for [`SCRIPT_FAMILIES`]/[`SCRIPT_TAILS`]/[`FORBIDDEN_FAMILIES`]: those
     /// names are matched by cosmic-text against the `name` table of the bundled
     /// files, so a renamed or removed file silently disables a whole writing system.
     /// Matching semantics are cosmic-text's own — ANY entry of `FaceInfo::families`
-    /// counts (`cosmic-text-0.14.2/src/font/fallback/mod.rs:267-273`).
+    /// counts (`cosmic-text-0.19.0/src/font/fallback/mod.rs:272-277`).
     #[test]
     fn the_shipped_bundle_backs_every_family_the_fallback_tables_name() {
         let core = shipped_tier_paths(Tier::Core);
@@ -1188,7 +1289,8 @@ mod tests {
         let promised = FORBIDDEN_FAMILIES
             .iter()
             .copied()
-            .chain(SCRIPT_FAMILIES.iter().flat_map(|(_, names)| names.iter().copied()));
+            .chain(SCRIPT_FAMILIES.iter().flat_map(|(_, names)| names.iter().copied()))
+            .chain(SCRIPT_TAILS.iter().flat_map(|(_, names)| names.iter().copied()));
         for name in promised {
             assert!(
                 shipped.contains(name),
@@ -1352,8 +1454,8 @@ mod tests {
         }
     }
 
-    /// Re-pinning a face's weight must not move it: face-id order IS the order of
-    /// cosmic-text's final whole-database pass, i.e. the curated `NN-` fallback order.
+    /// Re-pinning a face's weight must not move it: face-id order is the tie-break of
+    /// cosmic-text's match sort, so it keeps equal-ranked faces in the curated `NN-` order.
     #[test]
     fn base_face_order_follows_the_registration_order() {
         let path = fixture_font_path();
@@ -1401,8 +1503,8 @@ mod tests {
     /// shapes with.
     ///
     /// This pins the reason `pipeline::faux::synthesized_bold_params` exists. cosmic-text
-    /// filters the script and common passes to `font_weight_diff == 0`
-    /// (`font/fallback/mod.rs:410-417`) and every rare-plane font in the bundle is a
+    /// filters the script and common passes to `font_weight_diff == 0` (or a variable
+    /// `wght` axis, `font/fallback/mod.rs:299-303`) and every rare-plane font in the bundle is a
     /// 400-weight face, so a run shaped at `Weight::BOLD` cannot enter the Han chain
     /// at all — and the final whole-database pass excludes those fonts by design.
     /// The renderer therefore must not put a weight into the attrs that the selected
@@ -1485,7 +1587,7 @@ mod tests {
     ///
     /// Without an entry in `SCRIPT_FAMILIES` these 347 codepoints are tofu with no
     /// diagnostic: the final whole-database pass skips forbidden families
-    /// (`font/fallback/mod.rs:449-452`), so nothing else can ever reach them.
+    /// (`font/fallback/mod.rs:469-481`), so nothing else can ever reach them.
     #[test]
     fn a_script_only_a_forbidden_font_covers_is_reachable() {
         let Some(mut system) = test_bundle::font_system() else {
@@ -1540,6 +1642,8 @@ mod tests {
             // Served by the Plangothic planes.
             (Script::Tangut, '\u{17000}'),
             (Script::Khitan_Small_Script, '\u{18B00}'),
+            (Script::Jurchen, '\u{18E00}'),
+            (Script::Proto_Cuneiform, '\u{12550}'),
             (Script::SignWriting, '\u{1D800}'),
             (Script::Nushu, '\u{1B170}'),
             (Script::Cuneiform, '\u{1236F}'),
@@ -1616,7 +1720,7 @@ mod tests {
     /// rare-plane font behind it.
     ///
     /// The selected family is the core `Noto Sans`, which covers none of these scripts
-    /// (except Cyrillic, where it IS the profile face), so both lookups really go
+    /// (except Cyrillic and Greek, where it IS the profile face), so both lookups really go
     /// through the script chain instead of being served by the selected font.
     #[test]
     fn appending_a_rare_plane_font_keeps_the_profile_face_first() {
@@ -1632,22 +1736,26 @@ mod tests {
         // does not ship but `Plangothic P2` does).
         //
         // Every ordinary sample is absent from the selected core `Noto Sans`, so only
-        // the script chain can resolve it — except Cyrillic, whose profile face IS the
-        // core font and which therefore checks that the appended rare-plane font does
+        // the script chain can resolve it — except Cyrillic and Greek, whose profile face IS the
+        // core font and which therefore check that the appended rare-plane font does
         // not take a codepoint the selected font already covers. Where the bundle
         // allows it, the sample is one `Plangothic P2` ALSO ships (Arabic, Cyrillic,
         // Devanagari, Mongolian, Myanmar) — there the assertion proves the ORDER, not
         // merely that a chain exists.
         for (ordinary, profile_family, rare) in [
             ('\u{0627}', "Noto Sans Arabic", '\u{0870}'),
+            ('\u{0531}', "Noto Sans Armenian", '\u{0558}'),
             ('\u{1B05}', "Noto Sans Balinese", '\u{1B4C}'),
             ('\u{1C81}', "Noto Sans", '\u{1C89}'),
             ('\u{A8FE}', "Noto Sans Devanagari", '\u{11B00}'),
             ('\u{1200}', "Noto Sans Ethiopic", '\u{1E7E0}'),
+            ('\u{03B1}', "Noto Sans", '\u{1DFF3}'),
+            ('\u{05D0}', "Noto Sans Hebrew", '\u{05C8}'),
             ('\u{0C95}', "Noto Sans Kannada", '\u{0CDC}'),
             ('\u{0E81}', "Noto Sans Lao", '\u{0E86}'),
             ('\u{1878}', "Noto Sans Mongolian", '\u{180F}'),
             ('\u{A9F0}', "Noto Sans Myanmar", '\u{116D0}'),
+            ('\u{0B15}', "Noto Sans Oriya", '\u{0B53}'),
             ('\u{0710}', "Noto Sans Syriac", '\u{0860}'),
             ('\u{0B95}', "Noto Sans Tamil", '\u{11FC0}'),
             ('\u{0C15}', "Noto Sans Telugu", '\u{0C3C}'),
@@ -1678,6 +1786,60 @@ mod tests {
         }
     }
 
+    /// A [`SCRIPT_TAILS`] entry must not move a character the permitted stack
+    /// already drew: script-neutral characters inside a word of such a script resolve
+    /// to the face they resolved to before the entry existed (the common chain, then
+    /// the final pass), never to the rare-plane tail behind them. Every non-ASCII
+    /// sample below is ALSO shipped by `Plangothic P2`, so a tail placed directly after
+    /// the profile face would capture it and fail here.
+    #[test]
+    fn a_tail_after_the_permitted_stack_keeps_neutral_characters_where_they_were() {
+        let Some(mut system) = test_bundle::font_system() else {
+            eprintln!(
+                "skipping a_tail_after_the_permitted_stack_keeps_neutral_characters_where_they_were: \
+                 fonts/ui is not present next to this checkout"
+            );
+            return;
+        };
+        // (selected family, word of a tailed script, neutral character, the family that
+        // drew it before). The selected family never ships the neutral sample, so each
+        // of them really goes through the script chain: the script's own face for the
+        // scripts that have one (the corpus case: Hebrew text set in `Noto Sans Hebrew`),
+        // the core `Noto Sans` with a sample it lacks for Greek. Jurchen and
+        // Proto-Cuneiform are absent on purpose: every codepoint of both scripts is new
+        // in Unicode 17, so no word of theirs resolved anywhere before, and cosmic-text
+        // may hand a neighbour that shares the newly drawn sign's cluster to the same
+        // font.
+        for (selected, word, neutral, expected_family) in [
+            ("Noto Sans Hebrew", "\u{05E9}\u{05DC}\u{05D5}\u{05DD}", '!', "Noto Sans"),
+            ("Noto Sans Hebrew", "\u{05E9}\u{05DC}\u{05D5}\u{05DD}", '?', "Noto Sans"),
+            ("Noto Sans Hebrew", "\u{05E9}\u{05DC}\u{05D5}\u{05DD}", '\u{1D1DE}', "Noto Music"),
+            // U+2BFE REVERSED RIGHT ANGLE is bidi-mirrored: in this right-to-left run the
+            // shaper draws its mirror U+221F RIGHT ANGLE, which `Source Han Sans K` ships
+            // earlier in the permitted stack than `Noto Sans Math` (the only face that
+            // has U+2BFE itself). Either way a permitted face, never the tail.
+            ("Noto Sans Hebrew", "\u{05E9}\u{05DC}\u{05D5}\u{05DD}", '\u{2BFE}', "Source Han Sans K"),
+            ("Noto Sans Hebrew", "\u{05E9}\u{05DC}\u{05D5}\u{05DD}", '\u{1F4BE}', "Noto Emoji"),
+            ("Noto Sans Armenian", "\u{0532}\u{0561}\u{0580}", '!', "Noto Sans"),
+            ("Noto Sans Armenian", "\u{0532}\u{0561}\u{0580}", '\u{1D1DE}', "Noto Music"),
+            ("Noto Sans Oriya", "\u{0B15}\u{0B16}", '\u{1D1DE}', "Noto Music"),
+            ("Noto Sans", "\u{03B1}\u{03B2}", '\u{1D1DE}', "Noto Music"),
+        ] {
+            let attrs = Attrs::new().family(cosmic_text::Family::Name(selected));
+            let text = format!("{word}{neutral}");
+            let shaped = test_bundle::shaped_glyphs(&mut system, &text, &attrs);
+            let Some((glyph_id, family)) = shaped.last() else {
+                panic!("{text:?} shaped to no glyph");
+            };
+            assert!(
+                *glyph_id != 0 && family.as_str() == expected_family,
+                "U+{:04X} after {word:?} must still come from '{expected_family}', got \
+                 {shaped:?}",
+                u32::from(neutral)
+            );
+        }
+    }
+
     /// Codepoints one shipped font maps to a real glyph, read straight from its `cmap`.
     ///
     /// Returns an empty set for a file that cannot be read or parsed; the caller's
@@ -1699,7 +1861,8 @@ mod tests {
         mapped
     }
 
-    /// EXHAUSTIVE drift guard for the forbidden-font entries of [`SCRIPT_FAMILIES`].
+    /// EXHAUSTIVE drift guard for the forbidden-font entries of [`SCRIPT_FAMILIES`] and
+    /// [`SCRIPT_TAILS`].
     ///
     /// Every codepoint the bundle covers ONLY inside a [`FORBIDDEN_FAMILIES`] font is
     /// invisible to cosmic-text's final whole-database pass, so the ONLY thing that can
@@ -1709,7 +1872,7 @@ mod tests {
     /// interface (no weight filter, no forbidden list) happily displays.
     ///
     /// `Common`, `Inherited`, `Latin` and `Unknown` are skipped because cosmic-text
-    /// never asks for them (`cosmic-text-0.14.2/src/shape.rs:249-257`): such characters
+    /// never asks for them (`cosmic-text-0.19.0/src/shape.rs:289-298`): such characters
     /// are looked up through the OTHER scripts of their run, so no entry here could
     /// change their fate. See the note on [`SCRIPT_FAMILIES`].
     #[test]
@@ -1758,7 +1921,9 @@ mod tests {
             }
         }
 
-        let chains: HashMap<Script, &[&str]> = SCRIPT_FAMILIES.iter().copied().collect();
+        // The RESOLVED chains, so a `SCRIPT_TAILS` entry counts like a `SCRIPT_FAMILIES` one.
+        let tables = build_fallback_tables(&shipped.core, &shipped.bold, &shipped.ext);
+        let chains = &tables.script;
         // Failures grouped by writing system: count plus the lowest offending
         // codepoint, so the message names the entry to add rather than one character.
         let mut unreachable: BTreeMap<String, (usize, u32)> = BTreeMap::new();

@@ -28,10 +28,14 @@ thiserror.workspace = true
 rfd.workspace = true
 arboard.workspace = true
 
-# rfd's xdg-portal backend reaches `wayland-sys` through ashpd. Inside the workspace winit
-# turns on its `dlopen` feature (no link-time libwayland, no pkg-config); this crate built on
-# its own (`-p ms-platform`) would otherwise need the wayland-client dev package and compile a
-# second feature variant of the crate. Same cfg as rfd's ashpd dependency.
+# rfd's default features are kept: `xdg-portal` (the Linux file dialog goes through the XDG
+# desktop portal over a libdbus-1 that rfd dlopens at runtime, so no build-time D-Bus library;
+# without one at runtime rfd falls back to zenity) and `wayland` (the portal's parent-window
+# handle), which reaches `wayland-sys` through `wayland-backend`'s `client_system`. Inside the
+# workspace winit turns on its `dlopen` feature (no link-time libwayland, no pkg-config); this
+# crate built on its own (`-p ms-platform`) would otherwise need the wayland-client dev package
+# and compile a second feature variant of the crate. Same cfg as rfd's `wayland-backend`
+# dependency.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 wayland-sys = { version = "0.31", features = ["dlopen"] }
 

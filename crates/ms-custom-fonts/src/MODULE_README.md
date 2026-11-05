@@ -90,7 +90,7 @@ export only: CompiledFont.bytes + the font's OWN user pairs
   reuses a bundled family name (`font_registry` taint/displace rules).
 - Output tables: `OS/2 cmap(4+12) glyf head hhea hmtx kern loca maxp name post(v3)`. DROPPED in
   v1: GSUB (ligatures, `locl`, `vert`), GPOS (mark positioning; pair kerning ships as `kern`,
-  which rustybuzz applies when no GPOS exists), hinting, colour/bitmap glyphs, variations,
+  which HarfRust applies when no GPOS exists, except in Indic / USE / Khmer / Myanmar / Thai runs), hinting, colour/bitmap glyphs, variations,
   vertical metrics. Callers must disclose this to the user.
 - Determinism: output bytes are a pure function of the inputs on a given build and platform,
   independent of the rayon thread count (per-glyph independent work assembled by index; no

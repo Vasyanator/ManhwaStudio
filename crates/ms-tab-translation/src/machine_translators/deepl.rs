@@ -182,33 +182,30 @@ impl DeeplHttp for UreqDeeplHttp {
         let request = self
             .agent
             .post(url)
-            .set("Accept", "*/*")
-            .set("Accept-Language", "en-US,en-GB;q=0.5")
-            .set("Accept-Encoding", "gzip, deflate")
-            .set("Connection", "keep-alive")
-            .set("Referer", "https://www.deepl.com/")
-            .set("Origin", "https://www.deepl.com")
-            .set("Content-Type", "application/json");
-        match request.send_string(body) {
-            Ok(response) => {
-                let status = response.status();
-                let retry_after = http::retry_after(&response);
-                let body = response.into_string().map_err(|err| DeeplTransportError::ReadBody(err.to_string()))?;
-                Ok(DeeplReply { status, retry_after, body })
-            }
-            // ureq reports 4xx / 5xx as an error that still carries the response.
-            Err(ureq::Error::Status(status, response)) => {
-                let retry_after = http::retry_after(&response);
-                // The status alone classifies the answer; an unreadable error body only loses
-                // the detail quoted in the message, so it is logged and treated as empty.
-                let body = response.into_string().unwrap_or_else(|err| {
-                    runtime_log::log_warn(format!("[MT][DeepL] reading the HTTP {status} error body from {url} failed: {err}"));
-                    String::new()
-                });
-                Ok(DeeplReply { status, retry_after, body })
-            }
-            Err(ureq::Error::Transport(err)) => Err(DeeplTransportError::Network(err.to_string())),
-        }
+            .header("Accept", "*/*")
+            .header("Accept-Language", "en-US,en-GB;q=0.5")
+            .header("Accept-Encoding", "gzip, deflate")
+            .header("Connection", "keep-alive")
+            .header("Referer", "https://www.deepl.com/")
+            .header("Origin", "https://www.deepl.com")
+            .header("Content-Type", "application/json");
+        // The agent returns 4xx / 5xx as responses (`http::build_agent`): an `Err` is a
+        // transport failure only.
+        let mut response = request.send(body).map_err(|err| DeeplTransportError::Network(err.to_string()))?;
+        let status = response.status().as_u16();
+        let retry_after = http::retry_after(&response);
+        let text = response.body_mut().read_to_string();
+        let body = if status >= 400 {
+            // The status alone classifies the answer; an unreadable error body only loses
+            // the detail quoted in the message, so it is logged and treated as empty.
+            text.unwrap_or_else(|err| {
+                runtime_log::log_warn(format!("[MT][DeepL] reading the HTTP {status} error body from {url} failed: {err}"));
+                String::new()
+            })
+        } else {
+            text.map_err(|err| DeeplTransportError::ReadBody(err.to_string()))?
+        };
+        Ok(DeeplReply { status, retry_after, body })
     }
 }
 

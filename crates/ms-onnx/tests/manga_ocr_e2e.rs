@@ -62,7 +62,6 @@ fn manga_ocr_recognizes_real_image() {
         NativeDeviceSelection::Default,
     )
         .expect("onnxruntime dylib must load");
-    runtime.warmup().expect("ort environment must initialize");
 
     let mut engine =
         MangaOcrEngine::load(&runtime, &encoder, &decoder, &vocab).expect("engine must load");

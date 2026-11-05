@@ -1009,8 +1009,8 @@ fn measure_word_width_px(
         font_system,
         Metrics::new(font_size_px.max(1.0), line_height_px.max(1.0)),
     );
-    measure.set_size(font_system, None, None);
-    measure.set_text(font_system, word, attrs, Shaping::Advanced);
+    measure.set_size(None, None);
+    measure.set_text(word, attrs, Shaping::Advanced, None);
     measure.shape_until_scroll(font_system, false);
     let mut width_px = 0.0f32;
     for run in measure.layout_runs() {

@@ -87,7 +87,6 @@ fn paddle_ocr_detects_and_recognizes_real_image() {
     let runtime =
         OrtRuntime::load(Path::new(&dylib), ExecutionProvider::Cpu, NativeDeviceSelection::Default)
         .expect("onnxruntime dylib must load");
-    runtime.warmup().expect("warmup must succeed");
 
     let image = image::open(&image_path)
         .expect("test image must decode")
@@ -144,7 +143,6 @@ fn paddle_forward_prob_maps_matches_detect_real_image() {
     let runtime =
         OrtRuntime::load(Path::new(&dylib), ExecutionProvider::Cpu, NativeDeviceSelection::Default)
         .expect("onnxruntime dylib must load");
-    runtime.warmup().expect("warmup must succeed");
     let mut detector = PaddleDetector::load(&runtime, &PathBuf::from(&det))
         .expect("detector must load");
 

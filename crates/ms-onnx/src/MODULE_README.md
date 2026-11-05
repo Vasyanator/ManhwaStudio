@@ -13,8 +13,9 @@ Level 1 (see `ARCHITECTURE.md`). Depends on `ort`, `image`, `imageproc`, `serde_
 global session manager), `ms-onnx-runtime` (library resolver), `ms-tab-translation`,
 `ms-settings-ui`.
 
-- `OrtRuntime` (`lib.rs`) is the app-side handle of the committed, dylib-backed ort environment;
-  every session is built through it: `build_session` applies the committed execution provider
+- `OrtRuntime` (`lib.rs`) is the app-side handle of the process's ort environment, which
+  this crate owns (`PROCESS_ENVIRONMENT`: created by the first successful `load`, never
+  dropped, since ort allows one environment per process); every session is built through it: `build_session` applies the committed execution provider
   and device uniformly, `build_session_cpu_only` (same options, no EP) serves graphs that are
   CPU-oriented on every build (Baberu's int8 decoders). Both share one private builder, which
   also applies the per-platform session thread policy (`SessionThreads::for_provider`: desktop
@@ -27,7 +28,7 @@ global session manager), `ms-onnx-runtime` (library resolver), `ms-tab-translati
 
 ## Files and submodules
 - `lib.rs`: crate root; `ExecutionProvider`, `NativeDeviceSelection`, `OrtError`, `OrtRuntime`
-  (load, warmup, session build); re-exports the engine types.
+  (load + process environment, session build, EP dispatch); re-exports the engine types.
 - `manga_ocr/`: native MangaOCR encoder + decoder (beam search, tokenizer, postprocess). See its
   `MODULE_README.md`.
 - `baberu_ocr/`: native Baberu OCR (Pillow-exact preprocess, vision + KV-cached decoder,

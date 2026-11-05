@@ -36,7 +36,11 @@ for wasm; there every provider is a stub that fails with a clear "unavailable on
 - `http.rs` (native): the one owner of the providers' HTTP transport facts — timeouts (10 s
   connect, 30 s per read, 40 s overall; `build_agent`), redirect choice, and `Retry-After`
   parsing (`retry_after`: delta-seconds only, an HTTP-date is ignored). No provider builds an
-  agent or picks a timeout of its own.
+  agent or picks a timeout of its own. Every agent returns 4xx / 5xx as responses (a
+  `ureq::Error` is a transport failure only) and reads no proxy from the environment. The one
+  re-send is `resend_once_if_stale` (a GET that failed on a closed connection, sent once more;
+  ureq 2 did this by itself), used by Yandex's detect GET with a new permit per attempt; POSTs
+  are never re-sent.
 - `google.rs`: Google Translate over Google's free JSON endpoints (see "Google provider").
 - `deepl.rs`: DeepL over its web JSON-RPC endpoints (see "DeepL provider").
 - `yandex.rs`: Yandex over the unofficial mobile endpoint (see "Yandex provider").

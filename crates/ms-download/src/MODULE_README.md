@@ -11,9 +11,11 @@ zip / tar.gz / tar.zst / tar.xz members; plus a process-wide "one download per i
 ## Architecture
 - `resumable.rs`: the HTTP seam `RangeFetcher` (`fetch(url, offset)` -> `FetchResponse`, with
   an optional `RemoteIdentity`, or a classified `FetchError`), the production `UreqFetcher`
-  (`new(bearer)` or `with_config(FetcherConfig)`: default 15 s connect, 60 s read, optional
-  user agent, bearer token and extra headers; proxy from the environment,
-  `Accept-Encoding: identity`; follows up to 5 redirects ITSELF so the identity can come from
+  (`new(bearer)` or `with_config(FetcherConfig)`: default 15 s DNS / connect, 60 s per socket
+  read (never a total body budget), optional user agent, bearer token and extra headers
+  (replacing a built-in header of the same name); proxy from the environment (`NO_PROXY`
+  honoured), `Accept-Encoding: identity`, error statuses returned as responses and
+  classified with their headers; follows up to 5 redirects ITSELF so the identity can come from
   a Hugging Face `X-Linked-Etag` on the resolve hop, else the final `ETag`), the retry
   schedule `RetryPolicy` (injected sleep) and the engine `ResumableFetch::fetch_part`, which
   streams the rest of a file into its `.part`, feeds an optional caller `sha2::Sha256`, emits
@@ -41,7 +43,13 @@ zip / tar.gz / tar.zst / tar.xz members; plus a process-wide "one download per i
   wanted order; all or nothing (any failure removes every temporary), publishes nothing;
   typed `UnpackError` per operation. Its one consumer is `ms-native-package`.
   `list_members(archive, ArchiveKind)` — the regular files as `(path, size)`, tar keys
-  normalized like `stage_members` matches them.
+  normalized like `stage_members` matches them. `zip_entry_name(&ZipFile)` — an entry's
+  decoded name plus its enclosed output path, decided host-independently (`None` = NUL,
+  rooted, drive-prefixed, climbing above the root, or a dots-and-spaces component; names
+  Windows cannot hold are accepted, making them representable is the extractor's job); the
+  one path-safety rule of extractors that derive output paths from zip entry names
+  (`ms-installer`, waifu2x). zip's own `enclosed_name` is not used: zip 9 relativizes rooted
+  names and refuses Windows-unrepresentable ones only on Windows hosts.
 - `error.rs`: `DownloadError` (thiserror, English `Display`) for `file`, `small`,
   `zip_member_atomic` and the busy wait; `From<StreamError>`. (`stage_members` has its own
   `unpack::UnpackError`.)
@@ -66,6 +74,8 @@ zip / tar.gz / tar.zst / tar.xz members; plus a process-wide "one download per i
   as an interstitial.
 - `resumable/tests.rs`: the unpinned (server-announced size) stream over `ScriptedFetcher`
   with a recording sleep.
+- `resumable/ureq_tests.rs`: `UreqFetcher` against a scripted loopback HTTP server (resume
+  after a cut body, 416, 503 / 404, refused connect, stalls, TLS failure, redirect hop).
 - `file.rs` + `file/tests.rs`: verified single-file download and the shared publish /
   hash helpers.
 - `small.rs` + `small/tests.rs`: capped in-memory fetch.
@@ -141,11 +151,18 @@ zip / tar.gz / tar.zst / tar.xz members; plus a process-wide "one download per i
   416), `None` for transport and protocol failures, exhausted retries (transient answers keep
   no status) and an unannounced size. Consumers branch on it (e.g. 401 / 403 -> an access
   refusal) instead of parsing `detail`.
-- Tests never touch the network: a scripted `RangeFetcher` plus an injected sleep.
+- Failed calls (`classify_transport_error`): DNS, connect, timeouts, protocol garbage and
+  socket I/O are transient; a TLS failure (rustls reports it as I/O of kind `InvalidData`)
+  and every other or unknown ureq error (`ureq::Error` is non-exhaustive) are permanent, the
+  safe default (the `.part` is kept, the error shown). ureq never retries by itself.
+- Tests never touch the network: a scripted `RangeFetcher` plus an injected sleep; the
+  production `UreqFetcher` is pinned against a scripted loopback server
+  (`resumable/ureq_tests.rs`).
 
 ## Editing map
 - Retry schedule, classification of statuses / transport errors, timeouts: `resumable.rs`
-  (`RetryPolicy`, `classify_status`, `transport_is_transient`, `UreqFetcher::new`) + tests.
+  (`RetryPolicy`, `classify_status`, `classify_transport_error`, `UreqFetcher::with_config`)
+  + tests (`resumable/tests.rs`, real-socket `resumable/ureq_tests.rs`).
 - Resume / size / deletion rules: `ResumableFetch::{attempt, range_not_satisfiable}`.
 - New scripted server behaviour for tests: `test_support.rs` (`Step`, `with_identity`,
   `with_content_type`).

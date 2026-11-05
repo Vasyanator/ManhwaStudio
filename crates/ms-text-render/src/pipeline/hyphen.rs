@@ -22,8 +22,8 @@ fn build_hard_hyphen_glyph(
         font_system,
         Metrics::new(font_size_px.max(1.0), line_height_px.max(1.0)),
     );
-    buffer.set_size(font_system, None, None);
-    buffer.set_text(font_system, "-", attrs, Shaping::Advanced);
+    buffer.set_size(None, None);
+    buffer.set_text("-", attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
     buffer
         .layout_runs()

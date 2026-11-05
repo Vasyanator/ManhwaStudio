@@ -727,16 +727,15 @@ pub fn render_text_to_image(
     let faux_face_baseline = FauxFaceBaseline::from_registered_face(&selected_face);
 
     // A REAL italic request the selected family cannot serve must NOT reach the
-    // shaper: `Style::Italic` is a hard `Attrs::matches` filter, so it would drop
-    // the caller's font out of the run entirely (tofu from the bundled emoji
-    // face, or an empty match set and cosmic-text's `expect` panic). Degrade it
-    // to the faux italic the renderer already implements, ONCE, by rewriting the
+    // shaper: cosmic-text would keep the upright face and mark it `FAKE_ITALIC`, a
+    // bitmap skew the renderer strips (`glyph_blit::raster_physical`), so the run
+    // would silently render upright (`font_registry::family_has_matching_face`).
+    // Degrade it to the faux italic the renderer already implements, ONCE, by rewriting the
     // params — every downstream consumer (attrs, advances, bounds pads, all
     // layout modes) then follows the faux path on its own.
     //
     // A REAL bold request is degraded on the same principle, for a different reason:
-    // `Weight` is a ranking key, so it cannot empty the match set, but cosmic-text's
-    // primary pick requires an EXACT weight match and does not rank down inside the
+    // cosmic-text's primary pick requires an EXACT weight match and does not rank down inside the
     // family — so a bold request on a family without a Bold file silently jumps to
     // another typeface AND puts the whole run out of reach of every weight-filtered
     // fallback pass (see `font_registry::family_has_face_of_requested_weight`).
@@ -803,8 +802,8 @@ pub fn render_text_to_image(
         font_system,
         Metrics::new(font_size_px, base_line_height_px),
     );
-    buffer.set_size(font_system, Some(width_px as f32), None);
-    buffer.set_wrap(font_system, Wrap::None);
+    buffer.set_size(Some(width_px as f32), None);
+    buffer.set_wrap(Wrap::None);
 
     let source_text = parsed_inline_styles
         .as_ref()
@@ -978,7 +977,6 @@ pub fn render_text_to_image(
             Some((text_slice, span_attrs.as_attrs()))
         });
         buffer.set_rich_text(
-            font_system,
             spans_iter,
             &attrs,
             Shaping::Advanced,
@@ -986,10 +984,10 @@ pub fn render_text_to_image(
         );
     } else {
         buffer.set_text(
-            font_system,
             layout_text.as_str(),
             &attrs,
             Shaping::Advanced,
+            None,
         );
     }
     apply_line_aligns_to_buffer(&mut buffer, inline_line_aligns.as_slice());

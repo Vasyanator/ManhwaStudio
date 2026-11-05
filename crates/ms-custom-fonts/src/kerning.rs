@@ -13,9 +13,10 @@ Key functions:
   among a given glyph set.
 
 Notes:
-Which table counts follows rustybuzz (`hb/ot_shape.rs`, "Decide who does positioning"): the
-GPOS lookups of the `kern` and `dist` features apply; the legacy `kern` table applies only when
-GPOS has no `kern` feature. Within one GPOS lookup the FIRST subtable that matches a pair
+Which table counts follows HarfRust, cosmic-text's shaper (`harfrust-0.5.2/src/hb/ot_shape.rs`,
+"Decide who does positioning"): the GPOS lookups of the `kern` and `dist` features apply; the
+legacy `kern` table applies only when GPOS has no `kern` feature (and, in the shaper, only for
+scripts whose shaper allows fallback positioning — not Indic, USE, Khmer, Myanmar or Thai). Within one GPOS lookup the FIRST subtable that matches a pair
 decides it (a format-2 subtable matches every right glyph once its left glyph is covered);
 values of different lookups and of legacy `kern` subtables add up. The value of a GPOS pair is
 the first glyph's `x_advance`, as in the settings font inspector. Unlike that inspector nothing

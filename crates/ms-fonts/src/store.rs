@@ -17,7 +17,7 @@ Key functions:
 Notes:
 The store deliberately has no eviction. Neither of the two consumers can unload a font:
 `epaint` has no `remove_font`, and the cosmic-text font cache has no eviction either
-(`cosmic-text-0.14.2/src/font/system.rs:91`). The real lifetime of these bytes is
+(`cosmic-text-0.19.0/src/font/system.rs:140`). The real lifetime of these bytes is
 therefore the lifetime of the process, and pretending otherwise would only add a second
 copy of ~19 MB in `epaint`.
 */
