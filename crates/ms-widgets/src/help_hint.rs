@@ -7,7 +7,8 @@ FILE HEADER (widgets/help_hint.rs)
   - `HelpHint`: the public widget. Three modes, selected by the constructors:
     `animated(hint)` (animation only), `text(text)` (text only), and either one
     completed by `with_text` / `with_animation` (text above the animation).
-    `show(ui)` draws the icon and attaches the tooltip.
+    `show(ui)` draws the icon and attaches the tooltip; `HelpHint::icon(ui)` draws
+    the bare icon for a caller that attaches its own hover content.
   - Action mode: `with_action(label)` adds a clickable button below the tooltip
     content. `show_inner` is the shared tooltip body of `show` and
     `show_with_action`; only the latter reports the click, via `HelpHintResponse`.
@@ -174,6 +175,14 @@ impl HelpHint {
     pub fn with_action(mut self, label: impl Into<String>) -> Self {
         self.action_label = Some(label.into());
         self
+    }
+
+    /// Draws only the circled "?" icon, with no tooltip, and returns its hover response.
+    ///
+    /// For a caller that attaches its own hover content to the icon (for example through
+    /// `show_hover_card`), so every help icon in the app looks the same.
+    pub fn icon(ui: &mut egui::Ui) -> egui::Response {
+        draw_icon(ui)
     }
 
     /// Draws the icon and attaches its hover tooltip.

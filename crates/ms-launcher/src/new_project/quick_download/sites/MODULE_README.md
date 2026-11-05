@@ -6,8 +6,8 @@ know a concrete host, URL shape, API endpoint, HTML marker, or per-site encoding
 
 ## Architecture
 One file per supported site, no shared state, no cross-site imports. `mod.rs` also owns
-`SUPPORTED_SITE_HOSTS`, the user-visible list of supported hosts (display data; dispatch is
-`../plan.rs`). Each site file exposes exactly one entry point:
+`SUPPORTED_SITE_HOSTS`, the user-visible list of supported hosts, sorted by name (display data;
+dispatch is `../plan.rs`). Each site file exposes exactly one entry point:
 
 ```rust
 pub(crate) fn <site>_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError>
@@ -91,8 +91,9 @@ Sites scraped from page markup:
 
 ## Editing map
 - To add a site: create `sites/<site>.rs` with `<site>_plan` plus its pure parser and tests, declare
-  it in `sites/mod.rs`, add one arm to `site_plan_for_host` in `../plan.rs`, and append the host to
-  `SUPPORTED_SITE_HOSTS` in `sites/mod.rs` (a test fails when a listed host is not dispatched).
+  it in `sites/mod.rs`, add one arm to `site_plan_for_host` in `../plan.rs`, and insert the host into
+  `SUPPORTED_SITE_HOSTS` in `sites/mod.rs` at its sorted place (case-insensitive, ignoring a leading
+  `www.` / `*.`; tests fail when the list is unsorted or a listed host is not dispatched).
 - To give a site with mirrors a fallback when one is behind Cloudflare: fetch with
   `http::fetch_page` and branch on `PageFetchFailureKind::CloudflareChallenge` (example:
   `manganelo.rs`).

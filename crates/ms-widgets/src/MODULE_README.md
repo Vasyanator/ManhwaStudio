@@ -436,6 +436,16 @@ crate's `[dev-dependencies]`, so no production build carries them.
   widgets last frame, `egui-0.36.2/src/containers/tooltip.rs:135-140`; the button makes it so, and it
   stays open while the pointer moves onto the button). Use `show_with_action`, which returns `HelpHintResponse { response, action_clicked }`;
   plain `show` still renders the button but discards its click. Callers pass already-localized labels.
+  `HelpHint::icon(ui)` draws the bare icon (no tooltip) for a caller attaching its own hover
+  content, so every help icon looks the same.
+- `hover_card.rs`: `show_hover_card(anchor, body)` — tooltip-like content on ANY widget response
+  for content an egui tooltip cannot hold: it stays open while the pointer is on the anchor, on
+  the card or moving toward it, scrolls with the wheel (an egui 0.36 tooltip closes on any wheel
+  event, `egui-0.36.2/src/containers/tooltip.rs:256-264`) and its labels are selectable. It is an
+  `egui::Popup` of kind `Tooltip` driven by `open(bool)`, so it keeps no popup memory state and
+  `Popup::is_any_open` never sees it; it opens on egui's own tooltip timing
+  (`Tooltip::should_show_tooltip`), only for an enabled anchor, and a click on the anchor closes
+  it. The open rule is the pure `card_open`, unit-tested. Use plain `on_hover_ui` for short text.
 
 ## Contracts and invariants
 - Widget drawing must not perform blocking file, network, build, model, or parsing work on the

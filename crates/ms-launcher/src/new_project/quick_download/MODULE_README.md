@@ -29,8 +29,8 @@ list with `PlannedImage::from_urls`.
 
 ## Files and submodules
 - `mod.rs`: module map and the launcher-facing re-exports (`QuickDownloadController`,
-  `QuickDownloadEvent`) plus `supported_site_hosts()` / `supported_sites_tooltip()` (localized
-  header + `sites::SUPPORTED_SITE_HOSTS`, one host per line).
+  `QuickDownloadEvent`) plus `supported_site_hosts()` (`sites::SUPPORTED_SITE_HOSTS`, in its
+  sorted display order).
 - `controller.rs`: `QuickDownloadController`, the UI/worker event types, `spawn_quick_download`,
   `load_quick_download`, `download_images_ordered`, and the per-page retry/fallback state machine
   `fetch_page_with_fallbacks` over a per-download `PageFetcher` (attempt budgets, backoff,
@@ -66,12 +66,13 @@ list with `PlannedImage::from_urls`.
   `sites/`; a helper that is a generic primitive (base64, percent-decoding, tag scanning) belongs in
   the shared layer even when only one site currently calls it.
 - **Adding a site = one file in `sites/` + one arm in `site_plan_for_host` (`plan.rs`) + its host
-  in `sites::SUPPORTED_SITE_HOSTS`.** No other file and no locale catalog changes.
+  in `sites::SUPPORTED_SITE_HOSTS`, at its sorted place.** No other file and no locale catalog changes.
 - **The user-visible list of supported sites is code, not a locale string.**
-  `sites::SUPPORTED_SITE_HOSTS` is its only owner (hostnames are identifiers, see
-  `dev-docs/i18n_exclusions.md`); only the header line is localized
-  (`launcher.new_project.quick_dl.supported_sites_header_label`). The window reads the list through
-  `supported_site_hosts()` / `supported_sites_tooltip()` and never parses text. It is display data:
+  `sites::SUPPORTED_SITE_HOSTS` is its only owner, of the entries and of their order (hostnames
+  are identifiers, see `dev-docs/i18n_exclusions.md`). The const is kept sorted by name
+  (case-insensitive, ignoring a leading `www.` / `*.`; a test in `sites/mod.rs` enforces it), so
+  every view shows it as is and none sorts on its own. The window reads it through
+  `supported_site_hosts()`, draws it itself (header keys are the window's) and never parses text. It is display data:
   dispatch stays in `site_plan_for_host`, and `every_displayed_supported_host_is_dispatched` keeps
   the two from drifting (a `*.` entry is a family served on any subdomain).
 - **A Cloudflare challenge is its own failure.** A 403/503 with `cf-mitigated: challenge`, or with

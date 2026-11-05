@@ -32,7 +32,9 @@ overlay, overwrite confirm).
 ## Files and submodules
 - `mod.rs`: types, constants, entry points, tutorial hooks.
 - `left_panel.rs`: left column, mode tabs, the simple-mode step wizard and navigation, import
-  section and quick downloader form.
+  section and quick downloader form. The form's supported-sites row (text + help icon) and its
+  download button share ONE hover-card body, `supported_sites_card`, shown through
+  `ms_widgets::show_hover_card` (stays open on hover, wheel-scrollable list, selectable text).
 - `ribbon_view.rs`: viewer panel, ribbon layout/resize, per-page controls and edits, manual cut
   guides, cut-like / stitch-split entry points, ribbon geometry helpers.
 - `crop_editor.rs`: the per-page crop editor window and crop drag math.

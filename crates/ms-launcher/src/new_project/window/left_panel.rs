@@ -10,6 +10,8 @@ Key items:
 - `NewProjectWindowState::show_left_panel`: entry called from `show_contents`.
 - `show_full_panel` / `show_simple_panel` and the `show_simple_*_step` bodies.
 - `show_import_section`, `show_quick_downloader`.
+- `supported_sites_card`: the one hover-card body of the quick downloader's supported-sites
+  row and download button (`ms_widgets::show_hover_card`).
 
 Notes:
 Draw-only: every button starts work through the `start_*` methods in `jobs.rs`, `capture.rs`
@@ -784,7 +786,21 @@ impl NewProjectWindowState {
                 .desired_width(fill_width(ui))
                 .hint_text(t!("launcher.new_project.chapter_link_placeholder")),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
+        // The supported-sites row and the download button show the same hover card.
+        let sites_row = ui
+            .horizontal(|ui| {
+                let label = ui.add(
+                    egui::Label::new(
+                        RichText::new(t!("launcher.new_project.supported_sites_header")).small(),
+                    )
+                    .selectable(false),
+                );
+                label.union(HelpHint::icon(ui))
+            })
+            .inner;
+        show_hover_card(&sites_row, supported_sites_card);
+        ui.add_space(4.0);
         let can_start_download =
             !self.source_import.is_loading() && !self.quick_download.is_loading();
         let response = button_sized(
@@ -793,7 +809,7 @@ impl NewProjectWindowState {
             egui::vec2(LEFT_PANEL_WIDTH - 52.0, 34.0),
             can_start_download,
         );
-        let response = response.on_hover_text(supported_sites_tooltip());
+        show_hover_card(&response, supported_sites_card);
         #[cfg(feature = "tutorial")]
         self.tutorial.mark(tutorial::TARGET_QUICK, response.rect);
         if response.clicked() {
@@ -803,3 +819,22 @@ impl NewProjectWindowState {
     }
 }
 
+/// Maximum height of the host list inside the supported-sites hover card, in logical points;
+/// a longer list scrolls.
+const SUPPORTED_SITES_LIST_MAX_HEIGHT_PT: f32 = 260.0;
+
+/// The one body of the supported-sites hover card, shown by both the «Поддерживаемые сайты»
+/// row and the download button: a header, then the hosts in `supported_site_hosts()` order
+/// (sorted by name), one per line, in a vertical scroll area. The hosts are one label, so a
+/// selection can span the whole list and be copied at once.
+fn supported_sites_card(ui: &mut Ui) {
+    ui.label(t!("launcher.new_project.quick_dl.supported_sites_header_label"));
+    ui.add_space(2.0);
+    let hosts = supported_site_hosts().join("\n");
+    ScrollArea::vertical()
+        .id_salt("launcher.new_project.quick_dl.supported_sites_list")
+        .max_height(SUPPORTED_SITES_LIST_MAX_HEIGHT_PT)
+        .show(ui, |ui| {
+            ui.label(hosts);
+        });
+}

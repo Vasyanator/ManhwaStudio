@@ -59,7 +59,7 @@ use crate::new_project::project_io::{
     dir_has_entries,
 };
 use crate::new_project::quick_download::{
-    QuickDownloadController, QuickDownloadEvent, supported_site_hosts, supported_sites_tooltip,
+    QuickDownloadController, QuickDownloadEvent, supported_site_hosts,
 };
 use crate::new_project::reline::{
     RelineController, RelineCvtColorOptions, RelineEvent, RelineHalftoneOptions, RelineInputImage,
@@ -86,8 +86,9 @@ use ms_sysprobe::paste_image;
 use ms_settings_ui::tutorial::{TutorialController, TutorialId, TutorialProgressHandle, TutorialStep};
 use ms_sysprobe::screen_capture::{self, ScreenRect};
 use ms_widgets::{
-    ArrowStyle, EditableComboBox, EmbeddedWindow, EmbeddedWindowState, GutterItem, MarkedScrollArea,
-    MarkedScrollOutput, ScrollSpan, WheelComboBox, WheelSlider, arrow, cycle_wrapped_index,
+    ArrowStyle, EditableComboBox, EmbeddedWindow, EmbeddedWindowState, GutterItem, HelpHint,
+    MarkedScrollArea, MarkedScrollOutput, ScrollSpan, WheelComboBox, WheelSlider, arrow,
+    cycle_wrapped_index, show_hover_card,
 };
 use crate::new_project::batch_processing::BatchProcessingWindowState;
 

@@ -10,7 +10,7 @@ Main responsibilities:
 
 Key items:
 - QuickDownloadController, QuickDownloadEvent (re-exported from `controller`)
-- supported_site_hosts(), supported_sites_tooltip() - the supported-sites list for the window
+- supported_site_hosts() - the supported-sites list (sorted) the window shows
 
 Key submodules:
 - controller — worker thread, progress events, ordered image download
@@ -42,20 +42,9 @@ mod url_util;
 // in this binary crate.
 pub use controller::{QuickDownloadController, QuickDownloadEvent};
 
-/// The hosts the quick downloader supports, in display order (`sites::SUPPORTED_SITE_HOSTS`).
+/// The hosts the quick downloader supports, in display order — sorted by name
+/// (`sites::SUPPORTED_SITE_HOSTS` owns the list and its order).
 #[must_use]
 pub fn supported_site_hosts() -> &'static [&'static str] {
     sites::SUPPORTED_SITE_HOSTS
-}
-
-/// Supported-sites tooltip for the quick downloader: the localized header line, then one host
-/// per line. Built on each call because the header follows the UI language.
-#[must_use]
-pub fn supported_sites_tooltip() -> String {
-    let mut tooltip = t!("launcher.new_project.quick_dl.supported_sites_header_label").to_string();
-    for host in sites::SUPPORTED_SITE_HOSTS {
-        tooltip.push('\n');
-        tooltip.push_str(host);
-    }
-    tooltip
 }

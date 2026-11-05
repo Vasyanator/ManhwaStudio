@@ -96,7 +96,10 @@ FILE HEADER (crates/ms-widgets/src/lib.rs)
     localized text line, an animated WebP hint (`ms-gifs` asset) streamed on a
     short-lived background worker, or both — text above the animation. An optional
     `with_action` button sits below that content; `show_with_action` returns a
-    `HelpHintResponse` reporting its click.
+    `HelpHintResponse` reporting its click. `HelpHint::icon` draws the bare icon.
+  - `show_hover_card`: tooltip-like content on any widget that stays open while the
+    pointer is on it, scrolls with the wheel and has selectable text (an egui tooltip
+    closes on any wheel event).
   - `hf_access_hint` (`HfAccessHint`, `hf_repo_url`, `HF_JOIN_URL`, `HF_TOKEN_SETTINGS_URL`):
     a small "How do I get access?" caption whose hover tooltip walks the user through a gated
     Hugging Face model in four steps (account, licence on the repo page, a Read token, paste
@@ -144,6 +147,7 @@ pub mod embedded_window;
 mod font_preview;
 mod hangul_keyboard;
 mod help_hint;
+mod hover_card;
 // The step-by-step "how to get into a gated Hugging Face model" hover hint, and the one owner
 // of the Hugging Face page URLs (`HF_JOIN_URL`, `HF_TOKEN_SETTINGS_URL`, `hf_repo_url`), which
 // is why the module itself is public.
@@ -190,6 +194,7 @@ pub use hangul_keyboard::{
 #[allow(unused_imports)]
 pub use help_hint::{HelpHint, HelpHintResponse};
 pub use hf_access_hint::HfAccessHint;
+pub use hover_card::show_hover_card;
 #[allow(unused_imports)]
 pub use marked_scroll::{
     ArrowStyle, BarGeometry, GutterItem, GutterSlot, MarkFill, MarkKind, MarkedScrollArea,
