@@ -5,8 +5,9 @@ Per-site chapter resolvers of the quick downloader. This is the ONLY place in th
 know a concrete host, URL shape, API endpoint, HTML marker, or per-site encoding.
 
 ## Architecture
-One file per supported site, no shared state, no cross-site imports. Each file exposes exactly one
-entry point:
+One file per supported site, no shared state, no cross-site imports. `mod.rs` also owns
+`SUPPORTED_SITE_HOSTS`, the user-visible list of supported hosts (display data; dispatch is
+`../plan.rs`). Each site file exposes exactly one entry point:
 
 ```rust
 pub(crate) fn <site>_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError>
@@ -38,8 +39,11 @@ Sites whose page list comes from a JSON or GraphQL API:
   `/apo/`. Origin is taken from the input URL, so every mirror works without a host table.
 
 Sites whose page list is an inline script literal (shared scanners in `../html.rs`):
-- `manganelo.rs`: the four-mirror family nelomanga.net / natomanga.com / manganato.gg /
-  mangakakalot.gg, keyed on `var cdns` + `var chapterImages`.
+- `manganelo.rs`: the mirror family nelomanga.net / natomanga.com / manganato.gg /
+  mangakakalot.gg and their redirect targets manganami.com / kakamanga.com, keyed on `var cdns` +
+  `var chapterImages`. A page answering with a Cloudflare challenge (`http::fetch_page`'s
+  `PageFetchFailureKind`) is retried, same path and query, on the other mirrors in
+  `MIRROR_HOSTS` order; the CDN `Referer` comes from the URL that finally served the chapter.
 - `dynastyscans.rs`: dynasty-scans.com `var pages`.
 - `kaliscan.rs`: kaliscan.me `var chapImages` (a comma-separated string, not an array).
 - `hentai2read.rs`: hentai2read.com `'images'`, CDN base differs from the site root. Adult site.
@@ -87,7 +91,9 @@ Sites scraped from page markup:
 
 ## Editing map
 - To add a site: create `sites/<site>.rs` with `<site>_plan` plus its pure parser and tests, declare
-  it in `sites/mod.rs`, add one arm to `build_site_download_plan` in `../plan.rs`, and append the
-  host to the `supported_sites_hint` locale string (see the parent MODULE_README for the on-disk
-  catalog caveat).
+  it in `sites/mod.rs`, add one arm to `site_plan_for_host` in `../plan.rs`, and append the host to
+  `SUPPORTED_SITE_HOSTS` in `sites/mod.rs` (a test fails when a listed host is not dispatched).
+- To give a site with mirrors a fallback when one is behind Cloudflare: fetch with
+  `http::fetch_page` and branch on `PageFetchFailureKind::CloudflareChallenge` (example:
+  `manganelo.rs`).
 - To fix a broken site: only its file should change.

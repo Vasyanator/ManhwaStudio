@@ -8,6 +8,8 @@ the controller's retry/fallback loop is built on.
 
 Key structures:
 - FetchFailureKind, ImageFetchFailure - transient-vs-permanent verdict of a failed image fetch
+- FetchedPage, PageFetchFailureKind, PageFetchFailure - a text page with its final URL, and why
+  fetching it failed (Cloudflare challenge vs anything else) for sites with mirror fallbacks
 
 Key constants:
 - REQUEST_TIMEOUT, DEFAULT_USER_AGENT (native only)
@@ -19,8 +21,11 @@ Key functions:
 - execute_request() - the single request builder (headers + optional JSON body) all others use
 - make_request(), fetch_text(), fetch_json_value()
 - fetch_text_with_headers(), fetch_json_with_headers(), post_json_value()
+- fetch_page() - text GET returning the final URL and a classified failure
 - fetch_image_bytes() - one image GET whose failure says whether a retry may help
 - classify_status(), classify_transport() - the retry policy's transient/permanent rule
+- is_cloudflare_challenge() - pure rule telling a Cloudflare bot check from an ordinary error
+- classify_request_error() / request_error() - the one mapping of a `ureq` failure to messages
 
 Notes:
 The native path uses `ureq`, which is not compiled for wasm; the wasm stubs return a clear
@@ -140,6 +145,73 @@ pub(crate) fn fetch_text(_url: &str, _referer: Option<&str>) -> Result<String, Q
     Err(QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.download_web_unsupported").to_string(),
         log_message: "quick download HTTP client is not available on the web build".to_string(),
+    })
+}
+
+/// A text page together with the URL that actually served it.
+#[derive(Debug)]
+pub(crate) struct FetchedPage {
+    pub(crate) body: String,
+    /// The URL the response came from after following redirects; a mirror that redirects to
+    /// another domain reports that domain here, which is the origin its CDN expects in `Referer`.
+    pub(crate) final_url: String,
+}
+
+/// Why a page fetch failed, as far as a site's mirror fallback cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageFetchFailureKind {
+    /// The site answered with a Cloudflare bot check (`is_cloudflare_challenge`) that a plain
+    /// HTTP client cannot pass; another mirror of the same site may not be behind it.
+    CloudflareChallenge,
+    /// Any other failure (transport, other HTTP status, unreadable body).
+    Other,
+}
+
+/// Failure of `fetch_page`: its kind plus the usual user/log message pair. Converts into
+/// `QuickDownloadError` with `?`, so a caller that does not care about the kind loses nothing.
+#[derive(Debug)]
+pub(crate) struct PageFetchFailure {
+    pub(crate) kind: PageFetchFailureKind,
+    pub(crate) error: QuickDownloadError,
+}
+
+impl From<PageFetchFailure> for QuickDownloadError {
+    fn from(failure: PageFetchFailure) -> Self {
+        failure.error
+    }
+}
+
+/// Fetches `url` with the optional `Referer` and reads the body as text, like `fetch_text`, but
+/// also returns the final URL after redirects and classifies a failure, so a site with mirrors
+/// can tell a Cloudflare challenge (worth trying another mirror) from any other error.
+///
+/// # Errors
+/// Returns `PageFetchFailure` with `CloudflareChallenge` when the response is a Cloudflare bot
+/// check, `Other` for every other transport/HTTP failure or an unreadable body.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fetch_page(url: &str, referer: Option<&str>) -> Result<FetchedPage, PageFetchFailure> {
+    let headers: Vec<(&str, &str)> = referer.map(|value| ("Referer", value)).into_iter().collect();
+    let response = send_request(url, &headers, None).map_err(|err| classify_request_error(url, err))?;
+    let final_url = response.get_url().to_string();
+    let body = response.into_string().map_err(|err| PageFetchFailure {
+        kind: PageFetchFailureKind::Other,
+        error: QuickDownloadError {
+            user_message: t!("launcher.new_project.quick_dl.read_response_error").to_string(),
+            log_message: format!("failed to read text response from '{url}': {err}"),
+        },
+    })?;
+    Ok(FetchedPage { body, final_url })
+}
+
+/// Web stub twin of `fetch_page`; see `fetch_text`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn fetch_page(_url: &str, _referer: Option<&str>) -> Result<FetchedPage, PageFetchFailure> {
+    Err(PageFetchFailure {
+        kind: PageFetchFailureKind::Other,
+        error: QuickDownloadError {
+            user_message: t!("launcher.new_project.quick_dl.download_web_unsupported").to_string(),
+            log_message: "quick download HTTP client is not available on the web build".to_string(),
+        },
     })
 }
 
@@ -454,29 +526,100 @@ fn body_excerpt(body: &str, limit: usize) -> String {
     format!("{}... (truncated, {} bytes total)", &body[..end], body.len())
 }
 
-/// Maps a `ureq` failure of a request to `url` onto the module's user/log message pair:
-/// `site_error_status` with a body excerpt (`ERROR_BODY_LOG_LIMIT`) in the log for a status
-/// error, `connect_error` for a transport error.
+/// Body fragments only a Cloudflare challenge page carries: its interstitial title, the
+/// challenge script host and path, the `cf-chl` prefix of its element ids and its
+/// `_cf_chl_opt` options object.
 #[cfg(not(target_arch = "wasm32"))]
-fn request_error(url: &str, err: Box<ureq::Error>) -> QuickDownloadError {
+const CLOUDFLARE_CHALLENGE_BODY_MARKERS: [&str; 5] =
+    ["Just a moment", "challenges.cloudflare.com", "/cdn-cgi/challenge-platform/", "cf-chl", "_cf_chl_opt"];
+
+/// Decides whether an HTTP error response is a Cloudflare bot check (the "Just a moment..." JS
+/// challenge) rather than an ordinary error of the site. Pure, so it is tested without a server.
+///
+/// Only a 403 or 503 can be a challenge. The primary signal is Cloudflare's own
+/// `cf-mitigated: challenge` header (value compared case-insensitively); when a proxy dropped
+/// it, a `server: cloudflare` header together with a challenge-page body marker
+/// (`CLOUDFLARE_CHALLENGE_BODY_MARKERS`) counts too. `cf_mitigated` / `server` are the raw
+/// header values, `None` when absent.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_cloudflare_challenge(status: u16, cf_mitigated: Option<&str>, server: Option<&str>, body: &str) -> bool {
+    if status != 403 && status != 503 {
+        return false;
+    }
+    if cf_mitigated.is_some_and(|value| value.trim().eq_ignore_ascii_case("challenge")) {
+        return true;
+    }
+    let served_by_cloudflare = server.is_some_and(|value| value.trim().eq_ignore_ascii_case("cloudflare"));
+    served_by_cloudflare && CLOUDFLARE_CHALLENGE_BODY_MARKERS.iter().any(|marker| body.contains(marker))
+}
+
+/// Maps a `ureq` failure of a request to `url` onto the module's user/log message pair and
+/// says whether it was a Cloudflare challenge:
+/// - a status error that `is_cloudflare_challenge` recognizes -> `cloudflare_challenge_error`,
+///   kind `CloudflareChallenge`, the log marking it as such;
+/// - any other status error -> `site_error_status`;
+/// - a transport error -> `connect_error`.
+///
+/// Status logs carry a body excerpt cut to `ERROR_BODY_LOG_LIMIT`. The headers are read before
+/// the body is consumed, since reading the body takes the response.
+#[cfg(not(target_arch = "wasm32"))]
+fn classify_request_error(url: &str, err: Box<ureq::Error>) -> PageFetchFailure {
     match *err {
         ureq::Error::Status(status, response) => {
-            let body = body_excerpt(&response.into_string().unwrap_or_default(), ERROR_BODY_LOG_LIMIT);
-            QuickDownloadError {
-                user_message: tf!("launcher.new_project.quick_dl.site_error_status", status = status),
-                log_message: format!("request '{url}' failed with status {status}; body={body}"),
+            let cf_mitigated = response.header("cf-mitigated").map(str::to_string);
+            let server = response.header("server").map(str::to_string);
+            // A body that cannot be read only weakens the secondary signal; the log still
+            // names the status, so the empty fallback hides nothing.
+            let full_body = response.into_string().unwrap_or_default();
+            let body = body_excerpt(&full_body, ERROR_BODY_LOG_LIMIT);
+            if is_cloudflare_challenge(status, cf_mitigated.as_deref(), server.as_deref(), &full_body) {
+                PageFetchFailure {
+                    kind: PageFetchFailureKind::CloudflareChallenge,
+                    error: QuickDownloadError {
+                        user_message: tf!(
+                            "launcher.new_project.quick_dl.cloudflare_challenge_error",
+                            downloader = t!("launcher.new_project.section_advanced_dl")
+                        ),
+                        log_message: format!(
+                            "request '{url}' failed with status {status}: Cloudflare challenge \
+                             (cf-mitigated={}, server={}); body={body}",
+                            cf_mitigated.as_deref().unwrap_or("-"),
+                            server.as_deref().unwrap_or("-")
+                        ),
+                    },
+                }
+            } else {
+                PageFetchFailure {
+                    kind: PageFetchFailureKind::Other,
+                    error: QuickDownloadError {
+                        user_message: tf!("launcher.new_project.quick_dl.site_error_status", status = status),
+                        log_message: format!("request '{url}' failed with status {status}; body={body}"),
+                    },
+                }
             }
         }
-        ureq::Error::Transport(transport) => QuickDownloadError {
-            user_message: t!("launcher.new_project.quick_dl.connect_error").to_string(),
-            log_message: format!("request '{url}' failed: {transport}"),
+        ureq::Error::Transport(transport) => PageFetchFailure {
+            kind: PageFetchFailureKind::Other,
+            error: QuickDownloadError {
+                user_message: t!("launcher.new_project.quick_dl.connect_error").to_string(),
+                log_message: format!("request '{url}' failed: {transport}"),
+            },
         },
     }
 }
 
+/// `classify_request_error` for callers that need only the user/log message pair.
+#[cfg(not(target_arch = "wasm32"))]
+fn request_error(url: &str, err: Box<ureq::Error>) -> QuickDownloadError {
+    classify_request_error(url, err).error
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{FetchFailureKind, body_excerpt, classify_status, classify_transport, fetch_image_bytes};
+    use super::{
+        FetchFailureKind, PageFetchFailureKind, body_excerpt, classify_status, classify_transport, fetch_image_bytes,
+        fetch_page, is_cloudflare_challenge,
+    };
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -536,6 +679,91 @@ mod tests {
         server.join().expect("the loopback server thread finishes");
         assert_eq!(failure.kind, FetchFailureKind::Transient, "{}", failure.error.log_message);
         assert!(failure.error.log_message.contains("failed to read binary response"), "{}", failure.error.log_message);
+    }
+
+    #[test]
+    fn cloudflare_header_marks_a_challenge_on_403_and_503_only() {
+        for status in [403, 503] {
+            assert!(is_cloudflare_challenge(status, Some("challenge"), None, ""), "{status}");
+            assert!(is_cloudflare_challenge(status, Some("Challenge"), Some("cloudflare"), ""), "{status}");
+        }
+        for status in [200, 404, 429, 500, 502] {
+            assert!(!is_cloudflare_challenge(status, Some("challenge"), Some("cloudflare"), "Just a moment..."), "{status}");
+        }
+        // Another mitigation value (e.g. a plain block) is not a challenge by itself.
+        assert!(!is_cloudflare_challenge(403, Some("block"), None, ""));
+    }
+
+    #[test]
+    fn cloudflare_server_needs_a_challenge_body_marker() {
+        for body in [
+            "<title>Just a moment...</title>",
+            "<script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script>",
+            "<div id=\"cf-chl-widget-a1\"></div>",
+            "<script>window._cf_chl_opt = {cType: 'managed'};</script>",
+            "<script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script>",
+        ] {
+            assert!(is_cloudflare_challenge(403, None, Some("cloudflare"), body), "{body}");
+            assert!(is_cloudflare_challenge(503, None, Some("Cloudflare"), body), "{body}");
+        }
+        // A Cloudflare-fronted site's own 403 page and a non-Cloudflare challenge-looking page.
+        assert!(!is_cloudflare_challenge(403, None, Some("cloudflare"), "<h1>Forbidden</h1>"));
+        assert!(!is_cloudflare_challenge(403, None, Some("nginx"), "<title>Just a moment...</title>"));
+        assert!(!is_cloudflare_challenge(403, None, None, "<title>Just a moment...</title>"));
+    }
+
+    /// Serves one canned HTTP response on a loopback port and returns its base URL; the server
+    /// thread ends after the single request.
+    fn serve_once(response: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let address = listener.local_addr().expect("loopback listener has an address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the test client connects");
+            let mut request = [0_u8; 1024];
+            // Only consume the request; its content is irrelevant to the test.
+            let _read = stream.read(&mut request).expect("read the request");
+            stream.write_all(response.as_bytes()).expect("write the canned response");
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[test]
+    fn challenge_response_is_classified_and_logged_as_such() {
+        let (base, server) = serve_once(
+            "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nCf-Mitigated: challenge\r\n\
+             Content-Length: 31\r\nConnection: close\r\n\r\n<title>Just a moment...</title>",
+        );
+        let Err(failure) = fetch_page(&format!("{base}/manga/x/chapter-1"), None) else {
+            panic!("a 403 challenge must fail");
+        };
+        server.join().expect("the loopback server thread finishes");
+        assert_eq!(failure.kind, PageFetchFailureKind::CloudflareChallenge, "{}", failure.error.log_message);
+        assert!(failure.error.log_message.contains("Cloudflare challenge"), "{}", failure.error.log_message);
+        assert!(failure.error.log_message.contains("status 403"), "{}", failure.error.log_message);
+    }
+
+    #[test]
+    fn plain_403_is_not_a_challenge() {
+        let (base, server) = serve_once(
+            "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden",
+        );
+        let Err(failure) = fetch_page(&format!("{base}/page"), None) else {
+            panic!("a 403 must fail");
+        };
+        server.join().expect("the loopback server thread finishes");
+        assert_eq!(failure.kind, PageFetchFailureKind::Other, "{}", failure.error.log_message);
+        assert!(failure.error.log_message.contains("status 403"), "{}", failure.error.log_message);
+    }
+
+    #[test]
+    fn fetched_page_reports_the_url_that_served_it() {
+        let (base, server) =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let url = format!("{base}/manga/x/chapter-1?x=1");
+        let page = fetch_page(&url, None).expect("a 200 response is a page");
+        server.join().expect("the loopback server thread finishes");
+        assert_eq!(page.body, "ok");
+        assert_eq!(page.final_url, url);
     }
 
     #[test]

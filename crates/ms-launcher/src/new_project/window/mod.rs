@@ -59,7 +59,7 @@ use crate::new_project::project_io::{
     dir_has_entries,
 };
 use crate::new_project::quick_download::{
-    QuickDownloadController, QuickDownloadEvent, supported_sites_tooltip,
+    QuickDownloadController, QuickDownloadEvent, supported_site_hosts, supported_sites_tooltip,
 };
 use crate::new_project::reline::{
     RelineController, RelineCvtColorOptions, RelineEvent, RelineHalftoneOptions, RelineInputImage,

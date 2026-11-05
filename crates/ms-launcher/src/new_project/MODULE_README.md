@@ -152,7 +152,7 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
 - To change source picking or image import, edit `open_source.rs`.
 - To change direct supported-site downloading, edit `quick_download/`: a site's URL/markup handling
   lives in `quick_download/sites/<site>.rs` (a new site also needs one arm in
-  `quick_download/plan.rs`), threading/progress in `quick_download/controller.rs`.
+  `quick_download/plan.rs` and its host in `quick_download/sites/mod.rs` `SUPPORTED_SITE_HOSTS`), threading/progress in `quick_download/controller.rs`.
 - To change Selenium/browser download, link collection, or canvas capture, edit
   `advanced_download.rs`.
 - To change save/export behavior or project catalog scanning, edit `project_io.rs`.

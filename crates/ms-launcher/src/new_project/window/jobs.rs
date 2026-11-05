@@ -1001,15 +1001,6 @@ pub(super) fn progress_operation_title(operation: &str) -> &'static str {
     }
 }
 
-pub(super) fn supported_quick_download_sites() -> Vec<&'static str> {
-    supported_sites_tooltip()
-        .lines()
-        .skip(1)
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect()
-}
-
 pub(super) fn progress_stage_title(stage: &str) -> &'static str {
     match stage {
         "prepare" => t!("launcher.new_project.progress_prepare_files"),

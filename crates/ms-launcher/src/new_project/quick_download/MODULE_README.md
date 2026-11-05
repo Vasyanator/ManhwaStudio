@@ -29,7 +29,8 @@ list with `PlannedImage::from_urls`.
 
 ## Files and submodules
 - `mod.rs`: module map and the launcher-facing re-exports (`QuickDownloadController`,
-  `QuickDownloadEvent`) plus `supported_sites_tooltip()`.
+  `QuickDownloadEvent`) plus `supported_site_hosts()` / `supported_sites_tooltip()` (localized
+  header + `sites::SUPPORTED_SITE_HOSTS`, one host per line).
 - `controller.rs`: `QuickDownloadController`, the UI/worker event types, `spawn_quick_download`,
   `load_quick_download`, `download_images_ordered`, and the per-page retry/fallback state machine
   `fetch_page_with_fallbacks` over a per-download `PageFetcher` (attempt budgets, backoff,
@@ -37,12 +38,15 @@ list with `PlannedImage::from_urls`.
   and the typed `QuickDownloadAbort` (cancelled vs failed). Edit it for progress, threading,
   cancel, the retry policy, or the ribbon handoff.
 - `plan.rs`: `SiteDownloadPlan`, `PlannedImage`, `QuickDownloadError`, the digest hex helpers, and
-  `build_site_download_plan` — the single host switch of the module.
+  `build_site_download_plan` over the pure `site_plan_for_host` — the single host switch of the
+  module; its test checks that every `SUPPORTED_SITE_HOSTS` entry is dispatched.
 - `http.rs`: `execute_request` and the fetch entry points on top of it — `fetch_text`/
   `fetch_json_value` (default headers), `fetch_text_with_headers`/`fetch_json_with_headers`/
   `post_json_value` for sites needing custom headers, a fixed cookie, or a JSON POST, and
   `fetch_image_bytes`, whose `ImageFetchFailure` carries a `FetchFailureKind` (transient vs
-  permanent, rule in `classify_status`/`classify_transport`). Owns the shared timeout and
+  permanent, rule in `classify_status`/`classify_transport`), and `fetch_page`, which returns the
+  body with the final URL after redirects and a `PageFetchFailure` whose `PageFetchFailureKind`
+  says whether the site answered with a Cloudflare challenge (rule: `is_cloudflare_challenge`). Owns the shared timeout and
   User-Agent, the process-wide `ureq` agent, `DOWNLOAD_PARALLELISM` and the pool
   `install_on_download_pool` runs the image download on, and the wasm stubs.
 - `url_util.rs`: URL normalization, host/query/path extraction, relative link resolution,
@@ -61,18 +65,24 @@ list with `PlannedImage::from_urls`.
   exception — it is the dispatch table, not site logic. A helper that names a host belongs in
   `sites/`; a helper that is a generic primitive (base64, percent-decoding, tag scanning) belongs in
   the shared layer even when only one site currently calls it.
-- **Adding a site = one file in `sites/` + one arm in `build_site_download_plan`**, plus the host in
-  the `supported_sites_hint` locale string (see below). No other file changes.
-- **The user-visible list of supported sites is a locale string, not code.**
-  `launcher.new_project.quick_dl.supported_sites_hint` is parsed by `supported_quick_download_sites()`
-  in `../window/` as "header line + one host per line"; keep that shape. A new site must be
-  appended there in all five catalogs. ⚠️ `crates/ms-config/src/locale_store.rs` only ADDS missing keys to an existing
-  on-disk `locale/<tag>.json` and never overwrites a value already present, so a machine that has
-  already run the app keeps the OLD hint until that file is deleted or patched — a new key reaches
-  users, a changed string does not.
+- **Adding a site = one file in `sites/` + one arm in `site_plan_for_host` (`plan.rs`) + its host
+  in `sites::SUPPORTED_SITE_HOSTS`.** No other file and no locale catalog changes.
+- **The user-visible list of supported sites is code, not a locale string.**
+  `sites::SUPPORTED_SITE_HOSTS` is its only owner (hostnames are identifiers, see
+  `dev-docs/i18n_exclusions.md`); only the header line is localized
+  (`launcher.new_project.quick_dl.supported_sites_header_label`). The window reads the list through
+  `supported_site_hosts()` / `supported_sites_tooltip()` and never parses text. It is display data:
+  dispatch stays in `site_plan_for_host`, and `every_displayed_supported_host_is_dispatched` keeps
+  the two from drifting (a `*.` entry is a family served on any subdomain).
+- **A Cloudflare challenge is its own failure.** A 403/503 with `cf-mitigated: challenge`, or with
+  `server: cloudflare` and a challenge-page body marker, is reported with
+  `cloudflare_challenge_error` (it names the advanced downloader's section through
+  `{downloader}`), never as a bare status, by every fetch helper; the log marks it and keeps the
+  body excerpt. `fetch_page` exposes the classification so a site with mirrors can retry
+  elsewhere (`sites/manganelo.rs`); the other sites only see the message.
 - **A new site should not need a new i18n key.** The shared failure keys (`invalid_url_error`,
   `no_chapters_error`, `no_chapter_images_error`, `unexpected_json_error`, `connect_error`,
-  `read_response_error`, `site_error_status`) cover the normal cases; adding a key costs five catalog
+  `read_response_error`, `site_error_status`, `cloudflare_challenge_error`) cover the normal cases; adding a key costs five catalog
   edits and is enforced in both directions by `crates/ms-i18n/tests/key_validation.rs` (every `t!`
   key must exist in `en.json`, and every `en.json` key must be referenced from source).
 - Nothing here may run on the GUI thread except `QuickDownloadController::poll`, which is
@@ -131,7 +141,9 @@ list with `PlannedImage::from_urls`.
 
 ## Editing map
 - To add or fix a supported site, edit (or add) the file in `sites/` and, for a new site, add one
-  arm to `build_site_download_plan` in `plan.rs`.
+  arm to `site_plan_for_host` in `plan.rs` and its host to `sites::SUPPORTED_SITE_HOSTS`.
+- To change how a Cloudflare challenge is recognized or reported, edit `is_cloudflare_challenge` /
+  `classify_request_error` in `http.rs`.
 - To change progress reporting, threading, parallelism use, the retry/fallback policy, or the
   ribbon handoff, edit `controller.rs` (what counts as transient: `http.rs`).
 - To give a site mirror origins or expected digests, fill `PlannedImage::fallbacks` / `sha256` in

@@ -40,6 +40,8 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **MangaOCR (PyTorch)** — the option now works: its model can be downloaded, previously nothing could supply it.
 - **Random `cannot import name` error when starting an AI model** — the first run of a model right after the AI backend started could fail with this error and work on the next try, because two tasks were loading the AI libraries at the same time. They now load them one after another. The details of any AI backend error are also kept in `backend-errors.log` next to the program.
 - **Thickness of region-frame marks** — the marks brush size is now the stroke width: size 1 draws one pixel, and a Ctrl+drag rectangle has walls exactly that thick (they were more than twice as thick, and small dots looked like crosses). The brush ring shows the real width.
+- **Quick chapter download from sites behind Cloudflare** — when a site answers with a Cloudflare bot check, the quick downloader now says so and suggests a mirror or the advanced downloader instead of showing a bare "error 403". Chapters from nelomanga, natomanga, manganato and mangakakalot are fetched from another mirror of the same site automatically when one of them is behind such a check.
+- **List of supported sites** — the quick downloader's list of supported sites is always current after an update; it used to stay as it was on the first launch.
 
 ### Technical
 
@@ -90,6 +92,8 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **MangaOCR (PyTorch)** — вариант заработал: его модель теперь можно скачать, раньше её неоткуда было взять.
 - **Случайная ошибка `cannot import name` при запуске ИИ-модели** — первый запуск модели сразу после старта ИИ-бэкенда мог завершиться этой ошибкой и сработать со второй попытки, потому что две задачи одновременно загружали библиотеки ИИ. Теперь они загружают их по очереди. Подробности любой ошибки ИИ-бэкенда также сохраняются в файле `backend-errors.log` рядом с программой.
 - **Толщина меток в рамке редактора области** — размер кисти меток теперь равен ширине штриха: размер 1 рисует один пиксель, а у прямоугольника по Ctrl+перетаскиванию стенки ровно такой толщины (раньше они были больше чем вдвое толще, а мелкие точки выглядели крестиками). Кольцо кисти показывает настоящую ширину.
+- **Быстрая загрузка главы с сайтов за Cloudflare** — если сайт отвечает проверкой Cloudflare (защитой от ботов), быстрый выкачиватель теперь так и пишет и предлагает зеркало или продвинутый выкачиватель вместо голой «ошибки 403». Главы с nelomanga, natomanga, manganato и mangakakalot автоматически скачиваются с другого зеркала того же сайта, если одно из них закрыто такой проверкой.
+- **Список поддерживаемых сайтов** — список сайтов быстрого выкачивателя после обновления всегда актуален; раньше он оставался таким, каким был при первом запуске.
 
 ### Техническое
 

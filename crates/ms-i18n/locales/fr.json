@@ -2044,7 +2044,7 @@
   "launcher.new_project.quick_dl.site_error_status": "Le site a renvoyé l'erreur {status} lors du téléchargement du chapitre.",
   "launcher.new_project.quick_dl.site_unsupported_error": "Ce site n'est pas encore pris en charge par le téléchargeur rapide.",
   "launcher.new_project.quick_dl.start_error": "Impossible de démarrer le téléchargeur rapide.",
-  "launcher.new_project.quick_dl.supported_sites_hint": "Sites pris en charge :\ncomic.naver.com\nwebtoons.com\nm.webtoons.com\nmangadex.org\nreadcomiconline.li\ncomicfury.com\nthecomicseries.com\nkuaikanmanhua.com\nbato.to\nnelomanga.net\nnatomanga.com\nmanganato.gg\nmangakakalot.gg\nmangapark.net\nmpark.to\nweebdex.org\nmangataro.org\ndanke.moe\ndynasty-scans.com\nkaliscan.me\nhentai2read.com\ntcbscans.com\nonepiecechapters.com\nrawkuma.net\nmangafreak.me\ndandadan.net\nhiperdex.com\nkomikcast.li\nmangaread.org\nraw.senmanga.com\nweebcentral.com",
+  "launcher.new_project.quick_dl.supported_sites_header_label": "Sites pris en charge :",
   "launcher.new_project.quick_dl.unexpected_json_error": "Le site a renvoyé une réponse JSON inattendue.",
   "launcher.new_project.quick_dl.webtoons_no_episode_error": "Impossible de déterminer l'épisode à télécharger.",
   "launcher.new_project.quick_dl.webtoons_no_episode_images_error": "Impossible de trouver les images de l'épisode Webtoons.",

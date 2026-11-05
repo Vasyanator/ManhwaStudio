@@ -12,11 +12,13 @@ Key structures:
 
 Key functions:
 - build_site_download_plan()
+- site_plan_for_host() - the host -> site module table itself (pure)
 - sha256_from_hex(), digest_hex() - the hex encoding of `PlannedImage::sha256`
 
 Notes:
 This file owns the ONLY host-name switch in the module. Every arm delegates to one file in
-`sites/`; adding a site means adding a file there plus one arm here.
+`sites/`; adding a site means adding a file there plus one arm here (and its display host in
+`sites::SUPPORTED_SITE_HOSTS`, which a test checks against this table).
 */
 
 use super::sites;
@@ -93,6 +95,9 @@ pub(crate) fn digest_hex(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Entry point of one site module: builds the plan for a normalized URL of that site.
+type SitePlanFn = fn(&str) -> Result<SiteDownloadPlan, QuickDownloadError>;
+
 /// Dispatches a normalized chapter/series URL to the matching site module.
 ///
 /// # Errors
@@ -100,34 +105,49 @@ pub(crate) fn digest_hex(digest: &[u8]) -> String {
 /// selected site module produced while resolving the chapter.
 pub(crate) fn build_site_download_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let host = extract_host(url).unwrap_or_default();
+    if let Some(site_plan) = site_plan_for_host(&host) {
+        return site_plan(url);
+    }
+    Err(QuickDownloadError {
+        user_message: t!("launcher.new_project.quick_dl.site_unsupported_error").to_string(),
+        log_message: format!("unsupported quick download host '{host}' for '{url}'"),
+    })
+}
+
+/// The host -> site module table: returns the entry point of the site that serves `host` (a
+/// lowercased host as `extract_host` returns it), or `None` when no site does. First match wins.
+fn site_plan_for_host(host: &str) -> Option<SitePlanFn> {
     if host.contains("comic.naver.com") {
-        return sites::naver::comic_naver_plan(url);
+        return Some(sites::naver::comic_naver_plan);
     }
     if host.contains("webtoons.com") || host.contains("m.webtoons.com") {
-        return sites::webtoons::webtoons_plan(url);
+        return Some(sites::webtoons::webtoons_plan);
     }
     if host.contains("mangadex.org") {
-        return sites::mangadex::mangadex_plan(url);
+        return Some(sites::mangadex::mangadex_plan);
     }
     if host.contains("readcomiconline.li") {
-        return sites::readcomiconline::readcomiconline_plan(url);
+        return Some(sites::readcomiconline::readcomiconline_plan);
     }
     if host.contains("comicfury.com") || host.ends_with(".thecomicseries.com") {
-        return sites::comicfury::comicfury_plan(url);
+        return Some(sites::comicfury::comicfury_plan);
     }
     if host.contains("kuaikanmanhua.com") {
-        return sites::kuaikan::kuaikan_plan(url);
+        return Some(sites::kuaikan::kuaikan_plan);
     }
     if host.contains("bato.to") {
-        return sites::bato::bato_plan(url);
+        return Some(sites::bato::bato_plan);
     }
-    // One module serves the whole mirror family; natomanga.com is one of its four hosts.
+    // One module serves the whole mirror family, including the domains natomanga.com and
+    // mangakakalot.gg redirect to.
     if host.contains("nelomanga.net")
         || host.contains("natomanga.com")
         || host.contains("manganato.gg")
         || host.contains("mangakakalot.gg")
+        || host.contains("manganami.com")
+        || host.contains("kakamanga.com")
     {
-        return sites::manganelo::manganelo_plan(url);
+        return Some(sites::manganelo::manganelo_plan);
     }
     if host.contains("mangapark")
         || host.contains("comicpark")
@@ -135,66 +155,80 @@ pub(crate) fn build_site_download_plan(url: &str) -> Result<SiteDownloadPlan, Qu
         || host.contains("parkmanga")
         || host.contains("mpark.to")
     {
-        return sites::mangapark::mangapark_plan(url);
+        return Some(sites::mangapark::mangapark_plan);
     }
     if host.contains("weebdex.org") {
-        return sites::weebdex::weebdex_plan(url);
+        return Some(sites::weebdex::weebdex_plan);
     }
     if host.contains("mangataro.org") {
-        return sites::mangataro::mangataro_plan(url);
+        return Some(sites::mangataro::mangataro_plan);
     }
     if host.contains("danke.moe") {
-        return sites::dankefuerslesen::dankefuerslesen_plan(url);
+        return Some(sites::dankefuerslesen::dankefuerslesen_plan);
     }
     if host.contains("dynasty-scans.com") {
-        return sites::dynastyscans::dynastyscans_plan(url);
+        return Some(sites::dynastyscans::dynastyscans_plan);
     }
     if host.contains("kaliscan.me") {
-        return sites::kaliscan::kaliscan_plan(url);
+        return Some(sites::kaliscan::kaliscan_plan);
     }
     if host.contains("hentai2read.com") {
-        return sites::hentai2read::hentai2read_plan(url);
+        return Some(sites::hentai2read::hentai2read_plan);
     }
     if host.contains("tcbscans")
         || host.contains("onepiecechapters")
         || host.contains("tcb-backup")
     {
-        return sites::tcbscans::tcbscans_plan(url);
+        return Some(sites::tcbscans::tcbscans_plan);
     }
     if host.contains("rawkuma.") {
-        return sites::rawkuma::rawkuma_plan(url);
+        return Some(sites::rawkuma::rawkuma_plan);
     }
     if host.contains("mangafreak.") {
-        return sites::mangafreak::mangafreak_plan(url);
+        return Some(sites::mangafreak::mangafreak_plan);
     }
     if host.contains("dandadan.net") {
-        return sites::dandadan::dandadan_plan(url);
+        return Some(sites::dandadan::dandadan_plan);
     }
     if host.contains("hiperdex") || host.contains("hipertoon") {
-        return sites::hiperdex::hiperdex_plan(url);
+        return Some(sites::hiperdex::hiperdex_plan);
     }
     if host.contains("komikcast") {
-        return sites::komikcast::komikcast_plan(url);
+        return Some(sites::komikcast::komikcast_plan);
     }
     if host.contains("mangaread.org") {
-        return sites::mangaread::mangaread_plan(url);
+        return Some(sites::mangaread::mangaread_plan);
     }
     if host.contains("senmanga.com") {
-        return sites::senmanga::senmanga_plan(url);
+        return Some(sites::senmanga::senmanga_plan);
     }
     if host.contains("weebcentral.com") {
-        return sites::weebcentral::weebcentral_plan(url);
+        return Some(sites::weebcentral::weebcentral_plan);
     }
-
-    Err(QuickDownloadError {
-        user_message: t!("launcher.new_project.quick_dl.site_unsupported_error").to_string(),
-        log_message: format!("unsupported quick download host '{host}' for '{url}'"),
-    })
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PlannedImage, digest_hex, sha256_from_hex};
+    use super::super::sites::SUPPORTED_SITE_HOSTS;
+    use super::{PlannedImage, digest_hex, sha256_from_hex, site_plan_for_host};
+
+    /// Every host the user is told is supported must reach a site module. A `*.` wildcard entry
+    /// (a family served on any subdomain) is probed with a concrete subdomain.
+    #[test]
+    fn every_displayed_supported_host_is_dispatched() {
+        for host in SUPPORTED_SITE_HOSTS {
+            let probe = host.strip_prefix("*.").map_or_else(|| host.to_string(), |domain| format!("example.{domain}"));
+            assert!(site_plan_for_host(&probe).is_some(), "displayed host '{host}' has no dispatch arm");
+            assert!(site_plan_for_host(&format!("www.{probe}")).is_some(), "'www.{probe}' has no dispatch arm");
+        }
+    }
+
+    #[test]
+    fn unknown_host_is_not_dispatched() {
+        assert!(site_plan_for_host("example.com").is_none());
+        assert!(site_plan_for_host("").is_none());
+    }
 
     const HEX: &str = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef";
 

@@ -272,8 +272,8 @@ impl NewProjectWindowState {
                         egui::CollapsingHeader::new(t!("launcher.new_project.supported_sites_header")).id_salt("launcher.new_project.supported_sites_header")
                             .default_open(false)
                             .show(ui, |ui| {
-                                for site in supported_quick_download_sites() {
-                                    ui.label(RichText::new(site).small().weak());
+                                for site in supported_site_hosts() {
+                                    ui.label(RichText::new(*site).small().weak());
                                 }
                             });
                         ui.add_space(8.0);

@@ -8,7 +8,7 @@ query extraction, relative-link resolution, path segment access, and cheap URL p
 Key functions:
 - normalize_http_url(), extract_host(), query_param()
 - normalize_network_url(), path_contains(), path_segments(), path_segment_after(),
-  path_segment_count()
+  path_segment_count(), path_and_query()
 - dedupe_preserve(), looks_like_image_url()
 
 Notes:
@@ -171,6 +171,19 @@ pub(crate) fn path_segment_after(url: &str, key: &str) -> Option<String> {
     segments.get(index + 1).cloned()
 }
 
+/// Returns the path and query of an absolute URL (everything after the host), always starting
+/// with `/`, without the `#fragment`. A URL without a path yields `/` (or `/?query`). Used to
+/// move the same request to another origin.
+pub(crate) fn path_and_query(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
+    match rest.find(['/', '?']) {
+        Some(start) if rest[start..].starts_with('/') => rest[start..].to_string(),
+        Some(start) => format!("/{}", &rest[start..]),
+        None => "/".to_string(),
+    }
+}
+
 /// Number of non-empty path segments; used to tell a series URL from a chapter URL.
 pub(crate) fn path_segment_count(url: &str) -> usize {
     path_segments(url).len()
@@ -200,6 +213,15 @@ pub(crate) fn looks_like_image_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_and_query_keeps_path_and_query_and_drops_host_and_fragment() {
+        assert_eq!(path_and_query("https://www.a.net/manga/x/chapter-1?p=2#top"), "/manga/x/chapter-1?p=2");
+        assert_eq!(path_and_query("https://a.net"), "/");
+        assert_eq!(path_and_query("https://a.net?q=1"), "/?q=1");
+        assert_eq!(path_and_query("https://a.net/"), "/");
+        assert_eq!(path_and_query("https://a.net#frag"), "/");
+    }
 
     #[test]
     fn normalize_http_url_keeps_absolute_and_trims() {
