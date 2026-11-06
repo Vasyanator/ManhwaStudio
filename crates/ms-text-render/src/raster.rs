@@ -25,9 +25,14 @@ Notes:
   `MODULE_README.md`. The rotated helpers (`rotated_rect_world_bounds`,
   `include_rotated_rect_bounds`, `draw_rotated_scaled_glyph_rgba`) re-pin the rect
   to their own `dst_center` and are therefore anchor-agnostic.
+- `trim_rendered_image_to_alpha_bounds` moves `extra` and the vector-warp
+  `warp_anchor` with its crop; `center_on_warp_anchor` is the single finishing
+  step of a warped render (pads so the warp-box centre is the image centre; see
+  the mesh-warp PLACEMENT CONTRACT in `MODULE_README.md`).
 */
 
 use super::pipeline::GlyphScaleSettings;
+use ms_log::runtime_log;
 use super::types::RenderedTextImage;
 use cosmic_text::SwashContent;
 use std::sync::Arc;
@@ -605,6 +610,10 @@ pub(crate) fn trim_rendered_image_to_alpha_bounds(
     // Crop origins are image-pixel coordinates, far below f32's 2^24 integer-exact
     // range, so the usize->f32 conversion is lossless here.
     extra.shift(-(crop_min_x as f32), -(crop_min_y as f32));
+    // The warp placement anchor moves with the glyphs exactly like the centers.
+    let warp_anchor = image
+        .warp_anchor
+        .map(|[x, y]| [x - crop_min_x as f32, y - crop_min_y as f32]);
 
     RenderedTextImage {
         width: crop_width as u32,
@@ -616,7 +625,104 @@ pub(crate) fn trim_rendered_image_to_alpha_bounds(
         extra,
         // Cropping changes pixels, not which font drew which character.
         font_fallbacks: image.font_fallbacks,
+        warp_anchor,
     }
+}
+
+/// Largest side, in px, [`center_on_warp_anchor`] may pad an image to. A warp whose
+/// box centre lies so far from its ink that centring would exceed this is left
+/// un-centred with a warning instead of allocating an unbounded canvas.
+const MAX_WARP_ANCHOR_SIDE_PX: u32 = 16_384;
+
+/// Leading/trailing transparent padding along one axis that moves `anchor`
+/// (image px, pixel `i` spans `[i, i + 1)`) onto the centre of a `size`-px axis.
+///
+/// The pad difference is `round(size - 2 * anchor)`, so the anchor ends at most
+/// 0.25 px from the new centre (half the rounding error of that difference); a
+/// half-way tie rounds away from zero. Never crops: both pads are `>= 0`. `None`
+/// for a non-finite anchor or a pad that does not fit `u32`.
+#[must_use]
+fn warp_anchor_axis_pads(size: u32, anchor: f32) -> Option<(u32, u32)> {
+    if !anchor.is_finite() {
+        return None;
+    }
+    // f64 keeps every u32 size and every f32 anchor exact.
+    let diff = (f64::from(size) - 2.0 * f64::from(anchor)).round();
+    if !diff.is_finite() || diff.abs() > f64::from(u32::MAX) {
+        return None;
+    }
+    // Range-checked above, integral after `round`, so the conversion is exact.
+    let magnitude = diff.abs() as u32;
+    Some(if diff >= 0.0 { (magnitude, 0) } else { (0, magnitude) })
+}
+
+/// Finish a vector-warped render: pad `image` with transparent pixels so its
+/// `warp_anchor` (the centre of the warp normalization box) becomes the image
+/// centre, then clear the anchor.
+///
+/// Why: consumers place a text image by its CENTRE (the typing tab draws it
+/// `from_center_size(center_page_px, …)`), and the authoring frame of the warp is
+/// the UN-WARPED image, whose centre is the warp-box centre. A warp that grows the
+/// ink asymmetrically, or translates it, would otherwise be re-centred on the
+/// warped ink by the trim and drawn shifted against its preview.
+///
+/// Contract: never crops ink; the anchor lands within 0.25 px of the centre (see
+/// [`warp_anchor_axis_pads`]); `extra` centres and `content_origin_x/y` move with
+/// the content. An image without an anchor (every un-warped render) is returned
+/// untouched, byte-identical. A non-finite anchor or one that would need a side
+/// above [`MAX_WARP_ANCHOR_SIDE_PX`] leaves the image un-centred, logs a warning
+/// and adds it to `warnings`.
+#[must_use]
+pub(crate) fn center_on_warp_anchor(mut image: RenderedTextImage) -> RenderedTextImage {
+    let Some(anchor) = image.warp_anchor.take() else {
+        return image;
+    };
+    let pads = warp_anchor_axis_pads(image.width, anchor[0])
+        .zip(warp_anchor_axis_pads(image.height, anchor[1]))
+        .and_then(|((left, right), (top, bottom))| {
+            let out_width = image.width.checked_add(left)?.checked_add(right)?;
+            let out_height = image.height.checked_add(top)?.checked_add(bottom)?;
+            (out_width <= MAX_WARP_ANCHOR_SIDE_PX && out_height <= MAX_WARP_ANCHOR_SIDE_PX)
+                .then_some((left, top, out_width, out_height))
+        });
+    // A buffer that does not match its dimensions cannot be re-framed row by row.
+    let consistent = usize::try_from(image.width)
+        .ok()
+        .zip(usize::try_from(image.height).ok())
+        .and_then(|(w, h)| w.checked_mul(h)?.checked_mul(4))
+        == Some(image.rgba.len());
+    let Some((left, top, out_width, out_height)) = pads.filter(|_| consistent) else {
+        let message = format!(
+            "ms_text_render::center_on_warp_anchor: warped text left un-centred: anchor {anchor:?} \
+             cannot be centred in a {}x{} image ({} RGBA bytes) within {MAX_WARP_ANCHOR_SIDE_PX} px per side",
+            image.width, image.height, image.rgba.len()
+        );
+        runtime_log::log_warn(message.clone());
+        image.warnings.push(message);
+        return image;
+    };
+    if left == 0 && top == 0 && out_width == image.width && out_height == image.height {
+        return image;
+    }
+    // Both sides are <= MAX_WARP_ANCHOR_SIDE_PX, so every index below fits usize.
+    let (src_w, src_h) = (image.width as usize, image.height as usize);
+    let (dst_w, dst_h) = (out_width as usize, out_height as usize);
+    let (left_px, top_px) = (left as usize, top as usize);
+    let mut rgba = vec![0u8; dst_w * dst_h * 4];
+    for y in 0..src_h {
+        let src_start = y * src_w * 4;
+        let dst_start = ((y + top_px) * dst_w + left_px) * 4;
+        rgba[dst_start..dst_start + src_w * 4]
+            .copy_from_slice(&image.rgba[src_start..src_start + src_w * 4]);
+    }
+    // Pads are <= MAX_WARP_ANCHOR_SIDE_PX, far below f32's 2^24 integer-exact range.
+    image.extra.shift(left as f32, top as f32);
+    image.content_origin_x = image.content_origin_x.saturating_add(left);
+    image.content_origin_y = image.content_origin_y.saturating_add(top);
+    image.width = out_width;
+    image.height = out_height;
+    image.rgba = rgba;
+    image
 }
 
 pub(crate) fn bilinear_sample_rgba(
@@ -678,8 +784,9 @@ fn rgba_pixel_at(rgba: &[u8], width: usize, height: usize, x: i32, y: i32) -> [u
 #[cfg(test)]
 mod tests {
     use super::{
-        RigidPlacement, rotate_placements_about_centroid, sample_swash_alpha,
-        trim_rendered_image_to_alpha_bounds,
+        MAX_WARP_ANCHOR_SIDE_PX, RigidPlacement, center_on_warp_anchor,
+        rotate_placements_about_centroid, sample_swash_alpha, trim_rendered_image_to_alpha_bounds,
+        warp_anchor_axis_pads,
     };
     use crate::types::RenderedTextImage;
     use cosmic_text::SwashContent;
@@ -750,11 +857,83 @@ mod tests {
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
             ],
             warnings: vec!["kept".to_string()],
+            warp_anchor: None,
         };
 
         let trimmed = trim_rendered_image_to_alpha_bounds(image, 0);
         assert_eq!(trimmed.width, 2);
         assert_eq!(trimmed.height, 1);
         assert_eq!(trimmed.warnings, vec!["kept".to_string()]);
+    }
+
+    /// A `width x height` transparent image with one opaque pixel at `ink`.
+    fn image_with_ink(width: u32, height: u32, ink: [usize; 2]) -> RenderedTextImage {
+        let mut image = RenderedTextImage::transparent(width, height);
+        let idx = (ink[1] * width as usize + ink[0]) * 4;
+        image.rgba[idx..idx + 4].copy_from_slice(&[9, 8, 7, 255]);
+        image
+    }
+
+    #[test]
+    fn warp_anchor_axis_pads_put_the_anchor_on_the_centre() {
+        // Anchor right of centre -> pad the right; left of centre -> pad the left.
+        assert_eq!(warp_anchor_axis_pads(10, 7.0), Some((0, 4)));
+        assert_eq!(warp_anchor_axis_pads(10, 2.0), Some((6, 0)));
+        assert_eq!(warp_anchor_axis_pads(10, 5.0), Some((0, 0)));
+        // Off-image anchors still centre (no crop, pads only).
+        assert_eq!(warp_anchor_axis_pads(10, -3.0), Some((16, 0)));
+        // Fractional: diff = 10 - 2*6.3 = -2.6 -> 3 trailing; the anchor then sits
+        // 0.2 px from the 13-px centre, inside the documented 0.25 px.
+        assert_eq!(warp_anchor_axis_pads(10, 6.3), Some((0, 3)));
+        assert_eq!(warp_anchor_axis_pads(10, f32::NAN), None);
+        assert_eq!(warp_anchor_axis_pads(10, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn center_on_warp_anchor_pads_and_moves_content_and_centers() {
+        let mut image = image_with_ink(6, 4, [1, 1]);
+        image.warp_anchor = Some([1.5, 3.0]);
+        image.extra.mean_center = Some([1.5, 1.5]);
+        let centered = center_on_warp_anchor(image);
+        // x: diff = 6 - 3 = 3 -> 3 px on the left; y: diff = 4 - 6 = -2 -> 2 px below.
+        assert_eq!((centered.width, centered.height), (9, 6));
+        assert_eq!(centered.warp_anchor, None, "the anchor is consumed");
+        assert_eq!((centered.content_origin_x, centered.content_origin_y), (3, 0));
+        assert_eq!(centered.extra.mean_center, Some([4.5, 1.5]));
+        let idx = (centered.width as usize + 4) * 4;
+        assert_eq!(&centered.rgba[idx..idx + 4], &[9, 8, 7, 255], "ink moved by the left pad");
+        assert_eq!(
+            centered.rgba.iter().skip(3).step_by(4).filter(|alpha| **alpha > 0).count(),
+            1,
+            "padding is transparent and no ink is lost"
+        );
+    }
+
+    #[test]
+    fn center_on_warp_anchor_without_anchor_is_untouched() {
+        let image = image_with_ink(5, 3, [2, 1]);
+        let before = (image.width, image.height, image.rgba.clone());
+        let after = center_on_warp_anchor(image);
+        assert_eq!((after.width, after.height, after.rgba), before);
+        assert!(after.warnings.is_empty());
+    }
+
+    #[test]
+    fn center_on_warp_anchor_refuses_an_unbounded_canvas_with_a_warning() {
+        let mut image = image_with_ink(4, 4, [0, 0]);
+        image.warp_anchor = Some([-(MAX_WARP_ANCHOR_SIDE_PX as f32), 2.0]);
+        let after = center_on_warp_anchor(image);
+        assert_eq!((after.width, after.height), (4, 4), "left un-centred");
+        assert_eq!(after.warp_anchor, None);
+        assert_eq!(after.warnings.len(), 1, "the refusal is reported");
+    }
+
+    #[test]
+    fn trim_shifts_the_warp_anchor_with_the_crop() {
+        let mut image = image_with_ink(6, 5, [3, 2]);
+        image.warp_anchor = Some([2.5, 4.0]);
+        let trimmed = trim_rendered_image_to_alpha_bounds(image, 1);
+        // Crop origin (2, 1).
+        assert_eq!(trimmed.warp_anchor, Some([0.5, 3.0]));
     }
 }

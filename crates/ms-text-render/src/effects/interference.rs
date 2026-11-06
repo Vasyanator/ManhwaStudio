@@ -647,6 +647,7 @@ mod tests {
             content_origin_y: 0,
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
+            warp_anchor: None,
         }
     }
 

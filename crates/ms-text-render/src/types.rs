@@ -709,6 +709,16 @@ pub struct RenderedTextImage {
     /// two integer comparisons per glyph while everything is fine) and empty when
     /// the selected font served the whole text. See [`FontFallbackReport`].
     pub font_fallbacks: FontFallbackReport,
+    /// Renderer-internal placement anchor of a VECTOR-warped render
+    /// (`TextRenderParams::raster_transform`): the centre of the warp
+    /// normalization box in this image's pixels (same convention as `extra`).
+    /// `None` for every render without an active warp. Set by the warp-capable
+    /// layout paths (`vector::MeshWarpContext::anchor_in_canvas`), shifted by the
+    /// trim and every canvas-moving effect like `extra`, and CONSUMED (reset to
+    /// `None`) by `render_text_to_image`, which pads the image so the anchor is its
+    /// centre (`raster::center_on_warp_anchor`). A returned image therefore always
+    /// carries `None`, and its centre is the un-warped image's centre.
+    pub(crate) warp_anchor: Option<[f32; 2]>,
 }
 
 impl RenderedTextImage {
@@ -731,6 +741,7 @@ impl RenderedTextImage {
             content_origin_y: 0,
             extra: RenderedTextExtraInfo::default(),
             font_fallbacks: FontFallbackReport::default(),
+            warp_anchor: None,
         }
     }
 }

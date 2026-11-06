@@ -603,7 +603,13 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   AFTER per-glyph placement (path/formula/cell + group/inline rotation, already
   baked into the `GlyphTransform`) but BEFORE global rotation and rasterization.
   Normalization frame is the PRE-warp, PRE-global-rotation content AABB (`box`)
-  the renderer already computes from the laid-out placements. `VectorMeshWarp`
+  the renderer already computes from the laid-out placements (the fixed canvas
+  for custom vector lines without a global rotation). When the mesh carries
+  stored source dims (`src_width_px`/`src_height_px`, the UN-WARPED output image
+  size the typing tab normalizes its handles over), the box takes that SIZE and
+  is CENTRED on the content box, so it coincides with the un-warped image the
+  user edits (which is centred on its effect-padded ink); only a one-sided
+  effect (shadow) or the trim rounding leaves a residual offset. `VectorMeshWarp`
   is a `cols x rows` lattice; `points_norm[i*cols+j]` is the warped normalized
   position of the node whose identity position is `(j/(cols-1), i/(rows-1))`.
   A point is bilinearly interpolated over `box` (points outside `[0,1]` clamp to
@@ -614,7 +620,17 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   an invalid mesh, or a degenerate box take the BYTE-IDENTICAL fast path (`None`
   at the seam, no extra float work). Canvas bounds grow to the warped+rotated
   lattice-node extent (`MeshWarpContext::for_each_warped_bound_point` ->
-  `PixelBounds::include_point`) so a strong outward warp never clips. Like
+  `PixelBounds::include_point`) so a strong outward warp never clips.
+  PLACEMENT CONTRACT: callers place a text image by its CENTRE, and the centre of
+  an un-warped image is the warp-box centre. A warped render is therefore NOT
+  framed on its warped ink: each warp path stores the box centre in canvas px
+  (`MeshWarpContext::anchor_in_canvas` -> `RenderedTextImage::warp_anchor`,
+  crate-private), the trim and the effects move it like the `extra` centres (the
+  mirror effect mirrors it), and `render_text_to_image`'s single exit pads the
+  image with transparent pixels so the anchor is the image centre within 0.25 px
+  (`raster::center_on_warp_anchor`; never crops; refuses with a warning above
+  16384 px per side). A whole-mesh translation and asymmetric growth thus keep
+  their place against the un-warped image. Like
   `global_rotation_deg`/`anti_aliasing` it does not affect layout, so it is
   excluded from `TextRenderShapeCompareParams`. It is wired on EVERY layout mode:
   horizontal (Normal + `render_horizontal_rotated` in `pipeline/`), vertical
@@ -631,8 +647,8 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   color-glyph BITMAP fallback on every path does NOT warp (only the monochrome
   outline seam does), matching the horizontal template. `raster_transform: None`
   or an identity mesh stays byte-identical on all paths (the pre-box capture is
-  gated on `raster_transform.is_some()` and `MeshWarpContext::new` returns `None`
-  for identity/invalid/degenerate). Production overlays wire it through the on-canvas
+  gated on `raster_transform.is_some()`, `MeshWarpContext::new` returns `None`
+  for identity/invalid/degenerate, and no anchor means no padding). Production overlays wire it through the on-canvas
   VECTOR transform mode (`crates/ms-tab-typing/src/tab/vector_transform.rs`).
 - `TextRenderParams.line_placement_percent` (`[-100, 100]`, default 0) places
   each glyph PERPENDICULAR to the line/path at the vector level: `0` centers the

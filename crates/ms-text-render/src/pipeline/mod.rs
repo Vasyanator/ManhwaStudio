@@ -123,7 +123,7 @@ use super::layout::{VerticalRasterRequest, render_vertical_text};
 use super::pair_advance::effective_spacing_percent;
 use super::optical::OpticalContourCache;
 use super::raster::{
-    PixelBounds, RgbaCanvasView, include_scaled_rect_bounds, is_cancelled,
+    PixelBounds, RgbaCanvasView, center_on_warp_anchor, include_scaled_rect_bounds, is_cancelled,
     trim_rendered_image_to_alpha_bounds,
 };
 use super::vector::{
@@ -599,6 +599,7 @@ pub fn apply_effects_to_image(
         extra: RenderedTextExtraInfo::default(),
         // No text was shaped here, so there is nothing to diagnose.
         font_fallbacks: FontFallbackReport::default(),
+        warp_anchor: None,
     };
 
     if !effects_json.trim().is_empty() {
@@ -644,6 +645,18 @@ fn ellipsis_ligature_mode(params: &TextRenderParams) -> EllipsisLigatureMode {
     }
 }
 
+/// Render `params` into a straight-alpha RGBA image, routing to the horizontal,
+/// rotated, vertical, formula/shape or custom-lines path and applying the effects.
+///
+/// Placement contract: a caller places the image by its CENTRE. Un-warped renders
+/// are framed on their (effect-padded) ink; a render with an active vector warp
+/// (`raster_transform`) is padded so its centre is the centre of the warp
+/// normalization box, i.e. the un-warped image's centre, so the warp's own
+/// translation and asymmetric growth survive (`raster::center_on_warp_anchor`).
+///
+/// # Errors
+/// A message string when the font cannot be resolved/loaded, a layout mode does not
+/// support the line mode, the effects JSON is invalid, or the render was cancelled.
 pub fn render_text_to_image(
     params: &TextRenderParams,
     fonts: &dyn FontProvider,
@@ -866,6 +879,7 @@ pub fn render_text_to_image(
                     extra: RenderedTextExtraInfo::default(),
                     // Cancelled before shaping: no glyphs, nothing to diagnose.
                     font_fallbacks: FontFallbackReport::default(),
+                    warp_anchor: None,
                 });
             }
         }
@@ -1494,11 +1508,18 @@ pub fn render_text_to_image(
         content_origin_y: 0,
         extra,
         font_fallbacks,
+        // Centre of the warp box in canvas px (`None` without an active warp);
+        // `render_text_to_image` pads the finished image around it.
+        warp_anchor: warp_ctx.as_ref().map(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
     };
     apply_effects_pipeline(&mut rendered, params.effects_json.as_str(), cancel)?;
     rendered = trim_rendered_image_to_alpha_bounds(rendered, 1);
     Ok(rendered)
     })
+    // The ONE exit of every layout path: a vector-warped image is padded so the warp
+    // box centre is its centre (callers place it by its centre, and that centre is
+    // the un-warped image's); every other image passes through untouched.
+    .map(center_on_warp_anchor)
 }
 
 /// One collected glyph placement for the normal (unrotated) horizontal path.

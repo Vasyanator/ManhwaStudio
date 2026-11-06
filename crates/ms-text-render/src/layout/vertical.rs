@@ -638,6 +638,9 @@ pub(crate) fn render_vertical_text(
         // Filled in by `pipeline::render_text_to_image`, which owns the shaped
         // buffer this layout drew from.
         font_fallbacks: crate::types::FontFallbackReport::default(),
+        // Centre of the warp box in canvas px (`None` without an active warp);
+        // `render_text_to_image` pads the finished image around it.
+        warp_anchor: warp_ctx.as_ref().map(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
     })
 }
 

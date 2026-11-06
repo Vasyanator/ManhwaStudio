@@ -47,6 +47,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **WebGPU adapter choice for built-in OCR** — the graphics card and the D3D12 / Vulkan backend chosen for the WebGPU accelerator are now actually used; before, the built-in ONNX runtime silently ignored them and always took the default adapter.
 - **Missing characters in italic and condensed fonts** — symbols a selected italic, bold-italic or condensed font lacks (₽, arrows, Greek, Korean, Chinese, ★♪) are now drawn from the bundled fallback fonts instead of empty boxes or gaps. On bold and other non-regular weights, some symbols such as ❤ now come from the emoji font.
 - **Rare characters in the text renderer** — Armenian, Greek, Hebrew and Oriya characters added in Unicode 17, and the Jurchen and Proto-Cuneiform scripts, are drawn from the bundled fallback fonts instead of empty boxes.
+- **Vector deformation of text** — after releasing a handle of the vector deformation, the text now stays exactly where the preview showed it. It used to jump away, for example down when the top edge was dragged up, and moving the whole mesh was lost.
 
 ### Technical
 
@@ -105,6 +106,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Выбор WebGPU-адаптера для встроенного OCR** — выбранная видеокарта и бэкенд D3D12 / Vulkan для ускорителя WebGPU теперь действительно применяются; раньше встроенный ONNX-рантайм молча их игнорировал и всегда брал адаптер по умолчанию.
 - **Недостающие символы в курсивных и узких шрифтах** — символы, которых нет в выбранном курсивном, жирном курсивном или узком шрифте (₽, стрелки, греческие, корейские, китайские, ★♪), теперь рисуются встроенными запасными шрифтами, а не пустыми квадратами или пропусками. На жирном и других нестандартных начертаниях часть символов, например ❤, теперь берётся из шрифта эмодзи.
 - **Редкие символы в рендере текста** — добавленные в Unicode 17 армянские, греческие, еврейские символы и символы ория, а также письменности чжурчжэней и протоклинопись рисуются из встроенных запасных шрифтов, а не пустыми квадратами.
+- **Векторная трансформация текста** — после отпускания ручки векторной трансформации текст остаётся ровно там, где его показывал предпросмотр. Раньше он отскакивал, например вниз, если тянуть верхний край вверх, а сдвиг всей сетки терялся.
 
 ### Техническое
 

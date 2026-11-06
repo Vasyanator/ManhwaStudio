@@ -51,8 +51,10 @@ use stroke_shadow::{apply_shadow_effect, apply_stroke_effect};
 /// `content_origin_x/y`. This wrapper snapshots the origin at entry and, at the
 /// SINGLE exit, shifts the image's extra-info centers by the accumulated origin
 /// delta so they stay fixed relative to the glyphs no matter which effect (or
-/// mid-chain cancellation) ended the pass. Individual effect modules never touch
-/// `extra`.
+/// mid-chain cancellation) ended the pass, and moves `warp_anchor` the same way.
+/// Individual effect modules never touch `extra`; the one effect that moves content
+/// WITHOUT advancing the origin, the mirror (`apply_reflect_effect`), mirrors
+/// `warp_anchor` itself.
 pub(crate) fn apply_effects_pipeline(
     image: &mut RenderedTextImage,
     effects_json: &str,
@@ -70,6 +72,11 @@ pub(crate) fn apply_effects_pipeline(
     let dx = image.content_origin_x.saturating_sub(origin_before_x) as f32;
     let dy = image.content_origin_y.saturating_sub(origin_before_y) as f32;
     image.extra.shift(dx, dy);
+    // The vector-warp placement anchor rides with the glyphs exactly like the centers.
+    if let Some(anchor) = image.warp_anchor.as_mut() {
+        anchor[0] += dx;
+        anchor[1] += dy;
+    }
     result
 }
 

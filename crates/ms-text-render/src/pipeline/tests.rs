@@ -1401,6 +1401,170 @@ fn mesh_warp_applies_on_vector_lines_path() {
     );
 }
 
+/// Offset `[dx, dy]` of the inked-alpha box centre from the IMAGE centre, in px.
+///
+/// The typing tab places a text image by its centre, so this is where the ink
+/// lands relative to the overlay's `center_page_px`.
+fn ink_offset_from_image_center(image: &RenderedTextImage) -> [f32; 2] {
+    let (min_x, min_y, max_x, max_y) =
+        alpha_box(image.width, image.height, &image.rgba).expect("image has ink");
+    [
+        (min_x + max_x + 1) as f32 * 0.5 - image.width as f32 * 0.5,
+        (min_y + max_y + 1) as f32 * 0.5 - image.height as f32 * 0.5,
+    ]
+}
+
+/// Inked-alpha box edges relative to the image centre: `[left, top, right, bottom]`.
+fn ink_edges_from_image_center(image: &RenderedTextImage) -> [f32; 4] {
+    let (min_x, min_y, max_x, max_y) =
+        alpha_box(image.width, image.height, &image.rgba).expect("image has ink");
+    let (cx, cy) = (image.width as f32 * 0.5, image.height as f32 * 0.5);
+    [min_x as f32 - cx, min_y as f32 - cy, (max_x + 1) as f32 - cx, (max_y + 1) as f32 - cy]
+}
+
+/// `mesh` with the stored source dims the typing tab writes: the un-warped image size.
+fn with_src_dims(mut mesh: VectorMeshWarp, plain: &RenderedTextImage) -> VectorMeshWarp {
+    mesh.src_width_px = plain.width as f32;
+    mesh.src_height_px = plain.height as f32;
+    mesh
+}
+
+/// A 13x13 mesh whose every node is shifted by the normalized offset `dn`.
+fn translated_mesh(dn: [f32; 2]) -> VectorMeshWarp {
+    let mut mesh = identity_mesh(13, 13);
+    for node in &mut mesh.points_norm {
+        node[0] += dn[0];
+        node[1] += dn[1];
+    }
+    mesh
+}
+
+/// Render `base` plain and with a whole-mesh translation by `dn` (src dims = the
+/// plain image size, as the tab stores them) and assert the ink moved by exactly
+/// `dn * src` relative to the IMAGE centre (±1 px): the translation survives the
+/// centre placement instead of being trimmed away. The warp acts BEFORE the global
+/// rotation, so the expected move is turned by `base.global_rotation_deg`.
+fn assert_translation_survives_centre_placement(base: &TextRenderParams, dn: [f32; 2], label: &str) {
+    let plain = render_text_to_image(base, None).expect("plain render");
+    let mut params = base.clone();
+    params.raster_transform = Some(with_src_dims(translated_mesh(dn), &plain));
+    let warped = render_text_to_image(&params, None).expect("translated render");
+    let plain_offset = ink_offset_from_image_center(&plain);
+    let warped_offset = ink_offset_from_image_center(&warped);
+    let unrotated = [dn[0] * plain.width as f32, dn[1] * plain.height as f32];
+    let (sin_a, cos_a) = base.global_rotation_deg.to_radians().sin_cos();
+    let expected = [
+        unrotated[0] * cos_a - unrotated[1] * sin_a,
+        unrotated[0] * sin_a + unrotated[1] * cos_a,
+    ];
+    for axis in 0..2 {
+        let moved = warped_offset[axis] - plain_offset[axis];
+        assert!(
+            (moved - expected[axis]).abs() <= 1.0,
+            "{label}: axis {axis} ink moved {moved} px from the image centre, expected {} \
+             (plain offset {plain_offset:?}, warped offset {warped_offset:?})",
+            expected[axis]
+        );
+    }
+}
+
+#[test]
+fn mesh_warp_translation_moves_ink_relative_to_image_centre() {
+    // Regression (typing vector deform): the warped image used to be trimmed to
+    // its warped ink, so a whole-mesh move was lost once the tab re-centred it.
+    let base = base_params();
+    assert_translation_survives_centre_placement(&base, [0.0, -0.3], "horizontal up");
+    assert_translation_survives_centre_placement(&base, [-0.3, 0.0], "horizontal left");
+}
+
+#[test]
+fn mesh_warp_translation_survives_on_every_warp_path() {
+    // The anchor rides through every path's own finish (effects before/after the
+    // trim, or no trim at all) to the single exit, so each must keep the move.
+    let mut vertical = base_params();
+    vertical.text = "ТЕКСТ".to_string();
+    vertical.text_line_mode = TextLineMode::Vertical;
+    vertical.width_px = 120;
+    assert_translation_survives_centre_placement(&vertical, [0.2, -0.25], "vertical");
+
+    let mut rotated = base_params();
+    rotated.global_rotation_deg = 20.0;
+    assert_translation_survives_centre_placement(&rotated, [0.0, -0.3], "rotated");
+
+    let mut shape = base_params();
+    shape.text = "SHAPE PATH".to_string();
+    shape.width_px = 240;
+    shape.text_layout_mode = TextLayoutMode::Shape;
+    assert_translation_survives_centre_placement(&shape, [0.25, 0.0], "shape");
+
+    let mut stroked = base_params();
+    stroked.effects_json = r#"[{"effect":"stroke","width_px":6,"color":[0,0,0,255]}]"#.to_string();
+    assert_translation_survives_centre_placement(&stroked, [0.0, 0.3], "stroked");
+}
+
+#[test]
+fn mesh_warp_upward_stretch_keeps_bottom_edge_fixed_to_image_centre() {
+    // Lifting the top edge (a vertical stretch anchored at the bottom row) must
+    // leave the bottom of the text where it was relative to the placement centre
+    // (the warp-box centre) and grow the text upward; it used to be re-centred on
+    // the warped ink and drop by about half the growth.
+    let base = base_params();
+    let plain = render_text_to_image(&base, None).expect("plain render");
+    let mut mesh = identity_mesh(13, 13);
+    for node in &mut mesh.points_norm {
+        node[1] -= 0.5 * (1.0 - node[1]);
+    }
+    let mut params = base.clone();
+    params.raster_transform = Some(with_src_dims(mesh, &plain));
+    let warped = render_text_to_image(&params, None).expect("top-row lift render");
+    let plain_edges = ink_edges_from_image_center(&plain);
+    let warped_edges = ink_edges_from_image_center(&warped);
+    assert!(
+        (warped_edges[3] - plain_edges[3]).abs() <= 1.0,
+        "bottom ink edge must stay fixed to the image centre: plain {plain_edges:?} warped {warped_edges:?}"
+    );
+    assert!(
+        warped_edges[1] < plain_edges[1] - plain.height as f32 * 0.25,
+        "the top must rise: plain {plain_edges:?} warped {warped_edges:?}"
+    );
+    assert!(
+        (warped_edges[0] - plain_edges[0]).abs() <= 1.0 && (warped_edges[2] - plain_edges[2]).abs() <= 1.0,
+        "a vertical-only lift must not move the side edges: plain {plain_edges:?} warped {warped_edges:?}"
+    );
+}
+
+#[test]
+fn mesh_warp_box_of_stroked_text_is_centred_on_the_ink() {
+    // The src dims the tab stores include the stroke pad and the trim margin, so
+    // they are larger than the glyph box; the warp box must be CENTRED on the
+    // glyphs (the box the user edits is the un-warped image, centred on its ink).
+    // A uniform scale about the box centre then keeps the ink centred on the
+    // image centre. With the box origin pinned to the ink min instead, the centre
+    // sits (stroke + 1) px right/down of the ink and the scale pushes the ink
+    // `k * (stroke + 1)` px up-left of the image centre.
+    let mut base = base_params();
+    base.effects_json = r#"[{"effect":"stroke","width_px":8,"color":[0,0,0,255]}]"#.to_string();
+    let plain = render_text_to_image(&base, None).expect("stroked plain render");
+    let k = 1.5f32;
+    let mut mesh = identity_mesh(13, 13);
+    for node in &mut mesh.points_norm {
+        node[0] = 0.5 + k * (node[0] - 0.5);
+        node[1] = 0.5 + k * (node[1] - 0.5);
+    }
+    let mut params = base.clone();
+    params.raster_transform = Some(with_src_dims(mesh, &plain));
+    let warped = render_text_to_image(&params, None).expect("stroked scaled render");
+    let plain_offset = ink_offset_from_image_center(&plain);
+    let warped_offset = ink_offset_from_image_center(&warped);
+    for axis in 0..2 {
+        assert!(
+            (warped_offset[axis] - k * plain_offset[axis]).abs() <= 1.5,
+            "axis {axis}: scaled ink must stay centred on the image centre: plain offset \
+             {plain_offset:?}, warped offset {warped_offset:?}"
+        );
+    }
+}
+
 #[test]
 fn vertical_step_follows_glyph_ink_height() {
     let mut params = base_params();

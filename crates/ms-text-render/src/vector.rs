@@ -1470,7 +1470,10 @@ impl MeshWarpContext {
     /// Build a warp context, or `None` when the warp must be a no-op.
     ///
     /// `box_min`/`box_size` are the pre-warp, pre-global-rotation layout AABB
-    /// (`box_size` components must be finite and `> 0`). `global_rotation_rad`
+    /// (`box_size` components must be finite and `> 0`). When the mesh carries
+    /// valid `src_width_px`/`src_height_px`, the normalization box takes that size
+    /// and is CENTRED on the passed box (see the Design B comment in the body), so
+    /// the passed box contributes only its centre. `global_rotation_rad`
     /// and `centroid` describe the global rotation `R` that the placement pass
     /// has already baked into each glyph's world transform, so the seam can peel
     /// it, warp in layout space, and reapply it. Returns `None` for an invalid
@@ -1491,17 +1494,27 @@ impl MeshWarpContext {
             return None;
         }
         // Design B: honor stored source dims as the normalization-box SIZE when both are valid
-        // (finite and > 0), keeping the passed pre-warp content-bounds ORIGIN (`box_min`). This
-        // makes the canvas authoring UI (which normalizes handle positions against the stored src
-        // dims) and the renderer agree. Absent/0 -> keep the live pre-warp-bounds `box_size`.
-        let box_size = if warp.src_width_px.is_finite()
+        // (finite and > 0), CENTRED on the passed pre-warp content box. The authoring UI normalizes
+        // handle positions over a footprint of the stored src dims centred on the overlay centre,
+        // and the src dims are the UN-WARPED output image size: the content box grown by the effect
+        // pads and the trim margin (or the vector-lines canvas grown by the effect pads), which the
+        // un-warped image is centred on (within the trim rounding and the asymmetry of a one-sided
+        // effect such as a shadow). Centring the src-dims box on the content-box centre therefore
+        // makes the renderer's box coincide with the box the user edits; keeping the content-box
+        // ORIGIN instead would shift it by the effect pad + trim margin. Absent/0 -> keep the live
+        // pre-warp `box_min`/`box_size` unchanged.
+        let (box_min, box_size) = if warp.src_width_px.is_finite()
             && warp.src_height_px.is_finite()
             && warp.src_width_px > 0.0
             && warp.src_height_px > 0.0
         {
-            [warp.src_width_px, warp.src_height_px]
+            let center = [box_min[0] + box_size[0] * 0.5, box_min[1] + box_size[1] * 0.5];
+            (
+                [center[0] - warp.src_width_px * 0.5, center[1] - warp.src_height_px * 0.5],
+                [warp.src_width_px, warp.src_height_px],
+            )
         } else {
-            box_size
+            (box_min, box_size)
         };
         if !box_size[0].is_finite()
             || !box_size[1].is_finite()
@@ -1588,6 +1601,39 @@ impl MeshWarpContext {
             self.box_min[0] + wu * self.box_size[0],
             self.box_min[1] + wv * self.box_size[1],
         ]
+    }
+
+    /// Placement anchor of the warped render: the CENTRE of the normalization box in
+    /// world (layout) space, carried through the global rotation (rotated about the
+    /// centroid like every other world point), so it is where the un-warped image's
+    /// centre sits.
+    ///
+    /// The caller adds its content->canvas offset and stores the result in
+    /// `RenderedTextImage::warp_anchor`; `render_text_to_image` then pads the finished
+    /// image so this point is the image centre (`raster::center_on_warp_anchor`).
+    #[must_use]
+    pub(crate) fn anchor_world(&self) -> [f32; 2] {
+        let center = [
+            self.box_min[0] + self.box_size[0] * 0.5,
+            self.box_min[1] + self.box_size[1] * 0.5,
+        ];
+        if self.has_rotation {
+            rotate_about(center, self.centroid, self.cos, self.sin)
+        } else {
+            center
+        }
+    }
+
+    /// [`Self::anchor_world`] mapped to canvas pixels by the path's integer
+    /// content->canvas `offset` (the same `[x_offset, y_offset]` its draw pass and
+    /// extra-info `finish` use). The single seam every warp-capable path calls to
+    /// fill `RenderedTextImage::warp_anchor`.
+    #[must_use]
+    pub(crate) fn anchor_in_canvas(&self, offset: [i32; 2]) -> [f32; 2] {
+        let anchor = self.anchor_world();
+        // Canvas offsets are image-pixel magnitudes, far below f32's 2^24
+        // integer-exact range, so the i32->f32 conversion is lossless.
+        [anchor[0] + offset[0] as f32, anchor[1] + offset[1] as f32]
     }
 
     /// Invoke `f(x, y)` for the warped+rotated world position of every lattice
@@ -2813,8 +2859,8 @@ mod tests {
     #[test]
     fn mesh_context_honors_explicit_src_dims() {
         // Design B: a mesh carrying valid src_width/height_px normalizes over THOSE dims (as the box
-        // SIZE), keeping the passed content-bounds origin — regardless of the live `box_size` passed
-        // by the caller. A pure translation mesh then shifts every point by `dn * src_dims`.
+        // SIZE), centred on the passed content box — regardless of the live `box_size` passed by the
+        // caller. A pure translation mesh then shifts every point by `dn * src_dims`.
         let dn = [0.1, -0.2];
         let mut warp = translation_mesh(5, 5, dn);
         warp.src_width_px = 100.0;
@@ -2829,7 +2875,14 @@ mod tests {
             [100.0, 80.0],
             "explicit src dims must override the live box size"
         );
-        assert_eq!(ctx.box_min, box_min, "origin must stay the passed content-bounds origin");
+        // Content box centre (25, 17) -> src-dims box min (25 - 50, 17 - 40).
+        assert_eq!(
+            ctx.box_min,
+            [-25.0, -23.0],
+            "the src-dims box must be centred on the passed content box"
+        );
+        assert_eq!(ctx.anchor_world(), [25.0, 17.0], "anchor is the content-box centre");
+        assert_eq!(ctx.anchor_in_canvas([3, -2]), [28.0, 15.0], "canvas anchor adds the offset");
         let expected = [dn[0] * 100.0, dn[1] * 80.0];
         let p = [20.0, 15.0];
         let w = ctx.warp_world(p);

@@ -50,6 +50,15 @@ pub(crate) fn apply_reflect_effect(image: &mut RenderedTextImage, axis: ReflectA
         });
 
     image.rgba = out;
+    // The mirror moves content without advancing `content_origin`, so the
+    // vector-warp placement anchor is mirrored here: pixel `i` maps to
+    // `size - 1 - i`, i.e. the continuous coordinate `c` maps to `size - c`.
+    if let Some(anchor) = image.warp_anchor.as_mut() {
+        match axis {
+            ReflectAxis::X => anchor[1] = image.height as f32 - anchor[1],
+            ReflectAxis::Y => anchor[0] = image.width as f32 - anchor[0],
+        }
+    }
 }
 
 pub(crate) fn apply_shake_effect(image: &mut RenderedTextImage, shake: &ShakeEffectParams) {
@@ -246,6 +255,7 @@ mod tests {
             content_origin_y: 0,
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
+            warp_anchor: None,
         }
     }
 
@@ -273,6 +283,16 @@ mod tests {
         image.rgba = out;
     }
 
+
+    #[test]
+    fn reflect_mirrors_the_warp_anchor() {
+        let mut image = sample_image();
+        image.warp_anchor = Some([3.0, 2.5]);
+        apply_reflect_effect(&mut image, ReflectAxis::Y);
+        assert_eq!(image.warp_anchor, Some([10.0, 2.5]), "Y mirrors x about the width (13)");
+        apply_reflect_effect(&mut image, ReflectAxis::X);
+        assert_eq!(image.warp_anchor, Some([10.0, 6.5]), "X mirrors y about the height (9)");
+    }
     #[test]
     fn reflect_x_parallel_matches_sequential() {
         let mut parallel = sample_image();

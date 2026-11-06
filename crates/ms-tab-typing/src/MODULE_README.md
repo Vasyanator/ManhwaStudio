@@ -1243,10 +1243,17 @@ registry to `draw`. Everything is declared in `tab/input.rs` (ids are persistenc
   that is converted to `render_data.text_params.raster_transform` and baked INTO the PNG by the text
   renderer on re-render. The vector warp is baked into `source_rgba`; the raster mesh still
   post-processes on top. Vector mode is TEXT-only and available only for `Normal`/`Shape`/
-  `CustomVectorLines` layouts (see `vector_transform_allowed_for_layout_mode`). The UI normalizes
-  handle positions over the stored source dims and the renderer honors those same dims as its warp
-  normalization box (Design B), so the two agree; an identity working mesh round-trips to identity
-  `points_norm` (a renderer no-op). LIVE PREVIEW (Phase 3b): entering vector mode caches the overlay's
+  `CustomVectorLines` layouts (see `vector_transform_allowed_for_layout_mode`). PLACEMENT CONTRACT:
+  the UI normalizes handle positions over a footprint of the stored source dims (the un-warped PNG
+  size) centred on `center_page_px` (`vector_footprint_page_point` / `vector_footprint_local_uv`);
+  the renderer uses a warp box of those same dims centred on the un-warped content, and pads the
+  warped PNG so the warp-box centre is the PNG centre (`ms-text-render` MODULE_README, mesh warp).
+  So `center_page_px` stays the centre of the UN-WARPED footprint for every warp, and drawing the
+  baked PNG `from_center_size(center_page_px, …)` (canvas, flatten, export, PS composite) puts the
+  warped text exactly where the live preview showed it; the warped PNG may carry transparent margin
+  on the side opposite the growth. Residual mismatch: a one-sided effect (shadow) is warped by the
+  preview but not by the renderer. An identity working mesh round-trips to identity `points_norm`
+  (a renderer no-op). LIVE PREVIEW (Phase 3b): entering vector mode caches the overlay's
   UN-WARPED base as a reconstructable GPU texture (transient `vector_transform_base` +
   `vector_transform_base_rx`, cleared on exit). If the overlay currently has NO `raster_transform`, its
   resident `source_rgba`/texture ALREADY is the un-warped base and is reused directly (no extra render);
