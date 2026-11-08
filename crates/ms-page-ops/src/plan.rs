@@ -124,7 +124,7 @@ pub(crate) fn canonical_page_stem(idx: usize) -> String {
 }
 
 /// Per-page layer-PNG prefix `ps_p{page:04}_` — mirrors
-/// `models/layer_model/persist.rs::page_file_prefix`.
+/// `layer_model::persist::page_file_prefix`.
 #[must_use]
 pub(crate) fn layers_png_prefix(idx: usize) -> String {
     format!("ps_p{idx:04}_")

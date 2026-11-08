@@ -373,7 +373,11 @@ impl TypingTextOverlayLayer {
                     deform: l.deform,
                     mask_clip_enabled: l.mask_clip.unwrap_or(false),
                     group_uid: l.group_uid,
+                    // The disk fallback has no transformation-layer projection: the doc path owns
+                    // bindings, so this raster reads as unbound until the page is re-projected.
+                    surface_binding: None,
                     clipped_image: None,
+                    clip_stale: false,
                     texture: None,
                 })
                 .collect()),

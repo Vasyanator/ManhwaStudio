@@ -946,6 +946,7 @@ fn new_text_node_is_added_on_top() {
         deform: None,
         generation: 0,
         pixels_dirty: false,
+        surface_binding: None,
         body: NodeBody::Text {
             render_data: serde_json::json!({ "text": "new" }),
             image: img([2, 2], Color32::GREEN),
@@ -1119,7 +1120,7 @@ fn ensure_page_loaded_reads_text_node_interleaved_by_z() {
     assert!((t.transform.rotation - 0.0).abs() < 1e-6);
     assert!((t.transform.scale - 1.0).abs() < 1e-6);
     assert_eq!(
-        t.display_image().size,
+        t.display_image().expect("a drawn node").size,
         [4, 3],
         "rendered overlay PNG loaded"
     );
@@ -1230,7 +1231,7 @@ fn decode_reads_legacy_text_images_dir_and_mints_stable_uid() {
     let node = &payload.nodes[0];
     assert_eq!(node.uid, expected_uid, "uid-less legacy entry gets the stable uid");
     assert!(node.is_text(), "loaded as a text node");
-    assert_eq!(node.display_image().size, [7, 4], "legacy PNG resolved from text_images/");
+    assert_eq!(node.display_image().expect("a drawn node").size, [7, 4], "legacy PNG resolved from text_images/");
 
     // WITHOUT the legacy dir (gate closed / migrated chapter): NO text node is produced.
     let payload_none = LayerDoc::decode_page_payload(0, &primary, None, None, &psz([100, 100]))
@@ -1304,6 +1305,7 @@ fn text_node_with_payload(uid: &str) -> LayerNode {
         }),
         generation: 0,
         pixels_dirty: true, // dirty → flush writes the rendered PNG
+        surface_binding: None,
         body: NodeBody::Text {
             render_data: serde_json::json!({"text": "Hello", "size": 24}),
             image: img([4, 3], Color32::GREEN),
@@ -1352,7 +1354,7 @@ fn text_payload_round_trips_through_flush() {
         d.points_px,
         vec![[0.0, 0.0], [10.0, 1.0], [1.0, 12.0], [11.0, 13.0]]
     );
-    assert_eq!(t.display_image().size, [4, 3], "rendered PNG round-trips");
+    assert_eq!(t.display_image().expect("a drawn node").size, [4, 3], "rendered PNG round-trips");
     if let NodeBody::Text {
         render_data,
         mask_clip,
@@ -1597,7 +1599,7 @@ fn legacy_v2_text_node_migrates_on_read() {
         "90° → π/2"
     );
     assert!((t.transform.scale - 2.0).abs() < 1e-6);
-    assert_eq!(t.display_image().size, [6, 5], "legacy PNG loaded");
+    assert_eq!(t.display_image().expect("a drawn node").size, [6, 5], "legacy PNG loaded");
     if let NodeBody::Text { render_data, .. } = &t.body {
         assert_eq!(render_data["text"], "Legacy");
     } else {
@@ -1684,7 +1686,7 @@ fn typing_style_edit_flush_reload_preserves_geometry_and_render_data() {
     );
     assert_eq!(t.text_layer_idx, Some(3), "text-group axis round-trips");
     assert_eq!(
-        t.display_image().size,
+        t.display_image().expect("a drawn node").size,
         [6, 5],
         "re-rendered image round-trips"
     );
@@ -1732,7 +1734,7 @@ fn set_text_render_marks_dirty_and_flush_reencodes_png() {
     doc2.ensure_page_loaded(0, &dir, None, None, &psz([100, 100]))
         .unwrap();
     assert_eq!(
-        doc2.node(0, "t0").unwrap().display_image().size,
+        doc2.node(0, "t0").unwrap().display_image().expect("a drawn node").size,
         [9, 7],
         "new render size persisted"
     );
@@ -1870,6 +1872,7 @@ fn text_node_body_helpers() {
         deform: None,
         generation: 0,
         pixels_dirty: false,
+        surface_binding: None,
         body: NodeBody::Text {
             render_data: serde_json::json!({"text": "Hello", "size": 24}),
             image: img([5, 6], Color32::WHITE),
@@ -1884,7 +1887,7 @@ fn text_node_body_helpers() {
     assert!(node.is_text());
     assert!(!node.is_raster());
     assert_eq!(
-        node.display_image().size,
+        node.display_image().expect("a drawn node").size,
         [5, 6],
         "display_image returns the text image"
     );
@@ -1918,6 +1921,7 @@ fn raster_node(uid: &str, size: [usize; 2], c: Color32) -> LayerNode {
         deform: None,
         generation: 0,
         pixels_dirty: false,
+        surface_binding: None,
         body: NodeBody::Raster {
             base_image: img(size, c),
             display_image: img(size, c),
@@ -1945,6 +1949,7 @@ fn text_node(uid: &str, size: [usize; 2], c: Color32) -> LayerNode {
         deform: None,
         generation: 0,
         pixels_dirty: false,
+        surface_binding: None,
         body: NodeBody::Text {
             render_data: serde_json::json!({"text": "x"}),
             image: img(size, c),
@@ -2101,6 +2106,7 @@ fn page_content_hash(page: Option<&DocPage>) -> Option<u64> {
             // state that saves and acks flip without changing anything visible.
             generation: _,
             pixels_dirty: _,
+            surface_binding,
             body,
         } = node;
         uid.hash(&mut h);
@@ -2114,7 +2120,7 @@ fn page_content_hash(page: Option<&DocPage>) -> Option<u64> {
         text_pinned.hash(&mut h);
         text_pinned_by_group.hash(&mut h);
         // `Debug` of these records prints every field (f32 in round-trip form).
-        format!("{transform:?}|{deform:?}").hash(&mut h);
+        format!("{transform:?}|{deform:?}|{surface_binding:?}").hash(&mut h);
         match body {
             NodeBody::Raster { base_image, display_image, effects, base_file, mask_clip } => {
                 0_u8.hash(&mut h);
@@ -2132,6 +2138,11 @@ fn page_content_hash(page: Option<&DocPage>) -> Option<u64> {
                 payload_uid.hash(&mut h);
                 mask_clip.hash(&mut h);
                 format!("{extra_centers:?}|{centering_frame:?}").hash(&mut h);
+            }
+            NodeBody::Surface(surface) => {
+                2_u8.hash(&mut h);
+                // `Debug` prints every field (outline points in round-trip form, the mapping record).
+                format!("{surface:?}").hash(&mut h);
             }
         }
     }
@@ -2153,14 +2164,25 @@ fn property_page_payload() -> DecodedPagePayload {
     r1.group_uid = Some("g0".into());
     let mut t0 = text_node("t0", [2, 2], Color32::WHITE);
     t0.z = 2;
+    let mut s0 = LayerNode::new_surface("s0", "S", true, property_surface_body(50.0));
+    s0.z = 3;
     DecodedPagePayload {
-        nodes: vec![raster_node("r0", [2, 2], Color32::RED), r1, t0],
+        nodes: vec![raster_node("r0", [2, 2], Color32::RED), r1, t0, s0],
         groups: vec![GroupMeta { uid: "g0".into(), name: "G".into(), visible: true, opacity: 1.0, collapsed: false }],
     }
 }
 
+/// A flat transformation layer over `[-half, half]²` (flat space = page px) for the property test.
+fn property_surface_body(half: f32) -> crate::layer_model::surface::SurfaceBody {
+    use crate::layer_model::manifest::{SurfaceSourceRec, SurfaceTransformKind};
+    use crate::layer_model::surface::source;
+    let quad = [[-half, -half], [half, -half], [half, half], [-half, half]];
+    let source = SurfaceSourceRec { points: source::rectangle(2.0 * half, 2.0 * half), display_px: [200.0, 0.0] };
+    source::active_body(quad, source, SurfaceTransformKind::Raster).expect("a valid fixture surface").0
+}
+
 /// Number of operations in the property test's table (`apply_property_op`).
-const PROPERTY_OPS: usize = 24;
+const PROPERTY_OPS: usize = 31;
 
 /// Applies operation `op` (0..PROPERTY_OPS) to `page` with arguments drawn from `pick` (a value in
 /// a small range, so unchanged values, absent uids and absent pages occur). Every `LayerDoc`
@@ -2227,6 +2249,64 @@ fn apply_property_op(doc: &mut LayerDoc, op: usize, page: usize, pick: &mut impl
             }
         }
         23 => {
+            // A refused set (absent page / node) is a legal no-op of the walk.
+            let geometry = crate::layer_model::history::NodeGeometry::new(tf(if flag { 3.0 } else { 0.0 }, 0.0, 1.0), flag.then(|| DeformRec { cols: 2, rows: 2, points_px: vec![[0.0, 0.0]; 4] }));
+            if doc.set_node_geometry(page, uid, geometry).is_err() {
+                assert!(doc.page(page).is_none_or(|p| p.nodes.iter().all(|n| n.uid != uid)), "set_node_geometry refused an existing node");
+            }
+        }
+        24 => {
+            // A placement through the transformation-layer rule (binds inside `s0`). Refusals
+            // (absent page / node, a surface target) are legal no-ops of the walk.
+            let intent = crate::layer_model::surface::PlacementIntent::Affine { transform: tf(if flag { 4.0 } else { 0.0 }, 0.0, 1.0), deform: None };
+            if doc.set_layer_placement(page, uid, intent).is_err() {
+                assert!(doc.page(page).is_none_or(|p| p.nodes.iter().all(|n| n.uid != uid)), "set_layer_placement refused an existing layer");
+            }
+        }
+        25 => {
+            // Refused for an unbound layer; flips the warp of a bound one.
+            let _refused_when_unbound = doc.set_layer_warp_disabled(page, uid, flag).is_err();
+        }
+        26 => {
+            // Grid, source size or source display of `s0` (refused when it is absent).
+            let half = if flag { 60.0 } else { 50.0 };
+            let _refused_when_absent = match pick(3) {
+                0 => doc.set_surface_quad(page, "s0", [[-half, -half], [half, -half], [half, half], [-half, half]]).is_err(),
+                1 => doc.set_surface_source(page, "s0", &crate::layer_model::surface::source::rectangle(2.0 * half, 100.0)).is_err(),
+                _ => doc.set_surface_source_display(page, "s0", [half, 0.0]).is_err(),
+            };
+        }
+        27 => {
+            let params = crate::layer_model::surface::SurfaceParamsValue {
+                name: if flag { "S".into() } else { "Wall".into() },
+                visible: pick(2) == 1,
+                transform_kind: crate::layer_model::manifest::SurfaceTransformKind::Raster,
+            };
+            let _refused_when_absent = doc.set_surface_params(page, "s0", params).is_err();
+        }
+        28 => {
+            // Remove `s0` (unbinding its layers) when present, else add it back on top.
+            let present = doc.page(page).is_some_and(|p| p.nodes.iter().any(|n| n.uid == "s0"));
+            if present {
+                assert!(doc.remove_surface(page, "s0").is_ok(), "an existing surface is removable");
+            } else {
+                let spec = crate::layer_model::surface::SurfaceSpec {
+                    uid: "s0".into(),
+                    name: "S".into(),
+                    quad_px: [[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]],
+                    source_points: crate::layer_model::surface::source::rectangle(100.0, 100.0),
+                    display_px: None,
+                    transform_kind: crate::layer_model::manifest::SurfaceTransformKind::Raster,
+                };
+                let _refused_when_absent = doc.add_surface(page, spec).is_err();
+            }
+        }
+        29 => {
+            // The same placement through the flat-space intent (refused for an unbound layer).
+            let intent = crate::layer_model::surface::PlacementIntent::Uv { u: if flag { 47.0 } else { 52.0 }, v: 50.0, rotation: 0.0, scale: 1.0 };
+            let _refused_when_unbound = doc.set_layer_placement(page, uid, intent).is_err();
+        }
+        30 => {
             // Bookkeeping that must not count as content: re-dirtying rasters after a failed ack.
             doc.mark_page_rasters_dirty(page);
         }
@@ -2280,7 +2360,7 @@ fn page_revision_tracks_every_content_change() {
         assert_eq!(doc.version() != version_before, any_stamp_moved, "step {step} op {op}: the version advances iff a page stamp did");
     }
     // Every content mutator must really have changed content at least once, or its step in the
-    // table is vacuous; op 23 is the bookkeeping-only control.
+    // table is vacuous; the last op is the bookkeeping-only control.
     for (op, count) in content_changes.iter().enumerate().take(PROPERTY_OPS - 1) {
         assert!(*count > 0, "op {op} never changed page content in the walk");
     }
@@ -2612,10 +2692,11 @@ fn page_fingerprint(page: &DocPage) -> String {
             let kind = match n.kind {
                 NodeKind::Raster => "R",
                 NodeKind::Text => "T",
+                NodeKind::Surface => "S",
             };
-            let img = n.display_image();
+            let img_size = n.display_image().map_or([0, 0], |img| img.size);
             format!(
-                "{kind}|uid={}|name={}|z={}|vis={}|op={:.4}|grp={:?}|tli={:?}|cx={:.4}|cy={:.4}|rot={:.4}|sc={:.4}|deform={}|wh={}x{}",
+                "{kind}|uid={}|name={}|z={}|vis={}|op={:.4}|grp={:?}|tli={:?}|cx={:.4}|cy={:.4}|rot={:.4}|sc={:.4}|deform={}|wh={}x{}|bind={:?}|surf={:?}",
                 n.uid,
                 n.name,
                 n.z,
@@ -2628,8 +2709,10 @@ fn page_fingerprint(page: &DocPage) -> String {
                 n.transform.rotation,
                 n.transform.scale,
                 n.deform.is_some(),
-                img.size[0],
-                img.size[1],
+                img_size[0],
+                img_size[1],
+                n.surface_binding,
+                n.surface_body(),
             )
         })
         .collect();

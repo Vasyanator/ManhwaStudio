@@ -1795,58 +1795,6 @@ fn tab_with_queued(actions: Vec<tools::PsToolAction>) -> (PsEditorTabState, Laye
     (ps, clean)
 }
 
-/// A `Клин`-targeted write must produce EXACTLY ONE undo entry, and it must be the
-/// `CleanPixels` variant — the base layer is not a doc node, so a `RasterPixels` entry would
-/// try to resolve a uid that is regenerated on every page load.
-#[test]
-fn a_queued_write_onto_klin_records_one_clean_undo_entry() {
-    let project = empty_project();
-    let (mut ps, clean) = tab_with_queued(vec![write_action(
-        [0, 0],
-        solid(2, 2, Color32::RED),
-        "region write",
-    )]);
-    // `Клин` is the active layer of a freshly built stack.
-    assert_eq!(
-        ps.stack.as_ref().and_then(|s| s.layer(s.active_id())).map(|l| l.kind),
-        Some(LayerKind::Clean)
-    );
-
-    assert!(ps.apply_tool_actions(&project), "the write changed pixels");
-
-    assert_eq!(ps.history.undo_len(), 1, "exactly one undo step per queued write");
-    assert_eq!(ps.history.peek_undo_label(), Some("region write"));
-    assert_eq!(
-        ps.stack
-            .as_ref()
-            .and_then(|s| s.layer(clean))
-            .map(|l| l.image.pixels[0]),
-        Some(Color32::RED),
-        "the source pixels must actually land on the layer"
-    );
-    // The variant, asserted through the pure decision the recording site uses.
-    assert!(matches!(
-        pixel_region_edit_op(
-            LayerKind::Clean,
-            0,
-            "uid".to_string(),
-            Arc::new(
-                RasterDiff::from_region_pixels(
-                    &[0u8; 4],
-                    &[255u8; 4],
-                    [0, 0],
-                    [1, 1],
-                    [1, 1],
-                    PS_UNDO_TILE_SIDE,
-                )
-                .expect("a 1x1 diff builds")
-            ),
-            "l".to_string(),
-        ),
-        Some(PsEditOp::CleanPixels { .. })
-    ));
-}
-
 /// The `Клин` half of the route, asserted against the REAL shared model rather than inferred:
 /// a write onto the base layer must reach `CleanOverlaysModel`, because that layer is not
 /// persisted by the layer document at all and the pixels would otherwise die at the next page
@@ -1884,106 +1832,6 @@ fn a_queued_write_onto_klin_reaches_the_clean_overlay_model() {
     );
 }
 
-/// A RASTER-targeted write takes the other arm: it records `RasterPixels` (keyed on the
-/// layer's doc uid) and must NOT touch the clean-overlay model, whose revision therefore stays
-/// where it was.
-#[test]
-fn a_queued_write_onto_a_raster_records_raster_pixels_and_spares_the_clean_model() {
-    let project = empty_project();
-    let model = Arc::new(Mutex::new(CleanOverlaysModel::new_from_pages(&[
-        std::path::PathBuf::from("0.png"),
-    ])));
-    assert!(
-        model
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ensure_overlay(0, [2, 2]),
-        "the overlay is materialized at the page size"
-    );
-    let revision_before = model
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .revision();
-
-    let (mut ps, _clean) = tab_with_queued(vec![write_action(
-        [0, 0],
-        solid(2, 2, Color32::RED),
-        "region write",
-    )]);
-    ps.set_overlays_model(Arc::clone(&model));
-    let raster = {
-        let stack = ps.stack.as_mut().expect("page resident");
-        let raster = stack.add_raster_layer();
-        let layer = stack.layer_mut(raster).expect("raster resident");
-        layer.image = solid(2, 2, Color32::TRANSPARENT);
-        layer.base_image = solid(2, 2, Color32::TRANSPARENT);
-        stack.set_active(raster);
-        raster
-    };
-
-    assert!(ps.apply_tool_actions(&project));
-
-    assert_eq!(ps.history.undo_len(), 1);
-    assert_eq!(ps.history.peek_undo_label(), Some("region write"));
-    assert_eq!(
-        ps.stack
-            .as_ref()
-            .and_then(|s| s.layer(raster))
-            .map(|l| l.image.pixels[0]),
-        Some(Color32::RED)
-    );
-    assert_eq!(
-        model
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .revision(),
-        revision_before,
-        "a raster write must never reach the clean-overlay model"
-    );
-    assert!(matches!(
-        pixel_region_edit_op(
-            LayerKind::Raster,
-            0,
-            "uid".to_string(),
-            Arc::new(
-                RasterDiff::from_region_pixels(
-                    &[0u8; 4],
-                    &[255u8; 4],
-                    [0, 0],
-                    [1, 1],
-                    [1, 1],
-                    PS_UNDO_TILE_SIDE,
-                )
-                .expect("a 1x1 diff builds")
-            ),
-            "l".to_string(),
-        ),
-        Some(PsEditOp::RasterPixels { .. })
-    ));
-}
-
-/// `Исходник` is immutable, so no undo variant exists for it. The `match` in
-/// `pixel_region_edit_op` is exhaustive on purpose: a new paintable kind must be given a route
-/// here rather than falling into a catch-all.
-#[test]
-fn the_source_layer_has_no_pixel_undo_variant() {
-    let diff = Arc::new(
-        RasterDiff::from_region_pixels(
-            &[0u8; 4],
-            &[255u8; 4],
-            [0, 0],
-            [1, 1],
-            [1, 1],
-            PS_UNDO_TILE_SIDE,
-        )
-        .expect("a 1x1 diff builds"),
-    );
-    assert!(
-        pixel_region_edit_op(LayerKind::Source, 0, "uid".to_string(), diff, "l".to_string())
-            .is_none()
-    );
-}
-
 /// A request naming a page that is no longer resident is DROPPED, not applied to whatever page
 /// happens to be open: a worker result can easily outlive a page switch, and landing it would
 /// paint one page's patch onto another.
@@ -2002,7 +1850,6 @@ fn a_write_for_another_page_is_dropped() {
 
     assert!(!ps.apply_tool_actions(&project));
 
-    assert_eq!(ps.history.undo_len(), 0);
     assert_eq!(
         ps.stack
             .as_ref()
@@ -2018,14 +1865,33 @@ fn a_write_for_another_page_is_dropped() {
 #[test]
 fn the_action_queue_is_drained_by_one_pass() {
     let project = empty_project();
+    let model = klin_model();
     let (mut ps, _clean) = tab_with_queued(vec![write_action(
         [0, 0],
         solid(2, 2, Color32::RED),
         "region write",
     )]);
+    ps.set_overlays_model(Arc::clone(&model));
     assert!(ps.apply_tool_actions(&project));
     assert!(!ps.apply_tool_actions(&project), "the queue is empty now");
-    assert_eq!(ps.history.undo_len(), 1);
+    let mut locked = model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(locked.undo_overlay_history(), "the write is one clean-history step");
+    assert!(!locked.undo_overlay_history(), "and only one");
+}
+
+/// A clean-overlay model of one page whose overlay is materialized at the 2x2 test page size.
+fn klin_model() -> Arc<Mutex<CleanOverlaysModel>> {
+    let model = Arc::new(Mutex::new(CleanOverlaysModel::new_from_pages(&[
+        std::path::PathBuf::from("0.png"),
+    ])));
+    assert!(
+        model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ensure_overlay(0, [2, 2]),
+        "the overlay is materialized at the page size"
+    );
+    model
 }
 
 /// Full coverage is a plain replace, and the returned rect is the written region in the
@@ -2131,6 +1997,7 @@ fn no_shipped_tool_opens_the_tool_panel() {
 // Structural edits (band order / pin) through the shared doc: doc-owned text pin meta.
 // ---------------------------------------------------------------------------------------
 
+use ms_models::layer_model::history::{LayerEditKind, NodeGeometry};
 use ms_models::layer_model::layer_doc::{
     DecodedPagePayload, LayerDoc, LayerNode, NodeBody, NodeKind,
 };
@@ -2193,6 +2060,7 @@ fn doc_node(uid: &str, kind: NodeKind, z: u32, pinned: bool) -> LayerNode {
             extra_centers: Default::default(),
             centering_frame: None,
         },
+        NodeKind::Surface => panic!("this fixture builds raster and text nodes only"),
     };
     LayerNode {
         uid: uid.to_string(),
@@ -2209,6 +2077,7 @@ fn doc_node(uid: &str, kind: NodeKind, z: u32, pinned: bool) -> LayerNode {
         deform: None,
         generation: 0,
         pixels_dirty: kind == NodeKind::Raster,
+        surface_binding: None,
         body,
     }
 }
@@ -2266,7 +2135,7 @@ fn disk_band_uids(project: &ProjectData) -> Vec<String> {
     persist::load_page_bands(&project.paths.unsaved_layers_dir, None, 0)
         .iter()
         .filter_map(|b| match b {
-            Band::Raster { uid, .. } | Band::PinnedText { uid, .. } => Some(uid.clone()),
+            Band::Raster { uid, .. } | Band::PinnedText { uid, .. } | Band::Surface { uid, .. } => Some(uid.clone()),
             Band::TextGroup { .. } => None,
         })
         .collect()
@@ -2379,6 +2248,11 @@ fn doc_group_meta(doc: &Arc<Mutex<LayerDoc>>) -> Option<(bool, f32)> {
         .map(|g| (g.visible, g.opacity))
 }
 
+/// The kind of the doc history's next undo step.
+fn doc_peek_undo(doc: &Arc<Mutex<LayerDoc>>) -> Option<LayerEditKind> {
+    doc.lock().expect("doc lock").peek_undo_kind()
+}
+
 /// The stack's `(visible, opacity)` of group `G`.
 fn stack_group_meta(ps: &PsEditorTabState) -> Option<(bool, f32)> {
     ps.group_meta_value(G).map(|v| (v.visible, v.opacity))
@@ -2406,7 +2280,7 @@ fn a_group_eye_toggle_reaches_the_doc_and_survives_a_doc_sync() {
     let disk = persist::load_page_rasters(&project.paths.unsaved_layers_dir, None, 0).expect("read staging");
     assert!(disk.groups.iter().any(|g| g.uid == G && !g.visible), "the hidden group reached disk");
 
-    assert_eq!(ps.history.undo_len(), 1, "one undo step per eye toggle");
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::GroupVisibility), "one undo step per eye toggle");
     assert!(ps.undo(&project));
     assert_eq!(doc_group_meta(&doc), Some((true, 1.0)), "undo shows the group again, in the doc");
     assert!(ps.redo(&project));
@@ -2431,15 +2305,16 @@ fn a_group_opacity_drag_writes_the_doc_and_records_one_undo_step() {
         );
         assert_eq!(doc_group_meta(&doc), Some((true, value)), "the doc follows each drag step");
     }
-    assert_eq!(ps.history.undo_len(), 0, "no undo step while the drag is in flight");
+    assert_eq!(doc_peek_undo(&doc), None, "no undo step while the drag is in flight");
+    assert!(!ps.undo(&project), "undo waits for the drag to end");
     // The first idle panel frame ends the gesture.
     ps.apply_panel_actions(PanelActions::default(), &project);
-    assert_eq!(ps.history.undo_len(), 1, "one undo step for the whole drag");
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::GroupOpacity), "one undo step for the whole drag");
     ps.apply_panel_actions(PanelActions::default(), &project);
-    assert_eq!(ps.history.undo_len(), 1, "idle frames record nothing more");
 
     assert!(ps.undo(&project));
     assert_eq!(doc_group_meta(&doc), Some((true, 1.0)), "undo restores the pre-drag opacity");
+    assert_eq!(doc_peek_undo(&doc), None, "idle frames recorded nothing more");
 }
 
 /// The PS text eye writes the doc text node's `visible` (typing / export omit it), survives a
@@ -2472,7 +2347,7 @@ fn the_text_eye_writes_the_doc_node_and_survives_a_doc_sync() {
         .map(|n| n.visible);
     assert_eq!(disk_visible, Some(false), "the text save persisted the hidden node");
 
-    assert_eq!(ps.history.undo_len(), 1);
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::Visibility));
     assert!(ps.undo(&project));
     assert_eq!(text_visible_in_doc(&doc), Some(true), "undo shows the text again, in the doc");
     assert!(ps.text_layers[0].visible);
@@ -2592,7 +2467,7 @@ fn a_group_collapse_is_doc_owned_persisted_and_survives_a_page_return() {
     assert!(ps.stack.as_ref().and_then(|s| s.group_by_uid(G)).is_some_and(|g| g.collapsed));
     assert_eq!(disk_collapsed(&project), Some(true), "persisted at once");
     assert!(!ps.layers_dirty, "nothing left for a tab-switch flush to lose");
-    assert_eq!(ps.history.undo_len(), 0, "collapse is view state, never an undo step");
+    assert_eq!(doc_peek_undo(&doc), None, "collapse is view state, never an undo step");
 
     // The group eye's doc page save writes the doc groups, collapse included.
     ps.apply_group_op(GroupOp::ToggleGroupVisible(G.to_string()), &project);
@@ -2622,13 +2497,1032 @@ fn undo_skips_a_meta_entry_whose_group_was_deleted() {
         &project,
     );
     ps.apply_group_op(GroupOp::ToggleGroupVisible(G.to_string()), &project);
-    assert_eq!(ps.history.undo_len(), 2);
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::GroupVisibility));
     // The group is deleted elsewhere (structural, no undo entry).
     ps.edit_doc_node(0, |doc| doc.remove_group(0, G));
     assert!(ps.group_meta_value(G).is_none());
 
     assert!(ps.undo(&project), "one keypress reaches the text eye entry");
-    assert_eq!(ps.history.undo_len(), 0, "the orphan was skipped, the text entry undone");
+    assert!(!doc.lock().expect("doc lock").can_undo(), "the orphan was skipped, the text entry undone");
     let visible = find_node(&doc.lock().expect("doc lock"), T).map(|n| n.visible);
     assert_eq!(visible, Some(true), "the text eye was undone");
+}
+
+// ---------------------------------------------------------------------------------------
+// The chapter's shared layer history (`LayerDoc`) and the `Клин` routing.
+// ---------------------------------------------------------------------------------------
+
+/// The stack layer id of the doc raster `uid`.
+fn stack_raster_id(ps: &PsEditorTabState, uid: &str) -> LayerId {
+    ps.stack
+        .as_ref()
+        .and_then(|s| s.layers().iter().find(|l| l.kind == LayerKind::Raster && l.uid.to_string() == uid))
+        .map(|l| l.id)
+        .expect("the raster is projected onto the stack")
+}
+
+/// The doc base pixel 0 of raster `uid` on page 0.
+fn doc_base_pixel(doc: &Arc<Mutex<LayerDoc>>, uid: &str) -> Option<Color32> {
+    match &find_node(&doc.lock().expect("doc lock"), uid)?.body {
+        NodeBody::Raster { base_image, .. } => base_image.pixels.first().copied(),
+        NodeBody::Text { .. } | NodeBody::Surface(_) => None,
+    }
+}
+
+/// A raster pixel write records ONE doc `RasterPixels` step and leaves the clean model alone; undo
+/// restores the doc base AND the stack's `image` + `base_image` through the re-projection, redo
+/// brings the edit back.
+#[test]
+fn a_raster_pixel_edit_undoes_through_the_doc_and_reprojects() {
+    let dir = ScratchDir::new("pixel_undo");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let model = klin_model();
+    ps.set_overlays_model(Arc::clone(&model));
+    let revision_before = model.lock().expect("model lock").revision();
+    let r1 = stack_raster_id(&ps, R1);
+    if let Some(stack) = ps.stack.as_mut() {
+        stack.set_active(r1);
+    }
+    ps.tools = vec![Box::new(QueueingTool {
+        queued: vec![write_action([0, 0], solid(2, 2, Color32::BLUE), "region write")],
+        wants_panel: false,
+    })];
+    ps.active_tool_idx = 0;
+
+    assert!(ps.apply_tool_actions(&project));
+    assert_eq!(doc_base_pixel(&doc, R1), Some(Color32::BLUE), "the write reached the doc");
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::RasterPixels));
+    assert_eq!(model.lock().expect("model lock").revision(), revision_before, "a raster write spares the clean model");
+
+    assert!(ps.undo(&project));
+    assert_eq!(doc_base_pixel(&doc, R1), Some(Color32::RED), "undo restores the doc base");
+    let layer = ps.stack.as_ref().and_then(|s| s.layer(r1)).expect("raster resident");
+    assert_eq!(layer.image.pixels[0], Color32::RED, "the stack image is re-projected");
+    assert_eq!(layer.base_image.pixels[0], Color32::RED, "and its base");
+
+    assert!(ps.redo(&project));
+    assert_eq!(doc_base_pixel(&doc, R1), Some(Color32::BLUE));
+    let layer = ps.stack.as_ref().and_then(|s| s.layer(r1)).expect("raster resident");
+    assert_eq!(layer.image.pixels[0], Color32::BLUE);
+}
+
+/// ONE chronology: a `Клин` stroke, a layer edit, a second stroke — undo walks them newest first
+/// whatever layer is active, redo walks them back oldest first, and the doc and clean histories
+/// each move exactly when their entry is the chosen one.
+#[test]
+fn undo_and_redo_walk_strokes_and_layer_edits_in_one_chronology() {
+    let dir = ScratchDir::new("chronology");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let model = klin_model();
+    ps.set_overlays_model(Arc::clone(&model));
+    ps.last_overlay_revision = model.lock().expect("model lock").revision();
+    let clean = ps
+        .stack
+        .as_ref()
+        .and_then(|s| s.layers().iter().find(|l| l.kind == LayerKind::Clean).map(|l| l.id))
+        .expect("the clean base layer is always present");
+    let stroke = |ps: &mut PsEditorTabState, color: Color32| {
+        if let Some(stack) = ps.stack.as_mut() {
+            stack.set_active(clean);
+        }
+        ps.tools = vec![Box::new(QueueingTool {
+            queued: vec![write_action([0, 0], solid(2, 2, color), "region write")],
+            wants_panel: false,
+        })];
+        ps.active_tool_idx = 0;
+        assert!(ps.apply_tool_actions(&project));
+    };
+    let clean_pixel = |ps: &PsEditorTabState| ps.stack.as_ref().and_then(|s| s.layer(clean)).map(|l| l.image.pixels[0]);
+    let text_visible = |doc: &Arc<Mutex<LayerDoc>>| find_node(&doc.lock().expect("doc lock"), T).map(|n| n.visible);
+
+    stroke(&mut ps, Color32::RED);
+    ps.apply_panel_actions(PanelActions { toggle_visible_text: Some(0), ..Default::default() }, &project);
+    stroke(&mut ps, Color32::BLUE);
+    // A user raster active: the routing no longer depends on the active layer.
+    let r1 = stack_raster_id(&ps, R1);
+    if let Some(stack) = ps.stack.as_mut() {
+        stack.set_active(r1);
+    }
+    assert_eq!(text_visible(&doc), Some(false));
+
+    assert!(ps.undo(&project), "1st undo: the newest action, the second stroke");
+    assert_eq!(clean_pixel(&ps), Some(Color32::RED));
+    assert_eq!(text_visible(&doc), Some(false), "the layer edit is still applied");
+    assert!(ps.undo(&project), "2nd undo: the layer edit");
+    assert_eq!(text_visible(&doc), Some(true));
+    assert_eq!(clean_pixel(&ps), Some(Color32::RED), "the first stroke is still applied");
+    assert!(ps.undo(&project), "3rd undo: the first stroke");
+    assert_eq!(clean_pixel(&ps), Some(Color32::TRANSPARENT));
+    assert!(!ps.undo(&project), "nothing left");
+
+    assert!(ps.redo(&project), "1st redo: the first stroke");
+    assert_eq!(clean_pixel(&ps), Some(Color32::RED));
+    assert_eq!(text_visible(&doc), Some(true));
+    assert!(ps.redo(&project), "2nd redo: the layer edit");
+    assert_eq!(text_visible(&doc), Some(false));
+    assert_eq!(clean_pixel(&ps), Some(Color32::RED));
+    assert!(ps.redo(&project), "3rd redo: the second stroke");
+    assert_eq!(clean_pixel(&ps), Some(Color32::BLUE));
+    assert_eq!(
+        ps.last_overlay_revision,
+        model.lock().expect("model lock").revision(),
+        "this tab's own clean steps are adopted, so no reload follows"
+    );
+}
+
+/// A cleaning-tab stroke on top of the clean history is never undone from PS: the keypress takes the
+/// next PS action (here a layer edit), the cleaning stroke stays, and the notice explains why this
+/// tab's own stroke beneath it is out of reach.
+#[test]
+fn a_cleaning_tab_stroke_on_top_is_not_undone_from_ps() {
+    let dir = ScratchDir::new("foreign_clean");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let model = klin_model();
+    ps.set_overlays_model(Arc::clone(&model));
+    ps.tools = vec![Box::new(QueueingTool {
+        queued: vec![write_action([0, 0], solid(2, 2, Color32::RED), "region write")],
+        wants_panel: false,
+    })];
+    ps.active_tool_idx = 0;
+    assert!(ps.apply_tool_actions(&project), "a PS stroke");
+    ps.apply_panel_actions(PanelActions { toggle_visible_text: Some(0), ..Default::default() }, &project);
+    // The cleaning tab paints on top (an unstamped write).
+    assert!(model.lock().expect("model lock").replace_region(
+        0,
+        [2, 2],
+        ms_models::clean_overlays_model::RegionPx { x: 1, y: 1, w: 1, h: 1 },
+        &solid(1, 1, Color32::GREEN)
+    ));
+    let model_pixel = |x: u32, y: u32| model.lock().expect("model lock").overlay_rgba(0).map(|rgba| rgba.get_pixel(x, y).0);
+
+    assert!(ps.undo(&project), "the keypress takes the layer edit");
+    assert_eq!(find_node(&doc.lock().expect("doc lock"), T).map(|n| n.visible), Some(true));
+    assert_eq!(model_pixel(1, 1), Some([0, 255, 0, 255]), "the cleaning-tab stroke stays");
+    assert!(ps.history_notice.is_some(), "the notice explains the skipped stroke");
+    assert!(ps.history_status_lines().iter().any(|line| Some(line) == ps.history_notice.as_ref()), "and is shown");
+    assert!(!ps.undo(&project), "the PS stroke beneath the cleaning stroke is out of reach");
+    assert_eq!(model_pixel(0, 0), Some([255, 0, 0, 255]));
+}
+
+/// The pure chronology rule: undo takes the newer top, redo the older; a missing side yields the
+/// other.
+#[test]
+fn the_chronology_rule_orders_by_the_history_clock() {
+    use crate::history::{HistoryDir, HistorySource, next_history_source};
+    // A stroke stamped at clock 3 is newer than doc entry 3 and older than doc entry 4.
+    assert_eq!(next_history_source(HistoryDir::Undo, Some(3), Some(3)), Some(HistorySource::Clean));
+    assert_eq!(next_history_source(HistoryDir::Undo, Some(4), Some(3)), Some(HistorySource::Doc));
+    assert_eq!(next_history_source(HistoryDir::Redo, Some(3), Some(3)), Some(HistorySource::Doc));
+    assert_eq!(next_history_source(HistoryDir::Redo, Some(4), Some(3)), Some(HistorySource::Clean));
+    assert_eq!(next_history_source(HistoryDir::Undo, None, Some(0)), Some(HistorySource::Clean));
+    assert_eq!(next_history_source(HistoryDir::Redo, Some(1), None), Some(HistorySource::Doc));
+    assert_eq!(next_history_source(HistoryDir::Undo, None, None), None);
+}
+
+/// Lifecycle steps re-add at the recorded Z: deleting `R1` (z 0) and undoing brings it back below
+/// `R2` with its pixels; undoing a panel «add layer» removes it again; the deletion bookkeeping
+/// follows the doc's saves.
+#[test]
+fn layer_add_and_delete_undo_through_the_doc_at_their_z() {
+    let dir = ScratchDir::new("lifecycle_undo");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let r1 = stack_raster_id(&ps, R1);
+
+    ps.apply_panel_actions(PanelActions { remove_raster: Some(r1), ..Default::default() }, &project);
+    assert!(find_node(&doc.lock().expect("doc lock"), R1).is_none(), "deleted from the doc");
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::DeleteLayer));
+
+    assert!(ps.undo(&project));
+    {
+        let guard = doc.lock().expect("doc lock");
+        let z = |uid: &str| find_node(&guard, uid).map(|n| n.z);
+        assert_eq!(z(R1), Some(0), "re-added at its recorded Z");
+        assert!(z(R1) < z(R2));
+    }
+    assert_eq!(doc_base_pixel(&doc, R1), Some(Color32::RED), "with its pixels");
+    stack_raster_id(&ps, R1);
+    assert!(!ps.deleted_raster_uids.get(&0).is_some_and(|set| set.contains(R1)), "a re-added raster is not dropped again");
+
+    assert!(ps.redo(&project), "redo deletes it again");
+    assert!(find_node(&doc.lock().expect("doc lock"), R1).is_none());
+    assert!(ps.deleted_raster_uids.get(&0).is_some_and(|set| set.contains(R1)), "the doc's drop is mirrored");
+
+    let rasters_before = ps.stack.as_ref().map_or(0, LayerStack::raster_count);
+    ps.apply_panel_actions(PanelActions { add_layer: true, ..Default::default() }, &project);
+    assert_eq!(ps.stack.as_ref().map_or(0, LayerStack::raster_count), rasters_before + 1);
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::AddLayer));
+    assert!(ps.undo(&project));
+    assert_eq!(ps.stack.as_ref().map_or(0, LayerStack::raster_count), rasters_before, "undo removes the added layer");
+}
+
+/// A transform step on a raster whose stack layer is still `pixels_dirty` (painted, not yet
+/// persisted by a page flush) must still re-project its placement: the doc wins after an undo.
+#[test]
+fn a_geometry_undo_reprojects_a_pixels_dirty_raster() {
+    let dir = ScratchDir::new("geometry_undo");
+    let project = project_in(&dir);
+    // With a saver the doc node stays dirty until its save is acknowledged, like a painted raster.
+    let (mut ps, doc) = ps_on_doc_page(&project, true);
+    let r1 = stack_raster_id(&ps, R1);
+    let moved = TransformRec { cx: 9.0, cy: 4.0, rotation: 0.5, scale: 2.0 };
+    // A committed paint: the doc node and the stack layer are both dirty until a save is acknowledged
+    // (no ack is polled here) or the page is flushed.
+    let painted = solid(2, 2, Color32::BLUE);
+    assert!(ps.route_to_doc(0, &project, |doc| doc.set_raster_pixels(0, R1, painted.clone(), painted, Vec::new(), true)));
+    // What the transform tool's release does: the stack already holds the live placement, then the
+    // doc settles it as one step.
+    if let Some(layer) = ps.stack.as_mut().and_then(|s| s.layer_mut(r1)) {
+        layer.transform = rec_to_transform(moved);
+        layer.pixels_dirty = true;
+    }
+    assert!(ps.route_to_doc(0, &project, |doc| {
+        assert!(settle_layer_placement(doc, 0, R1, |current| PlacementIntent::Affine { transform: moved, deform: own_deform(current) }, true));
+    }));
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::Geometry));
+
+    assert!(ps.undo(&project));
+    let cx = |ps: &PsEditorTabState| ps.stack.as_ref().and_then(|s| s.layer(r1)).map(|l| l.transform.center.x);
+    assert_eq!(find_node(&doc.lock().expect("doc lock"), R1).map(|n| n.transform.cx), Some(1.0));
+    assert_eq!(cx(&ps), Some(1.0), "the stack follows the doc despite pixels_dirty");
+    assert!(ps.redo(&project));
+    assert_eq!(cx(&ps), Some(9.0));
+    let handle = doc.lock().expect("doc lock").saver_handle().expect("saver enabled");
+    assert!(handle.barrier_blocking().is_empty(), "every queued save landed before the scratch dir goes");
+}
+
+/// A settled placement equal to the doc's records nothing (a click without a move).
+#[test]
+fn an_unmoved_placement_records_no_step() {
+    let mut doc = LayerDoc::new();
+    doc.insert_decoded_page(0, DecodedPagePayload { nodes: vec![doc_node(R1, NodeKind::Raster, 0, false)], groups: Vec::new() });
+    let unchanged = |current: &NodeGeometry| PlacementIntent::Affine { transform: current.transform, deform: current.deform.clone() };
+    assert!(settle_layer_placement(&mut doc, 0, R1, unchanged, true));
+    assert!(!doc.can_undo());
+    assert!(!settle_layer_placement(&mut doc, 0, "missing", unchanged, true), "an absent node is refused");
+}
+
+/// One frame of canvas input at world point `at` (the test view maps screen == world).
+fn canvas_input(at: Pos2, pressed: bool, down: bool, released: bool) -> CanvasInput {
+    CanvasInput {
+        hover_pos: Some(at),
+        primary_down: down,
+        primary_pressed: pressed,
+        primary_released: released,
+        secondary_down: false,
+        middle_down: false,
+        space_down: false,
+        pointer_delta: Vec2::ZERO,
+        scroll_y: 0.0,
+        modifiers: egui::Modifiers::NONE,
+        cancel_pressed: false,
+        remove_point_pressed: false,
+    }
+}
+
+/// B2: a PS text drag is ONE undoable `Geometry` step: undo puts the text back in the doc and in
+/// the PS runtime, redo moves it again; a key press during the drag is refused.
+#[test]
+fn a_text_drag_is_one_undoable_step() {
+    let dir = ScratchDir::new("text_drag_undo");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let view = viewport::ViewTransform {
+        viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0)),
+        zoom: 1.0,
+        center_world: Vec2::splat(50.0),
+    };
+    assert!(ps.handle_text_layer_drag(&canvas_input(Pos2::new(1.0, 1.0), true, true, false), &view, true, &project));
+    assert!(ps.handle_text_layer_drag(&canvas_input(Pos2::new(5.0, 1.0), false, true, false), &view, true, &project));
+    assert!(!ps.undo(&project), "undo waits for the drag to end");
+    assert!(ps.handle_text_layer_drag(&canvas_input(Pos2::new(5.0, 1.0), false, false, true), &view, true, &project));
+    let doc_cx = |doc: &Arc<Mutex<LayerDoc>>| find_node(&doc.lock().expect("doc lock"), T).map(|n| n.transform.cx);
+    assert_eq!(doc_cx(&doc), Some(5.0), "the release settled the drag into the doc");
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::Geometry));
+
+    assert!(ps.undo(&project));
+    assert_eq!(doc_cx(&doc), Some(1.0));
+    assert_eq!(ps.text_layers[0].center().x, 1.0, "the PS runtime is re-projected");
+    assert!(ps.redo(&project));
+    assert_eq!(doc_cx(&doc), Some(5.0));
+}
+
+/// The history is the chapter's, not the page session's: leaving the page keeps it.
+#[test]
+fn a_page_switch_keeps_the_history() {
+    let dir = ScratchDir::new("page_switch_history");
+    let mut project = project_in(&dir);
+    project.pages = vec![
+        ms_project::Page { idx: 0, path: dir.0.join("0.png") },
+        ms_project::Page { idx: 1, path: dir.0.join("1.png") },
+    ];
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    ps.apply_panel_actions(PanelActions { toggle_visible_text: Some(0), ..Default::default() }, &project);
+    ps.request_page(&project, 1);
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::Visibility), "the step survives the switch");
+}
+
+// ---------------------------------------------------------------------------------------
+// H1: an inactive / stale PS persists its pages from the doc, never from its stack.
+// ---------------------------------------------------------------------------------------
+
+/// The staging manifest's raster `uid` of page 0, if present.
+fn disk_raster(project: &ProjectData, uid: &str) -> Option<persist::RasterLayerIn> {
+    persist::load_page_rasters(&project.paths.unsaved_layers_dir, None, 0)
+        .expect("read staging")
+        .layers
+        .into_iter()
+        .find(|l| l.uid == uid)
+}
+
+/// A doc undo the PS tab never projected (made in the typing tab, PS not drawn).
+fn doc_side_undo(doc: &Arc<Mutex<LayerDoc>>, project: &ProjectData) {
+    doc.lock()
+        .expect("doc lock")
+        .undo(&project.paths.unsaved_layers_dir, Some(&project.paths.layers_dir))
+        .expect("the undo applies")
+        .expect("there was a step");
+}
+
+/// A PS move undone in the typing tab: a later PS flush (save-to-project, page op) of the stale,
+/// unprojected stack writes the UNDONE placement, as the doc holds it.
+#[test]
+fn a_ps_flush_after_a_doc_side_geometry_undo_writes_the_undone_placement() {
+    let dir = ScratchDir::new("h1_geometry");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let r1 = stack_raster_id(&ps, R1);
+    let moved = TransformRec { cx: 9.0, cy: 4.0, rotation: 0.0, scale: 1.0 };
+    if let Some(layer) = ps.stack.as_mut().and_then(|s| s.layer_mut(r1)) {
+        layer.transform = rec_to_transform(moved);
+    }
+    assert!(ps.route_to_doc(0, &project, |doc| {
+        assert!(settle_layer_placement(doc, 0, R1, |current| PlacementIntent::Affine { transform: moved, deform: own_deform(current) }, true));
+    }));
+    doc_side_undo(&doc, &project);
+    assert_eq!(ps.stack.as_ref().and_then(|s| s.layer(r1)).map(|l| l.transform.center.x), Some(9.0), "the stack is stale");
+
+    ps.flush_layers(&project);
+    assert_eq!(disk_raster(&project, R1).map(|l| l.transform.cx), Some(1.0), "disk holds the undone placement");
+    assert_eq!(find_node(&doc.lock().expect("doc lock"), R1).map(|n| n.transform.cx), Some(1.0));
+}
+
+/// A PS paint undone in the typing tab: the flush writes the undone pixels, and the next projection
+/// adopts them although the paint has not been acknowledged by a saver.
+#[test]
+fn a_ps_flush_after_a_doc_side_pixel_undo_writes_the_undone_pixels() {
+    let dir = ScratchDir::new("h1_pixels");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let r1 = stack_raster_id(&ps, R1);
+    if let Some(stack) = ps.stack.as_mut() {
+        stack.set_active(r1);
+    }
+    ps.tools = vec![Box::new(QueueingTool {
+        queued: vec![write_action([0, 0], solid(2, 2, Color32::BLUE), "region write")],
+        wants_panel: false,
+    })];
+    ps.active_tool_idx = 0;
+    assert!(ps.apply_tool_actions(&project));
+    doc_side_undo(&doc, &project);
+
+    ps.flush_layers(&project);
+    assert_eq!(disk_raster(&project, R1).map(|l| l.image.pixels[0]), Some(Color32::RED), "disk holds the undone pixels");
+    ps.refresh_view_if_doc_version_changed();
+    let layer = ps.stack.as_ref().and_then(|s| s.layer(r1)).expect("raster resident");
+    assert_eq!(layer.image.pixels[0], Color32::RED, "the projection adopts the doc");
+    assert!(!layer.pixels_dirty, "a projected layer owes nothing locally");
+}
+
+/// A PS-added raster dropped by a typing-side undo is not re-written by a later PS flush.
+#[test]
+fn a_raster_dropped_by_a_doc_side_undo_is_not_rewritten_by_a_ps_flush() {
+    let dir = ScratchDir::new("h1_drop");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let before: BTreeSet<String> = ps
+        .stack
+        .as_ref()
+        .map(|s| s.layers().iter().filter(|l| l.kind == LayerKind::Raster).map(|l| l.uid.to_string()).collect())
+        .unwrap_or_default();
+    ps.apply_panel_actions(PanelActions { add_layer: true, ..Default::default() }, &project);
+    let added = ps
+        .stack
+        .as_ref()
+        .and_then(|s| s.layers().iter().find(|l| l.kind == LayerKind::Raster && !before.contains(&l.uid.to_string())).map(|l| l.uid.to_string()))
+        .expect("the new raster");
+    assert!(disk_raster(&project, &added).is_some(), "the add was persisted");
+    doc_side_undo(&doc, &project);
+    assert!(disk_raster(&project, &added).is_none(), "the doc undo dropped it");
+
+    ps.flush_layers(&project);
+    assert!(disk_raster(&project, &added).is_none(), "the stale stack did not resurrect it");
+}
+
+/// The pre-existing variant: an ordinary typing-side move of a raster the PS editor holds is not
+/// overwritten by a PS flush of its stale stack.
+#[test]
+fn a_ps_flush_keeps_an_ordinary_typing_side_edit() {
+    let dir = ScratchDir::new("h1_typing_edit");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    {
+        let mut guard = doc.lock().expect("doc lock");
+        guard.set_transform(0, R2, TransformRec { cx: 7.0, cy: 1.0, rotation: 0.0, scale: 1.0 });
+        guard
+            .enqueue_page_save(0, &project.paths.unsaved_layers_dir, Some(&project.paths.layers_dir))
+            .expect("typing-side save");
+    }
+    ps.flush_layers(&project);
+    assert_eq!(disk_raster(&project, R2).map(|l| l.transform.cx), Some(7.0));
+}
+
+// ---------------------------------------------------------------------------------------
+// M2: copy / cut / rasterize record their adds; M3: effects renders vs undo.
+// ---------------------------------------------------------------------------------------
+
+/// A copy records its add; a cut records the source's pixel change and the add, and undoing both
+/// restores the source pixels in the doc.
+#[test]
+fn copy_and_cut_record_their_steps() {
+    let dir = ScratchDir::new("m2_clip");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let r1 = stack_raster_id(&ps, R1);
+    let mut selection = Selection::empty(2, 2);
+    selection.set_rect(0, 0, 2, 2);
+    ps.selection = Some(selection.clone());
+    ps.perform_clip(ClipMode::Copy, &[r1], &project);
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::AddLayer), "the copy is a recorded add");
+    assert!(ps.undo(&project));
+    assert_eq!(doc_peek_undo(&doc), None, "undoing the copy leaves nothing else");
+
+    ps.selection = Some(selection);
+    ps.perform_clip(ClipMode::Cut, &[r1], &project);
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::AddLayer));
+    assert!(ps.undo(&project), "the cut's add");
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::RasterPixels), "then the cut's pixel change");
+    assert_ne!(doc_base_pixel(&doc, R1), Some(Color32::RED), "the source was cleared");
+    assert!(ps.undo(&project));
+    assert_eq!(doc_base_pixel(&doc, R1), Some(Color32::RED), "the source pixels are back");
+}
+
+/// A rasterize records the text's removal and the raster's add: two undo steps bring the text back.
+#[test]
+fn a_rasterize_records_both_halves() {
+    let dir = ScratchDir::new("m2_rasterize");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    ps.apply_text_layer_op(0, TextLayerOp::Rasterize, &project);
+    assert!(find_node(&doc.lock().expect("doc lock"), T).is_none(), "the text left the doc");
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::AddLayer));
+    assert!(ps.undo(&project));
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::DeleteLayer));
+    assert!(ps.undo(&project));
+    assert!(find_node(&doc.lock().expect("doc lock"), T).is_some(), "the text is back");
+}
+
+/// Undo waits while an effects render is in flight; a render that lands after the layer moved is
+/// dropped instead of writing its job-start placement back.
+#[test]
+fn effects_renders_do_not_race_an_undo() {
+    let dir = ScratchDir::new("m3_effects");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    ps.apply_panel_actions(PanelActions { toggle_visible_text: Some(0), ..Default::default() }, &project);
+    let (_tx, rx) = mpsc::channel::<Result<PsRasterEffectsResult, String>>();
+    ps.raster_effects_state = Some(rx);
+    assert!(!ps.undo(&project), "undo waits for the render");
+    ps.raster_effects_state = None;
+
+    let r1 = stack_raster_id(&ps, R1);
+    let base_t = ps.stack.as_ref().and_then(|s| s.layer(r1)).map(|l| l.transform).expect("raster resident");
+    let moved = TransformRec { cx: 6.0, cy: 1.0, rotation: 0.0, scale: 1.0 };
+    assert!(ps.route_to_doc(0, &project, |doc| {
+        assert!(settle_layer_placement(doc, 0, R1, |current| PlacementIntent::Affine { transform: moved, deform: own_deform(current) }, true));
+    }));
+    let result = PsRasterEffectsResult {
+        page_idx: 0,
+        uid: R1.to_string(),
+        id: r1,
+        new_image: solid(4, 4, Color32::GREEN),
+        origin: [1, 1],
+        base_size: [2, 2],
+        base_t,
+        effects: vec![serde_json::json!({"type": "stroke"})],
+    };
+    ps.apply_ps_raster_effects_result(result, &project);
+    let guard = doc.lock().expect("doc lock");
+    let node = find_node(&guard, R1).expect("raster in the doc");
+    assert_eq!(node.transform.cx, 6.0, "the newer placement stands");
+    assert!(matches!(&node.body, NodeBody::Raster { effects, .. } if effects.is_empty()), "the stale render was dropped");
+}
+
+// ---------------------------------------------------------------------------------------
+// L6: an open brush stroke is committed before any persist; L7: a new PS edit ends both redos.
+// ---------------------------------------------------------------------------------------
+
+/// Paints one brush stamp at `at` on the ACTIVE layer of `ps` and leaves the stroke OPEN (button
+/// still held), exactly as `draw_canvas` would between frames: the brush becomes the active tool and
+/// the stroke union is recorded.
+fn open_brush_stroke(ps: &mut PsEditorTabState, at: Pos2) {
+    let mut brush = BrushTool::default();
+    assert!(brush.set_diameter(5));
+    let outcome = {
+        let stack = ps.stack.as_mut().expect("page resident");
+        let page_size = stack.size();
+        let mut selection = None;
+        let mut ctx = PsToolContext {
+            active_layer_bound: false,
+            page_idx: stack.page_idx(),
+            page_size,
+            pointer_image: Some(at),
+            pointer_in_viewport: true,
+            primary_pressed: true,
+            primary_down: true,
+            primary_released: false,
+            secondary_down: false,
+            pointer_delta: Vec2::ZERO,
+            modifiers: egui::Modifiers::default(),
+            cancel_pressed: false,
+            remove_point_pressed: false,
+            view: viewport::ViewTransform {
+                viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(64.0)),
+                zoom: 1.0,
+                center_world: Vec2::splat(32.0),
+            },
+            stack,
+            selection: &mut selection,
+        };
+        brush.interact(&mut ctx)
+    };
+    assert!(brush.gesture_in_flight(), "the stroke is still open");
+    ps.tools = vec![Box::new(brush)];
+    ps.active_tool_idx = 0;
+    ps.apply_tool_outcome(outcome);
+    ps.brush_stroke_dirty = outcome.dirty;
+    assert!(ps.brush_stroke_dirty.is_some(), "the stamp painted");
+}
+
+/// An open stroke at a flush (tab leave, exit, save, page op): it is committed first — the disk holds
+/// it and it is one undo step — instead of being lost by the doc-sourced persist.
+#[test]
+fn a_flush_commits_an_open_brush_stroke_first() {
+    for if_dirty in [false, true] {
+        let dir = ScratchDir::new("l6_open_stroke");
+        let project = project_in(&dir);
+        let (mut ps, doc) = ps_on_doc_page(&project, false);
+        let r1 = stack_raster_id(&ps, R1);
+        if let Some(stack) = ps.stack.as_mut() {
+            stack.set_active(r1);
+        }
+        let painted = |ps: &PsEditorTabState| ps.stack.as_ref().and_then(|s| s.layer(r1)).map(|l| l.image.pixels.clone());
+        open_brush_stroke(&mut ps, Pos2::new(1.0, 1.0));
+        let stroke_pixels = painted(&ps).expect("raster resident");
+        assert_ne!(stroke_pixels, vec![Color32::RED; 4], "the stamp changed the layer");
+        assert!(ps.has_deferred_layer_edits(), "an open stroke is unsaved work");
+
+        if if_dirty {
+            ps.flush_layers_if_dirty(&project);
+        } else {
+            ps.flush_layers(&project);
+        }
+        assert!(ps.brush_stroke_dirty.is_none(), "the stroke was committed");
+        assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::RasterPixels), "as one undo step");
+        assert_eq!(disk_raster(&project, R1).map(|l| l.image.pixels), Some(stroke_pixels), "the disk holds the stroke");
+        assert!(!ps.has_deferred_layer_edits());
+    }
+}
+
+/// Undo a PS `Клин` stroke, then make a NEW PS layer edit: the stroke's redo is gone.
+#[test]
+fn a_new_ps_layer_edit_ends_the_clean_redo() {
+    let dir = ScratchDir::new("l7_doc_after_clean");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let model = klin_model();
+    ps.set_overlays_model(Arc::clone(&model));
+    ps.tools = vec![Box::new(QueueingTool {
+        queued: vec![write_action([0, 0], solid(2, 2, Color32::RED), "region write")],
+        wants_panel: false,
+    })];
+    ps.active_tool_idx = 0;
+    assert!(ps.apply_tool_actions(&project));
+    assert!(ps.undo(&project), "the stroke is undone");
+    ps.apply_panel_actions(PanelActions { toggle_visible_text: Some(0), ..Default::default() }, &project);
+    assert!(!model.lock().expect("model lock").can_redo_overlay_history(), "the stroke's redo ended");
+    assert!(!ps.redo(&project), "nothing to redo after a new edit");
+    assert_eq!(find_node(&doc.lock().expect("doc lock"), T).map(|n| n.visible), Some(false));
+}
+
+/// Undo a PS layer edit, then paint a NEW `Клин` stroke: the layer edit's redo is gone.
+#[test]
+fn a_new_ps_stroke_ends_the_doc_redo() {
+    let dir = ScratchDir::new("l7_clean_after_doc");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let model = klin_model();
+    ps.set_overlays_model(Arc::clone(&model));
+    ps.apply_panel_actions(PanelActions { toggle_visible_text: Some(0), ..Default::default() }, &project);
+    assert!(ps.undo(&project), "the layer edit is undone");
+    ps.tools = vec![Box::new(QueueingTool {
+        queued: vec![write_action([0, 0], solid(2, 2, Color32::RED), "region write")],
+        wants_panel: false,
+    })];
+    ps.active_tool_idx = 0;
+    assert!(ps.apply_tool_actions(&project));
+    assert!(!doc.lock().expect("doc lock").can_redo(), "the layer edit's redo ended");
+    assert!(!ps.redo(&project));
+    assert_eq!(find_node(&doc.lock().expect("doc lock"), T).map(|n| n.visible), Some(true));
+}
+
+/// A typing-side edit (recorded in the doc, not from PS) leaves this tab's `Клин` redo alone.
+#[test]
+fn a_typing_side_edit_keeps_the_clean_redo() {
+    let dir = ScratchDir::new("l7_typing_edit");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let model = klin_model();
+    ps.set_overlays_model(Arc::clone(&model));
+    ps.tools = vec![Box::new(QueueingTool {
+        queued: vec![write_action([0, 0], solid(2, 2, Color32::RED), "region write")],
+        wants_panel: false,
+    })];
+    ps.active_tool_idx = 0;
+    assert!(ps.apply_tool_actions(&project));
+    assert!(ps.undo(&project));
+    {
+        let mut guard = doc.lock().expect("doc lock");
+        guard.set_opacity(0, R2, 0.5);
+        guard.record_edit(LayerEditOp::Opacity { page: 0, uid: R2.into(), before: 1.0, after: 0.5 });
+    }
+    assert!(ps.redo(&project), "the PS stroke is still redoable");
+    let rgba = model.lock().expect("model lock").overlay_rgba(0).map(|rgba| rgba.get_pixel(0, 0).0);
+    assert_eq!(rgba, Some([255, 0, 0, 255]));
+}
+
+// ---------------------------------------------------------------------------------------
+// Transformation layers (surfaces): listed, never drawn, placements resolved by the doc.
+// ---------------------------------------------------------------------------------------
+
+use ms_models::layer_model::manifest::{DeformRec, HomographyRec, SurfaceMappingRec, SurfaceTransformKind};
+use ms_models::layer_model::surface::{SurfaceBody, SurfaceSpec};
+
+/// Uid of the test transformation layer.
+const S: &str = "00000000-0000-4000-8000-0000000000ee";
+
+/// The axis-aligned 20x20 page square `[0, 20]²` every test surface covers, clockwise from
+/// top-left. Its flat space is `[0, 10]²` (`uv = page / 2`): affine, so no point is beyond the
+/// horizon, and a move in (u, v) is told apart from the same move in page px.
+const SURFACE_QUAD: [[f32; 2]; 4] = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+
+fn surface_mapping() -> SurfaceMappingRec {
+    SurfaceMappingRec::Homography(HomographyRec { quad_px: SURFACE_QUAD, uv_size: [10.0, 10.0] })
+}
+
+/// A doc transformation-layer node `uid` at unified `z` covering [`SURFACE_QUAD`].
+pub(crate) fn surface_node(uid: &str, z: u32) -> LayerNode {
+    let source = ms_models::layer_model::manifest::SurfaceSourceRec { points: ms_models::layer_model::surface::source::rectangle(10.0, 10.0), display_px: [30.0, 0.0] };
+    let body = SurfaceBody { outline_px: SURFACE_QUAD.to_vec(), mapping: surface_mapping(), source: Some(source), transform_kind: SurfaceTransformKind::Raster };
+    let mut node = LayerNode::new_surface(uid, uid, true, body);
+    node.z = z;
+    node
+}
+
+/// Adds transformation layer [`S`] on top of page 0 (as the typing tab does: one recorded step)
+/// and re-projects the tab.
+fn add_test_surface(ps: &mut PsEditorTabState, doc: &Arc<Mutex<LayerDoc>>) {
+    {
+        let mut guard = doc.lock().expect("doc lock");
+        let spec = SurfaceSpec {
+            uid: S.to_owned(),
+            name: "Surface".to_owned(),
+            quad_px: SURFACE_QUAD,
+            // The flat space `[0, 10]²` is the source box.
+            source_points: ms_models::layer_model::surface::source::rectangle(10.0, 10.0),
+            display_px: None,
+            transform_kind: SurfaceTransformKind::Raster,
+        };
+        let op = guard.add_surface(0, spec).expect("the surface is valid");
+        guard.record_edit(op);
+    }
+    ps.sync_view_from_doc(0);
+}
+
+/// The doc binding of node `uid` on page 0 (the uid of the surface it follows).
+fn doc_binding(doc: &Arc<Mutex<LayerDoc>>, uid: &str) -> Option<String> {
+    find_node(&doc.lock().expect("doc lock"), uid).and_then(|n| n.surface_binding.as_ref().map(|b| b.surface_uid.clone()))
+}
+
+/// Binds raster `R1` to [`S`] through the doc's placement entry point (unchanged placement) and
+/// re-projects; returns its materialized mesh as the stack now holds it.
+fn bind_r1(ps: &mut PsEditorTabState, doc: &Arc<Mutex<LayerDoc>>) -> Option<DeformRec> {
+    {
+        let mut guard = doc.lock().expect("doc lock");
+        let transform = find_node(&guard, R1).map(|n| n.transform).expect("R1 is resident");
+        guard.set_layer_placement(0, R1, PlacementIntent::Affine { transform, deform: None }).expect("R1 is placeable");
+    }
+    ps.sync_view_from_doc(0);
+    assert_eq!(doc_binding(doc, R1).as_deref(), Some(S), "R1 lies on the surface, so it binds");
+    let r1 = stack_raster_id(ps, R1);
+    ps.stack.as_ref().and_then(|s| s.layer(r1)).and_then(|l| l.deform.clone())
+}
+
+/// The panel lists the transformation layer at its own Z (it was added on top), without a
+/// selection key, and the composite builds nothing for it; ▼ moves it through the structural band
+/// reorder, in the doc and in the order persisted to staging.
+#[test]
+fn the_tree_lists_a_surface_row_at_its_z_and_reorders_it() {
+    let dir = ScratchDir::new("surface_row");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    add_test_surface(&mut ps, &doc);
+    assert_eq!(ps.surfaces, vec![tree::PsSurfaceRow { uid: S.to_owned(), name: "Surface".to_owned() }]);
+
+    let kinds = |ps: &PsEditorTabState| -> Vec<String> {
+        ps.build_panel_rows()
+            .iter()
+            .filter_map(|row| match row {
+                PanelRow::Leaf(leaf) => match leaf.kind {
+                    tree::LeafKind::Surface(_) => {
+                        assert!(leaf.sel.is_none(), "a surface row is not selectable");
+                        Some("surface".to_owned())
+                    }
+                    tree::LeafKind::Text(_) => Some("text".to_owned()),
+                    tree::LeafKind::Raster(_) => Some("raster".to_owned()),
+                    tree::LeafKind::Base(_) => None,
+                },
+                PanelRow::Group(_) => None,
+            })
+            .collect()
+    };
+    assert_eq!(kinds(&ps), vec!["surface", "text", "raster", "raster"], "top-to-bottom, the surface on top");
+
+    ps.apply_panel_actions(PanelActions { move_surface: Some((S.to_owned(), false)), ..Default::default() }, &project);
+    assert_eq!(kinds(&ps), vec!["text", "surface", "raster", "raster"], "▼ moved it below the text");
+    {
+        let guard = doc.lock().expect("doc lock");
+        let z = |uid: &str| find_node(&guard, uid).map(|n| n.z);
+        assert!(z(S) < z(T) && z(S) > z(R2), "the doc took the same order");
+    }
+    assert_eq!(disk_band_uids(&project), vec![R1.to_owned(), R2.to_owned(), S.to_owned(), T.to_owned()], "the staging order carries the surface");
+}
+
+/// A PS text drag released on a transformation layer binds the text there (the doc resolves the
+/// binding and materializes the warp); undoing the drag restores the unbound placement.
+#[test]
+fn a_text_drag_released_on_a_surface_binds_it() {
+    let dir = ScratchDir::new("surface_text_drag");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    add_test_surface(&mut ps, &doc);
+    let view = viewport::ViewTransform {
+        viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0)),
+        zoom: 1.0,
+        center_world: Vec2::splat(50.0),
+    };
+    assert!(ps.handle_text_layer_drag(&canvas_input(Pos2::new(1.0, 1.0), true, true, false), &view, true, &project));
+    assert!(ps.handle_text_layer_drag(&canvas_input(Pos2::new(5.0, 1.0), false, true, false), &view, true, &project));
+    assert!(ps.handle_text_layer_drag(&canvas_input(Pos2::new(5.0, 1.0), false, false, true), &view, true, &project));
+
+    assert_eq!(doc_binding(&doc, T).as_deref(), Some(S), "released on the surface: bound");
+    assert!(find_node(&doc.lock().expect("doc lock"), T).is_some_and(|n| n.deform.is_some()), "materialized");
+    assert!(ps.text_layers[0].has_deform(), "the PS runtime draws it through the materialized mesh");
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::Geometry));
+
+    assert!(ps.undo(&project));
+    assert_eq!(doc_binding(&doc, T), None, "undo restores the unbound placement");
+    assert!(!ps.text_layers[0].has_deform());
+}
+
+/// A deform-tool edit of a BOUND raster makes the edited mesh its own: own mesh and binding are
+/// mutually exclusive, so the layer is unbound. Undo restores the binding and its materialized mesh;
+/// a deform click that changed nothing never unbinds.
+#[test]
+fn a_deform_tool_edit_unbinds_and_undo_restores_the_binding() {
+    let dir = ScratchDir::new("surface_deform");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    add_test_surface(&mut ps, &doc);
+    let materialized = bind_r1(&mut ps, &doc).expect("a bound warp-enabled raster carries a mesh");
+    let r1 = stack_raster_id(&ps, R1);
+    if let Some(stack) = ps.stack.as_mut() {
+        stack.set_active(r1);
+    }
+
+    // A click without a handle drag: nothing written, still bound, no step.
+    let undo_before = doc_peek_undo(&doc);
+    ps.deform_gesture_before = Some((R1.to_owned(), Some(materialized.clone())));
+    ps.commit_deform_gesture(0, &project);
+    assert_eq!(doc_binding(&doc, R1).as_deref(), Some(S), "an unchanged mesh keeps the binding");
+    assert_eq!(doc_peek_undo(&doc), undo_before, "and records nothing");
+
+    // A real handle drag.
+    let mut edited = materialized.clone();
+    if let Some(point) = edited.points_px.first_mut() {
+        point[0] -= 0.5;
+    }
+    if let Some(layer) = ps.stack.as_mut().and_then(|s| s.layer_mut(r1)) {
+        layer.deform = Some(edited.clone());
+    }
+    ps.deform_gesture_before = Some((R1.to_owned(), Some(materialized.clone())));
+    ps.commit_deform_gesture(0, &project);
+    assert_eq!(doc_binding(&doc, R1), None, "an own mesh unbinds");
+    assert!(find_node(&doc.lock().expect("doc lock"), R1).is_some_and(|n| deform_eq(&n.deform, &Some(edited.clone()))), "the edited mesh is kept");
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::Geometry));
+
+    assert!(ps.undo(&project));
+    assert_eq!(doc_binding(&doc, R1).as_deref(), Some(S), "undo restores the binding");
+    assert!(find_node(&doc.lock().expect("doc lock"), R1).is_some_and(|n| deform_eq(&n.deform, &Some(materialized.clone()))), "and its materialized mesh");
+    let stack_mesh = ps.stack.as_ref().and_then(|s| s.layer(r1)).and_then(|l| l.deform.clone());
+    assert!(deform_eq(&stack_mesh, &Some(materialized)), "the stack follows");
+}
+
+/// A transform-tool settle of a raster that ends off every surface leaves it unbound, and one
+/// that ends on the surface binds it: the settle goes through the doc's placement rule, never a
+/// verbatim (unbinding) geometry write.
+#[test]
+fn a_transform_settle_resolves_the_binding_in_the_doc() {
+    let dir = ScratchDir::new("surface_transform");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    add_test_surface(&mut ps, &doc);
+    let r1 = stack_raster_id(&ps, R1);
+    if let Some(stack) = ps.stack.as_mut() {
+        stack.set_active(r1);
+    }
+    let settle_at = |ps: &mut PsEditorTabState, cx: f32| {
+        let before = ps.stack.as_ref().and_then(|s| s.layer(r1)).map(|l| l.transform).expect("R1 is on the stack");
+        if let Some(layer) = ps.stack.as_mut().and_then(|s| s.layer_mut(r1)) {
+            layer.transform.center.x = cx;
+        }
+        ps.transform_gesture_before = Some((R1.to_owned(), before));
+        ps.commit_transform_gesture(0, &project);
+    };
+    settle_at(&mut ps, 50.0);
+    assert_eq!(doc_binding(&doc, R1), None, "off the surface: unbound");
+    settle_at(&mut ps, 5.0);
+    assert_eq!(doc_binding(&doc, R1).as_deref(), Some(S), "dropped on the surface: bound");
+    assert!(ps.undo(&project));
+    assert_eq!(doc_binding(&doc, R1), None, "undo restores the previous (unbound) placement");
+}
+
+/// The doc binding of node `uid` on page 0 as `(surface uid, u, v, rotation)`.
+fn doc_flat_placement(doc: &Arc<Mutex<LayerDoc>>, uid: &str) -> Option<(String, f32, f32, f32)> {
+    find_node(&doc.lock().expect("doc lock"), uid)
+        .and_then(|n| n.surface_binding.as_ref().map(|b| (b.surface_uid.clone(), b.u, b.v, b.rotation)))
+}
+
+/// Binds node `uid` (at its current placement) to [`S`] through the doc and re-projects.
+fn bind_node(ps: &mut PsEditorTabState, doc: &Arc<Mutex<LayerDoc>>, uid: &str) {
+    {
+        let mut guard = doc.lock().expect("doc lock");
+        let transform = find_node(&guard, uid).map(|n| n.transform).expect("the node is resident");
+        guard.set_layer_placement(0, uid, PlacementIntent::Affine { transform, deform: None }).expect("placeable");
+    }
+    ps.sync_view_from_doc(0);
+    assert_eq!(doc_binding(doc, uid).as_deref(), Some(S));
+}
+
+/// Merge-down composites each participant AS DRAWN: a raster bound to a transformation layer
+/// through its materialized warp, a raster with its own mesh through that mesh (both used to be
+/// sampled through the bare affine transform). The merged lower layer is a flat, page-sized
+/// identity layer without a mesh and without a binding.
+#[test]
+fn merge_down_composites_through_meshes_and_unbinds() {
+    let dir = ScratchDir::new("surface_merge");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    // A 16x16 page, so the meshes have room (`ps_on_doc_page`'s stack is 2x2).
+    let page = [16, 16];
+    ps.stack = Some(LayerStack::new(0, page, filled(page, Color32::TRANSPARENT), filled(page, Color32::TRANSPARENT)));
+    ps.sync_view_from_doc(0);
+    add_test_surface(&mut ps, &doc);
+    // R1 (red, 2x2 at centre (1,1)) bound: in flat space it is 2x2, i.e. 4x4 page px over [-1, 3]².
+    bind_node(&mut ps, &doc, R1);
+    // R2 (green) with its OWN mesh over [8, 12] x [4, 8], far from its affine footprint [0, 2]².
+    let green = solid(2, 2, Color32::GREEN);
+    {
+        let mut guard = doc.lock().expect("doc lock");
+        guard.set_raster_pixels(0, R2, green.clone(), green, Vec::new(), true);
+        let own = DeformRec { cols: 2, rows: 2, points_px: vec![[8.0, 4.0], [12.0, 4.0], [8.0, 8.0], [12.0, 8.0]] };
+        let transform = find_node(&guard, R2).map(|n| n.transform).expect("R2 is resident");
+        guard.set_layer_placement(0, R2, PlacementIntent::Affine { transform, deform: Some(own) }).expect("placeable");
+    }
+    ps.sync_view_from_doc(0);
+    let r2 = stack_raster_id(&ps, R2);
+
+    assert!(ps.merge_down(r2, &project));
+
+    let guard = doc.lock().expect("doc lock");
+    assert!(find_node(&guard, R2).is_none(), "the upper layer is gone");
+    let merged = find_node(&guard, R1).expect("the lower layer stays");
+    assert!(merged.surface_binding.is_none(), "unbound");
+    assert!(merged.deform.is_none(), "no mesh");
+    let NodeBody::Raster { base_image, .. } = &merged.body else {
+        panic!("R1 is a raster");
+    };
+    assert_eq!(base_image.size, page, "page-sized");
+    let at = |x: usize, y: usize| base_image.pixels[y * page[0] + x];
+    // The bound warp covers page px 0..=2 (centres inside [-1, 3]); the affine 2x2 would stop at 1.
+    assert_eq!(at(0, 0), Color32::RED);
+    assert_eq!(at(2, 2), Color32::RED, "drawn through the materialized warp, not the transform");
+    assert_eq!(at(3, 3), Color32::TRANSPARENT);
+    // The own mesh lands at x 8..=11, y 4..=7; nothing at its affine footprint's free pixels.
+    assert_eq!(at(8, 4), Color32::GREEN);
+    assert_eq!(at(11, 7), Color32::GREEN, "drawn through its own mesh");
+    assert_eq!(at(12, 8), Color32::TRANSPARENT);
+    assert_eq!(at(5, 5), Color32::TRANSPARENT);
+}
+
+/// A PS text drag of a BOUND text moves it in the surface's flat space (the pointer's travel in
+/// (u, v), here half the page px), keeps it bound and warped; undo restores the flat placement; a
+/// drag that ends off the surface unbinds it (the doc's rule), placed flat where it was dropped.
+#[test]
+fn a_bound_text_drags_in_flat_space_and_unbinds_off_the_surface() {
+    let dir = ScratchDir::new("surface_bound_text");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    add_test_surface(&mut ps, &doc);
+    bind_node(&mut ps, &doc, T);
+    assert!(ps.text_layers[0].has_deform(), "a bound warped text carries the materialized mesh");
+    let view = viewport::ViewTransform {
+        viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0)),
+        zoom: 1.0,
+        center_world: Vec2::splat(50.0),
+    };
+    let drag = |ps: &mut PsEditorTabState, to: Pos2| {
+        assert!(ps.handle_text_layer_drag(&canvas_input(Pos2::new(1.0, 1.0), true, true, false), &view, true, &project), "a bound text is draggable");
+        assert!(ps.handle_text_layer_drag(&canvas_input(to, false, true, false), &view, true, &project));
+        assert!(ps.handle_text_layer_drag(&canvas_input(to, false, false, true), &view, true, &project));
+    };
+    let start = doc_flat_placement(&doc, T).expect("bound");
+    drag(&mut ps, Pos2::new(5.0, 1.0));
+    let moved = doc_flat_placement(&doc, T).expect("still bound");
+    assert_eq!(moved.0, S);
+    assert!((moved.1 - (start.1 + 2.0)).abs() < 1e-4, "4 page px are 2 flat units: {moved:?}");
+    assert!((moved.2 - start.2).abs() < 1e-4);
+    assert!(find_node(&doc.lock().expect("doc lock"), T).is_some_and(|n| n.deform.is_some() && (n.transform.cx - 5.0).abs() < 1e-3));
+    assert_eq!(doc_peek_undo(&doc), Some(LayerEditKind::Geometry));
+
+    assert!(ps.undo(&project));
+    let undone = doc_flat_placement(&doc, T).expect("bound again");
+    assert!((undone.1 - start.1).abs() < 1e-6, "undo restores the flat placement");
+
+    drag(&mut ps, Pos2::new(60.0, 1.0));
+    assert_eq!(doc_binding(&doc, T), None, "dropped off the surface: unbound");
+    let node_cx = find_node(&doc.lock().expect("doc lock"), T).map(|n| (n.transform.cx, n.deform.is_none()));
+    assert!(node_cx.is_some_and(|(cx, flat)| (cx - 60.0).abs() < 1e-3 && flat), "placed flat where it was dropped: {node_cx:?}");
+}
+
+/// The transform tool's gesture on a BOUND raster (the tool edits the stack transform; the tab
+/// re-derives the flat placement every frame): a move shifts (u, v) and previews the materialized
+/// mesh; a rotation changes only the binding's rotation; undo restores; a move off the surface
+/// unbinds.
+#[test]
+fn a_bound_raster_transform_settles_in_flat_space() {
+    let dir = ScratchDir::new("surface_bound_raster");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    add_test_surface(&mut ps, &doc);
+    bind_node(&mut ps, &doc, R1);
+    let r1 = stack_raster_id(&ps, R1);
+    if let Some(stack) = ps.stack.as_mut() {
+        stack.set_active(r1);
+    }
+    let start = doc_flat_placement(&doc, R1).expect("bound");
+    // One gesture: the press snapshot, the tool's edit of the stack transform, one preview frame,
+    // the release.
+    let gesture = |ps: &mut PsEditorTabState, edit: &dyn Fn(&mut LayerTransform), pointer: Vec2| {
+        let before = ps.stack.as_ref().and_then(|s| s.layer(r1)).map(|l| l.transform).expect("R1 is on the stack");
+        ps.transform_gesture_before = Some((R1.to_owned(), before));
+        ps.bound_drag = ps.begin_bound_drag(R1, Vec2::new(1.0, 1.0));
+        assert!(ps.bound_drag.is_some(), "a bound raster starts a flat-space drag");
+        if let Some(layer) = ps.stack.as_mut().and_then(|s| s.layer_mut(r1)) {
+            edit(&mut layer.transform);
+        }
+        ps.preview_bound_raster_drag(Some(pointer));
+        assert!(ps.stack.as_ref().and_then(|s| s.layer(r1)).is_some_and(|l| l.deform.is_some()), "the preview is the materialized mesh");
+        ps.commit_transform_gesture(0, &project);
+    };
+
+    gesture(&mut ps, &|t| t.center.x += 4.0, Vec2::new(5.0, 1.0));
+    let moved = doc_flat_placement(&doc, R1).expect("still bound");
+    assert!((moved.1 - (start.1 + 2.0)).abs() < 1e-4, "moved in flat space: {moved:?}");
+    assert!((moved.3 - start.3).abs() < 1e-6, "the rotation is untouched");
+
+    gesture(&mut ps, &|t| t.rotation += 0.5, Vec2::new(9.0, 9.0));
+    let rotated = doc_flat_placement(&doc, R1).expect("still bound");
+    assert!((rotated.1 - moved.1).abs() < 1e-6 && (rotated.2 - moved.2).abs() < 1e-6, "a rotation keeps (u, v)");
+    assert!((rotated.3 - (start.3 + 0.5)).abs() < 1e-5, "and turns the binding");
+
+    assert!(ps.undo(&project));
+    let undone = doc_flat_placement(&doc, R1).expect("bound");
+    assert!((undone.3 - start.3).abs() < 1e-6, "undo restores the rotation");
+
+    gesture(&mut ps, &|t| t.center.x += 60.0, Vec2::new(61.0, 1.0));
+    assert_eq!(doc_binding(&doc, R1), None, "moved off the surface: unbound");
 }

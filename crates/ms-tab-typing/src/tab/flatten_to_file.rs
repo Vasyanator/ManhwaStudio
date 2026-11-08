@@ -545,6 +545,7 @@ mod tests {
         let page_path = dir.join("page.png");
         image::RgbaImage::from_pixel(PAGE_PX, PAGE_PX, image::Rgba([90, 90, 90, 255])).save(&page_path).expect("write page");
         let overlay = TypingExportOverlaySnapshot {
+            surface_clip: None,
             page_idx: 0,
             center_page_px: [8.0, 8.0],
             mask_clip_enabled: false,

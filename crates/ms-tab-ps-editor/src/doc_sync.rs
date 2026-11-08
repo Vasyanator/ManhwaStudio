@@ -9,8 +9,8 @@ Key functions:
 - `set_overlays_model()`, `set_layer_doc()`: model injection from the studio root.
 - `materialize_text_runtime_from_doc()`: builds the local text-layer runtimes from the doc's inline
   payloads.
-- `sync_view_from_doc()`: projects the doc over the stack rasters, text model and bands, preserving
-  uncommitted pixel edits.
+- `sync_view_from_doc()`: projects the doc over the stack rasters, text model and bands; only the
+  target of an open brush stroke keeps its live pixels.
 - `route_to_doc()`: applies one edit to the doc (and enqueues the saver).
 
 Notes:
@@ -75,6 +75,7 @@ impl PsEditorTabState {
         let Some(page) = guard.as_ref().and_then(|guard| guard.page(page_idx)) else {
             self.text_layers.clear();
             self.bands.clear();
+            self.surfaces.clear();
             return;
         };
         let mut prev: HashMap<String, PsTextLayer> = self
@@ -119,6 +120,9 @@ impl PsEditorTabState {
     ///   matching stack raster gets a fresh layer, and a stack raster whose uid left the doc is
     ///   removed. The render-cache tile is dropped (forcing re-upload) only when the node's
     ///   `generation` or image size changed. The stack's raster order is set to the doc z order.
+    ///   Every raster adopts the doc's pixels and placement and is left locally clean
+    ///   (`pixels_dirty = false`), except the target of an open brush stroke, whose live pixels are
+    ///   committed into the doc at release.
     /// - Groups: rebuilt from the doc page's `GroupMeta`, mapping each uid to a stable session
     ///   `GroupId` (reusing the existing id when the group survived), and each raster's group is set.
     ///   Name, visibility, opacity and the panel-only `collapsed` flag all come from the doc, their
@@ -128,7 +132,10 @@ impl PsEditorTabState {
     ///   (`layer_idx`) metadata and the GPU texture are preserved (the texture re-uploads only on a
     ///   generation change). A text node without a local runtime (normally created beforehand by
     ///   `materialize_text_runtime_from_doc`) is built here with the node's own doc-owned pin meta.
-    /// - Bands: one `Raster`/`PinnedText` band per node, z taken directly from the node.
+    /// - Bands: one `Raster`/`PinnedText`/`Surface` band per node, z taken directly from the node.
+    /// - Transformation layers: one `tree::PsSurfaceRow` per doc Surface node (doc order), listed by
+    ///   the panel only. A layer bound to one needs nothing here: its doc `transform` / `deform` are
+    ///   the materialized result, so the raster / text projection above already draws it warped.
     ///
     /// Replaces the disk-reload path: callers load the doc page (page-load / bridge) then project here.
     pub(crate) fn sync_view_from_doc(&mut self, page_idx: usize) {
@@ -142,6 +149,9 @@ impl PsEditorTabState {
         let Some(page) = guard.page(page_idx) else {
             return;
         };
+        // The one layer whose live pixels are not in the doc yet: the target of an open brush stroke
+        // (committed into the doc at release). Every other layer is a pure projection of the doc.
+        let stroke_layer = self.brush_stroke_dirty.and(self.stack.as_ref().map(LayerStack::active_id));
         let Some(stack) = self.stack.as_mut() else {
             return;
         };
@@ -243,12 +253,12 @@ impl PsEditorTabState {
                 .and_then(|u| uid_to_gid.get(u).copied());
             if let Some(&id) = existing_ids.get(&node.uid) {
                 if let Some(layer) = stack.layer_mut(id) {
-                    // A layer with uncommitted base-pixel edits that are ALSO still dirty in the doc
-                    // node (an in-progress paint not yet committed/flushed) keeps its live pixels; only
-                    // its non-pixel model fields are reconciled, so a revision-driven projection never
-                    // clobbers in-flight work. Once routed+flushed (doc node clean), the projection
-                    // adopts the doc's pixels and clears the local dirty flag.
-                    let keep_pixels = layer.pixels_dirty && node.pixels_dirty;
+                    // Only the target of an OPEN brush stroke keeps its live pixels (and placement):
+                    // its stroke is not in the doc until the release commits it. Every committed PS
+                    // edit was routed into the doc, so any other layer adopts the doc wholesale —
+                    // including an undo made in either tab — and is clean locally afterwards (the doc
+                    // owns its persistence; its saver acknowledgement is not waited for).
+                    let keep_pixels = stroke_layer == Some(id);
                     let size_changed = !keep_pixels && layer.image.size != display_image.size;
                     layer.name = node.name.clone();
                     layer.visible = node.visible;
@@ -262,7 +272,7 @@ impl PsEditorTabState {
                         layer.image = display_image.clone();
                         layer.base_image = base_image.clone();
                         layer.effects = effects.clone();
-                        layer.pixels_dirty = node.pixels_dirty;
+                        layer.pixels_dirty = false;
                         if gen_changed || size_changed {
                             drop_caches.push(id);
                         }
@@ -359,6 +369,14 @@ impl PsEditorTabState {
         // --- Bands: derive unified Z directly from the doc node z (the shared ordering owner). ---
         self.bands = ordering::doc_page_bands(page);
 
+        // --- Transformation layers: listed only (never drawn, edited or clipped by in PS). ---
+        self.surfaces = page
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Surface)
+            .map(|n| tree::PsSurfaceRow { uid: n.uid.clone(), name: n.name.clone() })
+            .collect();
+
         // Record the page revision we just projected so the per-frame check does not redundantly
         // re-project until the doc changes this page again.
         self.last_projected_revision = Some((page_idx, guard.page_revision(page_idx)));
@@ -386,6 +404,8 @@ impl PsEditorTabState {
         let Some(doc) = self.layer_doc.clone() else {
             return false;
         };
+        // Whether `edit` recorded a history step (the doc's history clock moved).
+        let recorded;
         {
             let Ok(mut guard) = doc.lock() else {
                 return false;
@@ -394,7 +414,9 @@ impl PsEditorTabState {
                 return false;
             }
             let revision_before = guard.page_revision(page_idx);
+            let clock_before = guard.history_clock();
             edit(&mut guard);
+            recorded = guard.history_clock() != clock_before;
             // Guarantee a cross-tab notification even if `edit` mutated node fields directly via
             // `node_mut` (which does not bump); skipped when a mutator already bumped THIS page, so
             // one edit is one revision step.
@@ -414,6 +436,9 @@ impl PsEditorTabState {
             }
             // This page now has its persist enqueued; the tab-switch flush is redundant for it.
             self.layers_dirty = false;
+        }
+        if recorded {
+            self.end_clean_redo_future();
         }
         self.sync_view_from_doc(page_idx);
         true

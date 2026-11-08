@@ -94,6 +94,7 @@ fn doc_node(uid: &str, kind: NodeKind, z: u32, pinned: bool) -> LayerNode {
             extra_centers: Default::default(),
             centering_frame: None,
         },
+        NodeKind::Surface => panic!("this fixture builds raster and text nodes only"),
     };
     LayerNode {
         uid: uid.to_owned(),
@@ -115,6 +116,7 @@ fn doc_node(uid: &str, kind: NodeKind, z: u32, pinned: bool) -> LayerNode {
         deform: None,
         generation: 0,
         pixels_dirty: false,
+        surface_binding: None,
         body,
     }
 }
@@ -462,7 +464,7 @@ fn text_layer(uid: &str, layer_idx: u32, pinned: bool, center_y: f32) -> PsTextL
 
 /// The panel's user rows bottom-to-top (base rows and group headers dropped).
 fn tree_rows(stack: &LayerStack, texts: &[PsTextLayer], bands: &[Band]) -> Vec<Row> {
-    let mut rows: Vec<Row> = tree::build_unified_tree(stack, texts, bands)
+    let mut rows: Vec<Row> = tree::build_unified_tree(stack, texts, &[], bands)
         .into_iter()
         .filter_map(|item| match item {
             tree::TreeItem::Leaf(tree::Leaf {
@@ -474,7 +476,7 @@ fn tree_rows(stack: &LayerStack, texts: &[PsTextLayer], bands: &[Band]) -> Vec<R
                 ..
             }) => Some(Row::Text(index)),
             tree::TreeItem::Leaf(tree::Leaf {
-                kind: tree::LeafKind::Base(_),
+                kind: tree::LeafKind::Base(_) | tree::LeafKind::Surface(_),
                 ..
             })
             | tree::TreeItem::Group(_) => None,
@@ -501,6 +503,40 @@ fn composite_rows(stack: &LayerStack, texts: &[PsTextLayer], bands: &[Band]) -> 
             PsStep::Text { index, .. } => Row::Text(index),
         })
         .collect()
+}
+
+/// A transformation layer is a band (`Band::Surface`) with its own Z, but the canvas draw plan
+/// builds no item for it: the steps are exactly the rasters and texts, each at its node Z, and the
+/// surface's Z slot is simply skipped.
+#[test]
+fn the_draw_plan_skips_a_transformation_layer() {
+    let mut stack = stack();
+    let low = stack.add_raster_layer();
+    let high = stack.add_raster_layer();
+    let uid = |id: LayerId, stack: &LayerStack| stack.layer(id).map(|l| l.uid.to_string()).unwrap_or_default();
+    let page = DocPage {
+        nodes: vec![
+            doc_node(&uid(low, &stack), NodeKind::Raster, 0, false),
+            crate::tests::surface_node("surface", 1),
+            doc_node("text", NodeKind::Text, 2, true),
+            doc_node(&uid(high, &stack), NodeKind::Raster, 3, false),
+        ],
+        groups: Vec::new(),
+    };
+    let bands = ordering::doc_page_bands(&page);
+    assert!(bands.iter().any(|band| matches!(band, Band::Surface { uid, z: 1 } if uid == "surface")), "the surface is a band");
+
+    let rasters = PsRasterView::collect(&stack);
+    let texts = [text(0, "text", 0)];
+    let plan = composite_steps(&rasters, &texts, &bands, &[]);
+    assert_eq!(
+        plan,
+        vec![
+            (0, PsStep::Raster { id: low, opacity: 1.0 }),
+            (2, PsStep::Text { index: 0, opacity: 1.0 }),
+            (3, PsStep::Raster { id: high, opacity: 1.0 }),
+        ]
+    );
 }
 
 /// B4: on doc-derived bands an UNPINNED text sits at its node Z in the panel exactly as on the
@@ -611,7 +647,7 @@ fn band_of(row: Row, stack: &LayerStack, texts: &[PsTextLayer]) -> Option<persis
 
 /// The structural order the move ops start from, without the group column.
 fn structural_order(stack: &LayerStack, texts: &[PsTextLayer], bands: &[Band]) -> Vec<persist::BandRef> {
-    tree::unified_band_order(stack, texts, bands, &membership(stack, texts))
+    tree::unified_band_order(stack, texts, &[], bands, &membership(stack, texts))
         .into_iter()
         .map(|(band, _)| band)
         .collect()
@@ -671,7 +707,7 @@ fn move_next_to_equal_z_texts_swaps_with_visible_neighbour() {
     let r = persist::BandRef::Raster(raster_uid);
     let first = persist::BandRef::PinnedText("first".to_owned());
     let second = persist::BandRef::PinnedText("second".to_owned());
-    let order = || tree::unified_band_order(&stack, &texts, &[], &membership(&stack, &texts));
+    let order = || tree::unified_band_order(&stack, &texts, &[], &[], &membership(&stack, &texts));
     assert_eq!(tree_bands(&stack, &texts, &[]), vec![r.clone(), first.clone(), second.clone()]);
 
     let up = band_order_after_move(order(), &r, true);
@@ -701,7 +737,7 @@ fn move_next_to_unpinned_text_swaps_with_visible_neighbour() {
     };
     let bands = ordering::doc_page_bands(&page);
     let texts = [text_layer("pinned", 0, true, 0.0), text_layer("unpinned", 0, false, 0.0)];
-    let order = || tree::unified_band_order(&stack, &texts, &bands, &membership(&stack, &texts));
+    let order = || tree::unified_band_order(&stack, &texts, &[], &bands, &membership(&stack, &texts));
     let pinned = persist::BandRef::PinnedText("pinned".to_owned());
     let unpinned = persist::BandRef::PinnedText("unpinned".to_owned());
     let r_low = persist::BandRef::Raster(low_uid);
@@ -733,7 +769,7 @@ fn grouped_move_stays_inside_its_run() {
         .iter()
         .filter_map(|id| stack.layer(*id).map(|l| persist::BandRef::Raster(l.uid.to_string())))
         .collect();
-    let order = tree::unified_band_order(&stack, &[], &[], &membership(&stack, &[]));
+    let order = tree::unified_band_order(&stack, &[], &[], &[], &membership(&stack, &[]));
     assert_eq!(
         band_order_after_move(order.clone(), &refs[0], true),
         Some((vec![refs[1].clone(), refs[0].clone(), refs[2].clone()], true))

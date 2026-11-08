@@ -16,7 +16,9 @@ nudge has ONE merged entry point there. Every layer write from this file is
 ENQUEUED on the shared doc's background saver (`persist_raster_transform_deferred`,
 `persist_raster_deform_deferred`, `persist_current_page_rasters`, and the raster
 delete's `enqueue_page_save_dropping_raster`); none writes `layers.json` on the GUI
-thread while a saver is enabled.
+thread while a saver is enabled. Every layer edit here is also recorded as ONE step of the
+chapter's shared undo history through the helpers of `tab/undo.rs` (raster geometry through
+`persist_raster_geometry_recorded`).
 
 Notes:
 Extracted verbatim from `tab.rs`. Methods are `pub(super)` so `tab.rs` and sibling
@@ -80,6 +82,8 @@ pub(super) struct RasterMenuActions {
     pub(super) move_z: Option<(usize, bool)>,
     /// Delete this raster.
     pub(super) delete: Option<usize>,
+    /// Flip the warp of this raster's transformation-layer binding («Отключить / Включить искривление»).
+    pub(super) toggle_warp: Option<usize>,
 }
 
 impl RasterMenuActions {
@@ -104,6 +108,9 @@ impl RasterMenuActions {
         if later.delete.is_some() {
             self.delete = later.delete;
         }
+        if later.toggle_warp.is_some() {
+            self.toggle_warp = later.toggle_warp;
+        }
     }
 }
 
@@ -111,8 +118,10 @@ impl TypingTextOverlayLayer {
     /// Deselects after an empty-canvas click (`empty_click_deselects` decided it). When the
     /// selected overlay lives on the clicked page (`view`), the click-away is its focus loss: its
     /// on-screen visibility clamp and whole-pixel snap run first and the placement is marked dirty
-    /// (the selection change flushes it this frame). Raster selection and transform modes end too.
+    /// (the selection change flushes it this frame). Raster selection, transform modes and the
+    /// selected transformation layer end too.
     pub(super) fn deselect_by_empty_click(&mut self, view: Option<PageView>, strict_pixel_movement: bool) {
+        self.transform_layers.select(None);
         if let (Some(view), Some(idx)) = (view, self.selected_overlay_idx)
             && self.overlays.get(idx).is_some_and(|overlay| overlay.page_idx == view.page_idx)
             && self.enforce_overlay_visibility_limit(idx, view, strict_pixel_movement)
@@ -141,6 +150,8 @@ impl TypingTextOverlayLayer {
                 self.selected_raster_idx
             );
         }
+        // An overlay drag cut short here keeps its runtime geometry, so it is still one undo step.
+        self.settle_overlay_drag_undo();
         self.selected_overlay_idx = None;
         self.transform_mode_overlay_idx = None;
         self.drag_state = None;
@@ -176,6 +187,8 @@ impl TypingTextOverlayLayer {
         }
         self.selected_raster_idx = Some(raster_idx);
         self.selected_raster_page = Some(page_idx);
+        // An overlay drag cut short here keeps its runtime geometry, so it is still one undo step.
+        self.settle_overlay_drag_undo();
         self.selected_overlay_idx = None;
         self.transform_mode_overlay_idx = None;
         self.drag_state = None;
@@ -267,6 +280,9 @@ impl TypingTextOverlayLayer {
         }
     }
 
+    /// Deletes overlay `overlay_idx`: its runtime ([`Self::remove_overlay_runtime`]), its doc node
+    /// (TEXT overlays), recorded as ONE undo step with the node as it was, then the eager structural
+    /// save.
     pub(super) fn remove_overlay(&mut self, overlay_idx: usize) {
         if overlay_idx >= self.overlays.len() {
             return;
@@ -281,6 +297,42 @@ impl TypingTextOverlayLayer {
             .get(overlay_idx)
             .filter(|o| o.kind == TypingOverlayKind::Text)
             .map(|o| (o.page_idx, o.uid.clone()));
+        // Drop the matching node from the shared doc (the source of truth) WHILE the runtime still
+        // exists: the funnel's geometry reconcile pushes the runtime's not-yet-saved placement (e.g. a
+        // visibility-limit clamp) into the node first, so the snapshot — and the undo step that
+        // re-adds it — carries exactly what the user last saw. The runtime index stays valid across
+        // the route: a re-projection never reorders or drops runtimes (it may only append).
+        let mut removed = None;
+        if let Some((page_idx, uid)) = doc_node.as_ref() {
+            self.route_to_doc(*page_idx, |doc| {
+                removed = doc.node_snapshot(*page_idx, uid);
+                doc.remove_node(*page_idx, uid);
+            });
+        }
+        self.remove_overlay_runtime(overlay_idx);
+        if let (Some((page_idx, _)), Some(node)) = (doc_node, removed) {
+            self.record_layer_edit(ms_models::layer_model::history::LayerEditOp::node_lifecycle(
+                page_idx,
+                node,
+                ms_models::layer_model::history::LifecycleDir::Removed,
+            ));
+        }
+        // STRUCTURAL — stays EAGER, deliberately NOT deferred. A deletion's durability must not depend
+        // on a later flush point being reached: `write_page_text_payload` keeps an emptied page
+        // present-but-empty precisely so a deletion survives reload, and a lost deferral would let the
+        // overlay resurrect from the stale on-disk set. The save persists the whole live state, so it
+        // settles any deferred edit on this overlay too — but only once actually dispatched.
+        self.dispatch_structural_placement_save("overlay delete");
+    }
+
+    /// Removes overlay `overlay_idx`'s RUNTIME only — the overlay vector entry and every index-keyed
+    /// side state (upload queue, selection, transform mode, drags, auto-typing, vector-transform
+    /// state) — leaving the doc untouched. Used by [`Self::remove_overlay`] and by an undo / redo
+    /// step that removed the layer's doc node (a re-projection never drops runtimes).
+    pub(super) fn remove_overlay_runtime(&mut self, overlay_idx: usize) {
+        if overlay_idx >= self.overlays.len() {
+            return;
+        }
         if ms_log::trace::trace_enabled()
             && let Some(o) = self.overlays.get(overlay_idx)
         {
@@ -366,18 +418,6 @@ impl TypingTextOverlayLayer {
             }
         }
         self.drag_has_changes = false;
-        // Drop the matching node from the shared doc (the source of truth), then re-project bands.
-        if let Some((page_idx, uid)) = doc_node {
-            self.route_to_doc(page_idx, move |doc| {
-                doc.remove_node(page_idx, &uid);
-            });
-        }
-        // STRUCTURAL — stays EAGER, deliberately NOT deferred. A deletion's durability must not depend
-        // on a later flush point being reached: `write_page_text_payload` keeps an emptied page
-        // present-but-empty precisely so a deletion survives reload, and a lost deferral would let the
-        // overlay resurrect from the stale on-disk set. The save persists the whole live state, so it
-        // settles any deferred edit on this overlay too — but only once actually dispatched.
-        self.dispatch_structural_placement_save("overlay delete");
     }
 
     /// Duplicates the TEXT overlay at `overlay_idx` and returns the copy's index in `self.overlays`.
@@ -530,6 +570,8 @@ impl TypingTextOverlayLayer {
         self.transform_mode_raster_idx = None;
 
         self.place_node_directly_above_in_unified_z(page_idx, &source_uid, &uid);
+        // ONE undo step for the copy, recorded at its final Z (the placement above is part of it).
+        self.record_node_added(page_idx, &uid);
 
         ms_log::trace_log!(
             cat::TYPING,
@@ -598,10 +640,20 @@ impl TypingTextOverlayLayer {
             raster_idx,
             uid
         );
-        // Drop the node from the shared doc (its texture goes with the cached layer below).
+        // Drop the node from the shared doc (its texture goes with the cached layer below), keeping a
+        // full snapshot for the ONE undo step of the delete.
+        let mut removed = None;
         self.route_to_doc(page_idx, |doc| {
+            removed = doc.node_snapshot(page_idx, &uid);
             doc.remove_node(page_idx, &uid);
         });
+        if let Some(node) = removed {
+            self.record_layer_edit(ms_models::layer_model::history::LayerEditOp::node_lifecycle(
+                page_idx,
+                node,
+                ms_models::layer_model::history::LifecycleDir::Removed,
+            ));
+        }
         // Remove the cached projection (its `texture` handle is freed on drop).
         if let Some(layers) = self.raster_layers_by_page.get_mut(&page_idx)
             && raster_idx < layers.len()
@@ -665,6 +717,9 @@ impl TypingTextOverlayLayer {
     /// anything changed. The router only delivers the axis while the selection is rotatable (no
     /// transform mode) and the pointer is on the canvas.
     pub(super) fn rotate_selected_layer_by_wheel(&mut self, ctx: &egui::Context, view: PageView, notches: f32) -> bool {
+        // One wheel spin is ONE undo step: open (or extend) the coalesced gesture before the notch
+        // changes anything (`tab/undo.rs`).
+        self.note_wheel_geometry_change(ctx.input(|input| input.time));
         if self.selected_overlay_idx.is_some() {
             self.rotate_selected_overlay_by_wheel(ctx, view, notches)
         } else {
@@ -707,7 +762,8 @@ impl TypingTextOverlayLayer {
                 overlay.angle_deg,
                 geometry.mesh_scene,
                 (geometry.mesh_cols, geometry.mesh_rows),
-                overlay.deform_mesh.is_some(),
+                // An OWN mesh only: a transformation-layer binding's mesh follows the angle.
+                overlay.deform_mesh.is_some() && !transform_layer::warp_active(overlay.surface_binding.as_ref()),
                 is_text,
                 layout_allows_vector,
             )
@@ -873,14 +929,18 @@ impl TypingTextOverlayLayer {
             let Some(overlay) = self.overlays.get_mut(selected_idx) else {
                 return false;
             };
-            if overlay.deform_mesh.is_some() {
+            // An own deform mesh is not scaled; a transformation-layer binding's mesh follows the scale.
+            if overlay.deform_mesh.is_some() && !transform_layer::warp_active(overlay.surface_binding.as_ref()) {
                 return false;
             }
+            let before = undo::overlay_node_geometry(overlay);
             let prev_scale = overlay.user_scale;
             overlay.user_scale = apply(prev_scale);
             if (overlay.user_scale - prev_scale).abs() <= 1e-6 {
                 return false;
             }
+            // One press is one undo step; the doc gets the placement now, the disk write stays deferred.
+            self.commit_overlay_geometry(selected_idx, before);
             self.mark_overlay_geometry_changed(selected_idx, false);
             // EDIT (`-`/`=`/`0` scale): deferred; key repeat marks per frame and writes once on settle.
             self.mark_placement_save_dirty();
@@ -900,7 +960,7 @@ impl TypingTextOverlayLayer {
         let (uid, transform) = (layer.uid.clone(), layer.transform);
         // Nothing is retired on this write and a failure is already logged with full context
         // inside, so the dispatch outcome is informational at this call site.
-        let _: RasterPersistDispatch = self.persist_raster_transform_deferred(page_idx, &uid, transform);
+        let _: RasterPersistDispatch = self.persist_raster_geometry_recorded(page_idx, &uid, transform, undo::RasterGeometryWrite::Transform);
         true
     }
 
@@ -950,12 +1010,12 @@ impl TypingTextOverlayLayer {
         true
     }
 
-    /// Routes one raster's transform to the shared doc (the cross-tab source of truth) and persists
-    /// it to the unsaved layers dir so it survives reloads / save-to-project.
-    /// Ensures the raster at `raster_idx` has a deform mesh (seeding an identity grid from its current
-    /// affine transform when it has none), so entering perspective transform mode has handles to drag.
-    /// Returns the resulting mesh (resolution-normalized), or `None` if the raster is absent. Mirrors
-    /// `ensure_overlay_deform_mesh`. Pure in-memory on the cached layer; persisted on drag-end.
+    /// Ensures the raster at `raster_idx` has a deform mesh (seeding an edit-grid identity mesh from its
+    /// current affine transform when it has none), so entering perspective transform mode has handles
+    /// to drag. Returns the mesh at its stored density, or `None` if the raster is absent or its stored
+    /// mesh is invalid. Unlike text overlays, a raster's stored mesh is never resampled to the edit
+    /// grid: the perspective mode drags only its four corners, so any density (e.g. the PS editor's
+    /// 3×3) is edited as stored. Pure in-memory on the cached layer; persisted on drag-end.
     pub(super) fn ensure_raster_deform_mesh(
         &mut self,
         view: PageView,
@@ -968,10 +1028,7 @@ impl TypingTextOverlayLayer {
             .get_mut(&page_idx)
             .and_then(|v| v.get_mut(raster_idx))?;
         let mesh = match &layer.deform {
-            Some(rec) => {
-                let m = TypingOverlayDeformMesh::from_deform_rec(rec, page_size)?;
-                normalize_deform_mesh_resolution(&m, page_size)
-            }
+            Some(rec) => TypingOverlayDeformMesh::from_deform_rec(rec, page_size)?,
             None => {
                 // Seed an identity grid covering the raster's current affine quad.
                 let m = default_deform_mesh_for_page(
@@ -1028,7 +1085,9 @@ impl TypingTextOverlayLayer {
         // for a page the document does not hold — so skipping this check reports a write that would
         // save nothing as `Enqueued`.
         let uid_owned = uid.to_string();
-        if !self.route_to_doc(page_idx, |doc| doc.set_transform(page_idx, &uid_owned, transform)) {
+        // Through the ONE placement entry point: a bound raster stays bound (its mesh is
+        // re-materialized), a raster dropped onto a transformation layer binds, an own mesh is kept.
+        if !self.route_to_doc_reporting(page_idx, |doc| place_raster_in_doc(doc, page_idx, &uid_owned, transform, RasterPlacementMesh::Keep)) {
             return self.report_raster_persist_not_enqueued(
                 page_idx,
                 uid,
@@ -1175,7 +1234,8 @@ impl TypingTextOverlayLayer {
     /// The page's live text geometry is reconciled into the doc first, for the same reason
     /// `route_to_doc_reporting` does it (`reconcile_page_text_geometry_into_doc`): this writes the DOC to
     /// disk, so without it a settled-but-unsaved drag would be overwritten on disk by the stale node —
-    /// and this path does NOT go through the doc funnel, so the funnel cannot cover it. No version bump:
+    /// and this path does NOT go through the doc funnel, so the funnel cannot cover it (a stale page is
+    /// re-projected first, as in the funnel: the doc wins). No version bump:
     /// the reconcile only makes the doc agree with the projection callers already see, so there is
     /// nothing for anyone to re-project.
     pub(super) fn persist_current_page_rasters(&mut self, page_idx: usize) {
@@ -1189,6 +1249,11 @@ impl TypingTextOverlayLayer {
         let Ok(mut guard) = doc.lock() else {
             return;
         };
+        // The doc wins over a stale projection (ARCHITECTURE §12): re-project first, so the reconcile
+        // below cannot write the runtime's older geometry over a newer doc edit.
+        if self.projection_stale(page_idx, &guard) {
+            self.sync_from_doc(page_idx, &guard);
+        }
         doc_layers::reconcile_page_text_geometry_into_doc(&self.overlays, page_idx, &mut guard);
         if let Err(err) = guard.enqueue_page_save(page_idx, &primary, fallback.as_deref()) {
             ms_log::runtime_log::log_warn(format!("[typing] persist page layers: {err}"));
@@ -1224,10 +1289,7 @@ impl TypingTextOverlayLayer {
         let uid_owned = uid.to_string();
         let deform_for_doc = deform.clone();
         // Load-bearing result — see `persist_raster_transform_deferred`.
-        if !self.route_to_doc(page_idx, |doc| {
-            doc.set_transform(page_idx, &uid_owned, transform);
-            doc.set_deform(page_idx, &uid_owned, deform_for_doc);
-        }) {
+        if !self.route_to_doc_reporting(page_idx, |doc| place_raster_in_doc(doc, page_idx, &uid_owned, transform, RasterPlacementMesh::Set(deform_for_doc))) {
             return self.report_raster_persist_not_enqueued(
                 page_idx,
                 uid,
@@ -1342,18 +1404,19 @@ impl TypingTextOverlayLayer {
             {
                 let (uid, transform, deform) =
                     (layer.uid.clone(), layer.transform, layer.deform.clone());
+                // ONE undo step per drag, recorded around the deferred write.
                 if matches!(state.mode, TypingRasterDragMode::PerspectiveHandle(_)) {
                     // Informational dispatch: nothing is retired on it, and a failure is logged (and
                     // queued for retry when it is a write failure) inside.
                     let _: RasterPersistDispatch =
-                        self.persist_raster_deform_deferred(state.page_idx, &uid, transform, deform);
+                        self.persist_raster_geometry_recorded(state.page_idx, &uid, transform, undo::RasterGeometryWrite::Deform(deform));
                 } else {
                     // Rotation DEFERS its write like every other rapid raster gesture (Ctrl+wheel
                     // rotate already did), so no manifest rewrite runs on the GUI thread. The
                     // rotate drag retires no state on it and a failure is logged inside, so the
                     // dispatch outcome is informational here.
                     let _: RasterPersistDispatch =
-                        self.persist_raster_transform_deferred(state.page_idx, &uid, transform);
+                        self.persist_raster_geometry_recorded(state.page_idx, &uid, transform, undo::RasterGeometryWrite::Transform);
                 }
             }
             self.raster_drag_has_changes = false;
@@ -1819,6 +1882,7 @@ impl TypingTextOverlayLayer {
             .and_then(|v| v.get(idx))
             .map(|l| l.mask_clip_enabled)
             .unwrap_or(false);
+        let binding = self.raster_binding(_page_idx, idx).cloned();
         let Some((_, menu_popup)) = input::layer_menu_popup(input, resp, hit, None) else {
             return actions;
         };
@@ -1827,7 +1891,12 @@ impl TypingTextOverlayLayer {
                 menu_ui.label(tf!("typing.context_menu.select_layer_binding_hint", binding = self.input_labels.layer_select.as_str()));
                 return;
             }
-            if !is_transform_mode {
+            // Own deform and a warp-enabled transformation-layer binding are mutually exclusive.
+            if !is_transform_mode && Self::own_transform_blocked(binding.as_ref()) {
+                menu_ui
+                    .add_enabled(false, egui::Button::new(t!("typing.context_menu.enter_transform_mode")))
+                    .on_disabled_hover_text(t!("typing.context_menu.own_deform_while_bound_hint"));
+            } else if !is_transform_mode {
                 if menu_ui.button(t!("typing.context_menu.enter_transform_mode")).clicked() {
                     actions.enter_transform = Some(idx);
                     menu_ui.close();
@@ -1852,6 +1921,13 @@ impl TypingTextOverlayLayer {
                 actions.toggle_mask_clip = Some(idx);
                 menu_ui.close();
             }
+            if let Some(binding) = &binding {
+                let warp_label = if binding.warp_disabled { t!("typing.context_menu.enable_surface_warp") } else { t!("typing.context_menu.disable_surface_warp") };
+                if menu_ui.button(warp_label).clicked() {
+                    actions.toggle_warp = Some(idx);
+                    menu_ui.close();
+                }
+            }
             menu_ui.separator();
             menu_ui.horizontal(|row| {
                 row.label(t!("typing.context_menu.order"));
@@ -1872,7 +1948,7 @@ impl TypingTextOverlayLayer {
     }
 
     /// Applies the deferred raster context-menu actions captured by `raster_context_menu`, in a fixed
-    /// order: enter transform, exit, reset, mask-clip toggle, z move, delete.
+    /// order: warp switch, enter transform, exit, reset, mask-clip toggle, z move, delete.
     pub(super) fn apply_raster_menu_actions(&mut self, view: PageView, actions: RasterMenuActions) {
         let RasterMenuActions {
             enter_transform,
@@ -1881,8 +1957,12 @@ impl TypingTextOverlayLayer {
             toggle_mask_clip,
             move_z,
             delete,
+            toggle_warp,
         } = actions;
         let page_idx = view.page_idx;
+        if let Some(idx) = toggle_warp {
+            self.toggle_layer_warp(page_idx, transform_layer::BoundLayerRef::Raster(idx));
+        }
         if let Some(idx) = enter_transform {
             // Seed the mesh (if absent) and enter perspective transform mode.
             if self.ensure_raster_deform_mesh(view, idx).is_some() {
@@ -1898,9 +1978,10 @@ impl TypingTextOverlayLayer {
                 {
                     let (uid, transform, deform) =
                         (layer.uid.clone(), layer.transform, layer.deform.clone());
-                    // Informational dispatch — see the handle-drag end above.
+                    // Informational dispatch — see the handle-drag end above. The seeded mesh is one
+                    // undo step (undoing it drops the identity mesh again).
                     let _: RasterPersistDispatch =
-                        self.persist_raster_deform_deferred(page_idx, &uid, transform, deform);
+                        self.persist_raster_geometry_recorded(page_idx, &uid, transform, undo::RasterGeometryWrite::Deform(deform));
                 }
             }
         }
@@ -1926,7 +2007,7 @@ impl TypingTextOverlayLayer {
                 let (uid, transform) = (layer.uid.clone(), layer.transform);
                 // Informational dispatch — see the handle-drag end above.
                 let _: RasterPersistDispatch =
-                    self.persist_raster_deform_deferred(page_idx, &uid, transform, None);
+                    self.persist_raster_geometry_recorded(page_idx, &uid, transform, undo::RasterGeometryWrite::Deform(None));
             }
             self.transform_mode_raster_idx = None;
             self.raster_drag_state = None;
@@ -1941,10 +2022,20 @@ impl TypingTextOverlayLayer {
             let uid = layer.uid.clone();
             let new_val = !layer.mask_clip_enabled;
             // Route through the doc (source of truth): bumps generation → re-clip + re-upload, and
-            // bumps the doc version → the PS tab re-projects.
-            self.route_to_doc(page_idx, |doc| {
+            // bumps the doc version → the PS tab re-projects. The stored value before it is the undo
+            // step's `before`.
+            let mut before = None;
+            let routed = self.route_to_doc_reporting(page_idx, |doc| {
+                before = doc.page(page_idx).and_then(|page| page.nodes.iter().find(|node| node.uid == uid)).and_then(|node| match &node.body {
+                    ms_models::layer_model::layer_doc::NodeBody::Raster { mask_clip, .. } => Some(*mask_clip),
+                    ms_models::layer_model::layer_doc::NodeBody::Text { .. } | ms_models::layer_model::layer_doc::NodeBody::Surface(_) => None,
+                });
                 doc.set_raster_mask_clip(page_idx, &uid, Some(new_val));
+                before.is_some()
             });
+            if routed && let Some(before) = before {
+                self.record_layer_edit(ms_models::layer_model::history::LayerEditOp::MaskClip { page: page_idx, uid, before, after: Some(new_val) });
+            }
             // Persist so it survives a reload / save-to-project (whole-page raster save preserves it).
             self.persist_current_page_rasters(page_idx);
         }
@@ -2005,5 +2096,42 @@ impl TypingTextOverlayLayer {
             }
         }
         self.raster_drag_has_changes = true;
+    }
+}
+
+/// The mesh a raster placement write carries (`place_raster_in_doc`).
+#[derive(Debug, Clone)]
+pub(super) enum RasterPlacementMesh {
+    /// A transform-only write (wheel / drag rotation, scale, an affine move): an OWN mesh stays as
+    /// stored; a binding's materialized mesh is re-materialized by the doc.
+    Keep,
+    /// The perspective mode's mesh (an own mesh) or `None` («Сбросить трансформацию»).
+    Set(Option<ms_models::layer_model::manifest::DeformRec>),
+}
+
+/// Places raster `uid` of `page_idx` through `LayerDoc::set_layer_placement` (the ONE placement
+/// entry point, which keeps or resolves the transformation-layer binding) and returns whether the
+/// doc took it. A refusal is logged; nothing changed then.
+pub(super) fn place_raster_in_doc(
+    doc: &mut ms_models::layer_model::layer_doc::LayerDoc,
+    page_idx: usize,
+    uid: &str,
+    transform: ms_models::layer_model::manifest::TransformRec,
+    mesh: RasterPlacementMesh,
+) -> bool {
+    let Some(current) = doc.node_geometry(page_idx, uid) else {
+        return false;
+    };
+    let deform = match mesh {
+        RasterPlacementMesh::Keep => current.deform,
+        RasterPlacementMesh::Set(deform) => deform,
+    };
+    let live = ms_models::layer_model::history::NodeGeometry::new(transform, deform).with_surface_binding(current.surface_binding);
+    match doc.set_layer_placement(page_idx, uid, transform_layer::placement_intent(&live)) {
+        Ok(_) => true,
+        Err(err) => {
+            ms_log::runtime_log::log_warn(format!("[typing] raster placement of {uid} on page {page_idx} refused: {err}"));
+            false
+        }
     }
 }

@@ -11,6 +11,9 @@ Key functions:
 - `stack_group_uids()`, `stack_group_folds()`: group fold source.
 - `visible_layers_bottom_to_top()`, `composite_rect()`, `composite_to_page()`: the one
   page-rectangle composite.
+- `WarpedLayer`, `PageSampler`: a layer as page pixels, through its deform mesh when it has one
+  (the triangles `TiledTexture::draw_deform` draws, `layer_render::DeformPatch`), else through its
+  affine transform (`sample_layer_world`). Used by `composite_to_page` (merge-down).
 - `over()`, `scale_premultiplied()`: premultiplied blend helpers.
 
 Notes:
@@ -20,6 +23,9 @@ A child of the crate root (`lib.rs`); reaches the root's types, constants and im
 */
 
 use super::*;
+
+use crate::layer_render::DeformPatch;
+use ms_models::layer_model::geometry::MeshGrid;
 
 /// The stack's unified group uids as strings, in `stack.groups()` order. The stack keys groups by
 /// `Uuid`; the composite owner matches `&str` uids, so callers stringify once and borrow the result
@@ -202,16 +208,164 @@ pub(crate) fn composite_rect(
     out
 }
 
-/// Composites `layers` (bottom-to-top, src-over) into a fresh page-sized image, sampling each
-/// through its transform so rotated/scaled/incomplete layers contribute correctly.
+/// A deformed layer rasterized into page pixels, cropped to the page part of its mesh's bounds:
+/// the CPU twin of `TiledTexture::draw_deform`. It fills the SAME triangles (`DeformPatch` over the
+/// whole image, i.e. the single-tile subdivision) with the image UV interpolated linearly inside
+/// each one — what the GPU does — and takes the nearest image pixel, the `sample_layer_world` rule.
+/// A layer larger than one GPU tile is drawn per tile with a per-tile subdivision, so on a curved
+/// mesh the two may differ by the sub-pixel chord between those triangulations.
+pub(crate) struct WarpedLayer {
+    /// Page pixel of `pixels[0]`.
+    origin: [usize; 2],
+    /// `[width, height]` of the cropped buffer.
+    size: [usize; 2],
+    /// Row-major, premultiplied; transparent where no triangle covers the pixel centre.
+    pixels: Vec<Color32>,
+}
+
+impl WarpedLayer {
+    /// Rasterizes `layer` through its deform mesh onto a `page_size` page. `None` when the layer has
+    /// no mesh or an invalid one (it is then drawn — and sampled — affinely), when its image is
+    /// empty, or when the mesh misses the page.
+    pub(crate) fn of(layer: &Layer, page_size: [usize; 2]) -> Option<Self> {
+        let deform = layer.deform.as_ref()?;
+        let grid = MeshGrid::of(deform)?;
+        let [iw, ih] = layer.image.size;
+        if iw == 0 || ih == 0 {
+            return None;
+        }
+        let patch = DeformPatch::new(&grid, [deform.cols, deform.rows], [0.0, 1.0], [0.0, 1.0]);
+        let (min, max) = patch.vertices.iter().fold(
+            ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]),
+            |(min, max), (p, _)| ([min[0].min(p[0]), min[1].min(p[1])], [max[0].max(p[0]), max[1].max(p[1])]),
+        );
+        let x0 = page_pixel_floor(min[0], page_size[0])?;
+        let y0 = page_pixel_floor(min[1], page_size[1])?;
+        let x1 = page_pixel_ceil(max[0], page_size[0])?;
+        let y1 = page_pixel_ceil(max[1], page_size[1])?;
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let size = [x1 - x0, y1 - y0];
+        let mut pixels = vec![Color32::TRANSPARENT; size[0] * size[1]];
+        for [a, b, c] in patch.triangles() {
+            let (Some(&(pa, ua)), Some(&(pb, ub)), Some(&(pc, uc))) = (patch.vertices.get(a), patch.vertices.get(b), patch.vertices.get(c)) else {
+                continue;
+            };
+            let area = edge(pa, pb, pc);
+            if !area.is_finite() || area.abs() <= f32::EPSILON {
+                continue; // a degenerate triangle covers no pixel centre
+            }
+            let tx0 = page_pixel_floor(pa[0].min(pb[0]).min(pc[0]), page_size[0])?.max(x0);
+            let ty0 = page_pixel_floor(pa[1].min(pb[1]).min(pc[1]), page_size[1])?.max(y0);
+            let tx1 = page_pixel_ceil(pa[0].max(pb[0]).max(pc[0]), page_size[0])?.min(x1);
+            let ty1 = page_pixel_ceil(pa[1].max(pb[1]).max(pc[1]), page_size[1])?.min(y1);
+            for y in ty0..ty1 {
+                for x in tx0..tx1 {
+                    let p = [x as f32 + 0.5, y as f32 + 0.5];
+                    // Barycentric weights, sign-normalized by the triangle's orientation.
+                    let w0 = edge(pb, pc, p) / area;
+                    let w1 = edge(pc, pa, p) / area;
+                    let w2 = edge(pa, pb, p) / area;
+                    const INSIDE: f32 = -1e-5;
+                    if w0 < INSIDE || w1 < INSIDE || w2 < INSIDE {
+                        continue;
+                    }
+                    let u = w0 * ua[0] + w1 * ub[0] + w2 * uc[0];
+                    let v = w0 * ua[1] + w1 * ub[1] + w2 * uc[1];
+                    let (Some(lx), Some(ly)) = (image_index(u, iw), image_index(v, ih)) else {
+                        continue;
+                    };
+                    if let (Some(dst), Some(src)) = (pixels.get_mut((y - y0) * size[0] + (x - x0)), layer.image.pixels.get(ly * iw + lx)) {
+                        *dst = *src;
+                    }
+                }
+            }
+        }
+        Some(Self { origin: [x0, y0], size, pixels })
+    }
+
+    /// The pixel at page `(x, y)`; transparent outside the buffer.
+    fn at(&self, x: usize, y: usize) -> Color32 {
+        let (Some(lx), Some(ly)) = (x.checked_sub(self.origin[0]), y.checked_sub(self.origin[1])) else {
+            return Color32::TRANSPARENT;
+        };
+        if lx >= self.size[0] || ly >= self.size[1] {
+            return Color32::TRANSPARENT;
+        }
+        self.pixels.get(ly * self.size[0] + lx).copied().unwrap_or(Color32::TRANSPARENT)
+    }
+}
+
+/// Twice the signed area of triangle `(a, b, p)` (the edge function of `a -> b` at `p`).
+fn edge(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+
+/// The page pixel index at or below `coord`, clamped into `0..=extent`; `None` when non-finite.
+fn page_pixel_floor(coord: f32, extent: usize) -> Option<usize> {
+    // Clamped into [0, extent] in float space first, so the cast cannot truncate or lose a sign.
+    coord.is_finite().then(|| coord.floor().clamp(0.0, extent as f32) as usize)
+}
+
+/// The page pixel index at or above `coord`, clamped into `0..=extent`; `None` when non-finite.
+fn page_pixel_ceil(coord: f32, extent: usize) -> Option<usize> {
+    // Same bound as `page_pixel_floor`.
+    coord.is_finite().then(|| coord.ceil().clamp(0.0, extent as f32) as usize)
+}
+
+/// The image pixel holding normalized coordinate `t` of an `extent`-pixel axis (nearest-pixel rule:
+/// `floor(t * extent)`, the last pixel for `t == 1`); `None` outside `[0, 1]` or non-finite.
+fn image_index(t: f32, extent: usize) -> Option<usize> {
+    const EDGE_SLACK: f32 = 1e-4;
+    if !t.is_finite() || !(-EDGE_SLACK..=1.0 + EDGE_SLACK).contains(&t) {
+        return None;
+    }
+    // Clamped into [0, extent - 1] in float space, so the cast is exact.
+    Some((t * extent as f32).floor().clamp(0.0, extent.saturating_sub(1) as f32) as usize)
+}
+
+/// One layer as page pixels: through its deform mesh when it has a valid one (as drawn), else
+/// through its affine transform.
+pub(crate) enum PageSampler<'a> {
+    Affine(&'a Layer),
+    Warped(WarpedLayer),
+}
+
+impl<'a> PageSampler<'a> {
+    /// The sampler of `layer` on a `page_size` page. A mesh that misses the page samples nothing.
+    pub(crate) fn of(layer: &'a Layer, page_size: [usize; 2]) -> Self {
+        match WarpedLayer::of(layer, page_size) {
+            Some(warped) => PageSampler::Warped(warped),
+            None if layer.deform.as_ref().is_some_and(|d| MeshGrid::of(d).is_some()) => {
+                // A valid mesh entirely off the page: nothing of it is visible.
+                PageSampler::Warped(WarpedLayer { origin: [0, 0], size: [0, 0], pixels: Vec::new() })
+            }
+            None => PageSampler::Affine(layer),
+        }
+    }
+
+    /// The layer's premultiplied pixel at page `(x, y)`.
+    pub(crate) fn at(&self, x: usize, y: usize) -> Color32 {
+        match self {
+            PageSampler::Affine(layer) => sample_layer_world(layer, x, y),
+            PageSampler::Warped(warped) => warped.at(x, y),
+        }
+    }
+}
+
+/// Composites `layers` (bottom-to-top, src-over) into a fresh page-sized image, each sampled as the
+/// canvas draws it ([`PageSampler`]): through its deform mesh — its own, or the materialized warp of
+/// a transformation layer — when it has one, else through its transform.
 pub(crate) fn composite_to_page(layers: &[&Layer], size: [usize; 2]) -> ColorImage {
     let [w, h] = size;
+    let samplers: Vec<PageSampler<'_>> = layers.iter().map(|layer| PageSampler::of(layer, size)).collect();
     let mut out = ColorImage::filled(size, Color32::TRANSPARENT);
     for y in 0..h {
         for x in 0..w {
             let mut px = Color32::TRANSPARENT;
-            for layer in layers {
-                px = over(sample_layer_world(layer, x, y), px);
+            for sampler in &samplers {
+                px = over(sampler.at(x, y), px);
             }
             out.pixels[y * w + x] = px;
         }

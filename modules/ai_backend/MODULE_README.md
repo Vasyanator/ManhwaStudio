@@ -74,9 +74,9 @@ ai_backend.py (repo root)          — process entrypoint: offline fence, puts <
   probability maps out; Rust plans and post-processes) plus the vendored ComicTextDetector network
   in `detection/textdetector/`. See `detection/MODULE_README.md`.
 - `inpaint/`: inpainting backends (`inpaint.lama_v2` / `.lama_mpe` / `.aot` / `.zits` / `.zits_pp` /
-  `.sdxl` / `.flux_fill` / `.flux2_klein` / `.flux3_klein`), the standalone LaMa V2 runtime module, the
-  vendored `lama_runtime_bundle/` and the shared region-editor helpers (`region_imaging.py`).
-  See `inpaint/MODULE_README.md`.
+  `.sdxl` / `.flux_fill` / `.flux2_klein` / `.flux3_klein` / `.fibo2_edit` / `.qwen_image21`), the
+  standalone LaMa V2 runtime module, the vendored `lama_runtime_bundle/` and the shared
+  region-editor helpers (`region_imaging.py`). See `inpaint/MODULE_README.md`.
 - `watermark/`: visible-watermark removal (`watermark.detect` / `.remove` / `.unload`). A domain of
   its own, not an inpainter: it PREDICTS a mask instead of consuming one, and it executes the
   hash-pinned network code the application downloaded (`code_manifest.json`, the one pin table,

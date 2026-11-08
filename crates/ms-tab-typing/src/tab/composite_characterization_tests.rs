@@ -101,6 +101,7 @@ fn raster_snapshot(center: [f32; 2], size: usize, px: [u8; 4], band_z: u32, visi
     let uid = next_raster_uid();
     let band = Band::Raster { uid: uid.clone(), z: band_z };
     let snap = TypingExportRasterSnapshot {
+        surface_clip: None,
         uid,
         group_uid: None,
         visible,
@@ -124,6 +125,7 @@ fn raster_snapshot(center: [f32; 2], size: usize, px: [u8; 4], band_z: u32, visi
 fn overlay_snapshot(uid: &str, center: [f32; 2], size: usize, px: [u8; 4], band_z: u32, mask_clip_enabled: bool) -> Banded<TypingExportOverlaySnapshot> {
     let band = Band::PinnedText { uid: uid.to_string(), z: band_z };
     let snap = TypingExportOverlaySnapshot {
+        surface_clip: None,
         page_idx: 0,
         center_page_px: center,
         mask_clip_enabled,
@@ -625,6 +627,7 @@ fn composite_step_tint_is_a_premultiplied_white_over_all_four_channels() {
 /// A visible, opaque, untransformed `size` x `size` raster layer with node uid `uid` (no texture).
 fn raster_runtime(uid: &str, size: usize, group_uid: Option<&str>) -> TypingRasterLayer {
     TypingRasterLayer {
+        surface_binding: None,
         uid: uid.into(),
         name: uid.into(),
         visible: true,
@@ -642,6 +645,7 @@ fn raster_runtime(uid: &str, size: usize, group_uid: Option<&str>) -> TypingRast
         mask_clip_enabled: false,
         group_uid: group_uid.map(str::to_owned),
         clipped_image: None,
+        clip_stale: false,
         texture: None,
     }
 }

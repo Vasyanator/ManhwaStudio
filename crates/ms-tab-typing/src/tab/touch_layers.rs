@@ -120,6 +120,8 @@ pub(super) struct TypingTouchLayerMove {
     page_idx: usize,
     original_center: [f32; 2],
     original_mesh: Option<TypingOverlayDeformMesh>,
+    /// The transformation-layer binding at the start (a move on a transformation layer changes it).
+    original_binding: Option<ms_models::layer_model::manifest::SurfaceBindingRec>,
 }
 
 /// The `PageView` of `page_idx` as `canvas` drew it this frame (`None` when the page was not
@@ -284,8 +286,8 @@ impl TypingTextOverlayLayer {
         strict_pixel_movement: bool,
         view_of: &dyn Fn(usize) -> Option<PageView>,
     ) {
-        let Some((original_center, original_mesh)) =
-            self.overlays.get(overlay_idx).map(|overlay| (overlay.center_page_px, overlay.deform_mesh.clone()))
+        let Some((original_center, original_mesh, original_binding)) =
+            self.overlays.get(overlay_idx).map(|overlay| (overlay.center_page_px, overlay.deform_mesh.clone(), overlay.surface_binding.clone()))
         else {
             return;
         };
@@ -295,7 +297,7 @@ impl TypingTextOverlayLayer {
             return;
         }
         ms_log::trace_log!(cat::INPUT, "touch_layer_move_begin idx={overlay_idx} page={}", view.page_idx);
-        let active = TypingTouchLayerMove { overlay_idx, page_idx: view.page_idx, original_center, original_mesh };
+        let active = TypingTouchLayerMove { overlay_idx, page_idx: view.page_idx, original_center, original_mesh, original_binding };
         self.step_touch_layer_move(active, selection, strict_pixel_movement, view_of);
     }
 
@@ -352,9 +354,10 @@ impl TypingTextOverlayLayer {
         let Some(overlay) = self.overlays.get_mut(active.overlay_idx) else {
             return;
         };
-        let changed = overlay.center_page_px != active.original_center || overlay.deform_mesh != active.original_mesh;
+        let changed = overlay.center_page_px != active.original_center || overlay.deform_mesh != active.original_mesh || overlay.surface_binding != active.original_binding;
         overlay.center_page_px = active.original_center;
         overlay.deform_mesh = active.original_mesh.clone();
+        overlay.surface_binding.clone_from(&active.original_binding);
         if changed {
             // The mask clip followed the moved geometry; recompute it for the restored one.
             self.mark_overlay_geometry_changed(active.overlay_idx, true);

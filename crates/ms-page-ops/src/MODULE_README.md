@@ -144,12 +144,14 @@ Remapped, in committed AND unsaved trees unless noted:
   (unsaved has no `src/`).
 - `clean_layers/{stem}.png` — follows its page's stem.
 - `layers/*.png` (`ps_p{page:04}_...`) — renamed to the new page prefix. The
-  prefix is load-bearing: `layer_model/persist.rs::prune_orphan_pngs` prunes
+  prefix is load-bearing: `layer_model::persist::prune_orphan_pngs` prunes
   by it, so a stale prefix would let a save of the page now holding the old
   index delete another page's PNGs.
 - `layers/layers.json` (or `layers.db`) — `PageLayers.img_idx` remapped, `base_file` /
   `rendered_file` references rewritten by each NAME's embedded index, pages
-  kept sorted by `img_idx`.
+  kept sorted by `img_idx`. A page entry's `surfaces` side table
+  (transformation layers, schema v5) travels with its entry; how the
+  geometric operations treat it is under "Transformation layers" below.
 - `translation_bubbles.json` (or `.db`) — `img_idx` remapped; bubbles of deleted pages
   removed (archived); page-crop `crop_page_idx` remapped, and when the crop
   TARGET page is deleted the `crop_page_idx`/`crop_rect` keys are removed so
@@ -178,8 +180,8 @@ pages, replaces "rename" with "compose / merge":
 - `layers/*.png` — still only renamed onto the merged page's prefix. Two merged
   pages carrying the same layer uid would collide on one file name; uids are
   UUIDs, and the collision is refused with `InvalidOp` instead of overwriting.
-- `layers/layers.json` — the N page entries become ONE: `tree`, `groups` and
-  `text_groups` concatenated in ascending page order (first page at the
+- `layers/layers.json` — the N page entries become ONE: `tree`, `groups`,
+  `text_groups` and `surfaces` concatenated in ascending page order (first page at the
   BOTTOM), `z` re-ranked densely across the merged bands, `layer_idx` re-based
   per page so the typing tab's text groups stay distinct. The re-basing offsets
   are computed chapter-wide (both trees' manifests AND every `text_info.json`)
@@ -390,6 +392,43 @@ relocated and nothing is silently dropped):
   drop, and a `GroupRec`/`TextGroupRec` whose last member is gone is removed.
   `layer_idx` is NOT re-based: one page in, one page out.
 
+TRANSFORMATION LAYERS (`PageLayers.surfaces`, a side table of the page entry,
+NOT a `tree` node, so a pre-v5 build keeps reading the chapter). Every record
+holds absolute page-pixel `outline_px` and `mapping.quad_px` plus a band `z` on
+the page's shared Z axis, and optionally its drawn `source`: flat `points` in
+(u, v) units (their bbox is `mapping.uv_size`, an `ms-models` invariant) and the
+page-pixel `display_px` where that drawing sits. A layer record bound to one
+holds `surface_binding` with SURFACE-LOCAL `u`/`v`, rotation and scale. `json_remap.rs` works on the
+JSON shape only (no `ms-models` dependency):
+- every operation maps `outline_px`, `quad_px` and `source.display_px` through
+  the page's `PlacementMap` (a crop's rotation turns the POINTS, corner order
+  kept, so the homography turns with them; a surface stores no angle). The
+  surface-local (u, v) frame — `mapping.uv_size`, `source.points` and
+  `surface_binding` `u`/`v`/`scale` —
+  changes ONLY under a SCALING placement (a stitch with k != 1), and then by
+  the same k: one (u, v) unit stays one page px, and the placement the
+  `ms-models` reader re-derives from the binding (`materialize`,
+  `flat_transform`) equals the scaled `transform` / `deform` this engine wrote
+  (an unscaled frame would snap a bound layer to 1/k at its next placement).
+  Split, crop, move and an unscaled stitch leave it untouched, so `uv_size`
+  stays the source's bbox size under every operation. A surface without
+  `source` never gains one;
+- `z` re-ranks scan `tree`, `text_groups` AND `surfaces` (`BAND_KEYS`), so a
+  surface keeps its place among its page's nodes; a stitch refuses a surface
+  uid carried by two merged pages, as for a layer uid;
+- a SPLIT routes each surface by the exact-area rule over its `outline_px`
+  polygon (then its quad, then the vertex mean with a warning, then the first
+  surviving part); a CROP keeps one whose outline overlaps the kept region.
+  A dropped one (deleted part, outside the frame) is archived in the same
+  `deleted_layers_pages.json` entry as the dropped records, under `surfaces`;
+- a bound layer keeps routing by its OWN footprint. When it lands on another
+  page than its surface, or its surface was dropped, its binding is left
+  dangling on purpose — the `ms-models` reader treats it as unbound — and the
+  plan warns with a count;
+- a page entry without the key never gains it (an emptied table is omitted, as
+  the manifest writer does), so a v4-shaped document stays byte-identical
+  (pinned by `a_page_without_surfaces_never_gains_the_key`).
+
 STORED ANGLES gain the page's total rotation, which no other operation does:
 `layers.json` `transform.rotation` (RADIANS, wrapped into `[-PI, PI)`) and
 `text_info`'s `rotation_deg` (DEGREES, `angle` as its legacy alias, wrapped into
@@ -581,6 +620,12 @@ Deliberately NOT touched (each with the reason):
 - Split routing of layers: `json_remap.rs` (`split_layer_routing`,
   `assign_layer_part`, `deform_mesh_cells`) + `plan/split.rs` (`SplitTreeRouting`,
   `SplitGeometry::part_for_polygon_group` — the fold-correct area sum).
+- Transformation layers (`surfaces`) in page ops: `json_remap.rs`
+  (`apply_page_layers_geometry` maps their points, `BAND_KEYS` lists every
+  band owner the re-ranks scan, `split_surface_part` / `surface_survives_crop`
+  route them, `archived_layer_page` archives the dropped ones). Their shape is
+  owned by `ms_models::layer_model` (schema v5); a new page-pixel field there
+  must be mapped here too.
 - Split routing of detection blocks: `json_remap.rs`
   (`detection_merge_blocker` + `detection_rect_blocker` are the two gates,
   `split_detection_blocks` builds a part's document and fails closed on

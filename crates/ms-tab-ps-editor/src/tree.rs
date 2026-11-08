@@ -5,9 +5,11 @@ Purpose:
 Builds the unified, Photoshop-like layer tree shown in the PS editor's layers panel. It is a pure
 *view* derived each frame from the editor's existing stores — it owns no state and persists nothing.
 
-The tree joins the three otherwise-disjoint stores into one hierarchy ordered by the unified Z axis:
+The tree joins the otherwise-disjoint stores into one hierarchy ordered by the unified Z axis:
 - raster layers (`LayerStack`, incl. the locked Source/Clean base layers),
 - typing text overlays (`PsTextLayer`),
+- transformation layers (`PsSurfaceRow`, projected from the doc's `NodeKind::Surface` nodes): listed
+  at their Z and reorderable, never drawn, never grouped, never edited here,
 - and groups (`LayerGroup`, which may now mix rasters and texts).
 
 A group renders as a collapsible header followed by its members indented one level. The crux
@@ -15,8 +17,9 @@ invariant (enforced at write time in `models::layer_model::persist::save_page_gr
 group's members are contiguous on the Z axis, so the tree is just a flat sorted leaf list with
 group runs bracketed by headers. The bottom-to-top leaf order comes from the SAME owner the canvas
 draws with (`ms_models::layer_model::ordering::composite_plan`): band Z (uid-first lookup), then
-rasters below texts, then input order (rasters in stack order, texts in `text_layers` order), so
-the panel order equals the composite order. Hidden / dimmed rows are still listed: the tree asks the
+rasters below texts below transformation layers, then input order (rasters in stack order, texts in
+`text_layers` order, surfaces in doc order), so the panel order equals the composite order (a
+surface row sits where its Z is; the canvas draws nothing for it). Hidden / dimmed rows are still listed: the tree asks the
 owner for ORDER only (every item passed visible, opacity 1, ungrouped).
 
 That row order has ONE builder here, `ordered_user_rows`; both the panel (`build_unified_tree`) and
@@ -57,6 +60,21 @@ pub enum LeafKind {
     Raster(LayerId),
     /// A typing text overlay, by index into `text_layers`.
     Text(usize),
+    /// A transformation layer, by index into the tab's `surfaces` projection. It renders nothing, so
+    /// its row has no eye; it is not selectable (no `RowSel`: PS never edits one) but takes part in
+    /// the band order, so ▲▼ moves it like any other band. Never in a PS group.
+    Surface(usize),
+}
+
+/// One transformation layer of the page as the PS editor lists it: a projection of a doc
+/// `NodeKind::Surface` node (`doc_sync::sync_view_from_doc`). Only what the row shows and the band
+/// order needs; the surface's geometry and binding rules live in `ms_models::layer_model::surface`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsSurfaceRow {
+    /// The node uid (its `Band::Surface` uid).
+    pub uid: String,
+    /// The user-facing name stored on the node.
+    pub name: String,
 }
 
 /// A single (non-group) row in the tree.
@@ -84,16 +102,16 @@ pub enum TreeItem {
     Leaf(Leaf),
 }
 
-/// One USER row (raster or text, never a base layer) in bottom-to-top composite order: the single
+/// One USER row (raster, text or transformation layer, never a base layer) in bottom-to-top composite order: the single
 /// order both the panel tree (`build_unified_tree`) and the structural band order
 /// (`unified_band_order`) are derived from.
 #[derive(Debug, Clone)]
 pub struct OrderedRow {
-    /// `LeafKind::Raster` or `LeafKind::Text`; never `LeafKind::Base`.
+    /// `LeafKind::Raster`, `LeafKind::Text` or `LeafKind::Surface`; never `LeafKind::Base`.
     pub kind: LeafKind,
-    /// The node uid (raster layer uid / text overlay uid).
+    /// The node uid (raster layer uid / text overlay uid / transformation layer uid).
     pub uid: String,
-    /// The row's CURRENT unified PS group uid.
+    /// The row's CURRENT unified PS group uid (always `None` for a transformation layer).
     pub group_uid: Option<String>,
 }
 
@@ -112,13 +130,16 @@ fn order_only(key: CompositeKey<'_>) -> CompositeItem<'_> {
 /// shared owner (`ordering::composite_plan`) in `draw_composite`'s input order — user rasters in
 /// stack order, then texts in `text_layers` order — as order-only items, so band Z (uid-first),
 /// Raster < Text at equal Z and input order on ties decide, and hidden / dimmed rows are kept.
+/// Transformation layers (`surfaces`) enter last as `CompositeKey::Surface` list items (ranked above
+/// text at equal Z); the canvas composite never builds one, so they change no drawn order.
 #[must_use]
 pub fn ordered_user_rows(
     stack: &LayerStack,
     text_layers: &[PsTextLayer],
+    surfaces: &[PsSurfaceRow],
     bands: &[Band],
 ) -> Vec<OrderedRow> {
-    let mut candidates: Vec<OrderedRow> = Vec::with_capacity(stack.layers().len() + text_layers.len());
+    let mut candidates: Vec<OrderedRow> = Vec::with_capacity(stack.layers().len() + text_layers.len() + surfaces.len());
     for layer in stack.layers().iter().filter(|layer| !layer.kind.is_base()) {
         candidates.push(OrderedRow {
             kind: LeafKind::Raster(layer.id),
@@ -133,6 +154,14 @@ pub fn ordered_user_rows(
             group_uid: text.group_uid.clone(),
         });
     }
+    for (index, surface) in surfaces.iter().enumerate() {
+        candidates.push(OrderedRow {
+            kind: LeafKind::Surface(index),
+            uid: surface.uid.clone(),
+            // Phase 1 has no PS groups for transformation layers.
+            group_uid: None,
+        });
+    }
     let order: Vec<usize> = {
         let items: Vec<CompositeItem<'_>> = candidates
             .iter()
@@ -143,6 +172,7 @@ pub fn ordered_user_rows(
                     layer_idx: text_layers.get(index).map_or(0, |t| t.layer_idx),
                 }),
                 LeafKind::Raster(_) | LeafKind::Base(_) => order_only(CompositeKey::Raster { uid: &row.uid }),
+                LeafKind::Surface(_) => order_only(CompositeKey::Surface { uid: &row.uid }),
             })
             .collect();
         // Every item is visible, opaque and ungrouped, so the plan omits none of them.
@@ -165,15 +195,17 @@ pub fn ordered_user_rows(
 /// each group's members are then pulled together at the group's lowest member row (stable), which
 /// only moves rows when a grouping edit changed membership. Every text row is a
 /// `BandRef::PinnedText`: a text is its own row at its own Z (the order the user sees), and
-/// persisting the order pins it there (`persist::apply_band_order`).
+/// persisting the order pins it there (`persist::apply_band_order`). A transformation layer is a
+/// `BandRef::Surface` (ungrouped), so a reorder keeps every surface's Z in the order it persists.
 #[must_use]
 pub fn unified_band_order(
     stack: &LayerStack,
     text_layers: &[PsTextLayer],
+    surfaces: &[PsSurfaceRow],
     bands: &[Band],
     group_of: &HashMap<String, Option<String>>,
 ) -> Vec<(BandRef, Option<String>)> {
-    let rows = ordered_user_rows(stack, text_layers, bands);
+    let rows = ordered_user_rows(stack, text_layers, surfaces, bands);
     let group_at: Vec<Option<String>> = rows
         .iter()
         .map(|row| group_of.get(&row.uid).cloned().flatten())
@@ -204,6 +236,7 @@ pub fn unified_band_order(
             let band = match row.kind {
                 LeafKind::Raster(_) | LeafKind::Base(_) => BandRef::Raster(row.uid.clone()),
                 LeafKind::Text(_) => BandRef::PinnedText(row.uid.clone()),
+                LeafKind::Surface(_) => BandRef::Surface(row.uid.clone()),
             };
             Some((band, group_at.get(position).cloned().flatten()))
         })
@@ -221,6 +254,7 @@ pub fn unified_band_order(
 pub fn build_unified_tree(
     stack: &LayerStack,
     text_layers: &[PsTextLayer],
+    surfaces: &[PsSurfaceRow],
     bands: &[Band],
 ) -> Vec<TreeItem> {
     // Base layers are the very bottom and are not bands: they close the list below.
@@ -234,7 +268,7 @@ pub fn build_unified_tree(
         })
         .collect();
 
-    let flat = ordered_user_rows(stack, text_layers, bands);
+    let flat = ordered_user_rows(stack, text_layers, surfaces, bands);
 
     // Walk top-to-bottom (reverse), bracketing each maximal contiguous same-group run with a header.
     let mut out: Vec<TreeItem> = Vec::new();
@@ -309,7 +343,7 @@ mod tests {
         // Regression: the panel is top-to-bottom, so the base tail must be REVERSED relative to the
         // stack vector — `draw_composite` paints Clean OVER Source, and the panel must agree.
         let stack = base_stack();
-        let tree = build_unified_tree(&stack, &[], &[]);
+        let tree = build_unified_tree(&stack, &[], &[], &[]);
         let base_kinds: Vec<LayerKind> = tree
             .iter()
             .filter_map(|item| match item {
@@ -342,25 +376,49 @@ mod tests {
                 z: 1,
             },
         ];
-        let tree = build_unified_tree(&stack, &[], &bands);
-        let kinds: Vec<&'static str> = tree
-            .iter()
+        let tree = build_unified_tree(&stack, &[], &[], &bands);
+        let kinds = row_kinds(&tree);
+        assert_eq!(kinds, vec!["raster", "raster", "base", "base"]);
+    }
+
+    /// The kind of every row, top-to-bottom, as a short tag.
+    fn row_kinds(tree: &[TreeItem]) -> Vec<&'static str> {
+        tree.iter()
             .map(|item| match item {
                 TreeItem::Group(_) => "group",
-                TreeItem::Leaf(Leaf {
-                    kind: LeafKind::Base(_),
-                    ..
-                }) => "base",
-                TreeItem::Leaf(Leaf {
-                    kind: LeafKind::Raster(_),
-                    ..
-                }) => "raster",
-                TreeItem::Leaf(Leaf {
-                    kind: LeafKind::Text(_),
-                    ..
-                }) => "text",
+                TreeItem::Leaf(Leaf { kind: LeafKind::Base(_), .. }) => "base",
+                TreeItem::Leaf(Leaf { kind: LeafKind::Raster(_), .. }) => "raster",
+                TreeItem::Leaf(Leaf { kind: LeafKind::Text(_), .. }) => "text",
+                TreeItem::Leaf(Leaf { kind: LeafKind::Surface(_), .. }) => "surface",
             })
-            .collect();
-        assert_eq!(kinds, vec!["raster", "raster", "base", "base"]);
+            .collect()
+    }
+
+    /// A transformation layer is listed at its own Z (here between two rasters), ungrouped, and the
+    /// structural band order carries it as a `BandRef::Surface` at the same place, so a reorder
+    /// persists its Z together with the others.
+    #[test]
+    fn a_surface_row_is_listed_at_its_z_and_kept_in_the_band_order() {
+        let mut stack = base_stack();
+        let a = stack.add_raster_layer();
+        let b = stack.add_raster_layer();
+        let uid = |id| stack.layer(id).expect("resident").uid.to_string();
+        let (a_uid, b_uid) = (uid(a), uid(b));
+        let surfaces = vec![PsSurfaceRow { uid: "surface".to_owned(), name: "S".to_owned() }];
+        let bands = vec![
+            Band::Raster { uid: a_uid.clone(), z: 0 },
+            Band::Surface { uid: "surface".to_owned(), z: 1 },
+            Band::Raster { uid: b_uid.clone(), z: 2 },
+        ];
+        let tree = build_unified_tree(&stack, &[], &surfaces, &bands);
+        assert_eq!(row_kinds(&tree), vec!["raster", "surface", "raster", "base", "base"]);
+        assert!(matches!(tree.get(1), Some(TreeItem::Leaf(Leaf { kind: LeafKind::Surface(0), depth: 0 }))));
+
+        let order = unified_band_order(&stack, &[], &surfaces, &bands, &HashMap::new());
+        let refs: Vec<BandRef> = order.into_iter().map(|(band, group)| {
+            assert!(group.is_none(), "nothing is grouped here");
+            band
+        }).collect();
+        assert_eq!(refs, vec![BandRef::Raster(a_uid), BandRef::Surface("surface".to_owned()), BandRef::Raster(b_uid)]);
     }
 }

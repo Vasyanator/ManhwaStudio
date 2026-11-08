@@ -127,10 +127,9 @@ impl PsEditorTabState {
         // Persist the page we are leaving (committed edits are already flushed; this catches any
         // model state not yet written). The new page reloads fresh from disk + the shared doc.
         self.persist_current_page(project);
-        // Undo history is per-page-session: a recorded diff is only valid while its page's layer image
-        // buffers are resident, and the new page rebuilds the stack from scratch. Drop it (and any
-        // in-progress brush-stroke union) so an undo cannot apply to the wrong page's pixels.
-        self.history.clear();
+        // The undo history is NOT dropped: it is the chapter's shared layer history inside the doc
+        // (every op names its page). Only the in-progress brush-stroke union goes, since it holds the
+        // page being left's pixel coordinates.
         self.brush_stroke_dirty = None;
         // Drop any in-progress gesture snapshots too, so a gesture straddling a page switch cannot
         // record an undo step against the wrong page.
@@ -205,26 +204,33 @@ impl PsEditorTabState {
         }
     }
 
-    /// Writes the current page's raster layers to the unsaved staging dir (`*_unsaved/layers/`).
+    /// Writes the current page's user layers to the unsaved staging dir (`*_unsaved/layers/`).
     ///
-    /// Base layers are skipped (they mirror `src/` and `clean_layers/`). Called when leaving a page
-    /// and on an explicit project save; previously-visited pages were already written on their own
-    /// page switch.
+    /// Base layers are skipped (they mirror `src/` and `clean_layers/`). Called when leaving a page,
+    /// on an explicit project save, before a page op and on a tab switch with deferred edits — the
+    /// last three also while this tab is NOT drawn, so its stack may lag the doc.
     ///
-    /// This path is NOT redundant with the per-edit `route_to_doc` enqueue: it reads from the PS
-    /// `self.stack` (not the doc) and carries the EXPLICIT `removed_uids` from `self.deleted_raster_uids`.
-    /// The doc's `enqueue_page_save` passes an empty removed set, so it would PRESERVE a raster the PS
-    /// editor deleted as "another tab's" — a deleted raster would resurrect on disk. So this builds an
-    /// OWNED save job (raster part only — no effects reconcile, mirroring the sync `save_page_rasters`
-    /// that preserves another tab's effects) with the explicit removed set and enqueues it through the
-    /// saver handle (moving the PNG encode off-thread) while preserving the EXACT deletion contract.
-    /// Falls back to the synchronous `save_page_rasters` when no saver is enabled.
+    /// When the shared doc holds the page, the page is persisted FROM THE DOC (`persist_page_from_doc`),
+    /// never from the stack: every committed PS edit was routed into the doc, and the doc also holds
+    /// what the other tab and the shared history changed since this tab last projected (a stale stack
+    /// would write a pre-undo transform or resurrect a dropped raster). The stack-sourced job below
+    /// remains only for a page the doc does not hold (no doc wired, or the page not resident), where
+    /// the stack is the only copy; it carries the EXPLICIT `removed_uids` from `deleted_raster_uids`
+    /// because `save_page_rasters` preserves rasters it does not own.
     pub(crate) fn persist_current_page(&mut self, project: &ProjectData) {
+        let Some(page_idx) = self.stack.as_ref().map(LayerStack::page_idx) else {
+            return;
+        };
+        let _s = ms_log::trace_scope!(cat::PERSIST, "persist_current_page page={}", page_idx);
+        // An open brush stroke lives only in the stack until its commit; the doc-sourced persist
+        // below would lose it. Commit it first (one undo step), as its release would.
+        self.commit_brush_stroke_before_abandon(project);
+        if self.persist_page_from_doc(page_idx, project) {
+            return;
+        }
         let Some(stack) = &self.stack else {
             return;
         };
-        let page_idx = stack.page_idx();
-        let _s = ms_log::trace_scope!(cat::PERSIST, "persist_current_page page={}", page_idx);
         // Owned raster layers for the async job. `effects` is left empty + `display_image` None so the
         // saver's effects-reconcile loop is a no-op for these — mirroring the sync `save_page_rasters`
         // here, which never reconciles effects (it PRESERVES another tab's on-disk chain on a non-dirty
@@ -357,6 +363,49 @@ impl PsEditorTabState {
         }
     }
 
+    /// Persists `page_idx` from the shared doc: one whole-page save (rasters, texts, groups, effects
+    /// as the doc holds them), dropping every raster this tab deleted (`deleted_raster_uids`; the
+    /// doc's plain page save keeps manifest rasters it has no node for). Returns `false` when the doc
+    /// does not hold the page (the caller then persists the stack, the only copy); `true` once the
+    /// doc took the request, also when a synchronous fallback write failed (logged) or the doc lock
+    /// is poisoned (logged; the stale stack is never written over the doc's state).
+    fn persist_page_from_doc(&mut self, page_idx: usize, project: &ProjectData) -> bool {
+        let Some(doc) = self.layer_doc.clone() else {
+            return false;
+        };
+        let Ok(mut guard) = doc.lock() else {
+            ms_log::runtime_log::log_error(format!(
+                "[ps_editor] persist page {page_idx}: the shared layer doc lock is poisoned; nothing was written"
+            ));
+            return true;
+        };
+        if guard.page(page_idx).is_none() {
+            return false;
+        }
+        let layers_dir = &project.paths.unsaved_layers_dir;
+        let fallback_dir = Some(project.paths.layers_dir.as_path());
+        let removed: Vec<String> = self.deleted_raster_uids.get(&page_idx).map(|set| set.iter().cloned().collect()).unwrap_or_default();
+        // One job per dropped raster (the saver unions their removed sets when it coalesces them);
+        // the plain page save when nothing was dropped.
+        let result = if removed.is_empty() {
+            guard.enqueue_page_save(page_idx, layers_dir, fallback_dir)
+        } else {
+            removed
+                .iter()
+                .try_for_each(|uid| guard.enqueue_page_save_dropping_raster(page_idx, layers_dir, fallback_dir, uid))
+        };
+        drop(guard);
+        match result {
+            Ok(()) => {
+                ms_log::trace_log!(cat::PERSIST, "persist page={} from the doc removed={}", page_idx, removed.len());
+                self.deleted_raster_uids.remove(&page_idx);
+                self.layers_dirty = false;
+            }
+            Err(err) => ms_log::runtime_log::log_error(format!("[ps_editor] persist layers (page {page_idx}) from the doc: {err}")),
+        }
+        true
+    }
+
     /// Flushes the active page's raster layers to disk. Call before merging the unsaved staging
     /// folder into the project on "save to project".
     pub fn flush_layers(&mut self, project: &ProjectData) {
@@ -366,9 +415,12 @@ impl PsEditorTabState {
 
     /// Flushes the active page only when an `edit_doc_node` mutation deferred persistence since the
     /// last flush (tracked by `layers_dirty`; the per-edit `route_to_doc` path enqueues immediately
-    /// and clears it). Used on a PS→other-tab switch so an unchanged page does not pay a redundant
-    /// snapshot+enqueue every switch. `flush_layers` clears the flag via `persist_current_page`.
+    /// and clears it). Used on a PS→other-tab switch and at exit, so an unchanged page does not pay a
+    /// redundant snapshot+enqueue every switch. `flush_layers` clears the flag via
+    /// `persist_current_page`. An open brush stroke is committed first in any case (it persists
+    /// itself through its commit), since leaving the tab or the app must not lose it.
     pub fn flush_layers_if_dirty(&mut self, project: &ProjectData) {
+        self.commit_brush_stroke_before_abandon(project);
         if !self.layers_dirty {
             return;
         }
@@ -378,11 +430,12 @@ impl PsEditorTabState {
     /// True while an edit of the active page changed the shared document but its persistence (and
     /// with it the autosave gate's `note_action`) is still deferred to the next flush — e.g. a
     /// visibility / opacity change or a text drag routed through `edit_doc_node`. The single-image
-    /// session counts this as unsaved work, since the gate's action count has not moved yet.
-    /// Cleared by `flush_layers` (an enqueued or written page persist).
+    /// session counts this as unsaved work, since the gate's action count has not moved yet. An open
+    /// brush stroke counts too (its pixels are not in the doc until it is committed). Cleared by
+    /// `flush_layers` (which commits the stroke, then enqueues or writes the page persist).
     #[must_use]
     pub fn has_deferred_layer_edits(&self) -> bool {
-        self.layers_dirty
+        self.layers_dirty || self.brush_stroke_dirty.is_some()
     }
 
     /// Records that a raster node was removed from the stack this session so the next page save
@@ -551,6 +604,13 @@ impl PsEditorTabState {
         self.commit_brush_stroke_before_abandon(project);
         if let Some(tool) = self.tools.get_mut(self.active_tool_idx) {
             tool.reset();
+        }
+        // An abandoned flat-space drag of a bound raster wrote only its preview into the stack:
+        // drop it and re-project the doc's placement.
+        if self.bound_drag.take().is_some()
+            && let Some(page_idx) = self.active_page_idx
+        {
+            self.sync_view_from_doc(page_idx);
         }
     }
 

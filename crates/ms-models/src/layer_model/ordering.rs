@@ -17,7 +17,7 @@ explicit in the manifest / doc node; this module only looks it up and sorts by i
 Key structures:
 - Band — one band on the unified Z axis.
 - CompositeKind / CompositeKey / CompositeRank — what an item is, how it finds its band, and its
-  sort key (Raster below Text at equal Z).
+  sort key (Raster below Text below Surface at equal Z).
 - CompositeItem / GroupFold / CompositeStep — the composite-plan input and output.
 
 Key functions:
@@ -26,6 +26,11 @@ Key functions:
 - band_z() — the uid-first band-Z lookup (missing item => top of stack).
 - composite_rank() — the (Z, kind) sort key, also used by hit-tests.
 - composite_plan() — visibility + group fold + stable bottom-to-top order.
+
+Transformation layers (surfaces) are bands too (`Band::Surface`, schema v5 side table on disk, a
+`NodeKind::Surface` node in the doc): they occupy a Z like any layer. They render nothing, so a
+DRAWING consumer never builds a `CompositeKey::Surface` item; a LIST consumer (a layers panel) may,
+to order its rows with the same rank.
 
 Notes:
 Ties at equal rank resolve by INPUT order (stable sort): callers pass rasters in stack order and
@@ -51,13 +56,15 @@ pub enum Band {
     },
     /// A single pinned text overlay at an explicit Z (no auto page-Y ordering).
     PinnedText { uid: String, z: u32 },
+    /// A transformation layer (renders nothing; it has a Z like any layer).
+    Surface { uid: String, z: u32 },
 }
 
 impl Band {
     #[must_use]
     pub fn z(&self) -> u32 {
         match self {
-            Band::Raster { z, .. } | Band::TextGroup { z, .. } | Band::PinnedText { z, .. } => *z,
+            Band::Raster { z, .. } | Band::TextGroup { z, .. } | Band::PinnedText { z, .. } | Band::Surface { z, .. } => *z,
         }
     }
 
@@ -68,6 +75,7 @@ impl Band {
             Band::Raster { uid, .. } => super::persist::BandRef::Raster(uid.clone()),
             Band::TextGroup { layer_idx, .. } => super::persist::BandRef::TextGroup(*layer_idx),
             Band::PinnedText { uid, .. } => super::persist::BandRef::PinnedText(uid.clone()),
+            Band::Surface { uid, .. } => super::persist::BandRef::Surface(uid.clone()),
         }
     }
 }
@@ -112,12 +120,20 @@ pub fn page_bands(page: &PageLayers) -> Vec<Band> {
         });
     }
 
+    for surface in &page.surfaces {
+        bands.push(Band::Surface {
+            uid: surface.uid.clone(),
+            z: surface.z,
+        });
+    }
+
     bands.sort_by_key(Band::z);
     bands
 }
 
-/// Returns the bands of a resident doc page: one `Raster` band per raster node and one `PinnedText`
-/// band per text node (every doc text node is pinned-with-explicit-Z), each at its node `z`.
+/// Returns the bands of a resident doc page: one `Raster` band per raster node, one `PinnedText`
+/// band per text node (every doc text node is pinned-with-explicit-Z) and one `Surface` band per
+/// transformation layer, each at its node `z`.
 ///
 /// Bands come out in node order, which is bottom-to-top by the `DocPage` invariant (nodes sorted by
 /// unique `z`); no `TextGroup` band is ever emitted, because the doc has no group-band concept.
@@ -134,23 +150,33 @@ pub fn doc_page_bands(page: &DocPage) -> Vec<Band> {
                 uid: node.uid.clone(),
                 z: node.z,
             },
+            NodeKind::Surface => Band::Surface {
+                uid: node.uid.clone(),
+                z: node.z,
+            },
         })
         .collect()
 }
 
-/// What a composite item is. At equal band Z a `Raster` sorts BELOW a `Text` (text on top).
+/// What a composite item is. At equal band Z a `Raster` sorts BELOW a `Text` (text on top), and a
+/// `Surface` above both (it is only ever ranked by list consumers; it is never drawn).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompositeKind {
     Raster,
     Text,
+    Surface,
 }
 
 /// How a composite item finds its band: a raster by its node uid; a text by its node uid first and,
 /// for a legacy chapter whose bands still hold a `TextGroup`, by its «Группа текста N» `layer_idx`.
+///
+/// A transformation layer (`Surface`) finds its `Surface` band by uid. Drawing consumers never build
+/// one (it renders nothing); list consumers may, to rank its row with everything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompositeKey<'a> {
     Raster { uid: &'a str },
     Text { uid: &'a str, layer_idx: u32 },
+    Surface { uid: &'a str },
 }
 
 impl CompositeKey<'_> {
@@ -160,11 +186,13 @@ impl CompositeKey<'_> {
         match self {
             CompositeKey::Raster { .. } => CompositeKind::Raster,
             CompositeKey::Text { .. } => CompositeKind::Text,
+            CompositeKey::Surface { .. } => CompositeKind::Surface,
         }
     }
 }
 
-/// Bottom-to-top sort key of a composite item: band Z first, then kind (`Raster` < `Text`).
+/// Bottom-to-top sort key of a composite item: band Z first, then kind (`Raster` < `Text` <
+/// `Surface`).
 /// A greater rank draws later (on top) and wins a hit-test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CompositeRank {
@@ -222,7 +250,7 @@ pub struct CompositeStep {
 
 /// The band Z of an item (uid-first rule): a raster takes the Z of the `Raster` band with its uid; a
 /// text takes the Z of the `PinnedText` band with its uid, else of the `TextGroup` band with its
-/// `layer_idx`. An item with no band (not yet in the manifest) gets the top-of-stack key
+/// `layer_idx`; a surface takes the Z of the `Surface` band with its uid. An item with no band (not yet in the manifest) gets the top-of-stack key
 /// `bands.len()` (so `0` for empty bands). The first matching band wins.
 #[must_use]
 pub fn band_z(bands: &[Band], key: CompositeKey<'_>) -> u32 {
@@ -245,6 +273,10 @@ pub fn band_z(bands: &[Band], key: CompositeKey<'_>) -> u32 {
                     _ => None,
                 })
             }),
+        CompositeKey::Surface { uid } => bands.iter().find_map(|band| match band {
+            Band::Surface { uid: u, z } if u == uid => Some(*z),
+            _ => None,
+        }),
     };
     // A page cannot hold u32::MAX bands; saturating keeps the "above every band" meaning anyway.
     found.unwrap_or_else(|| u32::try_from(bands.len()).unwrap_or(u32::MAX))
@@ -256,6 +288,7 @@ pub fn composite_rank(z: u32, kind: CompositeKind) -> CompositeRank {
     let kind_rank = match kind {
         CompositeKind::Raster => 0,
         CompositeKind::Text => 1,
+        CompositeKind::Surface => 2,
     };
     CompositeRank { z, kind_rank }
 }
@@ -338,6 +371,7 @@ mod tests {
             mask_clip: None,
             text_centers: None,
             centering_frame: None,
+            surface_binding: None,
         }
     }
 
@@ -365,6 +399,7 @@ mod tests {
             mask_clip: None,
             text_centers: None,
             centering_frame: None,
+            surface_binding: None,
         }
     }
 
@@ -395,6 +430,7 @@ mod tests {
                 text("t_c", 1, false, 0),  // group 1
                 text("t_pin", 0, true, 4), // pinned, its own band at top
             ],
+            surfaces: Vec::new(),
         };
 
         let bands = page_bands(&page);
@@ -443,6 +479,12 @@ mod tests {
                 extra_centers: ms_text_render::types::RenderedTextExtraInfo::default(),
                 centering_frame: None,
             },
+            NodeKind::Surface => NodeBody::Surface(crate::layer_model::surface::SurfaceBody {
+                outline_px: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+                mapping: crate::layer_model::manifest::SurfaceMappingRec::Unknown(serde_json::Value::Null),
+                source: None,
+                transform_kind: crate::layer_model::manifest::SurfaceTransformKind::Raster,
+            }),
         };
         LayerNode {
             uid: uid.into(),
@@ -464,6 +506,7 @@ mod tests {
             deform: None,
             generation: 0,
             pixels_dirty: false,
+            surface_binding: None,
             body,
         }
     }
@@ -686,5 +729,56 @@ mod tests {
         let steps = composite_plan(&bands, &[], &[r_item("r0"), t_item("legacy")]);
         assert_eq!(order(&steps), vec![1, 0]);
         assert_eq!(steps[0].z, 0);
+    }
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    use crate::layer_model::manifest::{HomographyRec, SurfaceMappingRec, SurfaceRec, SurfaceTransformKind};
+
+    fn surface_rec(uid: &str, z: u32) -> SurfaceRec {
+        SurfaceRec {
+            uid: uid.into(),
+            name: uid.into(),
+            z,
+            visible: true,
+            outline_px: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            mapping: SurfaceMappingRec::Homography(HomographyRec {
+                quad_px: [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+                uv_size: [10.0, 10.0],
+            }),
+            transform_kind: SurfaceTransformKind::Raster,
+            source: None,
+        }
+    }
+
+    // A surface is a band of its own on disk and finds it through `band_z`; it ranks above a text at
+    // equal Z and is ordered by the plan like any item (list consumers).
+    #[test]
+    fn surface_bands_and_rank_above_text_at_equal_z() {
+        let page = PageLayers {
+            img_idx: 0,
+            groups: Vec::new(),
+            text_groups: Vec::new(),
+            tree: Vec::new(),
+            surfaces: vec![surface_rec("s1", 1), surface_rec("s0", 0)],
+        };
+        let bands = page_bands(&page);
+        assert!(matches!(&bands[0], Band::Surface { uid, z: 0 } if uid == "s0"));
+        assert!(matches!(&bands[1], Band::Surface { uid, z: 1 } if uid == "s1"));
+        assert!(matches!(bands[1].to_ref(), crate::layer_model::persist::BandRef::Surface(ref uid) if uid == "s1"));
+        assert_eq!(band_z(&bands, CompositeKey::Surface { uid: "s1" }), 1);
+        assert_eq!(band_z(&bands, CompositeKey::Surface { uid: "missing" }), 2);
+        assert!(composite_rank(3, CompositeKind::Text) < composite_rank(3, CompositeKind::Surface));
+        assert!(composite_rank(3, CompositeKind::Surface) < composite_rank(4, CompositeKind::Raster));
+
+        let mixed = vec![Band::PinnedText { uid: "t".into(), z: 0 }, Band::Surface { uid: "s".into(), z: 0 }];
+        let items = [
+            CompositeItem { key: CompositeKey::Surface { uid: "s" }, group_uid: None, visible: true, opacity: 1.0 },
+            CompositeItem { key: CompositeKey::Text { uid: "t", layer_idx: 0 }, group_uid: None, visible: true, opacity: 1.0 },
+        ];
+        let steps = composite_plan(&mixed, &[], &items);
+        assert_eq!(steps.iter().map(|s| s.item).collect::<Vec<_>>(), vec![1, 0], "the surface ranks above the text");
     }
 }

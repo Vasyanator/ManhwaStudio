@@ -72,7 +72,8 @@ button up and would otherwise lose its rubber band every time the cursor crossed
 
 ## Deferred tool actions (`take_actions`) — the tool's only durable write path
 A tool mutates the in-memory stack and selection and NOTHING else. Everything that makes a pixel
-edit survive is tab-side and a tool can reach none of it: the undo entry (`PsEditOp`), the push to
+edit survive is tab-side and a tool can reach none of it: the undo step (a doc `RasterPixels`, or
+the clean model's own record of a `Клин` write), the push to
 the shared `LayerDoc`, and the `Клин` write-back to `CleanOverlaysModel`. A tool that must commit
 pixels therefore DESCRIBES the commit and hands it over.
 

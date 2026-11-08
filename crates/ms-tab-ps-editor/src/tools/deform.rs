@@ -292,6 +292,7 @@ mod tests {
         let mut selection = None;
         let page_size = stack.size();
         let mut ctx = PsToolContext {
+            active_layer_bound: false,
             // Taken from the stack, like the real call site in `../mod.rs`.
             page_idx: stack.page_idx(),
             page_size,

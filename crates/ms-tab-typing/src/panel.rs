@@ -843,6 +843,9 @@ pub struct TypingTopPanelState {
     /// reset only when a genuinely different layer is selected.
     inline_selection_owner: Option<TypingEditTarget>,
     mask_panel_open: bool,
+    /// The transformation-layer edit mode (Actions panel «Слои трансформации»), mirrored into the
+    /// layer state each frame by the tab.
+    transform_layers_open: bool,
     clean_overlays_visible: bool,
     clean_overlays_initialized: bool,
     pending_clean_overlays_visible: Option<bool>,
@@ -1084,6 +1087,7 @@ impl TypingTopPanelState {
             edit_render_data_snapshot: None,
             inline_selection_owner: None,
             mask_panel_open: false,
+            transform_layers_open: false,
             clean_overlays_visible: true,
             clean_overlays_initialized: false,
             pending_clean_overlays_visible: None,
@@ -2230,6 +2234,8 @@ pub(super) fn take_persisted_default_writes() -> Vec<String> {
 struct TypingRightSectionInputs<'a> {
     /// Whether the clip-mask panel is currently open (drives the toggle button label).
     mask_panel_open: bool,
+    /// Whether the transformation-layer edit mode is on (drives its toggle button label).
+    transform_layers_open: bool,
     /// Whether clean overlays are currently shown (drives the checkbox state).
     clean_overlays_visible: bool,
     /// Whether strict pixel-snapped movement is enabled (drives the checkbox state).
@@ -2259,6 +2265,8 @@ struct TypingRightSectionInputs<'a> {
 
 struct TypingRightSectionActions {
     toggle_mask: bool,
+    /// The «Слои трансформации» button was clicked (toggles the transformation-layer edit mode).
+    toggle_transform_layers: bool,
     changed_clean_overlays: Option<bool>,
     /// Destination picked in the export dialog this frame, if the user confirmed one.
     export_destination: Option<TypingExportDestination>,

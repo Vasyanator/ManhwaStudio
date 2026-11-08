@@ -235,6 +235,18 @@ impl PsEditorTabState {
             effects,
         } = result;
 
+        // The recentered placement below is derived from `base_t`, the placement when the job was
+        // spawned. If the raster moved since (an undo / redo of either tab, or the typing tab's own
+        // move) that derivation would write the job-start placement back over the newer one, so
+        // the result is dropped instead; the user re-applies the effects on the moved layer.
+        if !self.doc_placement_matches(page_idx, &uid, transform_to_rec(base_t)) {
+            ms_log::runtime_log::log_warn(format!(
+                "[ps_editor] effects result for {uid} on page {page_idx} dropped: the layer was moved or \
+                 removed while the effects rendered"
+            ));
+            return;
+        }
+
         let new_size = new_image.size;
         // World-space center shift that keeps the original content anchored after effects grow the
         // image (shadow/glow). Pure math, unit-tested in `effects_recenter_offset`.
@@ -329,6 +341,26 @@ impl PsEditorTabState {
         // bumped the doc version (so the typing tab re-projects).
     }
 
+    /// Whether the doc node `uid` on `page_idx` still has the affine placement `expected` (exact
+    /// comparison: an effects job captured it at spawn); `false` when the node is gone. `true` without a doc page — the local
+    /// fallback path has nothing newer to protect.
+    fn doc_placement_matches(&self, page_idx: usize, uid: &str, expected: TransformRec) -> bool {
+        let Some(doc) = self.layer_doc.as_ref() else {
+            return true;
+        };
+        let Ok(guard) = doc.lock() else {
+            ms_log::runtime_log::log_error("[ps_editor] effects: the shared layer doc lock is poisoned");
+            return false;
+        };
+        if guard.page(page_idx).is_none() {
+            return true;
+        }
+        guard.node_geometry(page_idx, uid).is_some_and(|current| {
+            let t = current.transform;
+            t.cx == expected.cx && t.cy == expected.cy && t.rotation == expected.rotation && t.scale == expected.scale
+        })
+    }
+
     /// Bakes (запекает) raster `id`: flattens its non-destructive effects render into the base
     /// pixels and clears the chain, turning it into an ordinary directly-editable raster. The dirty
     /// save rewrites the base PNG and drops the chain — a permanent flatten. A raw raster (empty
@@ -376,9 +408,11 @@ impl PsEditorTabState {
                     layer.image().clone(),
                     layer.transform(),
                 );
-                // Add the baked raster on the stack first (it becomes pixels_dirty so a re-projection
-                // keeps it), then mirror the op onto the shared doc: add the new Raster node and remove
-                // the Text node. The new raster carries the text overlay's placement.
+                // Build the baked raster on the stack, then mirror the op onto the shared doc: remove
+                // the Text node and add the new Raster node (the projection then keeps the stack layer,
+                // matched by uid). The new raster carries the text overlay's placement. Both halves are
+                // recorded, so undoing a rasterize takes two steps: the raster goes, then the text
+                // returns.
                 let new_id = self
                     .stack
                     .as_mut()
@@ -396,8 +430,13 @@ impl PsEditorTabState {
                 if let Some(node) = new_node {
                     let text_uid = uid.clone();
                     self.route_to_doc(page_idx, project, |doc| {
-                        doc.remove_node(page_idx, &text_uid);
-                        doc.add_node(page_idx, node);
+                        let text_snapshot = doc.node_snapshot(page_idx, &text_uid);
+                        if doc.remove_node(page_idx, &text_uid)
+                            && let Some(removed) = text_snapshot
+                        {
+                            doc.record_edit(LayerEditOp::node_lifecycle(page_idx, removed, LifecycleDir::Removed));
+                        }
+                        record_node_add(doc, page_idx, node);
                     });
                 }
             }

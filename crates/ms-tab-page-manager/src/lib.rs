@@ -94,7 +94,7 @@ use thumbs::ThumbRuntime;
 const CLEAN_OP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// File name of the layer manifest inside a layers directory. Persistence
-/// identifier (matches `models/layer_model/persist.rs::MANIFEST_FILE`).
+/// identifier (matches `layer_model::persist::MANIFEST_FILE`).
 const LAYERS_MANIFEST_FILE: &str = "layers.json";
 
 /// A request the page-manager tab emits for the app root to execute.

@@ -68,7 +68,7 @@ impl TypingTextOverlayLayer {
                     ui.label(t!("typing.deform.point_density_label"));
                     ui.horizontal_wrapped(|ui| {
                         let max_side_points =
-                            TEXT_OVERLAY_DEFORM_SURFACE_COLS.min(TEXT_OVERLAY_DEFORM_SURFACE_ROWS);
+                            DEFORM_EDIT_GRID[0].min(DEFORM_EDIT_GRID[1]);
                         for side_points in 3..=max_side_points {
                             ui.selectable_value(
                                 &mut self.frame_handle_side_points,
@@ -100,18 +100,22 @@ impl TypingTextOverlayLayer {
     /// text layers, image layers and read-only PS raster layers, ordered by unified
     /// band-Z descending, with per-row ⬆/⬇ move and an 8-row inner scroll. Text/image rows also
     /// carry the doc visibility eye (`toggle_overlay_visibility`); a hidden one is drawn dimmed.
+    /// Above the list sits the layer-history undo / redo row (`undo.rs::draw_undo_redo_row`), disabled
+    /// while `mask_editing` (the clipping-mask tab is open), like the `typing.undo` / `redo` commands.
     ///
     /// The surrounding panel — position, size, collapse and the tab header — belongs
     /// to the panel dock (`crates/ms-widgets/src/panel_dock`); this method only fills the `ui`
     /// it is given. The text-preview character budget follows the ACTUAL width of
     /// that `ui`, so widening the dock panel widens the previews. No-op while the
     /// layout editor is active.
-    pub(crate) fn draw_layers_tab_body(&mut self, ui: &mut egui::Ui, page_idx: usize) {
+    pub(crate) fn draw_layers_tab_body(&mut self, ui: &mut egui::Ui, page_idx: usize, mask_editing: bool) {
         if self.layout_editor.is_some() {
             return;
         }
         // Non-blocking: a page whose layers are still decoding lists what is resident so far.
         self.request_page_residency(ui.ctx(), page_idx);
+        // Undo / redo of the chapter's layer history (shared with the PS editor), above the list.
+        self.draw_undo_redo_row(ui, mask_editing);
 
         // ONE unified, interleaved row list (text + image overlays + rasters), top of the stack first,
         // in exactly the canvas composite order (`unified_layer_rows` -> the ordering owner).
@@ -121,6 +125,8 @@ impl TypingTextOverlayLayer {
         let mut move_row: Option<(TypingLayerRow, bool)> = None;
         let mut select_overlay: Option<usize> = None;
         let mut select_raster: Option<usize> = None;
+        // A transformation-layer row clicked this frame (uid; selected and the edit mode switched on).
+        let mut select_surface: Option<String> = None;
         // An overlay whose eye was clicked this frame (applied after the list, like the moves).
         let mut toggle_overlay_visible: Option<usize> = None;
 
@@ -224,6 +230,11 @@ impl TypingTextOverlayLayer {
                                 }
                             });
                         }
+                        TypingLayerRow::Surface(surface_idx) => {
+                            if let Some(clicked) = self.draw_transform_layer_row(ui, page_idx, surface_idx, *row, &mut move_row) {
+                                select_surface = Some(clicked);
+                            }
+                        }
                         TypingLayerRow::Raster(raster_idx) => {
                             let Some(layer) = self
                                 .raster_layers_by_page
@@ -259,6 +270,9 @@ impl TypingTextOverlayLayer {
         if let Some(idx) = select_raster {
             self.select_raster(page_idx, idx);
         }
+        if let Some(uid) = select_surface {
+            self.select_transform_layer_from_list(page_idx, &uid);
+        }
         if let Some(idx) = toggle_overlay_visible {
             self.toggle_overlay_visibility(page_idx, idx);
         }
@@ -271,6 +285,11 @@ impl TypingTextOverlayLayer {
                 }
                 TypingLayerRow::Raster(idx) => {
                     self.move_raster_in_unified_z(page_idx, idx, up)
+                }
+                TypingLayerRow::Surface(idx) => {
+                    if let Some(uid) = self.transform_layers.page_surfaces(page_idx).get(idx).map(|surface| surface.uid.clone()) {
+                        self.move_node_in_unified_z(page_idx, &uid, up);
+                    }
                 }
             }
         }

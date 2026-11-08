@@ -365,7 +365,7 @@ pub(super) fn build_typing_page_psd(
         }
         text_index += 1;
         let deform_mesh = export_overlay_deform_mesh_for_page(overlay, [page_w, page_h]);
-        let clipped_rgba = export_overlay_clipped_rgba(job.mask.as_ref(), overlay, &deform_mesh);
+        let clipped_rgba = export_overlay_clipped_rgba(job.mask.as_ref(), overlay, &deform_mesh, [page_w, page_h]);
         let mut ambiguous: Option<AmbiguousExportFont> = None;
         let text_data =
             build_layer_text_data(overlay, &job.font_post_script_names, &mut ambiguous);
@@ -823,6 +823,7 @@ mod tests {
 
         // Оверлей A: чистый аффин с текстом.
         let ov_a = TypingExportOverlaySnapshot {
+            surface_clip: None,
             page_idx: 0,
             center_page_px: [10.0, 8.0],
             mask_clip_enabled: false,
@@ -859,6 +860,7 @@ mod tests {
         )
         .expect("mesh");
         let ov_b = TypingExportOverlaySnapshot {
+            surface_clip: None,
             page_idx: 0,
             center_page_px: [23.0, 18.0],
             mask_clip_enabled: false,
@@ -1002,6 +1004,7 @@ mod tests {
         index: &FontPostScriptNames,
     ) -> (LayerTextData, Option<AmbiguousExportFont>) {
         let overlay = TypingExportOverlaySnapshot {
+            surface_clip: None,
             page_idx: 0,
             center_page_px: [0.0, 0.0],
             mask_clip_enabled: false,
@@ -1104,6 +1107,7 @@ mod tests {
         let page_w = 8usize;
         let page_h = 8usize;
         let overlay = |uid: &str, identity: &str| TypingExportOverlaySnapshot {
+            surface_clip: None,
             page_idx: 0,
             center_page_px: [4.0, 4.0],
             mask_clip_enabled: false,

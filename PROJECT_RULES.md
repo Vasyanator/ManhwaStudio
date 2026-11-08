@@ -99,116 +99,30 @@ the file-size calibration of global §2.5 (recalibrated counts).
   `user_config` semantics) bumps `PROTOCOL_VERSION` in BOTH
   `crates/ms-backend-ipc/src/protocol.rs` and `modules/ai_backend/ipc/protocol.py`; never judge
   whether it is "breaking".
-- One owner each, never duplicate: canvas layout presets — the preset-owned field set, factory
-  values, the layout's JSON codec and per-title migration, the app-wide preset store and what a
-  built-in means after a user edit (`ms_project::canvas_layout`, `CanvasLayoutPresets::effective_builtin`), custom-font synthesis, recipe key and compiled-face naming
-  (`ms-custom-fonts`; `RecipeKey::full_face_post_script_name`), the bubble reading order, its
-  comparator and the per-title key (`ms_project::bubble_order`), custom-font identities (saved /
-  ad-hoc / render names: `ms-tab-typing` `custom_fonts::identity`), polygon rasterizer (`ms_raster::fill_polygon_spans`,
-  re-exported as `ms_tools::fill_polygon_spans`; sole named exception: the Paddle glyph mask in
-  `ms_text_detect::glyph_mask` keeps imageproc's boundary-inclusive `draw_polygon_mut`, because
-  its gates are calibrated on OpenCV `fillPoly` coverage and the spans rule breaks fixture
-  parity), square binary dilation
-  (`ms_raster::dilate_square`), Otsu threshold (`ms_raster::otsu_threshold`), enclosed-hole fill of a binary mask (`ms_raster::fill_enclosed`), exact Euclidean
-  distance transform (`ms_raster::squared_distance_to_mask` / `_with_costs`), region-edit result
-  post-processing — colour match, inward feather, composite, the cv2-ellipse mask dilation, the
-  post settings' defaults / ranges and their UI body (`ms-region-postprocess`; the Python
-  backend returns raw FLUX klein, Fibo and Qwen Image output and never post-processes, nor does
-  `ms_ai_api::image_edit` for the cloud editor), the post settings' file, migration and section
-  placement per region-edit tool (`ms-tab-cleaning` `region_edit_v2::postprocess_store` /
-  `postprocess_section`; no engine owns or draws them) and the run mask of a raw answer
-  (`region_edit_v2::engine::mask_for_run`),
-  sRGB <-> CIELAB conversion (`ms_region_postprocess::LabTables` + `encode_srgb`; a caller may own
-  only its quantization), the ordered preset writer thread and free default-name allocator
-  (`ms_config::preset_store`), the advance between two adjacent glyphs — override guard and
-  magnitude, `Fixed` step, run-axis orientation, tracking basis, wrap / form width measurement of
-  overrides (`ms_text_render::pair_advance`), atomic replacement of a file's contents and its temp names
-  (`ms_atomic_file::write_atomic` / `write_atomic_with`; publishing an already-staged file uses its
-  `rename_with_retry` + `sync_directory`; no private temp+rename copy), SOR
-  kernel (`ms_tools::red_black_sor_sweeps`), pixel-inspection threshold and grid
-  (`ms_canvas::pixel_inspection_recommended_for`, `pixel_grid::draw_pixel_grid`), page <-> clean
-  binding (`ms_page_ops::clean_binding` + `ms_models::clean_assign`), text-detection scale and
-  tiling decision (`ms_text_detect::plan_detection`, used by the detector worker and panel notice),
-  local-AI route availability (`ms_local_ai::local_ai::AiRouteKind::availability`: never test
-  `--no-ai` or the platform for an AI route anywhere else),
-  backend memory budget (usable memory: `modules/ai_backend/runtime/memory_budget.py`; ledger and
-  reclaim: `runtime/residency/`), large-model placement / forecast / degrade
-  (`runtime/large_models/`: a model service declares specs and phases, never moves a weight),
-  the forecast of one large-model run and the UI's figure for it (`runtime/large_models/paired.run_forecast`,
-  wire `run` of `large_models.profiles`; Rust never combines two handles), the per-run memory
-  measurement, record and verdict thresholds (`runtime/large_models/run_report.py`; the backend
-  writes no log file, `ms_log::memory_log` owns it), the rotation of every app log file
-  (`ms_log` `rotating.rs`), backend-log forwarding to a non-spawning app (`ipc/log_stream.py` +
-  `ms_backend_ipc::remote_log`; the launch id is minted by the supervisor per spawn),
-  the two-handle (pipeline + encoder) memory rule — combined VRAM-axis ceiling, encoder cap,
-  the two-handle profiles answer (`runtime/large_models/paired.py`, bound per model by `PairPhases`),
-  prompt-cache orchestration — memory embeddings, what serves each needed text, build / list /
-  export / import (`runtime/prompt_cache_service.py`; a model plugs in a `PromptCacheAdapter`), the
-  prompt-cache controller, its gates, cache line, jobs and UI (`ms-tab-cleaning`
-  `engines/shared/prompt_cache*`),
-  the two-handle region-edit run — admissions, failure path, health, and for a model over a stock
-  Qwen3-VL encoder also the phase order, `.status`, profiles, progress frames and the answer
-  (`inpaint/edit_engine`: `service_core`, `vl_service`, `vl_model`; a model package writes its DiT,
-  encoder forward, `FIELDS` and phase bodies, never a run order),
-  building a truncated Qwen3-VL (`runtime/qwen3vl_encoder.py`) and its mmproj vision tower
-  (`runtime/qwen3vl_mmproj.py`; kept layers, tokenization and refusal prefixes are the model's),
-  the plain backend call of a cleaning tool or engine — the `image ++ mask` blob, call / unload,
-  the strict answer-PNG decode and the `CallError` text (`ms-tab-cleaning` `tools::backend_call`),
-  what a no-prompt mask-inpaint model is on the Rust side (`engines/mask_inpaint`: one
-  `MaskInpaintDescriptor` per model in `models/`, never a branch in the engine), the LSM-HAWP line
-  detector (`modules/ai_backend/inpaint/lsm_hawp`) and the working-size fit + inside-mask composite
-  of the line-guided inpainters (`inpaint/mask_region.py`; `aot.py` keeps an older copy, STATE),
-  what a reference-edit model is on the Rust side (`ms-tab-cleaning` `engines/reference_edit`: one
-  engine, one `EngineDescriptor` per model in `models/`; a new model is a descriptor, never a branch
-  in the engine),
-  installing a pinned native-library package — download, verify, extract, marker, removal
-  (`ms-native-package`; known unmigrated copies: KG-035),
-  the stable-diffusion.cpp release pin, its package rows, members, host floors and package directory
-  (`ms_sdcpp::catalog` + `install`) and "is sd.cpp ready" (`ms_sdcpp::status`),
-  the sd.cpp ABI mirror and loader (`ms_sdcpp::ffi`), its worker wire protocol
-  (`ms_sdcpp::protocol`), model family -> sd.cpp context and the model / encoder pairing rule
-  (`ms_sdcpp::families`), the worker process lifecycle (`ms_sdcpp::client` / `worker`),
-  checkpoint -> meta-module filling (`runtime.safetensors_stream.fill_module_from_safetensors`),
-  weight-container dispatch (`runtime/tensor_container`; GGUF header parsing `runtime/gguf_stream`),
-  GGUF dequantizing layers (`runtime/gguf_layers`; never set `DIFFUSERS_GGUF_CUDA_KERNELS`, ROCm
-  reports a CUDA-like capability), the FLUX.2 weight-format list (`ms_config::Flux2WeightFormat`;
-  Python lists no quants), the Fibo and Qwen Image weight-format list (`ms_config::edit_weight_format`;
-  Python lists no quants), llama.cpp <-> HF Qwen3 tensor names (the `gguf` package's own map via
-  `runtime/qwen3_gguf.py`, shared by FLUX.2, FLUX.3 and `qwen3vl_encoder`), adoption of present-but-unmarked catalog files
-  (`ms_sysprobe::ai_models::external::adopt_external_model`), reuse of a catalog file another model
-  already holds (`ai_models::seed`, by size + sha256; model directories and markers are never shared), the model tree and main-repo file lists
-  (`ai_models::registry`; every downloadable model is a leaf there), model delete, tombstone and
-  shared-file refcount (`external::delete_external_models`, `delete_main_repo_entry`), the disk walk and
-  legacy leftover patterns (`ai_models::disk_usage`), running model jobs (`ms_model_store::jobs`: no
-  second transfer thread anywhere), the store-changed signal (`ai_models::store_revision`), the
-  main-repo size manifest (`main_repo_manifest.json`, regenerated with `tools/model_pins`, kind
-  `hf_tree_sizes`, when that repository changes), the FLUX.1 Fill quant list (`ms_config::Flux1FillQuant`),
-  the watermark code pins (`modules/ai_backend/watermark/code_manifest.json`), the Google Drive URL rule
-  (`external::google_drive_url`), the Reline catalog (`ai_models::reline`), the waifu2x package
-  (`ai_models::waifu2x`), the FLUX.2 encoder source and its
-  offered formats (`ms_config::Flux2EncoderSource` + `Flux2WeightFormat::offered_for`), the
-  Hugging Face gated-access check (`ms_sysprobe::ai_models::hf_access`), the uncensored encoder's
-  `rope_parameters` normalization (`flux2_klein/components.text_encoder_config_kwargs`),
-  OS integration records — record names (`ms_os_integration::identity`), expected registry
-  values (`ms_os_integration::windows::values`) and the "Open with" ownership rule
-  (`open_with_command_targets_install`); no other crate spells a record name or builds its values;
-  platform capability decisions (`ms_platform::PlatformFeature`: never re-derive a capability from
-  `cfg`), file dialogs (`ms_platform::file_dialog`), system clipboard reads
-  (`ms_platform::clipboard`), finger-gesture rules on canvases (`ms_input::touch`: no
-  canvas or tool reads raw `Event::Touch` or decides pan/pinch/long-press itself), input
-  bindings, their display labels and conflicts (`ms-input`: `InputRegistry`, `InputRouter`),
-  AMD PCI device id -> gfx (`ms_sysprobe::amd_adapters`: one pinned table; KFD topology wins on
-  Linux), the PCI display-device walk (`amd_adapters::enumerate_display_devices`), time-bounded
-  probe subprocesses (`ms_sysprobe::gpu_utils::run_command_bounded`), torch pins and ROCm device extras (`ms_installer::torch::catalog`), the backend's
-  "which torch build is this" (`modules/ai_backend/runtime/torch_flavour.py`), machine-translation
-  request pacing, cooldowns and per-service limits (`ms-tab-translation` `mt_limits`: one table, one
-  process-wide registry; a provider takes a permit per HTTP request and never sleeps or throttles
-  itself) and MT HTTP timeouts (`machine_translators::http`), the browser-bridge wire protocol
-  (`ms_browser_bridge::protocol` + `browser-extension/src/core/protocol.ts`: any message, field or
-  code change bumps `PROTOCOL_VERSION` in BOTH; the handshake shapes are frozen), the browser
-  extension's id, bundle and unpacked folder (`ms-browser-ext`; the app's bridge config and every
-  unpack go through `ms_browser_bridge::app`), opening URLs and folders in other programs
-  (`ms_platform::shell_open`).
+- **One owner each, never duplicate.** A decision that several call sites could each re-implement
+  has one owning module: `ARCHITECTURE.md` §2 names each crate's role and §12 the cross-crate
+  ownership rules, and every owning crate's `MODULE_README.md` states the contract in full. Look
+  up the owner before implementing
+  and extend it rather than adding a second implementation. Rules that cannot be restated in the
+  owning readme and must be enforced at every call site:
+  - AI route availability is `AiRouteKind::availability`; never test `--no-ai` or the platform for
+    an AI route anywhere else.
+  - MT pacing lives in `ms-tab-translation` `mt_limits`: a provider takes a permit per HTTP
+    request and never sleeps or throttles itself.
+  - The browser bridge protocol changes in BOTH `ms_browser_bridge::protocol` and
+    `browser-extension/src/core/protocol.ts`; the handshake shapes are frozen.
+  - A no-prompt mask model is one `MaskInpaintDescriptor`; a reference-edit model is one
+    `EngineDescriptor` — never a branch in the engine.
+  - Platform capability decisions come from `ms_platform::PlatformFeature::is_available()`;
+    never re-derive one from `cfg`.
+  - Atomic replacement is `ms_atomic_file::write_atomic` / `write_atomic_with`; no private
+    temp+rename copy.
+  - Canvas layouts take every built-in through `CanvasLayoutPresets::effective_builtin`.
+  - Opening a URL or folder goes through `ms_platform::shell_open`.
+  - The line-guided inpainters' working-size fit and inside-mask composite are owned by
+    `inpaint/mask_region.py`; `aot.py` keeps an older copy (`STATE.md` S-127).
+  - The polygon rasterizer is `ms_raster::fill_polygon_spans`; the sole named exception is
+    `ms_text_detect::glyph_mask` (calibrated on OpenCV `fillPoly`).
 - ROCm PyTorch comes only from AMD's whl-next index in its OWN uv call (`--index-url` alone):
   PyPI squats AMD's package names, so the two are never resolved together; every later PyPI
   install passes the `-c` torch constraints file (`ms_installer::torch::constraints`).
@@ -217,21 +131,21 @@ the file-size calibration of global §2.5 (recalibrated counts).
   before any worker). A dependency update repeats its lock-order audit (`runtime/MODULE_README.md`).
 - Python backend on ROCm: never advise or enable `expandable_segments:True`; checkpoint weights
   move to the GPU only via `modules/ai_backend/runtime/rocm_mmap_transfer.py`; every
-  user-facing backend error text passes through `runtime/error_text.py::sanitize_torch_error`.
+  user-facing backend error text passes through `runtime/error_text.py::sanitize_torch_error`; never
+  set `DIFFUSERS_GGUF_CUDA_KERNELS` (ROCm reports a CUDA-like capability).
 
 ## Backend memory (`modules/ai_backend/runtime/`)
 
 - Never plan device memory above `total - reserve`; budget on reserved bytes / `mem_get_info`,
-  never on allocated bytes (the allocator's cache and the context are real usage).
-- Release the allocator cache (`clear_torch_cache`) at every phase boundary: the large-model
-  forecast assumes it, and carried-over cache is the main source of under-forecasts.
-- Park a host copy as one buffer per block, never per tensor: glibc keeps small frees in RSS.
-- Count host memory as `RssAnon + RssShmem`: CUDA pinned memory shows up as `RssShmem`.
-- Never rsync/scp the whole `modules/` directory to another machine: it holds private browser
-  profiles (`modules/browser_profiles/`). Copy only the files a measurement needs.
-- Regenerate a calibration table (`runtime/large_models/calibration/<device_class>.json`) with
-  `venv/bin/python tools/large_model_calibration` on an idle GPU: `flux2` / `flux3` / `fibo2` / `qwen_image21` measure,
-  `fit <reports> --base <table> --out <table>`, then `check` a validation grid (its `MODULE_README.md`).
+  never on allocated bytes. Release the allocator cache (`clear_torch_cache`) at every phase
+  boundary — the large-model forecast assumes it.
+- Count host memory as `RssAnon + RssShmem` (CUDA pinned memory is charged there). Park a host
+  copy as one buffer per block, never per tensor.
+- Never rsync/scp the whole `modules/` directory: it holds private browser profiles. Regenerate a
+  calibration table with `venv/bin/python tools/large_model_calibration` on an idle GPU (measure /
+  fit / check; see its `MODULE_README.md`).
+- Full contracts: `runtime/MODULE_README.md`, `runtime/residency/MODULE_README.md`,
+  `runtime/large_models/MODULE_README.md`.
 
 ## Input (`ms-input`)
 
@@ -258,7 +172,8 @@ The C ABI is pinned to one release (`ms_sdcpp::catalog::PINNED`). A bump re-vend
 `crates/ms-sdcpp/vendor/stable-diffusion.h` and updates `PINNED.header_sha256`, re-derives the
 `ffi/layout_tests.rs` constants by compiling a scratch C program against the new header (gcc and
 x86_64-w64-mingw32-gcc), re-pins every package row (size, sha256 from GitHub's asset digest,
-member list) and re-reads the Windows DLLs' linker version for the VC++ runtime floor.
+member list) and re-reads the Windows DLLs' PE linker version for `WINDOWS_MIN_VC_RUNTIME`.
+Procedure: `crates/ms-sdcpp/src/MODULE_README.md`.
 
 ## Network downloads
 
@@ -268,20 +183,14 @@ fail otherwise) and sends the backend absolute paths. A third-party library is p
 and kept offline; `modules/ai_backend/test_no_model_downloads.py` guards it.
 
 Any code that downloads anything (models, runtimes, code, user content; Rust or Python) must
-survive an unstable network:
-- transient failures (connect/DNS/reset, read timeout, a body shorter than announced, HTTP
-  408/429/5xx) are retried automatically with capped exponential backoff, each retry resuming
-  from the bytes already staged (HTTP `Range`) when the server supports it; the attempt budget
-  resets after a retry that made progress; permanent failures (other 4xx, hash/size mismatch,
-  local disk errors) are not retried;
-- staged bytes are discarded only when they are proven wrong (hash mismatch, overflow), never
-  because a transfer stopped early; an interrupted run resumes on the next start;
-- every request has connect and read timeouts; cancel interrupts both the transfer and the
-  backoff wait;
-- retries are logged with context and visible in the UI as progress, not as a failure.
-Reference implementation: `ms_download` (engine) + `ms_sysprobe::ai_models::external` (pinned
-multi-file use). Tests use an injected fetcher and
-an injectable sleep, never the network.
+survive an unstable network: transient failures (connect/DNS/reset, read timeout, a short body,
+HTTP 408/429/5xx) are retried with capped exponential backoff, each retry resuming from staged
+bytes (HTTP `Range`); permanent failures (other 4xx, hash/size mismatch, local disk errors) are
+not retried; staged bytes are discarded only when proven wrong; every request has connect and read
+timeouts; cancel interrupts both the transfer and the backoff wait; retries are logged and shown
+as progress, not as a failure. Reference implementation: `ms_download` (engine) +
+`ms_sysprobe::ai_models::external` (pinned multi-file use). Tests use an injected fetcher and an
+injectable sleep, never the network. Detail: `crates/ms-download/src/MODULE_README.md`.
 
 ## House style: no formatter (global §4)
 
@@ -298,32 +207,27 @@ Reformatting is acceptable only once proven inert this way.
 
 ## egui: never write it from memory
 
-- The build pins egui/eframe **0.36.2** (`Cargo.lock`, `egui-docs/VERSION`). Recalled egui —
-  `eframe::App::update`, `SidePanel`, `TopBottomPanel`, `Context::screen_rect`, `Rounding`,
-  container `id_source`, `InputState::raw_scroll_delta` — does not exist here.
+- The build pins egui/eframe **0.36.2** (`Cargo.lock`, `egui-docs/VERSION`). Recalled egui does
+  not exist here; an API exists only if `egui-docs/api/symbols.txt` lists it.
 - Before touching egui code read `egui-docs/README.md`, then the page for EVERY widget and
-  mechanic the change touches, before writing it: panels/windows -> `01-app-shell.md`; painting
-  -> `02-painting.md`; clicks, drags, wheel, hotkeys -> `03-input.md`; widgets and settings panes
-  -> `04-widgets.md`; localized labels or stored widget state -> `05-ids-and-i18n.md`; anything
-  drawn over other UI -> `06-overlays.md`.
-- An API exists only if the generated index has it:
-  `grep -P '^egui::Panel::top\t' egui-docs/api/symbols.txt`.
-- New UI: the most specific existing widget first — the project set in
-  `crates/ms-widgets/src/` (listed in `04-widgets.md`), then egui's own (`egui-docs/api/egui.md`);
-  justify a new widget. Fixed decisions: `egui::Slider` / `ComboBox` / `DragValue` are forbidden
-  in product UI (`Wheel*` replacements; catalogs use `SearchableComboBox`); every floating panel
-  is a panel-dock tab (`CollapsiblePanel` + `PanelTab`) — an `Area` + `Frame::popup` or an
-  `egui::Window` used as a panel is a defect, dialogs stay `egui::Window`; AI-gated actions use
-  `AiButton`; settings panes shared by studio and launcher use the double-interface pattern
-  (`04-widgets.md` §7). A new widget has no literal strings, a stable `id_salt` on any localized
-  label.
+  mechanic the change touches: panels/windows -> `01-app-shell.md`; painting -> `02-painting.md`;
+  clicks, drags, wheel, hotkeys -> `03-input.md`; widgets and settings panes -> `04-widgets.md`;
+  localized labels or stored widget state -> `05-ids-and-i18n.md`; anything drawn over other UI ->
+  `06-overlays.md`.
+- New UI: the most specific existing widget first — the project set in `crates/ms-widgets/src/`
+  (listed in `04-widgets.md`), then egui's own (`egui-docs/api/egui.md`); justify a new widget.
+  `egui::Slider` / `ComboBox` / `DragValue` are forbidden in product UI (`Wheel*` replacements;
+  catalogs use `SearchableComboBox`); every floating panel is a panel-dock tab
+  (`CollapsiblePanel` + `PanelTab`), dialogs stay `egui::Window`; AI-gated actions use `AiButton`;
+  settings panes shared by studio and launcher use the double-interface pattern
+  (`04-widgets.md` §7). A new widget has no literal strings and a stable `id_salt` on any
+  localized label.
 - Every product `eframe::run_native` creator calls `ms_widgets::ui_fonts::install*` exactly once
-  and applies the UI scale (`apply_ui_scale_to_context`). Never call `Context::set_fonts` (drops
-  runtime-registered families -> epaint panic); never call `Context::fonts*` before the first
-  frame or off the GUI thread.
+  and applies the UI scale. Never call `Context::set_fonts`; never call `Context::fonts*` before
+  the first frame or off the GUI thread.
 - An egui/eframe upgrade is complete only after `tools/egui_docs/build.sh` ran and its diff was
-  reviewed (`python3 tools/egui_docs/check_sync.py` fails on drift from `Cargo.lock`). A new egui
-  fact goes into the relevant page with a `file:line` citation into the crate source.
+  reviewed (`check_sync.py` fails on drift). A new egui fact goes into the relevant page with a
+  `file:line` citation.
 
 ## Localization (i18n)
 
@@ -418,31 +322,20 @@ user-visible changes, the architectural decisions and anything left open.
 ## File-size calibration (global §2.5)
 
 **Overrides global §2.5 "File size" calibration** (thresholds unchanged, counts are this
-repository's). Measured 2026-10-25 over `src/` and `crates/` (excluding `target/` and the external
-`egui-large-image`, `egui-shader-layers`, `ag-psd` checkouts and the gitignored `egui` / `winit`
-forks), after every file over 5000 lines was split into a directory module: 27 Rust files exceed 3000
-lines and 2 exceed 5000; without the exempt test modules, 23 and 0. The largest non-test files are
-`crates/ms-models/src/layer_model/persist.rs` (~4960), `crates/ms-tab-cleaning/src/tools/watermark_entry.rs`
-(~4660) and `crates/ms-installer/src/utils.rs` (~4510) — the next feature that adds a responsibility to
-one of them should split it first. Scale example: custom kerning took
-`src/tabs/settings/typesetting/font_properties_window.rs` from 1230 to 2467 lines in one change —
-nothing should have stopped that one, but the NEXT feature to land there must pause.
-`src/studio.rs` (the editor root, ~1500 lines, under both thresholds) is a hotspot: sequence
+repository's). Measured 2026-11-08 over `src/` and `crates/` (excluding `target/`, the external
+`egui-large-image`, `egui-shader-layers` and `ag-psd` checkouts, and the gitignored `egui` / `winit`
+forks): 28 Rust files exceed 3000 lines and 3 exceed 5000; without the exempt test modules, 23 and
+1. The largest non-test files are `crates/ms-page-ops/src/json_remap.rs` (~5008),
+`crates/ms-tab-cleaning/src/tools/region_edit_v2/host.rs` (~4694) and
+`crates/ms-installer/src/utils.rs` (~4683) — the next feature that adds a responsibility to one of
+them should split it first. `src/studio.rs` (the editor root, ~1500 lines) is a hotspot: sequence
 parallel tasks that touch it.
-## Canonical "one decision, many owners" case (global §2.5)
+## One decision, many owners: the pair-advance rule (global §2.5)
 
-The advance between two adjacent glyphs used to be decided in FIVE places —
-`pipeline::run_layout::horizontal_run_layout`, `pipeline::run_layout::optical_horizontal_run_layout`,
-`formula::render::seeds::assign_formula_seed_advances`, `wrap::forms::GlyphWidths::build` and
-`wrap::horizontal::WrapScoringContext` (all in `crates/ms-text-render/src/`). User-authored kerning
-pairs therefore had to be implemented five times; a right-to-left direction bug was fixed in two of them
-and reasoned about separately in a third, and the right-to-left anchor itself was wrong everywhere. The two
-width measurements could only approximate the pen's same-face guard (by character coverage), and the
-capacity estimate ignored overrides entirely, so an override never moved a line break. The decision now
-has one owner, `ms_text_render::pair_advance` (override guard and magnitude, `Fixed` step, run-axis
-orientation and the right-to-left anchor, tracking basis); the five sites only accumulate its answer, the
-wrap measures over the shaped glyphs with the pen's own guard, and recorded bit-exact matrices
-(`tests/fixtures/pair_advance_*.json`) pin all of it. The vertical path still applies no pair kerning (an
-open design question, not a copy). One owner from the start would have cost one implementation and no
-approximation.
+A decision that several call sites could each re-implement has ONE owner module, and every other
+site accumulates that owner's answer. The canonical case is the advance between two adjacent
+glyphs: owner `ms_text_render::pair_advance`; the five former copies, the width measurements and
+the recorded bit-exact fixtures are described in
+`crates/ms-text-render/src/MODULE_README.md`. The migration history is in
+`dev-docs/pair_advance_one_owner.md`.
 

@@ -11,6 +11,7 @@ exactly one spot — shared by the PS editor (`tabs/ps_editor/text_layers.rs`) a
 become unified layer nodes, the typing tab.
 */
 
+use super::geometry;
 use super::manifest::{DeformRec, TransformRec};
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -74,7 +75,7 @@ fn value_f32(v: &Value) -> Option<f32> {
 //   rotation: `rotation_deg` (modern) or its `angle` alias, in DEGREES → radians.
 //   scale:    `scale` (modern) or its `user_scale` alias; floored to a small positive minimum.
 //   deform:   `deform_mesh` (`points_px` page-px or `points_uv` page-relative) → else a `transform_uv`
-//             quad expanded to a `DEFORM_SURFACE_COLS`×`ROWS` projective mesh.
+//             quad expanded to a `geometry::DEFORM_EDIT_GRID` projective mesh.
 //
 // (Cross-entry legacy families — absolute ribbon `x`/`y`+`region_w`/`region_h`, and the two OLDEST
 // top-left-anchored bare `u`/`v` generations that need the overlay's displayed footprint — are
@@ -83,17 +84,11 @@ fn value_f32(v: &Value) -> Option<f32> {
 // Bare `u`/`v` from every LATER legacy generation is already a centre and passes through that step
 // verbatim — see [`legacy_uv_anchor`].)
 
-/// Out-of-page slack allowed on normalized uv coordinates (overlays may sit partly off the page).
-const MAX_OUT_OF_BOUNDS_UV: f32 = 0.90;
-/// Control-point grid a `transform_uv` quad expands into (matches the typing render surface).
-const DEFORM_SURFACE_COLS: usize = 13;
-const DEFORM_SURFACE_ROWS: usize = 13;
-
 fn uv_min() -> f32 {
-    -MAX_OUT_OF_BOUNDS_UV
+    -geometry::MAX_OUT_OF_BOUNDS_UV
 }
 fn uv_max() -> f32 {
-    1.0 + MAX_OUT_OF_BOUNDS_UV
+    1.0 + geometry::MAX_OUT_OF_BOUNDS_UV
 }
 fn clamp_uv_coord(value: f32) -> f32 {
     value.clamp(uv_min(), uv_max())
@@ -215,8 +210,9 @@ pub fn decode_deform_mesh(value: Option<&Value>, page_size: [usize; 2]) -> Optio
 
 
 /// Decodes a legacy `transform_uv` quad (4 normalized corner points, TL→TR→BR→BL) into a
-/// `DEFORM_SURFACE_COLS`×`ROWS` projective deform mesh in page pixels — the same expansion the typing
-/// tab's `deform_mesh_from_quad` performs. Returns `None` when `transform_uv` is absent or malformed.
+/// `geometry::DEFORM_EDIT_GRID` projective deform mesh in page pixels — the same expansion
+/// (`geometry::projective_mesh_points`) the typing tab's `deform_mesh_from_quad` performs. Returns
+/// `None` when `transform_uv` is absent or malformed.
 fn decode_transform_uv(obj: &Map<String, Value>, page_size: [usize; 2]) -> Option<DeformRec> {
     let raw_quad = obj.get("transform_uv")?.as_array()?;
     if raw_quad.len() != 4 {
@@ -230,71 +226,17 @@ fn decode_transform_uv(obj: &Map<String, Value>, page_size: [usize; 2]) -> Optio
         }
         quad[idx] = clamp_uv_point([value_f32(coords.first()?)?, value_f32(coords.get(1)?)?]);
     }
-    let (cols, rows) = (DEFORM_SURFACE_COLS, DEFORM_SURFACE_ROWS);
-    let mut points_px = Vec::with_capacity(cols * rows);
-    for row in 0..rows {
-        let tv = row as f32 / (rows - 1) as f32;
-        for col in 0..cols {
-            let tu = col as f32 / (cols - 1) as f32;
-            points_px.push(uv_to_page_px(projective_quad_uv(quad, tu, tv), page_size));
-        }
-    }
+    let [cols, rows] = geometry::DEFORM_EDIT_GRID;
+    // The expansion is the geometry owner's homography; the UV clamp + page scaling is this codec's.
+    let points_px = geometry::projective_mesh_points(quad, cols, rows)?
+        .into_iter()
+        .map(|uv| uv_to_page_px(uv, page_size))
+        .collect();
     Some(DeformRec {
         cols,
         rows,
         points_px,
     })
-}
-
-/// Bilinear interpolation across a quad's 4 corners (fallback for a degenerate/near-affine quad).
-fn bilinear_quad_uv(quad_uv: [[f32; 2]; 4], tu: f32, tv: f32) -> [f32; 2] {
-    let t = tu.clamp(0.0, 1.0);
-    let v = tv.clamp(0.0, 1.0);
-    let top_u = quad_uv[0][0] + (quad_uv[1][0] - quad_uv[0][0]) * t;
-    let top_v = quad_uv[0][1] + (quad_uv[1][1] - quad_uv[0][1]) * t;
-    let bot_u = quad_uv[3][0] + (quad_uv[2][0] - quad_uv[3][0]) * t;
-    let bot_v = quad_uv[3][1] + (quad_uv[2][1] - quad_uv[3][1]) * t;
-    [top_u + (bot_u - top_u) * v, top_v + (bot_v - top_v) * v]
-}
-
-/// Projective (perspective-correct) interpolation of a `(tu, tv)` parameter across a quad's corners,
-/// falling back to bilinear when the quad is affine/degenerate. Mirrors the typing tab's
-/// `projective_quad_uv` exactly so a `transform_uv` overlay expands identically in both tabs.
-fn projective_quad_uv(quad_uv: [[f32; 2]; 4], tu: f32, tv: f32) -> [f32; 2] {
-    let p0 = quad_uv[0];
-    let p1 = quad_uv[1];
-    let p2 = quad_uv[2];
-    let p3 = quad_uv[3];
-
-    let a1 = p2[0] - p1[0];
-    let b1 = p2[0] - p3[0];
-    let c1 = p1[0] + p3[0] - p0[0] - p2[0];
-    let a2 = p2[1] - p1[1];
-    let b2 = p2[1] - p3[1];
-    let c2 = p1[1] + p3[1] - p0[1] - p2[1];
-    let det = a1 * b2 - a2 * b1;
-
-    if det.abs() <= 1e-6 {
-        return bilinear_quad_uv(quad_uv, tu, tv);
-    }
-
-    let g = (c1 * b2 - c2 * b1) / det;
-    let h = (a1 * c2 - a2 * c1) / det;
-
-    let a = p1[0] * (g + 1.0) - p0[0];
-    let b = p3[0] * (h + 1.0) - p0[0];
-    let c = p0[0];
-    let d = p1[1] * (g + 1.0) - p0[1];
-    let e = p3[1] * (h + 1.0) - p0[1];
-    let f = p0[1];
-
-    let u = tu.clamp(0.0, 1.0);
-    let v = tv.clamp(0.0, 1.0);
-    let denom = g * u + h * v + 1.0;
-    if denom.abs() <= 1e-6 {
-        return bilinear_quad_uv(quad_uv, u, v);
-    }
-    [(a * u + b * v + c) / denom, (d * u + e * v + f) / denom]
 }
 
 // --- Encode side (the SINGLE place geometry is serialized to the on-disk vocabulary) -------------
@@ -741,6 +683,20 @@ fn page_px_to_uv(page_px: [f32; 2], page_size: [usize; 2]) -> [f32; 2] {
 mod tests {
     use super::*;
 
+    /// A legacy `transform_uv` quad expands to the same 13×13 projective mesh as before the expansion
+    /// moved to `geometry::projective_mesh_points` (bits recorded from the former local copy).
+    #[test]
+    fn transform_uv_expansion_is_unchanged() {
+        let obj = serde_json::json!({"transform_uv": [[0.1, 0.1], [0.8, 0.15], [0.9, 0.85], [0.05, 0.7]]});
+        let mesh = decode_transform_uv(obj.as_object().expect("object"), [1000, 1500]).expect("valid quad");
+        assert_eq!((mesh.cols, mesh.rows), (13, 13));
+        let got = [0usize, 14, 84, 100, 168].map(|i| [mesh.points_px[i][0].to_bits(), mesh.points_px[i][1].to_bits()]);
+        assert_eq!(
+            got,
+            [[0x42c80000, 0x43160000], [0x4315b008, 0x435bdf8c], [0x43da941c, 0x441c0824], [0x441fc79e, 0x4439fcbb], [0x44610001, 0x449f6001]]
+        );
+    }
+
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
     }
@@ -785,7 +741,7 @@ mod tests {
         assert!((p.transform.rotation - 30.0_f32.to_radians()).abs() < 1e-5, "`angle` → rad");
         assert!((p.transform.scale - 1.5).abs() < 1e-6, "`user_scale` alias");
         let d = p.deform.expect("transform_uv expands to a deform mesh");
-        assert_eq!((d.cols, d.rows), (DEFORM_SURFACE_COLS, DEFORM_SURFACE_ROWS));
+        assert_eq!([d.cols, d.rows], geometry::DEFORM_EDIT_GRID);
         // Corner (0,0) of the surface is the quad's TL corner (0.1, 0.1) in page px.
         assert!((d.points_px[0][0] - 20.0).abs() < 1e-2, "TL u 0.1 * 200 = 20 px");
         assert!((d.points_px[0][1] - 10.0).abs() < 1e-2, "TL v 0.1 * 100 = 10 px");

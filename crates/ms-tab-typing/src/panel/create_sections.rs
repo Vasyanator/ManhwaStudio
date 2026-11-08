@@ -637,6 +637,7 @@ impl TypingCreatePanelState {
     ) -> TypingRightSectionActions {
         let TypingRightSectionInputs {
             mask_panel_open,
+            transform_layers_open,
             clean_overlays_visible,
             strict_pixel_movement,
             export_default_dir,
@@ -651,6 +652,7 @@ impl TypingCreatePanelState {
         } = inputs;
         let mut out = TypingRightSectionActions {
             toggle_mask: false,
+            toggle_transform_layers: false,
             changed_clean_overlays: None,
             export_destination: None,
             changed_export_format: None,
@@ -673,6 +675,15 @@ impl TypingCreatePanelState {
             };
             if ui.button(mask_button_label).clicked() {
                 out.toggle_mask = true;
+            }
+            // Directly under the mask button: the transformation-layer edit mode.
+            let transform_layers_label = if transform_layers_open {
+                t!("typing.export.close_transform_layers_button")
+            } else {
+                t!("typing.export.open_transform_layers_button")
+            };
+            if ui.button(transform_layers_label).clicked() {
+                out.toggle_transform_layers = true;
             }
             // Project-export controls exist only when the session offers a project export: a
             // single-image session writes its picture through the app's «Сохранить» instead.

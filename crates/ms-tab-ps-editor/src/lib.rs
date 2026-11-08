@@ -90,7 +90,8 @@ File map (this file keeps the `mod` list, constants and every type; behaviour is
 into sibling files, each an `impl PsEditorTabState` block or a group of free functions reaching the
 root through `use super::*`):
 - `frame.rs` (`draw`, dock tab contents), `dock_panels.rs` (default layout, tab bodies),
-  `doc_sync.rs` (doc -> view projection), `history.rs` (undo/redo, op appliers, doc writers),
+  `doc_sync.rs` (doc -> view projection), `history.rs` (undo/redo routing, history recording, doc
+  writers), `edit_op.rs` (pixel undo deltas, history captions),
   `page_session.rs` (camera, loader, persistence, tool/selection setters).
 - `layers_panel.rs` («Слои» panel), `grouping.rs` (band moves, group ops), `raster_effects.rs`
   (effects editor + off-thread render), `canvas_draw.rs` (canvas, tool commits, composite, shortcuts),
@@ -109,6 +110,7 @@ Base layers mirror existing models read-only and are never written back.
 #[macro_use]
 extern crate ms_i18n;
 
+mod bound_drag;
 mod canvas_draw;
 mod canvas_touch;
 mod composite;
@@ -159,12 +161,11 @@ use marquee::{decimate_to_screen, walk_dash_runs};
 use raster_ops::{
     blend_premul_region, clip_into_new_layer, collect_brush_key_actions, deform_eq,
     layer_to_raster_node, layer_touches_selection, non_empty_selection, overlay_pointer,
-    page_footprint_rect, page_pixel_index, pixel_region_edit_op, raster_below_by_band_z,
-    rec_to_transform, sample_layer_world, tool_panel_visible, transform_to_rec, usize_pair_to_u32,
+    page_footprint_rect, page_pixel_index, raster_below_by_band_z,
+    rec_to_transform, sample_layer_world, tool_panel_visible, transform_to_rec,
 };
 
 use ms_canvas::OverlayRectPx;
-use ms_memory::{MemoryBudget, MemoryProfile};
 use ms_models::clean_overlays_model::CleanOverlaysModel;
 use ms_models::layer_model::effects;
 use ms_models::layer_model::manifest::TransformRec;
@@ -179,12 +180,14 @@ use ms_widgets::panel_dock::{
     PanelNode, TabExtras, TabId,
 };
 use correction::CorrectionState;
-use edit_op::{GroupMetaValue, LayerFieldPatch, LifecycleDir, PsEditOp};
+use history::{node_visible, own_deform, record_node_add, settle_layer_placement};
+use ms_models::layer_model::history::{GroupMetaValue, LayerEditOp, LifecycleDir, NodeGeometry};
+use ms_models::layer_model::surface::PlacementIntent;
 use eframe::egui;
 use egui::{Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use layer_render::TiledTexture;
 use layers::{GroupId, Layer, LayerGroup, LayerId, LayerKind, LayerStack, LayerTransform};
-use ms_actions::{ActionHistory, ApplyDirection, RasterDiff};
+use ms_actions::ApplyDirection;
 use ms_thread as thread;
 use page_loader::{PageLoadRequest, PageLoaderHandles, spawn_page_loader_thread};
 use selection::{Selection, SelectionBounds};
@@ -201,9 +204,6 @@ use tools::{PsTool, PsToolContext, PsToolId, PsToolSection, ToolOutcome, TouchSe
 
 /// Max layer tiles uploaded to the GPU per frame across all layers (spreads big-page uploads).
 const TILE_UPLOAD_BUDGET_PER_FRAME: usize = 8;
-
-/// Max undo steps retained by the PS-editor per-page history (in addition to the byte budget).
-const PS_EDITOR_UNDO_LIMIT: usize = 128;
 
 /// Screen-space length (px) of one dash of the selection marquee. Black and white runs alternate
 /// every `MARQUEE_DASH_PX` of arc length. Fixed in SCREEN space, so the pattern is zoom-invariant.
@@ -224,8 +224,8 @@ const MARQUEE_MIN_RUN_PX: f32 = 1e-3;
 /// mask from stalling the GUI thread. Past the cap the remaining loops are simply not drawn.
 const MARQUEE_MAX_RUNS: usize = 20_000;
 
-/// Tile edge (px) used to partition PS-editor undo `RasterDiff`s. Matches the 1024px tiling used by
-/// `layer_render::TiledTexture` and the clean-overlay history.
+/// Tile edge (px) used to partition the `RasterDiff` of a recorded raster pixel edit. Matches the
+/// 1024px tiling used by `layer_render::TiledTexture` and the clean-overlay history.
 const PS_UNDO_TILE_SIDE: u32 = 1024;
 
 /// Number of text characters shown in a text-layer row preview (`Текст (preview)`) in the layers
@@ -461,6 +461,10 @@ pub struct PsEditorTabState {
     /// Unified Z order (bands) for the current page, from `layers.json`. Drives compositing order
     /// and the unified layer panel. Rebuilt on each page load / reload.
     bands: Vec<Band>,
+    /// The current page's transformation layers, projected from the doc's `NodeKind::Surface` nodes
+    /// (`sync_view_from_doc`). PS only LISTS them (a row at their Z, reorderable): it never draws,
+    /// creates or edits one, and applies no outline clip (`dev-docs/known_gaps.md`).
+    surfaces: Vec<tree::PsSurfaceRow>,
     /// Multi-selected rows in the unified layers panel (for batch group ops). Cleared on page change.
     /// NEVER contains a `RowSel::Base`: base layers are structurally locked and take no part in
     /// group ops (`select_row` / `selectable_row_order` keep them out).
@@ -552,11 +556,6 @@ pub struct PsEditorTabState {
     /// requested effects are never silently dropped (e.g. effecting a second raster right after a
     /// first). Mirrors the typing tab's `pending_raster_effects`.
     pending_raster_effects: Option<PendingPsRasterEffects>,
-    /// Per-page undo/redo engine (Phase 3a). Each entry is a reversible tiled+zstd raster delta. The
-    /// history is PER-PAGE-SESSION: it is cleared on every page switch (`request_page`) because a diff
-    /// is only valid while its page's layer image buffers are resident. Bounded by
-    /// `PS_EDITOR_UNDO_LIMIT` steps and a per-memory-profile COMPRESSED byte budget.
-    history: ActionHistory<PsEditOp>,
     /// Accumulated union of the active brush stroke's per-segment dirty rects (layer-local px,
     /// inclusive). Reset on the stroke's press frame and consumed at release to build a region-bounded
     /// undo diff. `None` when no stroke is in progress or nothing was painted.
@@ -569,15 +568,24 @@ pub struct PsEditorTabState {
     /// one-undo-step-per-drag contract as `opacity_gesture`, closed by
     /// `finish_group_opacity_gesture` on the first panel frame without a `GroupOp::GroupOpacity`.
     group_opacity_gesture: Option<(usize, String, GroupMetaValue)>,
-    /// Page whose TEXT payload an undo/redo step changed in the doc (`apply_ps_text_visibility`);
-    /// `finish_history_step` enqueues that page's text save, which `persist_current_page` (rasters
-    /// and groups only) does not cover. Taken (cleared) by every finished history step.
-    history_text_flush_page: Option<usize>,
+    /// The notice of the last undo / redo keypress, shown in «Горячие клавиши» (a cleaning-tab stroke
+    /// on top of the clean history hides this tab's own strokes from the chronology). Replaced by
+    /// every keypress.
+    history_notice: Option<String>,
+    /// Whether this tab has written a `Клин` stroke this session; only then is a cleaning-tab stroke
+    /// on top of the clean history worth the notice.
+    made_clean_strokes: bool,
     /// Transform-tool gesture start snapshot: `(raster uid, transform BEFORE the gesture)`. Captured on
-    /// the press frame and consumed at release to record ONE `FieldPatch::Transform` per gesture.
+    /// the press frame and consumed at release, where it decides whether the gesture moved the layer
+    /// and so records ONE `LayerEditOp::Geometry`.
     transform_gesture_before: Option<(String, LayerTransform)>,
     /// Deform-tool gesture start snapshot: `(raster uid, deform BEFORE the gesture)`. Captured on the
-    /// press frame and consumed at release to record ONE `FieldPatch::Deform` per gesture.
+    /// press frame and consumed at release, where it decides whether the mesh changed and so records
+    /// ONE `LayerEditOp::Geometry`.
+    /// The in-flight drag of a layer bound to a transformation layer (text drag or transform tool),
+    /// driven in the surface's flat (u, v) space and settled with `PlacementIntent::Uv` at release.
+    /// Set at the press (only for a bound layer), taken at the release, replaced by the next press.
+    bound_drag: Option<bound_drag::BoundDrag>,
     deform_gesture_before: Option<(
         String,
         Option<ms_models::layer_model::manifest::DeformRec>,
@@ -698,6 +706,9 @@ struct PanelActions {
     toggle_visible_text: Option<usize>,
     opacity_raster: Option<(LayerId, f32)>,
     move_band: Option<(RowSel, bool)>,
+    /// ▲▼ on a transformation-layer row: `(surface uid, up)`. Its own field because a surface row
+    /// has no `RowSel` (it is not selectable).
+    move_surface: Option<(String, bool)>,
     remove_raster: Option<LayerId>,
     merge_req: Option<LayerId>,
     bake_req: Option<LayerId>,
@@ -718,10 +729,11 @@ enum PanelRow {
 }
 
 struct PanelLeaf {
-    /// Selection key. `None` only when the row has no identity to key on — a text leaf whose
-    /// `PsTextLayer` runtime is missing. Base layers DO carry one (`RowSel::Base`) so they can be
-    /// the primary row; their structural lock is enforced by [`RowSel::is_base`] at every consumer,
-    /// not by the absence of a key.
+    /// Selection key. `None` when the row has no identity to key on — a text leaf whose
+    /// `PsTextLayer` runtime is missing — and for a transformation layer, which is never
+    /// selectable in PS (it is listed and reorderable only). Base layers DO carry one
+    /// (`RowSel::Base`) so they can be the primary row; their structural lock is enforced by
+    /// [`RowSel::is_base`] at every consumer, not by the absence of a key.
     sel: Option<RowSel>,
     kind: tree::LeafKind,
     depth: u8,
@@ -803,6 +815,7 @@ impl Default for PsEditorTabState {
             layers_dirty: false,
             text_layers: Vec::new(),
             bands: Vec::new(),
+            surfaces: Vec::new(),
             panel_selection: HashSet::new(),
             panel_anchor: None,
             panel_primary: None,
@@ -825,18 +838,13 @@ impl Default for PsEditorTabState {
             page_sizes_px: HashMap::new(),
             raster_effects_state: None,
             pending_raster_effects: None,
-            // Start with the count cap and a default (Medium-profile) byte budget. The PS editor has
-            // no live `MemoryProfile` handle wired in Part A, so this fixed Medium cap stands in for a
-            // profile-driven budget; wiring `set_memory_profile` through the tab is a follow-up.
-            history: ActionHistory::with_weight_budget(
-                PS_EDITOR_UNDO_LIMIT,
-                MemoryBudget::for_profile(MemoryProfile::default()).ps_editor_undo_bytes_usize(),
-            ),
             brush_stroke_dirty: None,
             opacity_gesture: None,
             group_opacity_gesture: None,
-            history_text_flush_page: None,
+            history_notice: None,
+            made_clean_strokes: false,
             transform_gesture_before: None,
+            bound_drag: None,
             deform_gesture_before: None,
             panel_rects: Vec::new(),
         }

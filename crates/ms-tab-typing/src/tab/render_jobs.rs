@@ -101,6 +101,7 @@ impl TypingTextOverlayLayer {
         self.raster_layers_by_page.clear();
         self.bands_by_page.clear();
         self.groups_by_page.clear();
+        self.transform_layers.clear_projection();
         // The background page loader reads the OUTGOING chapter's dirs and pages: end it.
         self.reset_page_residency_loader();
 
@@ -300,6 +301,7 @@ impl TypingTextOverlayLayer {
                                 self.bands_by_page.remove(&page);
                                 self.groups_by_page.remove(&page);
                                 self.raster_layers_by_page.remove(&page);
+                                self.transform_layers.forget_page(page);
                             }
                             // A background decode of a refreshed page may predate the migration.
                             if !refreshed_pages.is_empty() {
@@ -449,7 +451,14 @@ impl TypingTextOverlayLayer {
                 if !decoded.warnings.is_empty() {
                     self.set_create_warning(ctx, decoded.warnings.join("; "));
                 }
+                let (page_idx, uid) = (decoded.page_idx, decoded.uid.clone());
                 self.insert_runtime_overlay(decoded);
+                // A text created on a transformation layer binds like a dropped one, BEFORE the add is
+                // recorded, so the one add step re-creates it bound.
+                self.bind_created_layer(page_idx, &uid);
+                // The create is ONE undo step once its render landed in the doc (an image overlay has
+                // no doc node and records nothing).
+                self.record_node_added(page_idx, &uid);
                 // EDIT (a newly created overlay's initial placement): deferred. The overlay already
                 // lives in the shared doc, so it is not lost — only its write is postponed to the next
                 // flush point (which the create gesture reaches almost immediately via focus loss).
@@ -476,6 +485,7 @@ impl TypingTextOverlayLayer {
         self.raster_layers_by_page.remove(&page_idx);
         self.bands_by_page.remove(&page_idx);
         self.groups_by_page.remove(&page_idx);
+        self.transform_layers.forget_page(page_idx);
         self.invalidate_pending_page_loads();
         if let Some(doc) = &self.layer_doc
             && let Ok(mut guard) = doc.lock()
@@ -608,6 +618,7 @@ impl TypingTextOverlayLayer {
             self.raster_layers_by_page.remove(&page_idx);
             self.bands_by_page.remove(&page_idx);
             self.groups_by_page.remove(&page_idx);
+            self.transform_layers.forget_page(page_idx);
             self.invalidate_pending_page_loads();
         }
         self.ensure_raster_layers_for_page(page_idx);
@@ -627,6 +638,8 @@ impl TypingTextOverlayLayer {
             generation: 0,
             // Never written yet: the page save must encode its base PNG.
             pixels_dirty: true,
+            // A new layer is unbound; binding happens at its placement (`set_layer_placement`).
+            surface_binding: None,
             body: NodeBody::Raster {
                 base_image: image.clone(),
                 display_image: image,
@@ -651,6 +664,8 @@ impl TypingTextOverlayLayer {
         enqueued.map_err(|err| format!("the page save could not be enqueued: {err}"))?;
         let order = self.flatten_page_bands_to_refs(page_idx);
         self.persist_unified_band_order(page_idx, &primary, &order, uid);
+        // ONE undo step for the new raster, at the Z the band order just gave it.
+        self.record_node_added(page_idx, uid);
         Ok(())
     }
 
@@ -980,11 +995,38 @@ impl TypingTextOverlayLayer {
             // (`request_overlay_placement_save`) cannot cover this: it is suppressed while the render is
             // in flight and would race the reproject even after.
             let transform = overlay.transform_rec();
+            let bound = overlay.surface_binding.is_some();
             let extra_centers = result.extra.clone();
-            self.route_to_doc(page_idx, move |doc| {
+            let mut refit_refused = false;
+            self.route_to_doc(page_idx, |doc| {
                 doc.set_text_render(page_idx, &uid, render_data, image, extra_centers);
-                doc.set_transform(page_idx, &uid, transform);
+                // A re-render NEVER binds or rebinds: a bound text keeps its surface and flat position
+                // and is refitted to the new image size, taking the panel's rotation / scale when they
+                // differ from the doc's binding (compared there: the live preview already copied them
+                // into the runtime binding); an unbound one keeps its plain transform push.
+                let refit = bound.then(|| {
+                    const EPS: f32 = 1e-5;
+                    let stored = doc.node_geometry(page_idx, &uid).and_then(|placed| placed.surface_binding);
+                    let rotation = stored.as_ref().filter(|b| (b.rotation - transform.rotation).abs() > EPS).map(|_| transform.rotation);
+                    let scale = stored.as_ref().filter(|b| (b.scale - transform.scale).abs() > EPS).map(|_| transform.scale);
+                    doc.refit_bound_layer_with(page_idx, &uid, rotation, scale)
+                });
+                match refit {
+                    Some(Ok(_)) => {}
+                    Some(Err(ms_models::layer_model::surface::PlacementError::BeyondHorizon { .. })) => {
+                        ms_log::runtime_log::log_warn(format!(
+                            "[typing] re-rendered text {uid} on page {page_idx} would cross the horizon of its transformation layer at its new size; its previous placement is kept"
+                        ));
+                        refit_refused = true;
+                    }
+                    // Not bound to an active transformation layer (any more): the unbound path.
+                    Some(Err(ms_models::layer_model::surface::PlacementError::NotBound { .. })) | None => doc.set_transform(page_idx, &uid, transform),
+                    Some(Err(err)) => ms_log::runtime_log::log_warn(format!("[typing] re-rendered bound text {uid} on page {page_idx} not refitted: {err}")),
+                }
             });
+            if refit_refused {
+                self.pending_status_error = Some(t!("typing.transform_layer.refit_refused_error").to_string());
+            }
         }
         // A vector-transform re-render (settle/reset) just changed the overlay's baked pixels and warp;
         // drop the cached un-warped base so the Phase-3b live preview re-derives it from the fresh state

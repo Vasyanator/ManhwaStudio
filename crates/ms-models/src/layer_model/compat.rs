@@ -21,8 +21,8 @@ Adding a new schema version (e.g. a future step that retires `layer_idx`/`text_g
   3. drop the now-retired `#[serde(default)]` from the canonical struct — the only reader of the old
      field is the migration step here, against the untyped JSON.
 
-The v2→v3 and v3→v4 steps (the latter is the current top version) are structural no-ops: each only
-ADDED serde-default `Option` fields, so an older file is already a valid newer one. The cross-file fold
+The v2→v3, v3→v4 and v4→v5 steps (the last is the current top version) are structural no-ops: each
+only ADDED serde-default fields, so an older file is already a valid newer one. The cross-file fold
 (`text_info.json` payload → an inline node) is done on read in `layer_doc::ensure_page_loaded`, not here
 — `migrate_value` is a pure transform over the single `layers.json` Value and cannot see `text_info.json`.
 */
@@ -104,6 +104,13 @@ fn migrate_value(mut value: Value, from_version: u32) -> Value {
     // to `None`, which is exactly the pre-v4 runtime meaning (no centers measured, no frame yet).
     if from_version < 4 {
         // structurally a no-op; absent centering fields deserialize to None.
+    }
+
+    // v4 → v5: transformation layers — a per-page side table `surfaces` and `surface_binding` on a
+    // bound raster / text node. Both are serde-default (empty / `None`), so a v4 file is already a
+    // valid v5 with no surfaces and nothing bound: a stamp-only step.
+    if from_version < 5 {
+        // structurally a no-op; absent surfaces / bindings deserialize to empty / None.
     }
 
     // Stamp the canonical version so a later forward-only write records current, not the old number.
@@ -212,6 +219,28 @@ mod tests {
         assert!(node.centering_frame.is_none(), "centering_frame defaults None for a v3 node");
         assert!(node.render_data.is_some(), "existing inline payload preserved");
         assert_eq!(node.mask_clip, Some(true), "existing inline flags preserved");
+    }
+
+    #[test]
+    fn v4_file_reads_as_v5_with_no_surfaces_and_no_bindings() {
+        let json = serde_json::json!({
+            "schema_version": 4,
+            "pages": [{
+                "img_idx": 0,
+                "tree": [{
+                    "uid": "t", "name": "T", "kind": "text", "z": 0,
+                    "layer_idx": 0, "pinned": true, "visible": true, "opacity": 1.0,
+                    "render_data": { "text": "hi" },
+                    "rendered_file": "ps_p0000_t_text.png",
+                    "transform": { "cx": 5.0, "cy": 6.0, "rotation": 0.0, "scale": 1.0 }
+                }]
+            }]
+        });
+        let m = manifest_from_value(json, "test").unwrap();
+        assert_eq!(m.schema_version, LAYERS_SCHEMA_VERSION, "re-stamped to current (v5)");
+        assert!(m.pages[0].surfaces.is_empty(), "a v4 page has no surfaces");
+        assert!(m.pages[0].tree[0].surface_binding.is_none(), "a v4 node is unbound");
+        assert!(m.pages[0].tree[0].render_data.is_some(), "existing fields preserved");
     }
 
     #[test]

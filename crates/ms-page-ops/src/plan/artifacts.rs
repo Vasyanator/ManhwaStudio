@@ -271,7 +271,7 @@ pub(super) fn plan_clean_overlays(
 
 /// Layer PNGs are keyed by the page index embedded in their name
 /// (`ps_p{page:04}_...`); the index prefix is load-bearing because
-/// `persist.rs::prune_orphan_pngs` deletes by that prefix.
+/// `layer_model::persist::prune_orphan_pngs` deletes by that prefix.
 ///
 /// A stitch renames them exactly the same way — the pixels are layer-local and
 /// the placement lives in the manifest — but N pages now share one prefix, so

@@ -203,11 +203,12 @@ impl MemoryBudget {
         usize::try_from(self.clean_overlay_undo_bytes()).unwrap_or(usize::MAX)
     }
 
-    /// Total-bytes budget for the PS-editor per-page undo history, in COMPRESSED
-    /// (zstd) bytes, scaled by the active memory profile.
+    /// Total-bytes budget for the shared per-chapter layer undo history, in
+    /// COMPRESSED (zstd) bytes, scaled by the active memory profile.
     ///
-    /// Bounds the sum of retained `RasterDiff` payloads on the PS editor's brush
-    /// undo stack (see `tabs::ps_editor::edit_op`). Sibling of
+    /// Bounds the sum of retained `RasterDiff` payloads on the layer-edit history
+    /// shared by the typing tab and the PS editor (`ms_models::layer_model::history`).
+    /// Sibling of
     /// [`Self::clean_overlay_undo_bytes`] and uses the same tiers: undo history is
     /// user-editable state, not a reconstructable cache, so it gets its own cap. A
     /// single edit larger than the whole budget is still retained (there is always

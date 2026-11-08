@@ -8,6 +8,22 @@ its file themselves. A document lives as `<stem>.json` (Dev) or `<stem>.db` (Pro
 fragment store) behind one API; the Python backend mirrors the `.db` codec in the
 repo-root `docstore.py` (it touches only `user_config`).
 
+`DocKind` has exactly ten values, and their `as_str` spelling is frozen because it is stored
+in a `.db` file's `meta.doc_kind`:
+
+| Variant | `as_str` | Document |
+|---|---|---|
+| `UserConfig` | `user_config` | a data root's `user_config` |
+| `FontsData` | `fonts_data` | `fonts/fonts_data` |
+| `Presets` | `presets` | `fonts/presets` |
+| `ProjectSettings` | `project_settings` | a title's `settings` |
+| `Characters` | `characters` | a title's `characters` |
+| `Terms` | `terms` | a title's `terms` |
+| `CharFavorites` | `char_favorites` | a title's character-table favourites |
+| `ColorPresets` | `color_presets` | a title's colour presets |
+| `Layers` | `layers` | a chapter's `layers` manifest |
+| `Bubbles` | `bubbles` | a chapter's `bubbles` |
+
 ## Architecture
 - Layer: depends on `ms-atomic-file` (the atomic write recipe), `ms-storage` (wasm seam +
   error vocabulary), `ms-log`, and natively `rusqlite` (`bundled`). It receives paths and must NEVER depend on `ms-config`.

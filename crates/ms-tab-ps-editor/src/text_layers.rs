@@ -24,6 +24,7 @@ runtime with a struct literal; every other edit goes through the methods (e.g. t
 
 use super::layers::LayerTransform;
 use super::viewport::ViewTransform;
+use ms_models::layer_model::geometry::mesh_bounds;
 use ms_models::layer_model::manifest::DeformRec;
 use eframe::egui::{self, Color32, ColorImage, Pos2, Vec2};
 
@@ -196,21 +197,11 @@ impl PsTextLayer {
     /// The overlay's page-space outline, used to build a canvas selection ("выделить слой полностью")
     /// for a text layer. For a deformed overlay (perspective/bend) it returns the axis-aligned bbox over
     /// the deform control points as a 4-point rectangle; otherwise the (possibly rotated/scaled) affine
-    /// image quad. Empty deform points fall back to the affine quad.
+    /// image quad. Empty deform points fall back to the affine quad. The AABB (not the mesh outline)
+    /// is this tab's deliberate hit-outline choice; the bounds themselves come from the shared
+    /// geometry owner (`layer_model::geometry::mesh_bounds`).
     pub fn footprint_polygon(&self) -> Vec<(f32, f32)> {
-        if let Some(grid) = &self.deform
-            && !grid.points_px.is_empty()
-        {
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            for p in &grid.points_px {
-                min_x = min_x.min(p[0]);
-                min_y = min_y.min(p[1]);
-                max_x = max_x.max(p[0]);
-                max_y = max_y.max(p[1]);
-            }
+        if let Some(([min_x, min_y], [max_x, max_y])) = self.deform.as_ref().and_then(mesh_bounds) {
             return vec![
                 (min_x, min_y),
                 (max_x, min_y),
@@ -313,3 +304,40 @@ impl PsTextLayer {
 // across Phases A4–A5 and D. The doc's `decode_page_payload` is the only reader of the legacy file, and
 // only for un-migrated chapters.
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer_with(deform: Option<DeformRec>) -> PsTextLayer {
+        let mut layer = PsTextLayer::meta_from_node("u".into(), "n".into(), 0, None, false, false);
+        layer.image = ColorImage::filled([40, 20], Color32::WHITE);
+        layer.transform = LayerTransform { center: Vec2::new(100.0, 50.0), rotation: 0.0, scale: 1.0 };
+        layer.deform = deform;
+        layer
+    }
+
+    /// A deformed overlay's outline is the axis-aligned box over its control points (a PS hit-test
+    /// choice, not the mesh outline).
+    #[test]
+    fn deformed_footprint_is_the_control_point_aabb() {
+        let deform = DeformRec {
+            cols: 2,
+            rows: 2,
+            points_px: vec![[10.5, 20.25], [300.75, 15.0], [5.0, 400.5], [310.0, 390.0]],
+        };
+        assert_eq!(
+            layer_with(Some(deform)).footprint_polygon(),
+            vec![(5.0, 15.0), (310.0, 15.0), (310.0, 400.5), (5.0, 400.5)]
+        );
+    }
+
+    /// No deform, or an empty one, falls back to the affine image quad (clockwise from top-left).
+    #[test]
+    fn affine_footprint_is_the_image_quad() {
+        let want = vec![(80.0, 40.0), (120.0, 40.0), (120.0, 60.0), (80.0, 60.0)];
+        assert_eq!(layer_with(None).footprint_polygon(), want);
+        let empty = DeformRec { cols: 2, rows: 2, points_px: Vec::new() };
+        assert_eq!(layer_with(Some(empty)).footprint_polygon(), want);
+    }
+}

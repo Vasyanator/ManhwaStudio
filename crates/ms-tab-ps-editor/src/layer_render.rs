@@ -9,6 +9,9 @@ the few tiles they touched.
 
 Key structures:
 - `TiledTexture`: per-layer tile grid with per-tile dirty flags and lazily uploaded handles.
+- `DeformPatch`: the triangulated vertex grid a deformed layer (or one tile of it) is drawn with;
+  shared by `TiledTexture::draw_deform` and the CPU warp of `composite::WarpedLayer`, so the merge
+  composite rasterizes exactly the triangles the canvas draws.
 
 Key functions:
 - `draw_page_checkerboard`: transparency checkerboard covering the page rect, drawn beneath every
@@ -32,6 +35,7 @@ use super::viewport::ViewTransform;
 use eframe::egui;
 use egui::epaint::Vertex;
 use egui::{Color32, ColorImage, Mesh, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2};
+use ms_models::layer_model::geometry::MeshGrid;
 
 /// Tile side in image pixels. Kept well under common GPU limits.
 const TILE_SIDE: usize = 1024;
@@ -39,6 +43,59 @@ const TILE_SIDE: usize = 1024;
 /// Linear interpolation between `a` and `b` by `t` (used to walk a tile's UV sub-range).
 fn uu_lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// The triangulated patch a deformed layer's image UV sub-rectangle `[u0, u1] × [v0, v1]` is drawn
+/// with: a `cols × rows` vertex grid (row-major) at least as dense as the deform grid over that
+/// range, each vertex the shared mesh sampler's page point (`MeshGrid::sample`) for its full-image
+/// UV. Each cell is two triangles ([`DeformPatch::triangles`]); inside a triangle the image UV is
+/// linear in page space, which is how the GPU maps the texture.
+pub(crate) struct DeformPatch {
+    /// Vertex columns (`>= 2`).
+    pub(crate) cols: usize,
+    /// Vertex rows (`>= 2`).
+    pub(crate) rows: usize,
+    /// Row-major `(page px, full-image uv)` of every vertex.
+    pub(crate) vertices: Vec<([f32; 2], [f32; 2])>,
+}
+
+impl DeformPatch {
+    /// The patch of `grid` (`grid_size` = its `[cols, rows]` control points) over the image UV range
+    /// `u_range` × `v_range`. The subdivision is `ceil(grid side × range) + 1` vertices per side, so
+    /// a whole-image range has one more vertex per side than the deform grid.
+    pub(crate) fn new(grid: &MeshGrid<'_>, grid_size: [usize; 2], u_range: [f32; 2], v_range: [f32; 2]) -> Self {
+        let [gc, gr] = grid_size;
+        // Grid counts are tiny and the ranges are within [0, 1], so the f32 <-> usize round trips
+        // are exact (the values stay far below 2^24).
+        let cols = ((gc as f32 * (u_range[1] - u_range[0])).ceil() as usize).max(1) + 1;
+        let rows = ((gr as f32 * (v_range[1] - v_range[0])).ceil() as usize).max(1) + 1;
+        let mut vertices = Vec::with_capacity(cols * rows);
+        for ir in 0..rows {
+            let v = uu_lerp(v_range[0], v_range[1], ir as f32 / (rows - 1) as f32);
+            for ic in 0..cols {
+                let u = uu_lerp(u_range[0], u_range[1], ic as f32 / (cols - 1) as f32);
+                vertices.push((grid.sample(u, v), [u, v]));
+            }
+        }
+        Self { cols, rows, vertices }
+    }
+
+    /// Patch-local UV of vertex `index`: `[0, 1]²` over the patch (the tile texture's own UV).
+    pub(crate) fn local_uv(&self, index: usize) -> [f32; 2] {
+        let (ic, ir) = (index % self.cols, index / self.cols);
+        [ic as f32 / (self.cols - 1) as f32, ir as f32 / (self.rows - 1) as f32]
+    }
+
+    /// The two triangles of every cell as vertex indices, in draw order.
+    pub(crate) fn triangles(&self) -> impl Iterator<Item = [usize; 3]> + '_ {
+        (0..self.rows - 1).flat_map(move |ir| {
+            (0..self.cols - 1).flat_map(move |ic| {
+                let i0 = ir * self.cols + ic;
+                let i2 = (ir + 1) * self.cols + ic;
+                [[i0, i0 + 1, i2], [i2, i0 + 1, i2 + 1]]
+            })
+        })
+    }
 }
 
 /// Tiled GPU cache for a single page-sized layer image.
@@ -241,7 +298,7 @@ impl TiledTexture {
     /// spans the whole layer image `[0,1]×[0,1]` — identical to the deformed-text path in
     /// `PsTextLayer::draw`. Because the layer is tiled (each tile holds only a UV sub-rectangle of
     /// the image), each tile is rendered as its own sub-mesh: the tile's UV corners are mapped
-    /// through the deform grid (bilinear sample of the control points) to page px, then to screen.
+    /// through the deform grid (the shared `MeshGrid::sample` bilinear sampler) to page px, then to screen.
     /// Interior grid lines that cross the tile are inserted so the warp follows the mesh smoothly
     /// rather than only at tile corners. A single-tile layer (the common case) reproduces the text
     /// deform rendering exactly. When the grid is degenerate this falls back to the affine `draw`.
@@ -256,31 +313,14 @@ impl TiledTexture {
             self.draw(painter, view, opacity, layer);
             return;
         };
-        let (gc, gr) = (grid.cols, grid.rows);
-        if gc < 2 || gr < 2 || grid.points_px.len() != gc * gr {
+        let Some(mesh_grid) = MeshGrid::of(grid) else {
             self.draw(painter, view, opacity, layer);
             return;
-        }
+        };
         if self.size[0] == 0 || self.size[1] == 0 {
             return;
         }
         let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0).round() as u8);
-        // Bilinear sample of the deform grid at full-image UV (u, v) in [0,1] -> page px.
-        let sample = |u: f32, v: f32| -> Pos2 {
-            let fu = (u.clamp(0.0, 1.0)) * (gc - 1) as f32;
-            let fv = (v.clamp(0.0, 1.0)) * (gr - 1) as f32;
-            let c0 = (fu.floor() as usize).min(gc - 2);
-            let r0 = (fv.floor() as usize).min(gr - 2);
-            let tu = fu - c0 as f32;
-            let tv = fv - r0 as f32;
-            let p = |c: usize, r: usize| {
-                let q = grid.points_px[r * gc + c];
-                Vec2::new(q[0], q[1])
-            };
-            let top = p(c0, r0) * (1.0 - tu) + p(c0 + 1, r0) * tu;
-            let bot = p(c0, r0 + 1) * (1.0 - tu) + p(c0 + 1, r0 + 1) * tu;
-            (top * (1.0 - tv) + bot * tv).to_pos2()
-        };
         for (index, slot) in self.textures.iter().enumerate() {
             let Some(handle) = slot else {
                 continue;
@@ -291,37 +331,27 @@ impl TiledTexture {
             let y0 = (row * TILE_SIDE) as f32;
             let tw = (self.size[0] - col * TILE_SIDE).min(TILE_SIDE) as f32;
             let th = (self.size[1] - row * TILE_SIDE).min(TILE_SIDE) as f32;
-            // This tile covers full-image UV [uu0, uu1] x [vv0, vv1].
-            let uu0 = x0 / self.size[0] as f32;
-            let uu1 = (x0 + tw) / self.size[0] as f32;
-            let vv0 = y0 / self.size[1] as f32;
-            let vv1 = (y0 + th) / self.size[1] as f32;
-            // Subdivide the tile to follow the deform grid: at least the grid resolution, clamped
-            // so a single tile spanning the whole image uses the full cols x rows.
-            let sub_c = ((gc as f32 * (uu1 - uu0)).ceil() as usize).max(1) + 1;
-            let sub_r = ((gr as f32 * (vv1 - vv0)).ceil() as usize).max(1) + 1;
+            // This tile covers full-image UV [uu0, uu1] x [vv0, vv1]; it is subdivided to follow
+            // the deform grid (a single tile spanning the whole image uses the full grid density).
+            let uu = [x0 / self.size[0] as f32, (x0 + tw) / self.size[0] as f32];
+            let vv = [y0 / self.size[1] as f32, (y0 + th) / self.size[1] as f32];
+            let patch = DeformPatch::new(&mesh_grid, [grid.cols, grid.rows], uu, vv);
             let mut mesh = Mesh::with_texture(handle.id());
-            for ir in 0..sub_r {
-                let fv = ir as f32 / (sub_r - 1) as f32;
-                let uv = uu_lerp(vv0, vv1, fv);
-                for ic in 0..sub_c {
-                    let fu = ic as f32 / (sub_c - 1) as f32;
-                    let uu = uu_lerp(uu0, uu1, fu);
-                    mesh.vertices.push(Vertex {
-                        // Tile-local UV: the tile texture itself spans [0,1] over its own region.
-                        pos: view.world_to_screen(sample(uu, uv)),
-                        uv: Pos2::new(fu, fv),
-                        color: tint,
-                    });
-                }
+            for (vertex, (page, _)) in patch.vertices.iter().enumerate() {
+                // Tile-local UV: the tile texture itself spans [0,1] over its own region.
+                let [fu, fv] = patch.local_uv(vertex);
+                mesh.vertices.push(Vertex {
+                    pos: view.world_to_screen(Pos2::new(page[0], page[1])),
+                    uv: Pos2::new(fu, fv),
+                    color: tint,
+                });
             }
-            for ir in 0..(sub_r - 1) {
-                for ic in 0..(sub_c - 1) {
-                    let i0 = (ir * sub_c + ic) as u32;
-                    let i2 = ((ir + 1) * sub_c + ic) as u32;
-                    mesh.add_triangle(i0, i0 + 1, i2);
-                    mesh.add_triangle(i2, i0 + 1, i2 + 1);
-                }
+            for [a, b, c] in patch.triangles() {
+                // A patch has at most (grid side + 1)² vertices, far below u32::MAX.
+                let (Ok(a), Ok(b), Ok(c)) = (u32::try_from(a), u32::try_from(b), u32::try_from(c)) else {
+                    continue;
+                };
+                mesh.add_triangle(a, b, c);
             }
             painter.add(Shape::mesh(mesh));
         }
@@ -416,6 +446,65 @@ mod tests {
             empty_len + 1,
             "a real page adds exactly one textured quad; a zero-sized page adds none"
         );
+    }
+
+    /// `draw_deform` places every vertex at the shared mesh sampler's point for the vertex's
+    /// full-image UV (`MeshGrid::sample`, pinned bit-exactly in `ms_models::layer_model::geometry`),
+    /// mapped through the view. A single tile is subdivided into `(cols + 1) × (rows + 1)` vertices.
+    #[test]
+    fn deformed_layer_vertices_come_from_the_shared_mesh_sampler() {
+        use super::super::layers::{Layer, LayerKind, LayerTransform};
+        use ms_models::layer_model::geometry::MeshGrid;
+        use ms_models::layer_model::manifest::DeformRec;
+
+        let size = [64, 32];
+        let deform = DeformRec {
+            cols: 3,
+            rows: 2,
+            points_px: vec![[10.5, 20.25], [40.0, 18.0], [80.75, 15.0], [5.0, 60.5], [41.0, 66.0], [90.0, 70.0]],
+        };
+        let layer = Layer {
+            id: 1,
+            uid: uuid::Uuid::nil(),
+            name: String::new(),
+            kind: LayerKind::Raster,
+            visible: true,
+            opacity: 1.0,
+            image: ColorImage::filled(size, egui::Color32::WHITE),
+            base_image: ColorImage::filled(size, egui::Color32::WHITE),
+            effects: Vec::new(),
+            transform: LayerTransform::identity_for(size),
+            deform: Some(deform.clone()),
+            group: None,
+            pixels_dirty: false,
+        };
+        let ctx = egui::Context::default();
+        let mut cache = TiledTexture::new(size, "deform_test_layer");
+        assert_eq!(cache.upload_budgeted(&ctx, &layer.image, 16), 1);
+        let view = view(1.5);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            cache.draw_deform(ui.painter(), &view, 1.0, &layer);
+        });
+        let vertices: Vec<Pos2> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.vertices.iter().map(|v| v.pos).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        output.drop_without_applying_deltas();
+
+        let grid = MeshGrid::of(&deform).expect("valid 3x2 grid");
+        let mut expected = Vec::new();
+        for row in 0..3 {
+            for col in 0..4 {
+                let [x, y] = grid.sample(col as f32 / 3.0, row as f32 / 2.0);
+                expected.push(view.world_to_screen(Pos2::new(x, y)));
+            }
+        }
+        assert_eq!(vertices, expected);
     }
 
     /// `set_options` must mark tiles dirty ONLY on a real change: it is called once per frame per

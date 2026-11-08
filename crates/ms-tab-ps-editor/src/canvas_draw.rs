@@ -12,6 +12,10 @@ Key functions:
   correction).
 - `commit_brush_stroke()`, `commit_pixel_region()`, `apply_tool_actions()`, `apply_tool_outcome()`:
   tool results into layers + undo.
+- `commit_transform_gesture()`, `commit_deform_gesture()`: a transform / deform release settled into
+  the doc through `LayerDoc::set_layer_placement` (transformation-layer binding resolved there);
+  `preview_bound_raster_drag()`, `active_raster_is_bound()`: the transform tool on a raster bound
+  to a transformation layer, driven in the surface's flat space.
 - `sync_render_cache()`, `upload_layers()`, `draw_composite()`: tiled GPU cache and composite.
 - `handle_hotkeys()` (pub), `brush_shortcuts()`, `ps_editor_common_hotkey_rows()`: shortcuts and
   their displayed list, kept together.
@@ -239,7 +243,17 @@ impl PsEditorTabState {
                     .and_then(|s| s.layer(s.active_id()))
                     .filter(|l| l.kind == LayerKind::Raster)
                     .map(|l| (l.uid.to_string(), l.transform));
+                // A raster bound to a transformation layer is driven in the surface's flat space
+                // (`None` for an unbound one, which keeps the page-space gesture).
+                let press = input.hover_pos.map(|p| view.screen_to_world(p).to_vec2());
+                self.bound_drag = self
+                    .transform_gesture_before
+                    .as_ref()
+                    .zip(press)
+                    .and_then(|((uid, _), press)| self.begin_bound_drag(uid, press));
             }
+            // The transform tool drives a bound raster's materialized mesh (it refuses an own one).
+            let active_layer_bound = self.active_tool_id() == PsToolId::Transform && self.active_raster_is_bound();
             if input.primary_pressed && self.active_tool_id() == PsToolId::Deform {
                 self.deform_gesture_before = self
                     .stack
@@ -296,6 +310,7 @@ impl PsEditorTabState {
                     secondary_down: input.secondary_down,
                     pointer_delta: input.pointer_delta,
                     view,
+                    active_layer_bound,
                     stack,
                     selection: &mut self.selection,
                     modifiers: input.modifiers,
@@ -336,6 +351,14 @@ impl PsEditorTabState {
                 );
             }
             self.apply_tool_outcome(outcome);
+            // A transform gesture on a bound raster: re-derive its flat-space placement from the
+            // tool's live transform and show the materialized result.
+            if input.primary_down
+                && self.active_tool_id() == PsToolId::Transform
+                && self.tools.get(self.active_tool_idx).is_some_and(|tool| tool.gesture_in_flight())
+            {
+                self.preview_bound_raster_drag(input.hover_pos.map(|p| view.screen_to_world(p).to_vec2()));
+            }
 
             // Accumulate the active brush stroke's per-segment dirty rects into a union so the release
             // commit can build a region-bounded undo diff. Reset on the press frame (which also paints
@@ -357,74 +380,15 @@ impl PsEditorTabState {
                 }
             }
 
-            // Transform tool release on a raster: commit the live (stack-mutated) transform to the
-            // shared doc so the move/rotate/scale is the model truth (and cross-tab visible).
-            if input.primary_released
-                && self.active_tool_id() == PsToolId::Transform
-                && let Some(page_idx) = self.active_page_idx
-                && let Some((uid, after_lt)) = self
-                    .stack
-                    .as_ref()
-                    .and_then(|s| s.layer(s.active_id()))
-                    .filter(|l| l.kind == LayerKind::Raster)
-                    .map(|l| (l.uid.to_string(), l.transform))
-            {
-                ms_log::trace_log!(cat::SYNC, "commit transform page={} uid={}", page_idx, uid);
-                self.route_to_doc(page_idx, project, |doc| {
-                    doc.set_transform(page_idx, &uid, transform_to_rec(after_lt));
-                });
-                // Record ONE `FieldPatch::Transform` for the completed gesture, if it actually moved
-                // the same layer we snapshotted at press.
-                if let Some((before_uid, before_lt)) = self.transform_gesture_before.take()
-                    && before_uid == uid
-                    && before_lt != after_lt
-                {
-                    self.history.record(PsEditOp::FieldPatch {
-                        page_idx,
-                        layer_uid: uid,
-                        field: LayerFieldPatch::Transform {
-                            before: before_lt,
-                            after: after_lt,
-                        },
-                    });
+            // A transform / deform gesture ends on this release: settle the stack's live placement
+            // into the shared doc (the model truth, cross-tab visible) as one undo step.
+            if input.primary_released && let Some(page_idx) = self.active_page_idx {
+                match self.active_tool_id() {
+                    PsToolId::Transform => self.commit_transform_gesture(page_idx, project),
+                    PsToolId::Deform => self.commit_deform_gesture(page_idx, project),
+                    PsToolId::SelectRect | PsToolId::SelectLasso | PsToolId::Brush | PsToolId::Patch => {}
                 }
             }
-
-            // Deform tool release on a raster: commit the live mesh grid (stack-mutated) to the
-            // shared doc as the model truth. The tool seeds an identity grid on entry, so even a
-            // bare click persists the (no-op) mesh; subsequent grid-point drags persist the warp.
-            if input.primary_released
-                && self.active_tool_id() == PsToolId::Deform
-                && let Some(page_idx) = self.active_page_idx
-                && let Some((uid, deform)) = self
-                    .stack
-                    .as_ref()
-                    .and_then(|s| s.layer(s.active_id()))
-                    .filter(|l| l.kind == LayerKind::Raster)
-                    .map(|l| (l.uid.to_string(), l.deform.clone()))
-            {
-                ms_log::trace_log!(cat::SYNC, "commit deform page={} uid={}", page_idx, uid);
-                self.route_to_doc(page_idx, project, |doc| {
-                    doc.set_deform(page_idx, &uid, deform.clone());
-                });
-                // Record ONE `FieldPatch::Deform` for the completed gesture, if the mesh actually
-                // changed on the same layer we snapshotted at press (entering deform mode seeds an
-                // identity grid: None → Some(identity) is a real, undoable state change).
-                if let Some((before_uid, before_deform)) = self.deform_gesture_before.take()
-                    && before_uid == uid
-                    && !deform_eq(&before_deform, &deform)
-                {
-                    self.history.record(PsEditOp::FieldPatch {
-                        page_idx,
-                        layer_uid: uid,
-                        field: LayerFieldPatch::Deform {
-                            before: before_deform,
-                            after: deform,
-                        },
-                    });
-                }
-            }
-
         } else if input.cancel_pressed {
             // Esc means "abandon the outline" even while the canvas is panning: the tool never sees
             // this frame's input, so the tab performs the abandonment on its behalf. A brush stroke
@@ -562,6 +526,148 @@ impl PsEditorTabState {
         }
     }
 
+    /// Transform tool release on the active raster: settles the live (stack-mutated) affine
+    /// transform into the doc through `history::settle_layer_placement`, so the doc re-resolves the
+    /// layer's transformation-layer binding: dropped on a surface it binds and is warped on release
+    /// (the drag previewed it flat), moved off every surface it is placed flat and unbound. ONE
+    /// `Geometry` step when the same layer snapshotted at press actually moved. A layer BOUND at the
+    /// press was driven in the surface's flat space (`preview_bound_raster_drag`) and settles with
+    /// `PlacementIntent::Uv` instead: dragged off every surface it unbinds (the doc's rule).
+    pub(crate) fn commit_transform_gesture(&mut self, page_idx: usize, project: &ProjectData) {
+        let Some((uid, after_lt)) = self
+            .stack
+            .as_ref()
+            .and_then(|s| s.layer(s.active_id()))
+            .filter(|l| l.kind == LayerKind::Raster)
+            .map(|l| (l.uid.to_string(), l.transform))
+        else {
+            return;
+        };
+        ms_log::trace_log!(cat::SYNC, "commit transform page={} uid={}", page_idx, uid);
+        if let Some(drag) = self.bound_drag.take().filter(|drag| drag.uid() == uid) {
+            // Bound: settle in the surface's flat space (`PlacementIntent::Uv`); the doc keeps,
+            // moves or drops the binding by its rule. An unmoved one writes nothing and the
+            // re-projection drops the preview.
+            self.transform_gesture_before = None;
+            if drag.changed() {
+                self.route_to_doc(page_idx, project, |doc| {
+                    settle_layer_placement(doc, page_idx, &uid, |_| drag.intent(), true);
+                });
+            } else {
+                self.sync_view_from_doc(page_idx);
+            }
+            return;
+        }
+        let record = self
+            .transform_gesture_before
+            .take()
+            .is_some_and(|(before_uid, before_lt)| before_uid == uid && before_lt != after_lt);
+        self.route_to_doc(page_idx, project, |doc| {
+            settle_layer_placement(
+                doc,
+                page_idx,
+                &uid,
+                |current| PlacementIntent::Affine { transform: transform_to_rec(after_lt), deform: own_deform(current) },
+                record,
+            );
+        });
+    }
+
+    /// One frame of a transform-tool gesture on a raster bound to a transformation layer: the tool
+    /// edited the stack layer's affine transform from its press snapshot; this turns that into the
+    /// typing tab's flat-space move — the pointer's travel in the surface's (u, v), the rotation
+    /// and scale relative to the press — and writes the materialized preview (transform + mesh)
+    /// back into the layer. A proposal beyond the horizon is not adopted (the layer stays put).
+    /// `pointer` is the page pointer. No-op without a bound drag of the active raster.
+    pub(crate) fn preview_bound_raster_drag(&mut self, pointer: Option<Vec2>) {
+        let Some(drag) = self.bound_drag.as_mut() else {
+            return;
+        };
+        let Some(start) = self.transform_gesture_before.as_ref().filter(|(uid, _)| uid == drag.uid()).map(|(_, start)| *start) else {
+            return;
+        };
+        let Some(layer) = self.stack.as_mut().and_then(|s| {
+            let active = s.active_id();
+            s.layer_mut(active)
+        }) else {
+            return;
+        };
+        if layer.uid.to_string() != drag.uid() {
+            return;
+        }
+        let live = layer.transform;
+        // The tool moves the centre only in a MOVE; a rotation / scale leaves it where the last
+        // preview put it.
+        let shown = drag.preview_center().unwrap_or([start.center.x, start.center.y]);
+        let moved = live.center != Vec2::new(shown[0], shown[1]);
+        let pointer = match (moved, pointer) {
+            (false, _) => None,
+            (true, Some(p)) => Some([p.x, p.y]),
+            // A move without a pointer position: nothing to map this frame.
+            (true, None) => return,
+        };
+        let scale_factor = if start.scale.abs() > f32::EPSILON { live.scale / start.scale } else { 1.0 };
+        if let Some((transform, deform)) = drag.update(pointer, live.rotation - start.rotation, scale_factor) {
+            layer.transform = rec_to_transform(transform);
+            layer.deform = deform;
+        }
+    }
+
+    /// Whether the active stack raster is bound to a transformation layer in the doc (one brief
+    /// lock; only asked while the transform tool is active and the layer carries a mesh — a bound
+    /// warp-disabled layer has none and is moved by the tool anyway).
+    pub(crate) fn active_raster_is_bound(&self) -> bool {
+        let Some(uid) = self
+            .stack
+            .as_ref()
+            .and_then(|s| s.layer(s.active_id()))
+            .filter(|l| l.kind == LayerKind::Raster && l.deform.is_some())
+            .map(|l| l.uid.to_string())
+        else {
+            return false;
+        };
+        let Some(page_idx) = self.active_page_idx else {
+            return false;
+        };
+        self.layer_doc
+            .as_ref()
+            .and_then(|doc| doc.lock().ok())
+            .is_some_and(|guard| {
+                guard
+                    .page(page_idx)
+                    .and_then(|page| page.nodes.iter().find(|n| n.uid == uid))
+                    .is_some_and(|node| node.surface_binding.is_some())
+            })
+    }
+
+    /// Deform tool release on the active raster: settles the live mesh (stack-mutated) into the doc
+    /// as the layer's OWN mesh. Own mesh and transformation-layer binding are mutually exclusive
+    /// (the model's rule: `PlacementIntent::Affine` with `Some(deform)` is never bound), so editing
+    /// the mesh of a BOUND layer — its materialized warp, or the identity grid the tool seeds on a
+    /// warp-disabled one — UNBINDS it and keeps the edited mesh; undo restores the binding. A click
+    /// that changed no handle writes nothing (`settle_layer_placement`), so it never unbinds. ONE
+    /// `Geometry` step when the mesh of the layer snapshotted at press changed (entering deform
+    /// mode seeds an identity grid: `None` -> `Some(identity)` is a real, undoable change).
+    pub(crate) fn commit_deform_gesture(&mut self, page_idx: usize, project: &ProjectData) {
+        let Some((uid, deform)) = self
+            .stack
+            .as_ref()
+            .and_then(|s| s.layer(s.active_id()))
+            .filter(|l| l.kind == LayerKind::Raster)
+            .map(|l| (l.uid.to_string(), l.deform.clone()))
+        else {
+            return;
+        };
+        ms_log::trace_log!(cat::SYNC, "commit deform page={} uid={}", page_idx, uid);
+        let record = self
+            .deform_gesture_before
+            .take()
+            .is_some_and(|(before_uid, before_deform)| before_uid == uid && !deform_eq(&before_deform, &deform));
+        self.route_to_doc(page_idx, project, |doc| {
+            settle_layer_placement(doc, page_idx, &uid, |current| PlacementIntent::Affine { transform: current.transform, deform }, record);
+        });
+    }
+
     /// Commits a FINISHED brush stroke: records the reversible undo diff, then pushes the painted
     /// pixels onward and clears the stroke's dirty union.
     ///
@@ -600,18 +706,19 @@ impl PsEditorTabState {
     /// hold exactly once.
     ///
     /// `region` is the edit's bounding rect in the ACTIVE LAYER's own pixel grid, or `None` when
-    /// the edit had no measured region. `label` is the already-localized undo caption.
+    /// the edit had no measured region (then it is committed but not undoable). `label` is the
+    /// already-localized tool caption, used for logging.
     ///
-    /// Order is load-bearing: the undo entry is recorded FIRST, because the push and the next
-    /// reprojection sync `base_image` to the edited pixels and would erase the "before" the diff is
-    /// built from.
-    ///
-    /// The destination depends on the edited layer's KIND, the same split
-    /// [`pixel_region_edit_op`] makes for the undo variant: a user raster commits to the shared
-    /// `LayerDoc` (the model truth, cross-tab visible); the `Клин` base layer is not a doc node at
-    /// all, so it goes to the shared `CleanOverlaysModel` through the one
-    /// `write_clean_region_to_model` helper — bounded to `region`, because a ribbon page can be
-    /// ~800x19000 px. `Исходник` is never editable and is a no-op here.
+    /// The destination and the undo history depend on the edited layer's KIND:
+    /// - a user raster commits to the shared `LayerDoc` (the model truth, cross-tab visible) and
+    ///   records ONE `LayerEditOp::RasterPixels` in the chapter's layer history. Order is
+    ///   load-bearing: the delta is built FIRST, because the push and the next reprojection sync
+    ///   `base_image` to the edited pixels and would erase the "before" it is built from;
+    /// - the `Клин` base layer is not a doc node at all, so it goes to the shared
+    ///   `CleanOverlaysModel` through the one `write_clean_region_to_model` helper — bounded to
+    ///   `region`, because a ribbon page can be ~800x19000 px — and the model records the write in
+    ///   its own history;
+    /// - `Исходник` is never editable and is a no-op here.
     pub(crate) fn commit_pixel_region(
         &mut self,
         page_idx: usize,
@@ -619,19 +726,22 @@ impl PsEditorTabState {
         label: &str,
         project: &ProjectData,
     ) {
-        // Record BEFORE pushing the pixels onward (the push + next reprojection sync base_image to
-        // the edited pixels, which would erase the "before").
-        if let Some(region) = region {
-            self.record_pixel_region(page_idx, region, label);
-        }
         let painted = self
             .stack
             .as_ref()
+            .filter(|s| s.page_idx() == page_idx)
             .and_then(|s| s.layer(s.active_id()))
             .filter(|l| l.pixels_dirty && l.can_edit_pixels())
-            .map(|l| (l.kind, l.uid.to_string(), l.image.clone()));
+            .map(|l| {
+                // Built BEFORE the push below (see the doc comment); only a raster's delta is a doc op.
+                let diff = match (l.kind, region) {
+                    (LayerKind::Raster, Some(region)) => edit_op::raster_pixels_diff(l, region, page_idx),
+                    (LayerKind::Raster | LayerKind::Clean | LayerKind::Source, _) => None,
+                };
+                (l.kind, l.uid.to_string(), l.image.clone(), diff)
+            });
         match painted {
-            Some((LayerKind::Raster, uid, painted)) => {
+            Some((LayerKind::Raster, uid, painted, diff)) => {
                 let base = painted.clone();
                 ms_log::trace_log!(
                     cat::SYNC,
@@ -642,9 +752,17 @@ impl PsEditorTabState {
                 );
                 self.route_to_doc(page_idx, project, |doc| {
                     doc.set_raster_pixels(page_idx, &uid, base, painted, Vec::new(), true);
+                    if let Some(diff) = diff {
+                        doc.record_edit(LayerEditOp::RasterPixels {
+                            page: page_idx,
+                            uid: uid.clone(),
+                            diff: Arc::new(diff),
+                            dir: ApplyDirection::Forward,
+                        });
+                    }
                 });
             }
-            Some((LayerKind::Clean, _, _)) => {
+            Some((LayerKind::Clean, _, _, _)) => {
                 if let Some(union) = region {
                     self.write_clean_region_to_model(
                         page_idx,
@@ -657,7 +775,7 @@ impl PsEditorTabState {
             }
             // `Source` is never paintable (`can_edit_pixels`), and `None` means the edit changed
             // nothing.
-            Some((LayerKind::Source, _, _)) | None => {}
+            Some((LayerKind::Source, _, _, _)) | None => {}
         }
     }
 
@@ -1107,6 +1225,12 @@ impl PsEditorTabState {
         }
         if deselect {
             self.clear_selection();
+        }
+        // A history step re-projects the page from the doc; while the pointer button is held a
+        // transform / deform drag may still live only in this tab's stack, so the step waits.
+        if (undo || redo) && ctx.input(|i| i.pointer.primary_down()) {
+            ms_log::trace_log!(cat::PS_EDITOR, "undo/redo key ignored: pointer button held");
+            return;
         }
         // Undo takes priority; the two are mutually exclusive for a given key event anyway.
         if undo {

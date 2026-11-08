@@ -7,8 +7,9 @@ persistence as structural edits.
 
 Key functions:
 - `band_order_after_move()`, `segment_blocks()`, `group_mut_by_uid()`: pure order helpers.
-- `move_band_one()`, `move_group_block()`, `apply_group_op()`: in-memory mirror of a structural
-  edit.
+- `move_band_one()` / `move_band_ref()`, `move_group_block()`, `apply_group_op()`: in-memory mirror
+  of a structural edit (`move_band_ref` also moves a transformation layer, which has no panel
+  selection key).
 - `persist_grouping()`, `apply_structural_edit()`: the doc saver job for band/grouping edits (also
   rewrites text pin flags).
 
@@ -91,7 +92,7 @@ impl PsEditorTabState {
         let mut uids: Vec<String> = Vec::with_capacity(order.len());
         for band in order {
             match band {
-                persist::BandRef::Raster(uid) | persist::BandRef::PinnedText(uid) => {
+                persist::BandRef::Raster(uid) | persist::BandRef::PinnedText(uid) | persist::BandRef::Surface(uid) => {
                     uids.push(uid.clone());
                 }
                 persist::BandRef::TextGroup(layer_idx) => {
@@ -142,20 +143,15 @@ impl PsEditorTabState {
         let Some(stack) = self.stack.as_ref() else {
             return Vec::new();
         };
-        tree::unified_band_order(stack, &self.text_layers, &self.bands, group_of)
+        tree::unified_band_order(stack, &self.text_layers, &self.surfaces, &self.bands, group_of)
     }
 
     /// Moves a single raster or pinned-text band one step in Z. A grouped band reorders only within
     /// its group's run; an ungrouped band hops over the whole neighbouring block (group or band).
     ///
-    // Z-reorder undo is a LATER part, not B1: this path enqueues a structural band-order saver job
-    // (which must land AFTER the raster save so it wins) in addition to the doc mirror — a persistence
-    // ordering the unified undo/redo persist tail cannot reproduce without a dedicated per-op
-    // persistence hook. So no `PsEditOp` is recorded here yet.
+    // Not undoable in this tab: no `LayerEditOp::ZOrder` is recorded here (the shared history can
+    // replay one; recording PS reorders is a separate decision).
     pub(crate) fn move_band_one(&mut self, sel: RowSel, up: bool, project: &ProjectData) {
-        let Some(page_idx) = self.active_page_idx else {
-            return;
-        };
         let target = match &sel {
             RowSel::Raster(id) => {
                 let Some(uid) = self
@@ -173,6 +169,16 @@ impl PsEditorTabState {
             // a group moves as a block through `move_group_block`, not here.
             RowSel::Base(_) | RowSel::Group(_) => return,
         };
+        self.move_band_ref(target, up, project);
+    }
+
+    /// Moves the single-node band `target` (a raster, a pinned text or a transformation layer) one
+    /// step in Z, with the rules of [`Self::move_band_one`]. A transformation layer is never grouped,
+    /// so it always hops over the whole neighbouring block.
+    pub(crate) fn move_band_ref(&mut self, target: persist::BandRef, up: bool, project: &ProjectData) {
+        let Some(page_idx) = self.active_page_idx else {
+            return;
+        };
         // Persist the stack's rasters (incl. the deletion `removed_uids`) BEFORE the band order: both
         // are saver jobs applied FIFO, and a pass applies rasters → text → effects → structural, so a
         // freshly-added raster already has its manifest node when the order lands (no sync flush).
@@ -184,7 +190,7 @@ impl PsEditorTabState {
         };
         // The single node uid this band addresses (rasters / pinned text are single-node bands).
         let target_uid = match &target {
-            persist::BandRef::Raster(u) | persist::BandRef::PinnedText(u) => Some(u.clone()),
+            persist::BandRef::Raster(u) | persist::BandRef::PinnedText(u) | persist::BandRef::Surface(u) => Some(u.clone()),
             persist::BandRef::TextGroup(_) => None,
         };
         // Apply the SAME reorder in-memory so the doc (and, via its version bump, the typing tab)
@@ -213,7 +219,7 @@ impl PsEditorTabState {
     ///
     // Structural group ops (membership, create / delete, block moves) are OUT of scope for undo
     // Part B1 (they share the structural band-order job of `move_band_one`). The group META ops
-    // (visibility, opacity) are doc-level and record `PsEditOp::GroupMeta`, like a raster's eye and
+    // (visibility, opacity) are doc-level and record `LayerEditOp::GroupMeta`, like a raster's eye and
     // opacity slider.
     pub(crate) fn apply_group_op(&mut self, op: GroupOp, project: &ProjectData) {
         let Some(page_idx) = self.active_page_idx else {
@@ -299,13 +305,14 @@ impl PsEditorTabState {
                         visible: !before.visible,
                         ..before
                     };
-                    self.write_group_meta(page_idx, uid, after, Some(project));
-                    self.history.record(PsEditOp::GroupMeta {
-                        page_idx,
-                        group_uid: uid.clone(),
-                        before,
-                        after,
-                    });
+                    if self.write_group_meta(page_idx, uid, after, Some(project)) {
+                        self.record_doc_edit(LayerEditOp::GroupMeta {
+                            page: page_idx,
+                            group_uid: uid.clone(),
+                            before,
+                            after,
+                        });
+                    }
                 }
                 return;
             }
@@ -327,6 +334,8 @@ impl PsEditorTabState {
                         opacity: *v,
                         ..current
                     };
+                    // The gesture's one undo step is recorded when it ends
+                    // (`finish_group_opacity_gesture`), so this tick's routing answer is not needed.
                     self.write_group_meta(page_idx, uid, after, None);
                 }
                 return;
@@ -550,6 +559,8 @@ impl PsEditorTabState {
                     g.pin_for_group.as_slice(),
                     g.unpin_for_group.as_slice(),
                 ),
+                // A transformation-layer state edit changes no text pin.
+                saver::StructuralEdit::Surfaces(_) => (None, empty, empty),
             };
         self.text_layers
             .iter()
@@ -614,6 +625,9 @@ impl PsEditorTabState {
                 saver::StructuralEdit::Grouping(grouping) => {
                     doc.enqueue_page_grouping(page_idx, &layers_dir, Some(&committed_dir), grouping)
                 }
+                // The doc owns the page's transformation-layer state: it writes its own (the PS editor
+                // never builds this edit).
+                saver::StructuralEdit::Surfaces(_) => doc.enqueue_page_surfaces(page_idx, &layers_dir, Some(&committed_dir)),
             };
             if result.is_ok() {
                 mirror(doc);
@@ -646,6 +660,7 @@ impl PsEditorTabState {
                 saver::StructuralEdit::Grouping(grouping) => {
                     persist::save_page_grouping(&layers_dir, page_idx, &grouping)
                 }
+                saver::StructuralEdit::Surfaces(surfaces) => persist::save_page_surfaces(&layers_dir, page_idx, &surfaces),
             };
         }
         result?;

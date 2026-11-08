@@ -216,7 +216,9 @@ a ROCm startup tweak from pulling cv2/onnxruntime into a Torch-only install.
   `+ 1` is exact).
 - `memory_budget.py`: the single owner of "usable host/device memory now" for every model pool.
   Reads MemAvailable, the cgroup v2 limit (`memory.max` / `memory.high`, tightest ancestor, only
-  `inactive_file` counted as reclaimable) and `RssAnon + RssShmem` (psutil on Windows/macOS),
+  `inactive_file` counted as reclaimable) and `RssAnon + RssShmem` (psutil on Windows/macOS;
+  `RssShmem` is included because CUDA pinned memory is charged there, so a pinned host copy
+  cannot hide from the budget),
   plus device total/free/reserved after one warm-up matmul (`HostBudget`, `DeviceBudget`,
   `read_host_budget`, `read_device_budget`). Reserves: 2 GiB host, 512 MiB ROCm / 768 MiB CUDA;
   headroom never exceeds `total - reserve`; unknown = 0 = refuse. Also `HostWatch` (live check

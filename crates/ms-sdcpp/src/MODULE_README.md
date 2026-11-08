@@ -116,4 +116,6 @@ Dependencies: `ms-native-package` + `ms-download` (package transaction, HTTP), `
 - New failure kind: `error.rs` (variant + key; keep it `Clone`).
 - New request option: `request.rs`, then `protocol.rs` (`GenerateHeader`) and the bindings
   mapping.
-- New release: also re-vendor the header, re-measure `ffi/layout_tests.rs`, update `ffi/types.rs`.
+- New release: also re-vendor the header, re-measure `ffi/layout_tests.rs`, update `ffi/types.rs`,
+  and re-read the Windows zips' PE linker version to update `WINDOWS_MIN_VC_RUNTIME` in
+  `catalog.rs` (the VC++ runtime floor checked by the host probe).

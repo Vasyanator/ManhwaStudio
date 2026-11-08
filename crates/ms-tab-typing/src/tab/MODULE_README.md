@@ -17,6 +17,8 @@ tab.rs (structs/enums, TypingTabState facade, impl CanvasHooks, mod wiring)
   -> doc_layers.rs + page_residency.rs   LayerDoc projection, band-Z, page loads
   -> render_jobs.rs -> render_store.rs (worker side)   create / edit / raster renders
   -> persist.rs        deferred text saves into LayerDoc / staging
+  -> undo.rs           recording into the shared LayerDoc history, undo / redo, the gate
+  -> transform_layer/  transformation layers: projection, edit mode, editor, dock tab, clip
   -> export.rs, flatten_to_file.rs      PNG / PSD / PDF export, image-set page flatten
   -> studio_tab.rs     ms_studio_tab::StudioTab answers
 ```
@@ -45,6 +47,15 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
 - `render_jobs.rs`: GUI-side job bookkeeping (create / edit / raster effects / shape variants,
   loader and migration workers); `render_store.rs`: their worker-side render bodies.
 - `persist.rs`: deferred text placement saves, staging flushes, `flush_text_layers`.
+- `undo.rs`: this tab's side of the chapter's shared layer history: the recording helpers every edit
+  site calls (`commit_overlay_geometry`, `persist_raster_geometry_recorded`, `record_node_added`,
+  `record_layer_edit`, the coalesced wheel gesture), the stale-projection test
+  (`projection_stale`), the undo gate and driver (`undo_blocker`, `undo_layer_edit`), the «Слои»
+  undo / redo row and the localized step names.
+- `transform_layer/` (own `MODULE_README.md`): transformation layers — the per-page projection
+  (`sync_from_doc`), the edit mode and its canvas passes (page menu, outlines, handles), the dock tab,
+  the binding-aware placement intent every settle uses, flat-space moves of bound layers, the warp
+  switch and the outline clip on canvas and in export.
 - `codec.rs`: overlay JSON <-> typed render params, legacy normalizers, schema-1 -> 2 upgrade.
 - `export.rs`: export routes (one-to-one / collecting), page flatten, export job polling.
 - `flatten_to_file.rs` (native only): flatten ONE page to a file for image-set Save / Save As.
@@ -58,6 +69,12 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
   invariants", "Input"); do not restate them here.
 - No file here decides composite order or visibility: `ms_models::layer_model::ordering` does;
   `doc_layers.rs` is the one mapping onto it, shared by the canvas and the export flatten.
+- No file here owns layer geometry: `ms_models::layer_model::geometry` owns the footprint quad, the
+  quad homography and the default mesh expansion, the effective mesh and the bilinear sampler. The
+  runtime supplies only its policy (centre clamp, scale floor, angle skip and UV allowance in
+  `export::default_quad_uv_for_page`, the page clamp of `TypingOverlayDeformMesh`, the sampler's
+  degenerate fallbacks). The one exception is display math: the canvas quad drawn in scene space
+  (`mesh_geometry::default_overlay_quad_scene`), not a second owner of the persisted geometry.
 - The GUI thread does no file I/O beyond the residency / loader-start paths: decode, render,
   export and flatten run on workers (`render_store.rs`, `export.rs`, `flatten_to_file.rs`).
 - Input is read only through the frame's `InputFrame` (`input.rs` and the gesture sites); raw
@@ -65,10 +82,22 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
 
 ## Editing map
 - New command, mode or gesture: `input.rs` (declaration + dispatch), then the widget site.
-- Moving a layer in any way: `move_layer.rs` only.
+- Moving a layer in any way: `move_layer.rs` only (a bound layer's flat-space write and settle are
+  `transform_layer/mod.rs` helpers it calls).
+- Placing a layer in the doc (any settle): `LayerDoc::set_layer_placement` with
+  `transform_layer::placement_intent`, never `set_transform` / `set_node_geometry` on a layer that
+  may be bound.
 - Layer order / visibility on canvas or in export: `ms_models::layer_model::ordering`, then the
   item mapping in `doc_layers.rs`.
 - When an edit is written to disk: `persist.rs` (deferred-save policy in `../MODULE_README.md`).
+- A new layer edit: record it through `undo.rs` right after it reached the doc (an unrecorded edit
+  of a recorded kind breaks the shared history; rules in `../MODULE_README.md` "Undo").
 - A new stored text parameter: `codec.rs` plus the schema owner `../panel/text_params_schema.rs`.
 - Export format or route: `export.rs` (+ `../psd_export.rs`, `../pdf_export.rs`).
+- How a layer's quad / mesh is derived or sampled: `ms_models::layer_model::geometry` first.
+- The deform edit-grid density or the out-of-page allowance: the constants `DEFORM_EDIT_GRID` /
+  `MAX_OUT_OF_BOUNDS_UV` in `ms_models::layer_model::geometry`; the one place a stored mesh is
+  resampled to the edit grid is a text overlay's transform-mode entry (`create_upload.rs`
+  `ensure_overlay_deform_mesh`); a raster's perspective mode (`selection_rasters.rs`
+  `ensure_raster_deform_mesh`) edits its stored mesh at its own density.
 - A new per-tab studio hook: `studio_tab.rs`.

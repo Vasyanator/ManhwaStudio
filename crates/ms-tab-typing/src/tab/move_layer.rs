@@ -7,7 +7,8 @@ The ONE layer-move primitive of the typing tab. A "move session"
 gesture, whatever drives it (pointer drag or arrow-key nudge) and whatever it moves
 (text/image overlay or raster layer). Every side effect of a move — page clamp,
 whole-pixel snap, on-screen visibility limit, mask-clip invalidation, centering-frame
-rebinding, dirty marking and the DEFERRED persist — happens here and nowhere else.
+rebinding, dirty marking, the DEFERRED persist and the gesture's ONE undo step (`tab/undo.rs`)
+— happens here and nowhere else.
 
 Main responsibilities:
 - open / drive / end a move session (`begin_layer_move`, `drive_pointer_layer_move`,
@@ -27,6 +28,9 @@ Key functions:
 Notes:
 The delta is ALWAYS applied to the session BASE, never incrementally to the live geometry
 (a per-point mesh clamp applied incrementally squashes a mesh permanently at a page edge).
+A layer bound to a transformation layer moves in that layer's flat space instead
+(`TypingLayerMoveBase::Surface`; the write and the settle are `transform_layer/mod.rs` helpers:
+`write_surface_move_geometry`, `settle_surface_layer_move` through `set_layer_placement`).
 The pure math lives in `mesh_geometry.rs`; this file only decides WHEN and to WHAT it applies.
 `use super::*;` pulls in the parent module's types and imports; methods are `pub(super)` so
 `tab.rs` and the sibling `tab/` submodules can drive them.
@@ -62,8 +66,15 @@ impl TypingTextOverlayLayer {
             }
             self.settle_layer_move();
         }
-        let Some(base) = self.layer_move_base(target, page_idx, view) else {
+        let anchor_page_px = pointer_start_scene.map(|scene| view.page_px_from_scene(scene));
+        let Some(base) = self.layer_move_base(target, page_idx, view, anchor_page_px) else {
             return false;
+        };
+        // An overlay's undo `before` is its runtime placement now (it may hold a deferred edit the
+        // doc has not seen yet); a raster's is read from the doc at the settle write.
+        let undo_before = match target {
+            TypingLayerMoveTarget::Overlay(overlay_idx) => self.overlay_undo_geometry(overlay_idx),
+            TypingLayerMoveTarget::Raster(_) => None,
         };
         self.move_session = Some(TypingLayerMoveSession {
             target,
@@ -76,6 +87,7 @@ impl TypingTextOverlayLayer {
             snap_applied: false,
             strict_pixel_movement: false,
             has_changes: false,
+            undo_before,
         });
         true
     }
@@ -175,9 +187,12 @@ impl TypingTextOverlayLayer {
             session.has_changes = true;
             self.invalidate_layer_move_clip(session.target, session.page_idx);
         }
-        // Overlays additionally obey the "keep part of the layer on screen" limit. Its result is
-        // load-bearing: when it pulled the layer back, the geometry changed and must be persisted.
+        // Overlays additionally obey the "keep part of the layer on screen" limit (not a layer moving
+        // on its transformation layer: its placement is the binding, which the limit would break).
+        // Its result is load-bearing: when it pulled the layer back, the geometry changed and must
+        // be persisted.
         if let TypingLayerMoveTarget::Overlay(overlay_idx) = session.target
+            && !matches!(session.base, TypingLayerMoveBase::Surface { .. })
             && self.enforce_overlay_visibility_limit(overlay_idx, view, strict_pixel_movement)
         {
             session.has_changes = true;
@@ -198,17 +213,30 @@ impl TypingTextOverlayLayer {
     /// points sat outside those bounds is normalized by the first move and persisted that way. Only
     /// a mesh authored outside this tab can be in that state; keeping the layer's two meshes on one
     /// invariant is preferred over carrying an unclamped variant through the whole move path.
+    ///
+    /// A layer bound to an ACTIVE transformation layer moves in its flat space instead
+    /// (`TypingLayerMoveBase::Surface`, anchored at `anchor_page_px` or, for a keyboard session, the
+    /// layer centre).
     fn layer_move_base(
         &self,
         target: TypingLayerMoveTarget,
         page_idx: usize,
         view: PageView,
+        anchor_page_px: Option<[f32; 2]>,
     ) -> Option<TypingLayerMoveBase> {
+        let surface_base = |binding: Option<&ms_models::layer_model::manifest::SurfaceBindingRec>, centre: [f32; 2]| {
+            binding
+                .filter(|binding| self.transform_layers.homography(page_idx, &binding.surface_uid).is_some())
+                .map(|binding| TypingLayerMoveBase::Surface { binding: binding.clone(), anchor_page_px: anchor_page_px.unwrap_or(centre) })
+        };
         match target {
             TypingLayerMoveTarget::Overlay(overlay_idx) => {
                 let overlay = self.overlays.get(overlay_idx)?;
                 if overlay.page_idx != page_idx {
                     return None;
+                }
+                if let Some(base) = surface_base(overlay.surface_binding.as_ref(), overlay.center_page_px) {
+                    return Some(base);
                 }
                 Some(match overlay.deform_mesh.as_ref() {
                     Some(mesh) => TypingLayerMoveBase::Mesh {
@@ -221,6 +249,9 @@ impl TypingTextOverlayLayer {
             TypingLayerMoveTarget::Raster(raster_idx) => {
                 let layer = self.raster_layers_by_page.get(&page_idx)?.get(raster_idx)?;
                 let center = [layer.transform.cx, layer.transform.cy];
+                if let Some(base) = surface_base(layer.surface_binding.as_ref(), center) {
+                    return Some(base);
+                }
                 Some(match layer.deform.as_ref() {
                     Some(rec) => TypingLayerMoveBase::Mesh {
                         mesh: TypingOverlayDeformMesh::from_deform_rec(rec, view.page_size_px())?,
@@ -243,6 +274,9 @@ impl TypingTextOverlayLayer {
         page_size: [usize; 2],
         strict_pixel_movement: bool,
     ) -> bool {
+        if let TypingLayerMoveBase::Surface { binding, anchor_page_px } = base {
+            return self.write_surface_move_geometry(target, page_idx, binding, *anchor_page_px, delta_page_px, page_size);
+        }
         match target {
             TypingLayerMoveTarget::Overlay(overlay_idx) => {
                 let Some(overlay) = self.overlays.get_mut(overlay_idx) else {
@@ -251,6 +285,8 @@ impl TypingTextOverlayLayer {
                 let previous_center = overlay.center_page_px;
                 let previous_mesh = overlay.deform_mesh.clone();
                 match base {
+                    // Written above, before this match.
+                    TypingLayerMoveBase::Surface { .. } => return false,
                     TypingLayerMoveBase::Mesh { mesh, .. } => {
                         let (moved, _applied) = moved_mesh_from_base(mesh, delta_page_px, page_size, strict_pixel_movement);
                         overlay.deform_mesh = Some(moved);
@@ -282,6 +318,8 @@ impl TypingTextOverlayLayer {
                     .map(|rec| rec.points_px.clone())
                     .unwrap_or_default();
                 match base {
+                    // Written above, before this match.
+                    TypingLayerMoveBase::Surface { .. } => return false,
                     TypingLayerMoveBase::Mesh { mesh, center } => {
                         let (moved, applied) = moved_mesh_from_base(mesh, delta_page_px, page_size, strict_pixel_movement);
                         layer.deform = Some(ms_models::layer_model::manifest::DeformRec {
@@ -327,15 +365,18 @@ impl TypingTextOverlayLayer {
                     .raster_layers_by_page
                     .get_mut(&page_idx)
                     .and_then(|layers| layers.get_mut(raster_idx))
-                    && layer.mask_clip_enabled
+                    && (layer.mask_clip_enabled || transform_layer::warp_active(layer.surface_binding.as_ref()))
                 {
-                    layer.clipped_image = None;
+                    layer.clip_stale = true;
                 }
             }
         }
     }
 
-    /// Ends the gesture: exactly one texture flush and one DEFERRED persist per gesture.
+    /// Ends the gesture: exactly one texture flush, one DEFERRED persist and ONE undo step per
+    /// gesture (`tab/undo.rs`). An overlay's settled geometry is pushed into the doc synchronously
+    /// (`commit_overlay_geometry`: brief lock, no I/O) before the step is recorded; its disk write
+    /// stays deferred. A raster's goes through the deferred raster persist as before.
     ///
     /// Does nothing at all when the session produced no geometry change, so a bare click leaves no
     /// trace and never marks the project edited. Consumes the session either way.
@@ -355,12 +396,21 @@ impl TypingTextOverlayLayer {
             session.delta_page_px[0],
             session.delta_page_px[1]
         );
+        // A layer moved on its transformation layer settles in flat space (the doc may rebind or
+        // unbind it), with the same one step and one persist.
+        if matches!(session.base, TypingLayerMoveBase::Surface { .. }) {
+            self.settle_surface_layer_move(session.page_idx, session.target, session.undo_before);
+            return;
+        }
         match session.target {
             TypingLayerMoveTarget::Overlay(overlay_idx) => {
                 // An explicit layer move makes the centering frame FOLLOW the layer; re-bind it
                 // before the next reconciliation can yank the layer back.
                 self.sync_centering_frame_to_layer(overlay_idx, session.page_size_px);
                 self.flush_overlay_texture_if_stale(overlay_idx);
+                if let Some(before) = session.undo_before {
+                    self.commit_overlay_geometry(overlay_idx, before);
+                }
                 // EDIT (layer move): deferred, like every other placement edit.
                 self.mark_placement_save_dirty();
             }
@@ -376,17 +426,12 @@ impl TypingTextOverlayLayer {
                     (layer.uid.clone(), layer.transform, layer.deform.clone());
                 // ONE deferred write for the whole gesture (never a synchronous manifest rewrite on
                 // the GUI thread, and never one per key press).
-                let dispatch = match session.base {
-                    TypingLayerMoveBase::Mesh { .. } => self.persist_raster_deform_deferred(
-                        session.page_idx,
-                        &uid,
-                        transform,
-                        deform,
-                    ),
-                    TypingLayerMoveBase::Center(_) => {
-                        self.persist_raster_transform_deferred(session.page_idx, &uid, transform)
-                    }
+                let write = match session.base {
+                    TypingLayerMoveBase::Mesh { .. } => undo::RasterGeometryWrite::Deform(deform),
+                    // Settled above (never reaches here); a transform-only write keeps the binding.
+                    TypingLayerMoveBase::Center(_) | TypingLayerMoveBase::Surface { .. } => undo::RasterGeometryWrite::Transform,
                 };
+                let dispatch = self.persist_raster_geometry_recorded(session.page_idx, &uid, transform, write);
                 // The session is already consumed, so an unscheduled write has no owner left here.
                 // The persist itself already logged the cause AND, for a possibly-transient write
                 // failure, queued the page for a retry at the next flush point; this line ties that
@@ -575,6 +620,10 @@ impl TypingTextOverlayLayer {
         if let Some(message) = self.pending_status_error.take() {
             self.set_create_error(ctx, message);
         }
+        // The coalesced wheel-rotation gesture settles by idle time (`tab/undo.rs`).
+        self.drive_geometry_stream_settle(ctx);
+        // The transformation-layer editor drag settles on its button's release (`tab/transform_layer/`).
+        self.drive_transform_layer_drag_settle(ctx);
         let Some(source) = self.move_session.as_ref().map(|session| session.source) else {
             return;
         };
@@ -610,6 +659,8 @@ pub(super) fn snap_move_base_on_first_displacement(
         return false;
     }
     *base = match &*base {
+        // Flat-space moves are not pixel-snapped: page pixels do not align with the warped grid.
+        TypingLayerMoveBase::Surface { .. } => return true,
         TypingLayerMoveBase::Center(center) => TypingLayerMoveBase::Center(
             snapped_move_center_base(*center, strict_pixel_movement, page_size),
         ),

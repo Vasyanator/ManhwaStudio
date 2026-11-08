@@ -37,9 +37,22 @@ text pin meta (`LayerNode.text_pinned` / `text_pinned_by_group`) lives on the no
 unified group composite meta (visible / opacity) is doc-owned as well (`set_group_meta`): every tab's
 group fold reads `DocPage::groups`, and the page's next doc save writes it. The panel-only
 `collapsed` flag has the doc as its single owner too (`set_group_collapsed`).
+
+The doc also holds the chapter's ONE layer undo/redo history (`history` field; ops, driver and
+persistence rule in `../history/`). Here live only the field, its eviction pruning and the
+single-bump primitives the ops and the recording sites need: `node_geometry` / `set_node_geometry`
+(one placement value, transform + deform), `node_snapshot` (a full node copy for a lifecycle op),
+`z_order_snapshot` / `restore_z_order` (exact per-node Z).
+
+Transformation layers (schema v5) are nodes of kind `NodeKind::Surface` (built from the page's
+`surfaces` side table on load, with bindings to a missing / inert surface dropped); their operations
+and the placement entry point `set_layer_placement` live in `../surface/doc_ops.rs`. This file only
+tracks which pages carry surface state (`surface_pages`) and attaches the page's `SurfacesEdit` to
+every save of such a page (`attach_surfaces_edit`, `write_page_surfaces`), and re-materializes a
+bound layer whose image changed size inside the mutators that change it.
 */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -47,15 +60,18 @@ use eframe::egui::ColorImage;
 use ms_text_render::types::RenderedTextExtraInfo;
 use serde_json::Value;
 
-use super::manifest::{CenteringFrameRec, DeformRec, TextCentersRec, TransformRec};
+use super::history::{AppliedStep, HistoryEntry, LayerEditError, NodeGeometry, ZSlot, new_layer_history};
+use super::manifest::{CenteringFrameRec, DeformRec, SurfaceBindingRec, SurfaceRec, TextCentersRec, TransformRec};
 use super::ordering::Band;
-use super::persist::{self, BandRef, GroupMeta, GroupingEdit, RasterLayerOut};
+use super::persist::{self, BandRef, GroupMeta, GroupingEdit, RasterLayerOut, SurfacesEdit};
+use super::surface::SurfaceBody;
 use super::saver::{
     EffectsSaveItem, LayerSaver, LayerSaverHandle, OwnedRasterLayer, OwnedTextNode, PageSaveJob,
     RasterSavePart, SaveAckMap, SaveKind, StructuralEdit, TextSavePart,
 };
 use super::text_payload;
 use crate::autosave_gate::AutosaveGate;
+use ms_actions::ActionHistory;
 use ms_log::trace::cat;
 
 /// Decodes a PNG at `path` into an unmultiplied `ColorImage`, mirroring the raster load path's
@@ -105,14 +121,21 @@ fn extra_centers_from_rec(rec: Option<TextCentersRec>) -> RenderedTextExtraInfo 
 }
 
 /// The kind of a unified layer node. Mirrors `manifest::LayerKindRec` (sans `Group`, which is a
-/// container, not a node body here).
+/// container, not a node body here) plus `Surface`, a transformation layer (schema v5 side table
+/// `PageLayers.surfaces` on disk; see `../surface/`). A surface renders nothing: drawing consumers
+/// skip it, list consumers show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     Raster,
     Text,
+    Surface,
 }
 
 /// The body of a layer node, carrying the kind-specific pixels and payload.
+///
+/// `Clone` copies the pixels: it exists for the layer history's lifecycle snapshots
+/// (`LayerDoc::node_snapshot`), which keep a deleted node to re-add it.
+#[derive(Clone)]
 pub enum NodeBody {
     /// A raster node: pre-effects `base_image`, post-effects `display_image` (equal to the base when
     /// there are no effects), the opaque effects chain, the base PNG filename on disk, and the
@@ -168,9 +191,16 @@ pub enum NodeBody {
         /// explicit clear that reaches this field.
         centering_frame: Option<CenteringFrameRec>,
     },
+    /// A transformation layer: its outline, mapping and transform kind. No pixels. The node's
+    /// `transform` is a derived value (centre of the outline bounds, scale 1, no rotation) and its
+    /// `deform` is always `None`; both are never edited directly.
+    Surface(SurfaceBody),
 }
 
 /// One unified layer node, resident in memory for a loaded page.
+///
+/// `Clone` copies the pixels (see [`NodeBody`]); `Debug` is compact and pixel-free.
+#[derive(Clone)]
 pub struct LayerNode {
     pub uid: String,
     pub name: String,
@@ -200,7 +230,27 @@ pub struct LayerNode {
     /// The raster base pixels were edited this session (paint / cut / merge / bake), so a flush must
     /// rewrite the base PNG and drop any non-destructive effects chain.
     pub pixels_dirty: bool,
+    /// RASTER and TEXT nodes only (always `None` on a surface): the transformation layer this node
+    /// is bound to (schema v5). While `Some`, `transform` / `deform` are the MATERIALIZED placement
+    /// (`surface::materialize`), kept consistent by the doc: change it only through
+    /// `LayerDoc::set_layer_placement` / `set_layer_warp_disabled` / `set_node_geometry` (an undo
+    /// value), never by hand. A node with its own deform mesh is never bound.
+    pub surface_binding: Option<SurfaceBindingRec>,
     pub body: NodeBody,
+}
+
+// Compact, pixel-free Debug (a node is carried by the layer history's `LayerEditOp`, which is
+// `Debug`), so a log never dumps multi-MB image buffers.
+impl std::fmt::Debug for LayerNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayerNode")
+            .field("uid", &self.uid)
+            .field("kind", &self.kind)
+            .field("z", &self.z)
+            .field("generation", &self.generation)
+            .field("surface_binding", &self.surface_binding)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LayerNode {
@@ -220,12 +270,59 @@ impl LayerNode {
     }
 
     /// The image a tab should display: the raster's post-effects render, or the text's rendered image.
+    /// `None` for a surface (it renders nothing).
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn display_image(&self) -> &ColorImage {
+    pub fn display_image(&self) -> Option<&ColorImage> {
         match &self.body {
-            NodeBody::Raster { display_image, .. } => display_image,
-            NodeBody::Text { image, .. } => image,
+            NodeBody::Raster { display_image, .. } => Some(display_image),
+            NodeBody::Text { image, .. } => Some(image),
+            NodeBody::Surface(_) => None,
+        }
+    }
+
+    /// The `[width, height]` of the image this node is drawn with (a raster's display image, a text's
+    /// render): the size its placement and a surface materialization use. `None` for a surface.
+    #[must_use]
+    pub fn drawn_size(&self) -> Option<[usize; 2]> {
+        match &self.body {
+            NodeBody::Raster { display_image, .. } => Some(display_image.size),
+            NodeBody::Text { image, .. } => Some(image.size),
+            NodeBody::Surface(_) => None,
+        }
+    }
+
+    /// The surface body, when this node is a transformation layer.
+    #[must_use]
+    pub fn surface_body(&self) -> Option<&SurfaceBody> {
+        match &self.body {
+            NodeBody::Surface(body) => Some(body),
+            NodeBody::Raster { .. } | NodeBody::Text { .. } => None,
+        }
+    }
+
+    /// A transformation-layer node with `body`, not yet on a page (`z` 0; `add_node` / `add_surface`
+    /// place it). Its `transform` is the derived outline centre (scale 1, no rotation).
+    #[must_use]
+    pub fn new_surface(uid: &str, name: &str, visible: bool, body: SurfaceBody) -> Self {
+        let [cx, cy] = body.derived_centre();
+        Self {
+            uid: uid.to_owned(),
+            name: name.to_owned(),
+            kind: NodeKind::Surface,
+            z: 0,
+            visible,
+            opacity: 1.0,
+            group_uid: None,
+            text_layer_idx: None,
+            text_pinned: false,
+            text_pinned_by_group: false,
+            transform: TransformRec { cx, cy, rotation: 0.0, scale: 1.0 },
+            deform: None,
+            generation: 0,
+            pixels_dirty: false,
+            surface_binding: None,
+            body: NodeBody::Surface(body),
         }
     }
 
@@ -238,6 +335,16 @@ impl LayerNode {
             self.uid,
             self.generation
         );
+    }
+}
+
+/// The save kind whose dirty epoch a `pixels_dirty` node of `kind` advances. A transformation layer
+/// carries no pixels, so it has none (its state is persisted by the page's `Surfaces` edit).
+fn dirty_save_kind(kind: NodeKind) -> Option<SaveKind> {
+    match kind {
+        NodeKind::Raster => Some(SaveKind::Raster),
+        NodeKind::Text => Some(SaveKind::Text),
+        NodeKind::Surface => None,
     }
 }
 
@@ -294,6 +401,20 @@ pub struct LayerDoc {
     save_epoch: u64,
     latest_epoch: HashMap<(usize, SaveKind), u64>,
     save_acks: Option<Arc<Mutex<SaveAckMap>>>,
+    /// The chapter's ONE layer undo/redo history, shared by every tab (see `history/`). Bookkeeping,
+    /// not page content: it never bumps a revision by itself. Pruned per page by `evict_page`.
+    pub(super) history: ActionHistory<HistoryEntry>,
+    /// The sequence stamp of the most recently RECORDED history entry (0 before the first): the
+    /// chapter's history clock (`LayerDoc::history_clock`). Only ever increases.
+    pub(super) history_seq: u64,
+    /// What the op the history engine just applied did; written by `LayerEditOp::apply`, taken by
+    /// the undo / redo driver right after. `None` outside a step.
+    pub(super) history_step: Option<AppliedStep>,
+    /// Resident pages whose transformation-layer state must be persisted with their saves: a page
+    /// that held a surface or a bound node when it was loaded, or had one created / edited / removed
+    /// since. Every doc save of such a page carries the page's full `SurfacesEdit` (so deleting the
+    /// last surface or unbinding the last node still reaches disk). Cleared per page by `evict_page`.
+    pub(super) surface_pages: HashSet<usize>,
 }
 
 impl Default for LayerDoc {
@@ -313,6 +434,10 @@ impl LayerDoc {
             save_epoch: 0,
             latest_epoch: HashMap::new(),
             save_acks: None,
+            history: new_layer_history(),
+            history_seq: 0,
+            history_step: None,
+            surface_pages: HashSet::new(),
         }
     }
 
@@ -340,10 +465,21 @@ impl LayerDoc {
     /// The ONLY bump of the doc — there is deliberately no page-less variant, so a new mutator cannot
     /// bump without naming the page it changed. A new mutator must also get a step in the
     /// `page_revision_tracks_every_content_change` property test.
-    fn bump_page(&mut self, page_idx: usize) {
+    pub(in crate::layer_model) fn bump_page(&mut self, page_idx: usize) {
         self.version = self.version.wrapping_add(1);
         self.page_revisions.insert(page_idx, self.version);
         ms_log::trace_log!(cat::SYNC, "bump_page page={} version={}", page_idx, self.version);
+    }
+
+    /// Mutable access to a resident page for the layer model's own multi-node mutators (surface
+    /// operations). Does NOT bump: the caller bumps once with [`Self::bump_page`].
+    pub(in crate::layer_model) fn page_mut(&mut self, page_idx: usize) -> Option<&mut DocPage> {
+        self.pages.get_mut(&page_idx)
+    }
+
+    /// Marks `page_idx` as carrying transformation-layer state (see the `surface_pages` field).
+    pub(in crate::layer_model) fn mark_surface_page(&mut self, page_idx: usize) {
+        self.surface_pages.insert(page_idx);
     }
 
     /// Explicitly records a change of `page_idx` (advances its [`Self::page_revision`] and the
@@ -419,6 +555,10 @@ impl LayerDoc {
             payload.nodes.len(),
             payload.groups.len()
         );
+        let has_surface_state = payload
+            .nodes
+            .iter()
+            .any(|n| matches!(n.kind, NodeKind::Surface) || n.surface_binding.is_some());
         self.pages.insert(
             page_idx,
             DocPage {
@@ -426,6 +566,9 @@ impl LayerDoc {
                 groups: payload.groups,
             },
         );
+        if has_surface_state {
+            self.mark_surface_page(page_idx);
+        }
         self.bump_page(page_idx);
     }
 
@@ -497,6 +640,8 @@ impl LayerDoc {
                 deform: layer.deform,
                 generation: 0,
                 pixels_dirty: false,
+                // Checked against the page's surfaces below.
+                surface_binding: layer.surface_binding,
                 body: NodeBody::Raster {
                     base_image: layer.base_image,
                     display_image: layer.image,
@@ -560,7 +705,8 @@ impl LayerDoc {
                 Band::TextGroup { layer_idx, z, .. } => {
                     group_z_by_layer_idx.insert(*layer_idx, *z);
                 }
-                Band::Raster { .. } => {}
+                // Surfaces take their Z from their own records below.
+                Band::Raster { .. } | Band::Surface { .. } => {}
             }
         }
         let fallback_text_z = bands.len() as u32;
@@ -637,6 +783,7 @@ impl LayerDoc {
                 deform: inline.deform.clone(),
                 generation: 0,
                 pixels_dirty: false,
+                surface_binding: meta.surface_binding.clone(),
                 body: NodeBody::Text {
                     render_data: inline.render_data.clone(),
                     image,
@@ -758,6 +905,7 @@ impl LayerDoc {
                 deform: placement.deform,
                 generation: 0,
                 pixels_dirty: false,
+                surface_binding: meta.and_then(|m| m.surface_binding.clone()),
                 body: NodeBody::Text {
                     render_data,
                     image,
@@ -784,6 +932,54 @@ impl LayerDoc {
         );
         nodes.extend(texts);
 
+        // Transformation layers (schema v5 side table): one node per record at its own Z. A surface
+        // whose mapping or outline is unusable stays on the page (and round-trips verbatim) but is
+        // INERT; a binding to a missing or inert surface reads as unbound. Neither is an error.
+        let surfaces = persist::load_page_surfaces(primary_dir, fallback_dir, page_idx)?;
+        let mut active_surfaces: HashSet<String> = HashSet::new();
+        // Surfaces whose stored `uv_size` was not their source's box (records written before the
+        // source existed): their bindings keep their relative position and are re-materialized.
+        let mut rescaled: HashMap<String, (super::surface::source::BoxResize, super::surface::mapping::Homography)> = HashMap::new();
+        for rec in surfaces {
+            let (node, rescale) = Self::surface_node_from_rec(rec, page_idx);
+            if let Some(homography) = node.surface_body().and_then(SurfaceBody::active_homography) {
+                active_surfaces.insert(node.uid.clone());
+                if let Some(sizes) = rescale {
+                    rescaled.insert(node.uid.clone(), (sizes, homography));
+                }
+            }
+            nodes.push(node);
+        }
+        for node in &mut nodes {
+            if let Some(binding) = &node.surface_binding
+                && !active_surfaces.contains(&binding.surface_uid)
+            {
+                ms_log::runtime_log::log_warn(format!(
+                    "[layer_doc] page {page_idx}: layer '{}' is bound to transformation layer '{}', which is missing or unusable; reading it as unbound",
+                    node.uid, binding.surface_uid
+                ));
+                node.surface_binding = None;
+            }
+            let (Some(binding), Some(size)) = (&node.surface_binding, node.drawn_size()) else {
+                continue;
+            };
+            let Some(((old_size, new_size), homography)) = rescaled.get(&binding.surface_uid) else {
+                continue;
+            };
+            let binding = super::surface::source::rescale_binding(binding, *old_size, *new_size);
+            match super::surface::materialize::placement_of(&binding, homography, size) {
+                Ok((transform, deform)) => {
+                    node.transform = transform;
+                    node.deform = deform;
+                    node.surface_binding = Some(binding);
+                }
+                Err(err) => ms_log::runtime_log::log_warn(format!(
+                    "[layer_doc] page {page_idx}: re-placing layer '{}' on its derived source failed: {err}; stored geometry kept",
+                    node.uid
+                )),
+            }
+        }
+
         // FULLY-MANUAL UNIFIED Z (retire auto-Y): every node — raster AND text — gets a UNIQUE explicit
         // band-Z. Legacy text-group members loaded above all share their group's band Z (a collision);
         // flatten them here, ON READ, into per-text bands in the SAME visual order the group produced —
@@ -794,9 +990,15 @@ impl LayerDoc {
         // a distinct Z this is a stable no-op re-rank.
         nodes.sort_by(|a, b| {
             a.z.cmp(&b.z)
-                // Same band Z: rasters below texts (matches the live render `(z, kind)` tiebreak)...
+                // Same band Z: a text BELOW a raster (the rank this re-rank has always applied; note it
+                // is the reverse of the live render's `(z, kind)` tiebreak), a transformation layer
+                // above both...
                 .then_with(|| {
-                    let rank = |n: &LayerNode| matches!(n.kind, NodeKind::Raster) as u8;
+                    let rank = |n: &LayerNode| match n.kind {
+                        NodeKind::Text => 0_u8,
+                        NodeKind::Raster => 1,
+                        NodeKind::Surface => 2,
+                    };
                     rank(a).cmp(&rank(b))
                 })
                 // ...then by text-group (`layer_idx`) so a degenerate equal-band-Z manifest with MULTIPLE
@@ -821,6 +1023,21 @@ impl LayerDoc {
             nodes,
             groups: rasters.groups,
         })
+    }
+
+    /// A surface node built from its on-disk record (z taken from the record; the caller's re-rank
+    /// makes it unique), normalized into the model's invariants by `surface::source::body_from_record`
+    /// (a record without `source` gets one). Returns the `uv_size` rescale its bindings still need. An
+    /// inert surface (unknown mapping kind, unusable grid or polygon) is kept verbatim and logged.
+    fn surface_node_from_rec(rec: SurfaceRec, page_idx: usize) -> (LayerNode, Option<super::surface::source::BoxResize>) {
+        let SurfaceRec { uid, name, z, visible, outline_px, mapping, transform_kind, source } = rec;
+        let read = super::surface::source::body_from_record(outline_px, mapping, source, transform_kind);
+        if let Some(reason) = &read.inert {
+            ms_log::runtime_log::log_warn(format!("[layer_doc] page {page_idx}: transformation layer '{uid}' is inert: {reason}"));
+        }
+        let mut node = LayerNode::new_surface(&uid, &name, visible, read.body);
+        node.z = z;
+        (node, read.uv_rescale)
     }
 
     #[must_use]
@@ -881,6 +1098,7 @@ impl LayerDoc {
         self.latest_epoch.remove(&(page_idx, SaveKind::Raster));
         self.latest_epoch.remove(&(page_idx, SaveKind::Text));
         self.latest_epoch.remove(&(page_idx, SaveKind::Structural));
+        self.surface_pages.remove(&page_idx);
         ms_log::trace_log!(
             cat::LAYER_MODEL,
             "evict_page page={} evicted={}",
@@ -888,6 +1106,9 @@ impl LayerDoc {
             evicted
         );
         if evicted {
+            // The page's undo entries describe nodes that are no longer in memory; a re-load builds
+            // fresh ones from disk. Entries of other pages are independent of this page's.
+            self.history.retain(|op| op.page() != page_idx);
             self.bump_page(page_idx);
         }
     }
@@ -929,11 +1150,14 @@ impl LayerDoc {
             .find(|n| n.uid == uid)?;
         match &node.body {
             NodeBody::Raster { base_image, .. } => Some(base_image.clone()),
-            NodeBody::Text { .. } => None,
+            NodeBody::Text { .. } | NodeBody::Surface(_) => None,
         }
     }
 
     /// Sets a node's affine placement. Geometry only — no generation bump (pixels are unchanged).
+    /// Refused (warn log, nothing changed) on a transformation layer, whose `transform` is derived.
+    /// Writes the field verbatim on a bound node (its binding is untouched): placement of a bound
+    /// layer goes through [`Self::set_layer_placement`].
     pub fn set_transform(&mut self, page_idx: usize, uid: &str, transform: TransformRec) {
         ms_log::trace_log!(
             cat::LAYER_MODEL,
@@ -946,6 +1170,10 @@ impl LayerDoc {
             transform.scale
         );
         if let Some(node) = self.node_mut(page_idx, uid) {
+            if matches!(node.kind, NodeKind::Surface) {
+                ms_log::runtime_log::log_warn(format!("[layer_doc] set_transform refused on transformation layer '{uid}' (page {page_idx})"));
+                return;
+            }
             node.transform = transform;
             self.bump_page(page_idx);
         }
@@ -954,7 +1182,8 @@ impl LayerDoc {
     /// Sets (or clears) a node's mesh-deform grid. Geometry only — no generation bump (pixels are
     /// unchanged); bumps the version so cross-tab listeners re-project. Applies to raster and text
     /// nodes alike: when `Some`, the node is positioned by the mesh and its affine transform no
-    /// longer applies (mirrors the deformed-text rendering rule).
+    /// longer applies (mirrors the deformed-text rendering rule). Refused (warn log) on a
+    /// transformation layer; written verbatim on a bound node (see [`Self::set_transform`]).
     pub fn set_deform(&mut self, page_idx: usize, uid: &str, deform: Option<DeformRec>) {
         ms_log::trace_log!(
             cat::LAYER_MODEL,
@@ -964,9 +1193,129 @@ impl LayerDoc {
             deform.is_some()
         );
         if let Some(node) = self.node_mut(page_idx, uid) {
+            if matches!(node.kind, NodeKind::Surface) {
+                ms_log::runtime_log::log_warn(format!("[layer_doc] set_deform refused on transformation layer '{uid}' (page {page_idx})"));
+                return;
+            }
             node.deform = deform;
             self.bump_page(page_idx);
         }
+    }
+
+    /// The placement (transform + deform + surface binding) of node `uid` on `page_idx`, the
+    /// `before` / `after` value a tab records as one `LayerEditOp::Geometry`. `None` if the page or
+    /// node is absent.
+    #[must_use]
+    pub fn node_geometry(&self, page_idx: usize, uid: &str) -> Option<NodeGeometry> {
+        let node = self.pages.get(&page_idx)?.nodes.iter().find(|n| n.uid == uid)?;
+        Some(NodeGeometry::new(node.transform, node.deform.clone()).with_surface_binding(node.surface_binding.clone()))
+    }
+
+    /// Sets a node's whole placement in ONE mutation (one page bump, no generation bump: pixels are
+    /// unchanged) and returns the placement it replaced. The settle-time write of a placement gesture
+    /// and the apply of a history `Geometry` op; unlike a `set_transform` + `set_deform` pair, a
+    /// projecting tab never sees the half-applied state.
+    ///
+    /// All three members are written VERBATIM, the surface binding included: a value built with
+    /// `NodeGeometry::new` (no binding) UNBINDS the node. It is the undo value of a placement; a new
+    /// placement of a layer that may be bound goes through [`Self::set_layer_placement`].
+    ///
+    /// # Errors
+    /// `LayerEditError::NotResident` if the page is not resident, `TargetGone` if the node is absent,
+    /// `KindMismatch` for a transformation layer (its geometry is edited with
+    /// `set_surface_quad` / `set_surface_source`); nothing changed in each case.
+    pub fn set_node_geometry(&mut self, page_idx: usize, uid: &str, geometry: NodeGeometry) -> Result<NodeGeometry, LayerEditError> {
+        let page = self.pages.get_mut(&page_idx).ok_or(LayerEditError::NotResident { page: page_idx })?;
+        let node = page
+            .nodes
+            .iter_mut()
+            .find(|n| n.uid == uid)
+            .ok_or_else(|| LayerEditError::TargetGone { page: page_idx, uid: uid.to_owned() })?;
+        if matches!(node.kind, NodeKind::Surface) {
+            return Err(LayerEditError::KindMismatch { page: page_idx, uid: uid.to_owned() });
+        }
+        ms_log::trace_log!(
+            cat::LAYER_MODEL,
+            "set_node_geometry page={} uid={} cx={} cy={} has_deform={} bound={}",
+            page_idx,
+            uid,
+            geometry.transform.cx,
+            geometry.transform.cy,
+            geometry.deform.is_some(),
+            geometry.surface_binding.is_some()
+        );
+        let before = NodeGeometry::new(node.transform, node.deform.take()).with_surface_binding(node.surface_binding.take());
+        node.transform = geometry.transform;
+        node.deform = geometry.deform;
+        node.surface_binding = geometry.surface_binding;
+        let touches_surfaces = before.surface_binding.is_some() || node.surface_binding.is_some();
+        if touches_surfaces {
+            self.mark_surface_page(page_idx);
+        }
+        self.bump_page(page_idx);
+        Ok(before)
+    }
+
+    /// A full copy (pixels included) of node `uid` on `page_idx`, for a history lifecycle op
+    /// (`LayerEditOp::node_lifecycle`): taken right after an add, or right before a delete. `None` if
+    /// the page or node is absent.
+    #[must_use]
+    pub fn node_snapshot(&self, page_idx: usize, uid: &str) -> Option<LayerNode> {
+        self.pages.get(&page_idx)?.nodes.iter().find(|n| n.uid == uid).cloned()
+    }
+
+    /// The exact unified Z of every node of `page_idx`, bottom-to-top: the `before` / `after` of a
+    /// history `ZOrder` op. `None` if the page is not resident.
+    #[must_use]
+    pub fn z_order_snapshot(&self, page_idx: usize) -> Option<Vec<ZSlot>> {
+        let page = self.pages.get(&page_idx)?;
+        Some(page.nodes.iter().map(|n| ZSlot { uid: n.uid.clone(), z: n.z }).collect())
+    }
+
+    /// Frees unified Z `z` on a resident page by moving every node at or above it one step up
+    /// (relative order kept, `nodes` stays sorted). Does NOT bump: the caller inserts at `z` right
+    /// after and that insertion bumps once. Returns `false` (nothing changed) if the page is not
+    /// resident or a shift would overflow `u32`.
+    pub(super) fn make_room_at_z(&mut self, page_idx: usize, z: u32) -> bool {
+        let Some(page) = self.pages.get_mut(&page_idx) else {
+            return false;
+        };
+        if page.nodes.iter().any(|n| n.z >= z && n.z == u32::MAX) {
+            return false;
+        }
+        for node in page.nodes.iter_mut().filter(|n| n.z >= z) {
+            node.z += 1;
+        }
+        true
+    }
+
+    /// Gives every node listed in `slots` its exact recorded `z`, re-sorts, and bumps the page once.
+    /// A node the snapshot does not list (added outside the history since) keeps its relative order
+    /// and is re-ranked just above the highest listed `z`, so no two nodes share a `z`.
+    ///
+    /// # Errors
+    /// `NotResident` if the page is not resident; `TargetGone` naming the first listed uid that is
+    /// no longer on the page. Nothing changed in either case.
+    pub(super) fn restore_z_order(&mut self, page_idx: usize, slots: &[ZSlot]) -> Result<(), LayerEditError> {
+        let page = self.pages.get_mut(&page_idx).ok_or(LayerEditError::NotResident { page: page_idx })?;
+        if let Some(missing) = slots.iter().find(|slot| !page.nodes.iter().any(|n| n.uid == slot.uid)) {
+            return Err(LayerEditError::TargetGone { page: page_idx, uid: missing.uid.clone() });
+        }
+        let listed: HashMap<&str, u32> = slots.iter().map(|slot| (slot.uid.as_str(), slot.z)).collect();
+        let mut next_unlisted = slots.iter().map(|slot| slot.z).max().map_or(0, |z| z.saturating_add(1));
+        // `nodes` is sorted by z, so this walk keeps the unlisted nodes' relative order.
+        for node in &mut page.nodes {
+            if let Some(z) = listed.get(node.uid.as_str()) {
+                node.z = *z;
+            } else {
+                node.z = next_unlisted;
+                next_unlisted = next_unlisted.saturating_add(1);
+            }
+        }
+        page.nodes.sort_by_key(|n| n.z);
+        ms_log::trace_log!(cat::LAYER_MODEL, "restore_z_order page={} slots={}", page_idx, slots.len());
+        self.bump_page(page_idx);
+        Ok(())
     }
 
     /// Sets a RASTER node's mask-clip flag and bumps its generation (so the projecting tab re-clips and
@@ -990,7 +1339,8 @@ impl LayerDoc {
     }
 
     /// Replaces a raster node's effects chain and post-effects display image, bumping its generation.
-    /// Pure in-memory; persistence happens on `flush_page`.
+    /// Pure in-memory; persistence happens on `flush_page`. A raster bound to a transformation layer
+    /// whose display image changes size is re-materialized in the same mutation.
     pub fn set_effects(
         &mut self,
         page_idx: usize,
@@ -1008,6 +1358,7 @@ impl LayerDoc {
             display_image.size[1]
         );
         let mut changed = false;
+        let old_size = self.node_mut(page_idx, uid).and_then(|node| node.drawn_size());
         if let Some(node) = self.node_mut(page_idx, uid)
             && let NodeBody::Raster {
                 effects: e,
@@ -1022,6 +1373,8 @@ impl LayerDoc {
             changed = true;
         }
         if changed {
+            // A bound raster's mesh follows a display image that changed size (effects may enlarge it).
+            self.rematerialize_if_resized(page_idx, uid, old_size);
             self.bump_dirty_epoch(page_idx, SaveKind::Raster);
         }
     }
@@ -1054,15 +1407,15 @@ impl LayerDoc {
         // `pixels_dirty` (a fresh text overlay with no on-disk PNG, or a PS undo re-add of a raster whose
         // base PNG was pruned) must advance its `(page, kind)` dirty epoch, upholding the invariant that
         // every site making a doc node dirty bumps the epoch — so no stale-but-current-epoch ack settles it.
-        let dirty_kind = node.pixels_dirty.then_some(node.kind);
+        let dirty_kind = node.pixels_dirty.then_some(node.kind).and_then(dirty_save_kind);
+        let surface_state = matches!(node.kind, NodeKind::Surface) || node.surface_binding.is_some();
         page.nodes.push(node);
         page.nodes.sort_by_key(|n| n.z);
+        if surface_state {
+            self.mark_surface_page(page_idx);
+        }
         self.bump_page(page_idx);
-        if let Some(kind) = dirty_kind {
-            let save_kind = match kind {
-                NodeKind::Raster => SaveKind::Raster,
-                NodeKind::Text => SaveKind::Text,
-            };
+        if let Some(save_kind) = dirty_kind {
             self.bump_dirty_epoch(page_idx, save_kind);
         }
         true
@@ -1096,28 +1449,37 @@ impl LayerDoc {
         );
         // Capture the node's dirty kind BEFORE moving it in (see `add_node`): a re-inserted dirty node
         // must advance its `(page, kind)` dirty epoch so a stale-but-current-epoch ack cannot settle it.
-        let dirty_kind = node.pixels_dirty.then_some(node.kind);
+        let dirty_kind = node.pixels_dirty.then_some(node.kind).and_then(dirty_save_kind);
+        let surface_state = matches!(node.kind, NodeKind::Surface) || node.surface_binding.is_some();
         page.nodes.push(node);
         page.nodes.sort_by_key(|n| n.z);
+        if surface_state {
+            self.mark_surface_page(page_idx);
+        }
         self.bump_page(page_idx);
-        if let Some(kind) = dirty_kind {
-            let save_kind = match kind {
-                NodeKind::Raster => SaveKind::Raster,
-                NodeKind::Text => SaveKind::Text,
-            };
+        if let Some(save_kind) = dirty_kind {
             self.bump_dirty_epoch(page_idx, save_kind);
         }
         true
     }
 
     /// Removes the node with `uid` from a resident page. Returns whether a node was removed.
+    ///
+    /// Removing a transformation layer also UNBINDS every node bound to it (each keeps its flat
+    /// placement and drops its materialized mesh), in the same single bump; to record that as one
+    /// undoable step use [`Self::remove_surface`], which returns the op.
     pub fn remove_node(&mut self, page_idx: usize, uid: &str) -> bool {
         let Some(page) = self.pages.get_mut(&page_idx) else {
             return false;
         };
         let before = page.nodes.len();
+        let removed_surface = page.nodes.iter().any(|n| n.uid == uid && matches!(n.kind, NodeKind::Surface));
         page.nodes.retain(|n| n.uid != uid);
         let removed = page.nodes.len() != before;
+        if removed_surface {
+            let unbound = super::surface::unbind_all_from(page, uid);
+            ms_log::trace_log!(cat::LAYER_MODEL, "remove_node page={} surface={} unbound={}", page_idx, uid, unbound.len());
+        }
         ms_log::trace_log!(
             cat::LAYER_MODEL,
             "remove_node page={} uid={} removed={} count={}",
@@ -1126,6 +1488,9 @@ impl LayerDoc {
             removed,
             page.nodes.len()
         );
+        if removed_surface {
+            self.mark_surface_page(page_idx);
+        }
         if removed {
             self.bump_page(page_idx);
         }
@@ -1317,7 +1682,8 @@ impl LayerDoc {
     }
 
     /// Replaces a RASTER node's base image, display image, and effects chain, sets `pixels_dirty`, and
-    /// bumps its generation. No-op if the page/node is absent or the node is not a raster.
+    /// bumps its generation. No-op if the page/node is absent or the node is not a raster. A bound
+    /// raster whose display image changes size is re-materialized in the same mutation.
     pub fn set_raster_pixels(
         &mut self,
         page_idx: usize,
@@ -1340,6 +1706,8 @@ impl LayerDoc {
             pixels_dirty
         );
         let mut changed = false;
+        let mut applied = false;
+        let old_size = self.node_mut(page_idx, uid).and_then(|node| node.drawn_size());
         if let Some(node) = self.node_mut(page_idx, uid)
             && let NodeBody::Raster {
                 base_image: b,
@@ -1355,6 +1723,11 @@ impl LayerDoc {
             node.bump_generation();
             self.bump_page(page_idx);
             changed = pixels_dirty;
+            applied = true;
+        }
+        if applied {
+            // A bound raster's mesh follows a display image that changed size.
+            self.rematerialize_if_resized(page_idx, uid, old_size);
         }
         if changed {
             self.bump_dirty_epoch(page_idx, SaveKind::Raster);
@@ -1365,7 +1738,8 @@ impl LayerDoc {
     /// `pixels_dirty` (so the next flush re-encodes the rendered PNG — mirrors `set_raster_pixels`),
     /// and bumps its generation. No-op if the page/node is absent or the node is not text.
     /// Persistence happens on `flush_page`; since schema v4 `extra_centers` IS written (into
-    /// `LayerRec.text_centers`), alongside the rendered PNG it describes.
+    /// `LayerRec.text_centers`), alongside the rendered PNG it describes. A text bound to a
+    /// transformation layer whose render changes size is re-materialized in the same mutation.
     ///
     /// `extra_centers` MUST be the centers the renderer measured for THIS `image` (all-`None` when
     /// they were not requested). They are stored in the same mutation as the pixels so a later
@@ -1391,6 +1765,7 @@ impl LayerDoc {
             image.size[1]
         );
         let mut changed = false;
+        let old_size = self.node_mut(page_idx, uid).and_then(|node| node.drawn_size());
         if let Some(node) = self.node_mut(page_idx, uid)
             && let NodeBody::Text {
                 render_data: r,
@@ -1408,6 +1783,9 @@ impl LayerDoc {
             changed = true;
         }
         if changed {
+            // A bound text's mesh follows a re-render that changed the image size, in this same
+            // mutation, so the materialized geometry always describes the stored image.
+            self.rematerialize_if_resized(page_idx, uid, old_size);
             self.bump_dirty_epoch(page_idx, SaveKind::Text);
         }
     }
@@ -1614,6 +1992,8 @@ impl LayerDoc {
             layers_dir.display(),
             removed_raster_uids.len()
         );
+        // Taken before the page is borrowed: written LAST, like the saver's structural part.
+        let surfaces_edit = self.page_surfaces_edit(page_idx);
         let Some(page) = self.pages.get_mut(&page_idx) else {
             ms_log::trace_log!(
                 cat::PERSIST,
@@ -1701,10 +2081,23 @@ impl LayerDoc {
             }
         }
 
+        if let Some(edit) = &surfaces_edit {
+            Self::write_page_surfaces(page_idx, layers_dir, fallback_dir, edit)?;
+        }
+
         for &i in &raster_indices {
             page.nodes[i].pixels_dirty = false;
         }
         Ok(())
+    }
+
+    /// Writes a page's transformation-layer state (surfaces + node bindings) in its own manifest
+    /// transaction, seeded from the committed `fallback_dir`: the synchronous counterpart of the
+    /// saver's `StructuralEdit::Surfaces`.
+    fn write_page_surfaces(page_idx: usize, layers_dir: &Path, fallback_dir: Option<&Path>, edit: &SurfacesEdit) -> Result<(), String> {
+        let mut txn = persist::ManifestTxn::begin(layers_dir)?;
+        txn.save_page_surfaces(page_idx, edit, fallback_dir)?;
+        txn.commit().map(|_wrote| ())
     }
 
     /// Persists ONLY a page's TEXT nodes (their inline v3 payload + rendered PNGs), leaving raster
@@ -1723,6 +2116,7 @@ impl LayerDoc {
             page_idx,
             layers_dir.display()
         );
+        let surfaces_edit = self.page_surfaces_edit(page_idx);
         let Some(page) = self.pages.get_mut(&page_idx) else {
             ms_log::trace_log!(
                 cat::PERSIST,
@@ -1731,7 +2125,12 @@ impl LayerDoc {
             );
             return Ok(());
         };
-        Self::write_page_text(page, page_idx, layers_dir, fallback_dir)
+        Self::write_page_text(page, page_idx, layers_dir, fallback_dir)?;
+        // A text node's binding is written by the page's surfaces edit, not by the text writer.
+        match &surfaces_edit {
+            Some(edit) => Self::write_page_surfaces(page_idx, layers_dir, fallback_dir, edit),
+            None => Ok(()),
+        }
     }
 
     /// Writes every TEXT node of `page` into `layers.json` with its FULL inline payload (render_data +
@@ -1900,7 +2299,7 @@ impl LayerDoc {
     }
 
     /// Advances a dirty page-kind generation so older in-flight acknowledgements cannot settle it.
-    fn bump_dirty_epoch(&mut self, page_idx: usize, kind: SaveKind) {
+    pub(super) fn bump_dirty_epoch(&mut self, page_idx: usize, kind: SaveKind) {
         let _epoch = self.next_save_epoch(page_idx, kind);
     }
 
@@ -1959,6 +2358,7 @@ impl LayerDoc {
             if let Some(mut job) = self.build_page_save_job(page_idx, layers_dir, fallback_dir, &[]) {
                 job.raster_epoch = Some(self.next_save_epoch(page_idx, SaveKind::Raster));
                 job.text_epoch = Some(self.next_save_epoch(page_idx, SaveKind::Text));
+                self.attach_surfaces_edit(&mut job);
                 if let Some(saver) = &self.saver {
                     saver.enqueue(job);
                     saver.note_action();
@@ -1985,7 +2385,7 @@ impl LayerDoc {
         if self.saver.is_some() {
             if let Some(text) = self.build_text_save_part(page_idx) {
                 let text_epoch = self.next_save_epoch(page_idx, SaveKind::Text);
-                let job = PageSaveJob {
+                let mut job = PageSaveJob {
                     page_idx,
                     layers_dir: layers_dir.to_path_buf(),
                     fallback_dir: fallback_dir.map(Path::to_path_buf),
@@ -1997,6 +2397,7 @@ impl LayerDoc {
                     structural: Vec::new(),
                     structural_epoch: None,
                 };
+                self.attach_surfaces_edit(&mut job);
                 if let Some(saver) = &self.saver {
                     saver.enqueue(job);
                     saver.note_action();
@@ -2032,7 +2433,7 @@ impl LayerDoc {
                 continue;
             };
             let text_epoch = self.next_save_epoch(page_idx, SaveKind::Text);
-            jobs.push(PageSaveJob {
+            let mut job = PageSaveJob {
                 page_idx,
                 layers_dir: layers_dir.to_path_buf(),
                 fallback_dir: fallback_dir.map(Path::to_path_buf),
@@ -2043,7 +2444,9 @@ impl LayerDoc {
                 effects: Vec::new(),
                 structural: Vec::new(),
                 structural_epoch: None,
-            });
+            };
+            self.attach_surfaces_edit(&mut job);
+            jobs.push(job);
         }
         if let Some(saver) = &self.saver
             && !jobs.is_empty()
@@ -2134,6 +2537,7 @@ impl LayerDoc {
         };
         job.raster_epoch = Some(self.next_save_epoch(page_idx, SaveKind::Raster));
         job.text_epoch = Some(self.next_save_epoch(page_idx, SaveKind::Text));
+        self.attach_surfaces_edit(&mut job);
         if let Some(saver) = &self.saver {
             saver.enqueue(job);
             saver.note_action();
@@ -2186,6 +2590,36 @@ impl LayerDoc {
         }
         self.enqueue_structural(page_idx, layers_dir, fallback_dir, StructuralEdit::Grouping(edit));
         Ok(())
+    }
+
+    /// ASYNC write of the page's transformation-layer state alone (surfaces + every node's binding,
+    /// [`Self::page_surfaces_edit`]) as a structural job, ordered after the page's earlier saves.
+    /// Every doc page save of a page with surface state already carries it; this is for a caller that
+    /// changed only that state and saves nothing else. No-op (`Ok`) for a page without surface state.
+    /// Without a saver, writes synchronously (seeded from `fallback_dir`).
+    ///
+    /// # Errors
+    /// Only the synchronous fallback can error; the async path enqueues and returns `Ok`.
+    pub fn enqueue_page_surfaces(&mut self, page_idx: usize, layers_dir: &Path, fallback_dir: Option<&Path>) -> Result<(), String> {
+        let Some(edit) = self.page_surfaces_edit(page_idx) else {
+            return Ok(());
+        };
+        if self.saver.is_none() {
+            return Self::write_page_surfaces(page_idx, layers_dir, fallback_dir, &edit);
+        }
+        self.enqueue_structural(page_idx, layers_dir, fallback_dir, StructuralEdit::Surfaces(edit));
+        Ok(())
+    }
+
+    /// Appends the page's transformation-layer state to a doc-built page job (with a fresh
+    /// [`SaveKind::Structural`] epoch) when the page carries surface state, so a binding change saved
+    /// through the ordinary page / text funnels reaches disk. The saver applies it after the job's
+    /// raster / text parts.
+    fn attach_surfaces_edit(&mut self, job: &mut PageSaveJob) {
+        if let Some(edit) = self.page_surfaces_edit(job.page_idx) {
+            job.structural.push(StructuralEdit::Surfaces(edit));
+            job.structural_epoch = Some(self.next_save_epoch(job.page_idx, SaveKind::Structural));
+        }
     }
 
     /// Enqueues a job carrying only `edit`, with a fresh [`SaveKind::Structural`] epoch. Callers have

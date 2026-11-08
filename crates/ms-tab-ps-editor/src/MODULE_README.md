@@ -30,7 +30,7 @@ tool input  -> active PsTool::interact -> ToolOutcome (dirty rect / selection ch
             -> tile invalidation; marquee drawn from Selection::outline_loops
 tool worker -> PsTool::poll_workers (poll_tools, every tool, next to poll_loader)
             -> PsTool::take_actions -> apply_tool_actions -> commit_pixel_region
-               (one undo entry + the doc / CleanOverlaysModel push)
+               (the doc push + one doc history step / the CleanOverlaysModel push)
 ```
 
 PAGE-SWITCH DECODE IS OFF-THREAD. On a page switch the worker now decodes BOTH base layers AND the
@@ -65,23 +65,27 @@ affine `LayerTransform` (center/rotation/uniform scale) so they can be moved, ro
 User raster layers are preserved per page via `saved_raster` (in-memory, session) and persisted to
 disk via the shared `models::layer_model` (`{chapter}_unsaved/layers/layers.json` + per-layer PNGs,
 merged into `{chapter}/layers/` on "save to project"). They are written when leaving a page
-(`persist_current_page`, called from `request_page`) and on save (`flush_layers`), and reloaded on
-first visit to a page (`load_persisted_into_stack`). After a successful flush, `persist_current_page`
-calls `LayerStack::mark_rasters_persisted` to clear each raster's `pixels_dirty` flag: the base PNG is
-now on disk, so a later flush treats the raster as clean and preserves a non-destructive effects chain
-the typing tab may have added in between — leaving the flag set would re-run the dirty path, rewrite
-the base, and silently drop those effects.
+(`persist_current_page`, called from `request_page`), on save and before a page op (`flush_layers`,
+also while this tab is NOT drawn), and reloaded on first visit to a page.
+
+**The doc is the persist source.** When the shared `LayerDoc` holds the page, `persist_current_page`
+persists it FROM THE DOC (`persist_page_from_doc`: `enqueue_page_save`, or one
+`enqueue_page_save_dropping_raster` per uid in `deleted_raster_uids`), never from the stack. Every
+committed PS edit was routed into the doc, and the doc also holds what the typing tab or an undo of
+either tab changed since this tab last projected; writing the stack would put a stale placement /
+stale pixels back on disk or resurrect a raster an undo dropped. The stack-sourced job (owned
+`saver::PageSaveJob` with the explicit removed set, sync `save_page_rasters` without a saver, then
+`mark_rasters_persisted`) remains only for a page the doc does not hold, where the stack is the only
+copy. An open brush stroke is committed (one undo step) at the top of `persist_current_page` and
+`flush_layers_if_dirty` (tab leave, exit), so the doc holds it before the doc-sourced persist;
+`has_deferred_layer_edits` reports it as unsaved work. Likewise the projection (`sync_view_from_doc`) adopts the doc for every layer and leaves it
+locally clean — except the target of an OPEN brush stroke (`brush_stroke_dirty`), whose pixels reach
+the doc at the stroke's release; the saver acknowledgement is never waited for.
 
 ASYNC PERSISTENCE: layer writes are OFF-THREAD via the doc's background saver
 (`crates/ms-models/src/layer_model/saver.rs`). The per-edit `route_to_doc` flush calls `doc.enqueue_page_save`; text edits call
 `doc.enqueue_page_text_save`; the effects poll (`apply_ps_raster_effects_result`) calls
-`doc.enqueue_raster_effects`. `persist_current_page` stays NON-redundant: it reads the PS `self.stack`
-(not the doc) and carries the EXPLICIT `removed_uids` from `self.deleted_raster_uids` (the doc's
-whole-page enqueue passes an empty removed set, which would PRESERVE a deleted raster as "another
-tab's" → resurrection), so it builds an owned `saver::PageSaveJob` (raster part + explicit removed set,
-no effects reconcile — mirroring the sync `save_page_rasters` that preserves another tab's effects) and
-enqueues it through `doc.saver_handle()`, falling back to a synchronous `save_page_rasters` when no
-saver is enabled. The just-enqueued bytes are guaranteed on disk by the save-to-project merge-worker
+`doc.enqueue_raster_effects`. The just-enqueued bytes are guaranteed on disk by the save-to-project merge-worker
 barrier and the app-close drain. `layers_dirty` tracks whether the current page has an edit not yet
 enqueued (set on a deferred `edit_doc_node`, cleared on any enqueue/flush); the tab-switch
 `flush_layers` (in `studio.rs`) only runs when it is set (conservative — flush when in doubt). It is also
@@ -105,8 +109,8 @@ doc falls back inside the enqueue.
 
 ## Files and submodules
 - `lib.rs` + its split-out children: `PsEditorTabState` orchestration. `lib.rs` is the crate root and
-  holds only the `mod` list, the constants (dock tab ids, panel flags and sizes, marquee and undo
-  limits), every type of the tab (`PsEditorTabState`, its private aux types such as `RowSel`,
+  holds only the `mod` list, the constants (dock tab ids, panel flags and sizes, marquee limits,
+  the pixel-undo tile side), every type of the tab (`PsEditorTabState`, its private aux types such as `RowSel`,
   `GroupOp`, `PanelActions`, the dock context / visibility types, the composite views, `CanvasInput`,
   `DashRun`, `PsRasterEffectsJob`) and `impl Default`. The behaviour lives in sibling files, each an
   `impl PsEditorTabState` block or a group of free functions that reach the root's items through
@@ -117,7 +121,8 @@ doc falls back inside the enqueue.
     functions the dock calls, the «Панели…» menu;
   - `doc_sync.rs`: model injection and the doc -> view projection (`sync_view_from_doc`,
     `materialize_text_runtime_from_doc`, `route_to_doc`);
-  - `history.rs`: undo/redo, the `PsEditOp` appliers and the doc writers they use;
+  - `history.rs`: undo/redo (gate, routing by active layer, refresh after a doc step), history
+    recording helpers and the doc writers;
   - `page_session.rs`: camera hand-over, page loader, page persistence, tool / selection setters;
   - `layers_panel.rs`: the «Слои» panel (rows, selection rules, active-layer strip, panel actions);
   - `grouping.rs`: band moves, group ops and their structural-edit persistence;
@@ -125,7 +130,10 @@ doc falls back inside the enqueue.
   - `canvas_draw.rs`: input gate, `draw_canvas`, tool commits, render cache / composite, and the
     tab-level shortcuts with their displayed list;
   - `selection_ops.rs`: text drag, marquee, selection menu, clip ops, `merge_down`;
-  - `composite.rs`: composite plan adapter and the page-rectangle composite;
+  - `composite.rs`: composite plan adapter, the page-rectangle composite and the as-drawn page
+    sampler (`PageSampler` / `WarpedLayer`: a layer with a mesh through that mesh);
+  - `bound_drag.rs`: `BoundDrag`, the flat-space drag of a layer bound to a transformation layer
+    (GUI-free; used by the text drag and the transform-tool commit);
   - `raster_ops.rs`: pure raster / record helpers; `marquee.rs`: marquee decimation and dashing;
   - `tests.rs`: the crate root's unit tests (`composite_plan_tests.rs` pins `composite_steps`).
   Together they cover the seven dock tabs (see «Panels» below), canvas
@@ -162,8 +170,8 @@ doc falls back inside the enqueue.
     typing and in its export ("what you see is what you save"). Collapse is panel-only VIEW state (no
     undo step) with the doc as its one owner too (`LayerDoc::set_group_collapsed` via `route_to_doc`,
     persisted at once; the stack copy is a projection). An undo / redo entry whose group or text was
-    deleted fails with `PsEditOpError::TargetGone` and is skipped, so the keypress reaches the next
-    applicable entry. The two grouping axes: `Layer.group`/`group_uid` (unified PS tree) vs typing's
+    deleted is skipped by the doc history (`TargetGone`), so the keypress reaches the next applicable
+    entry. The two grouping axes: `Layer.group`/`group_uid` (unified PS tree) vs typing's
     `layer_idx` text groups — kept independent so the typing tab is untouched.
 - `viewport.rs`: `PsViewport` camera (pan/zoom/fit/100%, finger pan/pinch via
   `apply_touch_navigation`) and the per-frame `ViewTransform` (image↔screen mapping). Independent
@@ -225,8 +233,8 @@ tab-switch-driven (the idle tab isn't mid-edit); the same node is not edited liv
   the tools into the toolbar's Кисти / Выделение / Манипуляция sections at DRAW time — `self.tools`
   is never reordered, because `active_tool_idx` indexes it.
 - `tree.rs`: pure builder for the unified layers panel. `build_unified_tree(stack, text_layers,
-  bands)` joins raster layers + text overlays + groups into one `Vec<TreeItem>` (group headers +
-  indented leaves) ordered top-to-bottom by the unified Z. The leaf order is asked from the same
+  surfaces, bands)` joins raster layers + text overlays + transformation layers + groups into one
+  `Vec<TreeItem>` (group headers + indented leaves) ordered top-to-bottom by the unified Z. The leaf order is asked from the same
   owner the canvas draws with (`ordering::composite_plan`, every item passed as an order-only item:
   visible, opaque, ungrouped — hidden rows stay listed), so panel order == composite order,
   including unpinned doc texts and equal-Z ties. `ordered_user_rows` is the one builder of that
@@ -258,19 +266,11 @@ tab-switch-driven (the idle tab isn't mid-edit); the same node is not edited liv
   GL-free), the `egui-shader-layers` preset layer that renders it (`shader.rs`, no GL of its own)
   and the panel body plus its reusable parameter card (`ui.rs`). Own `MODULE_README.md`; it never writes
   pixels, the doc or the saved project.
-- `edit_op.rs`: undo/redo operations on the generic `ms-actions` engine. `PsEditOp` is a
-  `ReversibleAction<Ctx = PsEditorTabState>` with six variants (real `match`, no `_ =>`, so every
-  variant is handled everywhere): `RasterPixels` (brush stroke as a tiled+zstd `RasterDiff`, Part A),
-  `CleanPixels` (the same delta against the `Клин` base layer, carrying NO uid — base-layer uids are
-  regenerated on every page load, so the target is resolved by `LayerKind::Clean`),
-  `LayerLifecycle` (add/delete a whole raster layer, retaining `Box<Layer>` + its `z` for re-add), and
-  `FieldPatch` (one metadata/geometry field — `LayerFieldPatch::{Visibility,Opacity,Transform,Deform}`
-  — carrying `before` + `after`), `GroupMeta` (a PS group's `GroupMetaValue` visible + opacity, one eye
-  toggle or one whole opacity drag) and `TextVisibility` (the text eye). All metadata ops apply through
-  the shared doc; a text-visibility apply also makes `finish_history_step` enqueue the page's text save.
-  Structural group ops (membership, create / delete, block moves) have no undo yet. Pure, GUI-free cores unit-tested here: `apply_raster_diff_to_layer`
-  (diff → `Layer.image` + `base_image` mirror), `copy_region_premul` (region-local buffer), and
-  `apply_field_patch_to_layer` (drives a `Layer` field to a patch's `after`; also the no-doc fallback).
+- `edit_op.rs`: the PS side of the shared layer history: `raster_pixels_diff` (the region-bounded
+  `RasterDiff` a raster pixel edit records, built from `base_image` → `image` before the push),
+  `copy_region_premul`, and `layer_edit_kind_label` (the localized caption of every
+  `LayerEditKind`, shown in the «Горячие клавиши» tab). The ops themselves live in
+  `ms_models::layer_model::history`.
 
 ## Panels: seven dock tabs over a full-area canvas
 This tab hosts the app-owned panel dock (`crates/ms-widgets/src/panel_dock/`) and is its first NON-canvas
@@ -410,74 +410,65 @@ canvas' `CanvasScene::draw_hint_rows_grid` in ~10 lines. That helper is private 
 this tab is not a canvas tab, and lifting it into a shared widget would be a refactor of another
 subsystem for no gain here. The duplication is recorded here so it stays deliberate.
 
-## Undo/redo (brush strokes + structural/metadata ops)
-- The tab owns a per-page `ActionHistory<PsEditOp>` (`history`) bounded by `PS_EDITOR_UNDO_LIMIT`
-  steps AND a compressed byte budget (`MemoryBudget::ps_editor_undo_bytes`). No live `MemoryProfile`
-  handle is wired into this tab yet, so a fixed Medium-profile cap is used; a profile-driven budget is
-  a follow-up.
-- **Per-page-session scope**: the history is CLEARED on every page switch (`request_page`, after
-  `persist_current_page`). A recorded diff is only valid while its page's layer image buffers are
-  resident, and each page rebuilds the stack from scratch, so cross-page undo is intentionally not
-  attempted here.
-- **"Before" comes for free from `base_image`**: during a brush stroke the brush mutates only
-  `layer.image`; `base_image` keeps the pre-stroke pixels until the stroke commit. So at the commit
-  site `record_pixel_region` builds the reversible diff from `base_image` (before) vs `image` (after)
-  over the stroke's accumulated dirty union (`brush_stroke_dirty`), avoiding any stroke-start snapshot
-  of the (up to ~800×19000) ribbon image. `record` is observer-style (the forward edit was already
-  applied live) — it never re-applies the paint.
-- **Alpha convention**: diffs are built from and applied to the PREMULTIPLIED `Color32` bytes directly
-  (`ColorImage::as_raw`/`as_raw_mut`), consistently for build and apply. No separate straight-alpha
-  buffer exists here (unlike the clean-overlay model). The signed-delta round-trip is correct for any
-  consistent RGBA8 buffer.
-- Apply path (`apply_ps_raster_edit`): finds the resident raster by uid on the matching page, mutates
-  `image` + `base_image`, marks only the touched `render_cache` tiles dirty, and routes the reverted
-  pixels to the shared doc via `set_raster_pixels` (same path as forward edits) so cross-tab consumers
-  and the next `sync_view_from_doc` reprojection agree.
-- **Clean apply path** (`apply_ps_clean_edit`, for `PsEditOp::CleanPixels`): same shape, but the
-  target is resolved by `LayerKind::Clean` and NEVER by uid — base-layer uids are regenerated on
-  every page load — and the reverted pixels go back through `write_clean_region_to_model` instead of
-  the doc, so an undo is as durable and as cross-tab-visible as the forward stroke.
-  **Known asymmetry, accepted deliberately:** `replace_region` records its OWN reversible diff in
-  `CleanOverlaysModel`'s cross-tab history, so a PS-side undo lands there as an additional FORWARD
-  edit. State never diverges; the only oddity is that a later Ctrl+Z on the cleaning tab can re-apply
-  what PS just reverted.
-  The `history` field holds ops whose `Ctx` is the whole tab, so `undo`/`redo` use the clean-model
-  take-and-restore idiom (`take_history` + unconditional restore) to avoid a self-borrow.
-- **Direction convention** (uniform across variants): `apply` always drives toward the op's RECORDED
-  end state — a `FieldPatch` applies its `after`; a `LayerLifecycle` realizes its `dir` (`Added` ⇒
-  present, `Removed` ⇒ absent). `inverse()` swaps a `FieldPatch`'s before/after and flips a
-  `LayerLifecycle`'s dir. So `record` pushes the forward op as-is (the mutation already happened live),
-  `undo` runs `inverse()`, `redo` re-runs the original — matching the engine's Koharu-style contract.
-- **Structural apply** (`apply_ps_layer_lifecycle`): `Added` rebuilds the doc node from the retained
-  `Layer` (`pixels_dirty=true` so the pruned base PNG is rewritten; preserves the deform mesh) and
-  `add_node_at_z`s it at the captured Z; `Removed` `remove_node`s by uid. Both update
-  `deleted_raster_uids` (so the next persist drops/keeps the on-disk PNG) then `sync_view_from_doc`
-  rebuilds the stack + prunes/creates the `render_cache` — the SAME projection the forward add/delete
-  paths use.
-- **Metadata apply** (`apply_ps_field_patch`): drives the doc setter
-  (`set_visibility`/`set_opacity`/`set_transform`/`set_deform`) to `after` then `edit_doc_node`
-  re-projects (no `render_cache` invalidation — these fields don't change pixels, compositing re-reads
-  them each frame); falls back to `apply_field_patch_to_layer` on the stack when no doc page is
-  resident.
-- **Persistence tail** (`finish_history_step`): on a real change, calls `persist_current_page` (reads
-  the reconciled `self.stack`, carries the explicit `removed_uids`, PNG encode off-thread) — NOT a bare
-  doc enqueue — because a lifecycle delete/undo must drop or keep the on-disk raster correctly (the
-  doc's own `enqueue_page_save` passes an empty removed set and would resurrect a deleted raster).
-- **Recording sites** (observer style, `history.record` AFTER the live mutation; skip if unchanged):
-  add-layer + delete-layer in `apply_panel_actions` (`LayerLifecycle`); visibility toggle there
-  (`FieldPatch::Visibility`); opacity SLIDER recorded ONCE per drag gesture via `opacity_gesture`
-  (snapshot pre-drag value on the first change, record on the first idle frame); transform/deform
-  recorded ONCE per pointer gesture via `transform_gesture_before` / `deform_gesture_before` (snapshot
-  at press, record at release if the same layer actually changed). All three gesture snapshots are
-  cleared on page switch.
-- **Not yet undoable** (deferred): cut/clip (including cut-from-`Клин`), merge-down (need a Batch op
-  — a later part), base-layer visibility (view-only state, deliberately not recorded), and z-reorder
-  / grouping, and the active row / `panel_primary` (view-only state, like base-layer visibility)
-  (`move_band_one` / `apply_group_op` enqueue a structural band-order job that must land AFTER the
-  raster save, an ordering the unified persist tail cannot reproduce without a dedicated per-op
-  persistence hook). Rename has no UI, so no `LayerFieldPatch::Name`.
-- Hotkeys (`handle_hotkeys`): Ctrl/Cmd+Z = undo, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y = redo (respecting the
-  existing focus early-return). `handle_hotkeys` takes `&ProjectData` so undo/redo can persist.
+## Undo/redo (ONE chronology over the shared layer history and this tab's `Клин` strokes)
+- The tab keeps NO undo stack of its own. User layers record into the chapter's ONE layer history
+  inside the shared `LayerDoc` (`ms_models::layer_model::history`: `LayerEditOp`, `LAYER_UNDO_LIMIT`
+  steps and a byte budget), shared with the typing tab. It is per chapter: a page switch keeps it,
+  every op names its page, and an undo may change a page that is not shown. `Клин` strokes (every
+  `write_clean_region_to_model`: brush, region tools, cut, merge-into) are recorded by
+  `CleanOverlaysModel::replace_region_stamped` in the clean model's history, STAMPED with the layer
+  history clock (`LayerDoc::history_clock`) at the time of the stroke.
+- **One chronology** (`history.rs` `undo` / `redo`, rule `next_history_source`): a keypress takes
+  the most recent action, whatever layer is active. Undo compares the doc's top entry stamp
+  (`peek_undo_seq`) with the stamp of this tab's stroke on top of the clean stack
+  (`peek_undo_stamp`): a doc entry stamped above the stroke's clock is newer. Redo takes the older
+  of the two redo tops (the one undone last). Typing edits are part of the doc history, so a typing
+  edit newer than a PS stroke is "most recent" too. A cleaning-tab stroke (unstamped) on top of the
+  clean stack is never undone here: the keypress takes the doc step if any, and a notice
+  (`history_notice`, «Горячие клавиши») says this tab's strokes beneath it are out of reach until it
+  is undone in the cleaning tab. A clean step is applied only while its stamp is still on top
+  (re-checked under the model lock); when it changed the shown page the `Клин` layer is refreshed in
+  place (`refresh_clean_layer`, whole-page copy, `mark_all_dirty`) and the model revision adopted
+  under the write path's rule. A NEW PS edit ends the redo future of BOTH histories (linear
+  undo): a doc step recorded from PS (`route_to_doc` / `edit_doc_node` see the history clock move,
+  or `record_doc_edit`) drops this tab's stamped strokes from the clean redo
+  (`discard_stamped_redo`: the first stamped entry in redo order and everything after it; an
+  unstamped cleaning-tab step redone before it stays); a stamped stroke clears the doc redo
+  (`LayerDoc::clear_redo`; the clean model's own record already cleared its redo). A typing-side
+  doc edit clears only the doc redo, as any record does.
+- **Undo gate**: refused while a gesture lives only in this tab — a brush stroke union, a text drag,
+  an open layer or group opacity drag, an effects render in flight or queued (`history_blocker`) —
+  and at the key dispatch while the pointer button is held (a transform / deform drag; its press
+  snapshot is not a reliable gate). An effects render that lands after its raster moved is dropped
+  (`doc_placement_matches`), never writing its job-start placement back.
+- **A doc step persists itself** (`UndoOutcome::persist`); the tab never persists after one. It
+  mirrors a raster drop / re-add into `deleted_raster_uids` and re-projects the shown page
+  (`materialize_text_runtime_from_doc` + `sync_view_from_doc`, which adopts the doc).
+- **Recording sites** (observer style, inside the same doc lock as the mutation where possible;
+  nothing is recorded when the doc did not take the edit or nothing changed):
+  - raster pixels: `commit_pixel_region` builds `edit_op::raster_pixels_diff` from `base_image`
+    (before) vs `image` (after) over the edit's union BEFORE the push, then records `RasterPixels`;
+  - placement: transform / deform tool release (`commit_transform_gesture` /
+    `commit_deform_gesture`) and the text drag release settle through `settle_layer_placement`
+    (`LayerDoc::set_layer_placement`, the doc's replaced placement is `before`, the resolved one —
+    binding included — is `after`) as ONE `Geometry` step; the tool gestures record only when the
+    press snapshot shows a change. Never `set_node_geometry` for a gesture: it writes a placement
+    verbatim, and a `NodeGeometry::new` value would silently UNBIND a bound layer;
+  - adds (`record_node_add`: panel add, copy / cut, rasterize) and deletes (panel delete, the text
+    a rasterize removes): `NodeLifecycle` with `node_snapshot` right after the add / right before
+    the delete; a cut also records one `RasterPixels` per cut source raster
+    (`edit_op::whole_image_diff`). A rasterize is therefore two steps;
+  - raster and text eye: `Visibility`; raster opacity drag: ONE `Opacity` per gesture
+    (`opacity_gesture`); group eye and group opacity drag: `GroupMeta` (`group_opacity_gesture`).
+- **Not undoable here**: merge-down, bake, effects, band / group reorders and grouping (no `ZOrder`
+  is recorded by this tab), base-layer visibility and the active row (view state). These edits are
+  NOT recorded, so an older entry of a node they removed is skipped as `TargetGone`; one of a node
+  they changed applies its delta over the changed state.
+- The «Горячие клавиши» tab shows what the keys act on now (`history_status_lines`): the caption of
+  the step each key takes under the chronology (`edit_op::layer_edit_kind_label`, or a `Клин`
+  stroke) and the last notice. A pixel step has one generic caption (the tool is not recorded).
+- Hotkeys (`handle_hotkeys`): Ctrl/Cmd+Z = undo, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y = redo, raw input
+  (this tab is not input-migrated), after the focus early-return.
 
 ## Contracts and invariants
 - **The user-layer composite order, visibility and group fold have ONE owner:
@@ -491,9 +482,7 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
   (`merge_candidates_by_band_z`) goes through `ordering::band_z`; the layers tree and the
   structural band order (`tree::ordered_user_rows` -> `build_unified_tree` / `unified_band_order`)
   and the eyedropper (`sample_visible_composite`, via `composite_steps` with no texts) take their
-  order from the owner too, so ▲▼ and grouping ops act on the neighbour the user sees. The only
-  local lookup left is `raster_band_z` (an undo re-insert position with a 0 fallback, never a draw
-  key). A structural order names every text as its own `PinnedText` band, so ▲▼ works for an
+  order from the owner too, so ▲▼ and grouping ops act on the neighbour the user sees. A structural order names every text as its own `PinnedText` band, so ▲▼ works for an
   unpinned text too and any move / grouping op persists every text of the page pinned at its
   visible Z (`persist::apply_band_order`); ungroup / group delete only clear `pinned_by_group`.
   There is NO pin toggle: text order is set only by ▲▼. The on-disk `pinned` / doc `text_pinned`
@@ -525,7 +514,7 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
     `draw_composite` (via `LayerStack::layer_opacity`) and is VIEW-ONLY session state exactly like
     base-layer visibility — base layers are not doc nodes and are not persisted, so nothing routes
     to the doc and nothing is recorded in the history.
-  - The primary row is view state: an active-layer change is NOT a `PsEditOp` and is not undoable,
+  - The primary row is view state: an active-layer change is NOT a history step and is not undoable,
     the same class as base-layer visibility.
 - GUI thread never decodes images or holds the model lock across decode: that is `page_loader`'s
   job; the model lock is released before `image::open`.
@@ -591,8 +580,8 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
   PNG is never rewritten by effects; only the `_fx` rendered PNG is, so the chain stays reversible.
 - **The `Клин` write-back path.** `LayerKind::Clean` is the ONLY base layer whose pixels change, and
   every such change goes through the single helper `write_clean_region_to_model(page_idx, x, y, w, h)`
-  — used by the brush commit, the selection cut and `merge_down`, and again by undo/redo through
-  `apply_ps_clean_edit`. Its obligations:
+  — used by the brush commit, the selection cut and `merge_down`. The model records every accepted
+  write in its own undo history, which is what a `Клин` undo steps (see «Undo/redo»). Its obligations:
   1. Push only the given rect via `CleanOverlaysModel::replace_region`. A ribbon page can be
      ~800×19000 px, so the full buffer is never sent; the brush passes the stroke's accumulated
      `brush_stroke_dirty` union, the cut passes the selection bounds, and a merge passes the upper
@@ -606,8 +595,8 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
   3. Write to the model FIRST; commit local state (`base_image` mirror, `pixels_dirty`) only after
      the model accepted. A rejected write must not leave the edit alive only in this tab's stack,
      where the next reload kills it unnoticed. Every failure path logs with page and rect.
-  4. Re-establish `base_image == image` over the same rect — the undo "before" is read from
-     `base_image`.
+  4. Re-establish `base_image == image` over the same rect — the brush reads the pre-stroke pixels
+     from `base_image`.
   5. Refuse the write when `CleanOverlaysModel::overlay_size(page_idx)` differs from the stack's
      page size: `replace_region` normalizes to the model's size and SCALES the chunk into it,
      landing a stroke misaligned. That legacy mismatch is the state `page_loader` answers with a
@@ -628,7 +617,7 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
   `Исходник` is never written back under any circumstance.
 - Base-layer VISIBILITY is view-only session state: neither base layer is a doc node and neither is
   persisted (`persist_current_page` filters to `LayerKind::Raster`), so `apply_panel_actions` writes
-  `Layer::visible` straight onto the stack — no doc route, no `FieldPatch` history entry.
+  `Layer::visible` straight onto the stack — no doc route, no history step.
   `draw_composite` honours the flag for base layers, which makes that sufficient.
 - **Compositing a page RECTANGLE is `composite_rect`, and there is one copy of it.** The order and
   the per-layer opacity are resolved ONCE by `visible_layers_bottom_to_top`, then the rectangle is a
@@ -664,12 +653,13 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
   zoom-invariant; the marquee does not animate. "Выделить слой полностью" sets the selection to the active
   layer's footprint (page rect for a base/page-sized layer, transformed quad polygon otherwise);
   when the panel's primary row is a TEXT layer (not in `LayerStack`) it uses that overlay's
-  `PsTextLayer::footprint_polygon` instead. Clicking any layer row also requests this selection so
+  `PsTextLayer::footprint_polygon` instead (a deformed overlay: the AABB of its control points, from
+  `ms_models::layer_model::geometry::mesh_bounds`). Clicking any layer row also requests this selection so
   the marquee follows the active/primary layer immediately.
 - **Tool-gesture lifecycle is the TAB's job, not the tool's.** A tool cannot see the frames it is
   not routed on, so the tab drives two hooks. `set_active_tool` is the ONLY writer of
   `active_tool_idx` and `reset()`s the outgoing tool; `reset_active_tool` does the same on a page
-  switch (next to the selection/history clear) and on Esc while panning. Without this a pending
+  switch (next to the selection and gesture-snapshot clear) and on Esc while panning. Without this a pending
   lasso polygon outlives the switch and later commits over unrelated work, with a combination mode
   sampled minutes earlier and, across a page switch, in the previous page's coordinates. The other
   hook is `freeze()`, called on the frames routing is suppressed (space-pan, text drag): it lets the
@@ -695,7 +685,7 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
   see must stay undoable. The helper is scoped by the tool's own latch, so Esc under any other tool
   commits nothing, and it goes through the SAME latch as the normal ending, so no stroke commits
   twice. **On a page switch the order is load-bearing**: `request_page` commits at the top, before
-  `persist_current_page` and before the history/union clear, because the commit reads the resident
+  `persist_current_page` and before the stroke-union clear, because the commit reads the resident
   stack and the current `active_page_idx` — both about to become the next page's.
 - **A page selection is `Some` only when a pixel is actually set.** `PsToolContext::normalize_selection`
   (tools) and `set_selection` / `non_empty_selection` (tab) enforce it at every write. An all-zero
@@ -718,11 +708,12 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
   itself goes through the SAME `commit_pixel_region` the brush stroke uses, so there is exactly one
   copy of the undo + routing rules. See `tools/MODULE_README.md`, «Deferred tool actions».
 - **Both pixel commits share one path.** `commit_pixel_region(page_idx, region, label, project)`
-  records the undo entry FIRST (the push and the next reprojection sync `base_image` to the edited
-  pixels and would erase the "before") through `record_pixel_region`, whose variant choice is the
-  pure `pixel_region_edit_op`: `Raster` ⇒ `RasterPixels` + the doc push, `Clean` ⇒ `CleanPixels` +
-  `write_clean_region_to_model`, `Source` ⇒ nothing. `commit_brush_stroke` is now a thin caller of
-  it that supplies `brush_stroke_dirty` and the brush's own label.
+  routes by the edited layer's kind: `Raster` ⇒ the region delta is built FIRST
+  (`edit_op::raster_pixels_diff`; the push and the next reprojection sync `base_image` to the edited
+  pixels and would erase the "before"), then the doc push records it as one `RasterPixels` step;
+  `Clean` ⇒ `write_clean_region_to_model` (the clean model records it); `Source` ⇒ nothing.
+  `commit_brush_stroke` is a thin caller of it that supplies `brush_stroke_dirty` and the brush's
+  own label.
 - **A tool's WORKER results are consumed in `poll_tools`**, called once per frame next to
   `poll_loader` and run for EVERY tool, active or not: a job dispatched before a tool switch still
   finishes, and `PsTool::draw_overlay_ui` — which runs for the active tool only, and only while a
@@ -748,6 +739,38 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
     writer's edit from the reload for the rest of the session; adopting it never would reload the
     whole page after every stroke.
 
+
+## Transformation layers (phase 1)
+A transformation layer («Слой трансформации», a doc `NodeKind::Surface` node; model owner
+`ms_models::layer_model::surface`) is created and edited only in the typing tab. Here:
+- **Listed, never drawn.** `sync_view_from_doc` projects each Surface node into `surfaces`
+  (`tree::PsSurfaceRow`); the tree lists it at its Z (`LeafKind::Surface`, ranked above text at
+  equal Z), with no eye, no `RowSel` (not selectable, never in a PS group) and inline ▲▼ that go
+  through the same structural band reorder (`move_band_ref(BandRef::Surface)`), so every band
+  order this tab persists carries the surfaces' Z. `composite_steps` builds no item for it.
+- **Bound layers need nothing special to draw:** their doc `transform` / `deform` are the
+  materialized result of the binding, projected like any placement and drawn through `deform`.
+- **Placements go through the doc's rule** (`history::settle_layer_placement` over
+  `LayerDoc::set_layer_placement`). An UNBOUND layer is dragged in page space and settled with
+  `PlacementIntent::Affine` (`own_deform`: a bound layer's mesh is the materialized cache, never
+  passed as an own mesh): dropped on a surface it binds and the warp appears on release.
+- **A BOUND layer is dragged like the typing tab drags it** (`bound_drag::BoundDrag`, begun at
+  the press from the doc): the pointer's travel is measured in the surface's flat (u, v) space,
+  rotation and scale are the binding's, the preview is the binding's materialized placement
+  recomputed every frame (`surface::materialize::placement_of`, no re-render; a proposal beyond the horizon is
+  not adopted), and the release settles `PlacementIntent::Uv` as ONE `Geometry` step — dragged off
+  every surface the doc unbinds it. Text: `handle_text_layer_drag`; raster: the transform tool
+  edits the stack transform (`PsToolContext::active_layer_bound` lets it drive the materialized
+  mesh) and `preview_bound_raster_drag` turns it into the flat-space proposal. Only a layer with
+  its OWN mesh is refused by the transform tool and the text drag.
+- **The deform tool makes a mesh the layer's OWN**, which unbinds it (own mesh and binding are
+  exclusive); a click that changed nothing writes nothing.
+- **Merge-down composites as drawn**: `composite::PageSampler` samples a layer with a mesh through
+  that mesh (`WarpedLayer` rasterizes the same `layer_render::DeformPatch` triangles
+  `draw_deform` draws), and the merged lower layer is written flat, mesh-free and unbound
+  (`set_node_geometry(NodeGeometry::new(identity, None))`). Selection copy / cut, the patch tool's
+  `composite_rect` and the eyedropper still sample through the affine transform.
+- **No outline clip** in PS (`dev-docs/known_gaps.md` KG-038), and no creation / editing.
 ## Editing map
 - To change the camera (pan/zoom/fit, finger pan/pinch), edit `viewport.rs`.
 - To change what a finger does on the canvas, edit `canvas_touch.rs` (surface, marker) and the
@@ -795,9 +818,8 @@ subsystem for no gain here. The duplication is recorded here so it stays deliber
   in `composite.rs`; both the clip and the patch tool read them, so a change moves both.
 - To change how a tool-requested pixel write is performed, edit `apply_tool_actions` /
   `apply_tool_region_write` (`canvas_draw.rs`) and the pure `blend_premul_region` (`raster_ops.rs`). To change what such a
-  write records or where it is pushed, edit `commit_pixel_region` / `record_pixel_region` and the
-  pure `pixel_region_edit_op` — the brush stroke goes through the same three, so a change moves
-  both.
+  write records or where it is pushed, edit `commit_pixel_region` and `edit_op::raster_pixels_diff`
+  — the brush stroke goes through the same two, so a change moves both.
 - To change when the active tool's own dock panel appears, edit the pure `tool_panel_visible` and
   `PsTool::wants_main_panel`; its body is `draw_tool_panel_tab_body` → `PsTool::draw_main_panel`.
 - To change brush painting or selection geometry, edit `tools/brush.rs` / `tools/select.rs` and

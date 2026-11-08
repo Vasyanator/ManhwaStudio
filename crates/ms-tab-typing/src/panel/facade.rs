@@ -304,6 +304,7 @@ impl TypingTopPanelState {
     pub(crate) fn draw_actions_tab_body(&mut self, ui: &mut egui::Ui) {
         let inputs = TypingRightSectionInputs {
             mask_panel_open: self.mask_panel_open,
+            transform_layers_open: self.transform_layers_open,
             clean_overlays_visible: self.clean_overlays_visible,
             strict_pixel_movement: self.strict_pixel_movement,
             export_default_dir: self.export_default_dir.as_deref(),
@@ -322,6 +323,9 @@ impl TypingTopPanelState {
         };
         if actions.toggle_mask {
             self.mask_panel_open = !self.mask_panel_open;
+        }
+        if actions.toggle_transform_layers {
+            self.transform_layers_open = !self.transform_layers_open;
         }
         if let Some(visible) = actions.changed_clean_overlays {
             self.clean_overlays_visible = visible;
@@ -600,6 +604,17 @@ impl TypingTopPanelState {
 
     pub(crate) fn is_mask_panel_open(&self) -> bool {
         self.mask_panel_open
+    }
+
+    /// Whether the transformation-layer edit mode is on (Actions panel «Слои трансформации»).
+    pub(crate) fn is_transform_layers_open(&self) -> bool {
+        self.transform_layers_open
+    }
+
+    /// Switches the transformation-layer edit mode on or off (the page menu's «Создать слой
+    /// трансформации» and a click on a transformation-layer row turn it on).
+    pub(crate) fn set_transform_layers_open(&mut self, open: bool) {
+        self.transform_layers_open = open;
     }
 
     pub(crate) fn strict_pixel_movement(&self) -> bool {

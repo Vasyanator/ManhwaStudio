@@ -19,6 +19,11 @@ lets the overlay hit-test (`topmost_overlay_at`) skip what `ordering::composite_
 the one mapping of a text overlay / raster layer onto the owner's key / item, shared by the canvas
 (`tab/draw_page.rs`) and the export flatten (`tab/export.rs`), so the two cannot build different plans.
 
+The doc funnel (`route_to_doc_reporting`) enforces the projection invariant (ARCHITECTURE §12): a
+page whose projection is stale is re-projected BEFORE any runtime placement is reconciled into the
+doc, so the doc wins over older runtime state. The eye and the ⬆/⬇ reorder record their undo steps
+here (`tab/undo.rs`).
+
 Notes:
 Extracted verbatim from `tab.rs`. Methods are `pub(super)` so `tab.rs` and sibling
 submodules of `tab` can use them. `use super::*;` pulls in the parent module's
@@ -60,6 +65,8 @@ impl TypingTextOverlayLayer {
         for band in sorted {
             match band {
                 Band::Raster { uid, .. } => order.push(persist::BandRef::Raster(uid.clone())),
+                // A transformation layer keeps its own place in the order (it renders nothing).
+                Band::Surface { uid, .. } => order.push(persist::BandRef::Surface(uid.clone())),
                 Band::PinnedText { uid, .. } => {
                     order.push(persist::BandRef::PinnedText(uid.clone()));
                 }
@@ -135,12 +142,20 @@ impl TypingTextOverlayLayer {
         self.move_node_in_unified_z(page_idx, &uid, up);
     }
 
-    /// Uid-based core: moves the node `uid` (a raster or a text/image overlay) one step in the page's
+    /// Uid-based core: moves the node `uid` (a raster, a text/image overlay or a transformation layer)
+    /// one step in the page's
     /// unified band-Z order. Flattens the page's bands to per-node refs, swaps the target one step with
     /// its neighbour, persists the new band order (see [`Self::persist_unified_band_order`]), and
     /// mirrors the SAME order into the shared doc via `set_z_order`. Shared by the overlay and raster
-    /// reorder entry points.
+    /// reorder entry points. A move that changed the doc's Z is recorded as ONE `ZOrder` undo step.
     pub(super) fn move_node_in_unified_z(&mut self, page_idx: usize, uid: &str, up: bool) {
+        let before = self.doc_z_order_snapshot(page_idx);
+        self.move_node_in_unified_z_unrecorded(page_idx, uid, up);
+        self.record_z_order_change(page_idx, before);
+    }
+
+    /// The body of [`Self::move_node_in_unified_z`] without the undo record.
+    fn move_node_in_unified_z_unrecorded(&mut self, page_idx: usize, uid: &str, up: bool) {
         use ms_models::layer_model::persist;
         let Some(primary) = self.layers_primary_dir.clone() else {
             return;
@@ -162,7 +177,7 @@ impl TypingTextOverlayLayer {
         let target_pos = order.iter().position(|b| {
             matches!(
                 b,
-                persist::BandRef::PinnedText(u) | persist::BandRef::Raster(u) if u == uid
+                persist::BandRef::PinnedText(u) | persist::BandRef::Raster(u) | persist::BandRef::Surface(u) if u == uid
             )
         });
         ms_log::trace_log!(
@@ -234,7 +249,7 @@ impl TypingTextOverlayLayer {
                 let node_order: Vec<String> = order
                     .iter()
                     .filter_map(|b| match b {
-                        persist::BandRef::Raster(u) | persist::BandRef::PinnedText(u) => {
+                        persist::BandRef::Raster(u) | persist::BandRef::PinnedText(u) | persist::BandRef::Surface(u) => {
                             Some(u.clone())
                         }
                         persist::BandRef::TextGroup(_) => None,
@@ -244,7 +259,7 @@ impl TypingTextOverlayLayer {
                     .iter()
                     .filter_map(|b| match b {
                         persist::BandRef::PinnedText(u) => Some(u.as_str()),
-                        persist::BandRef::Raster(_) | persist::BandRef::TextGroup(_) => None,
+                        persist::BandRef::Raster(_) | persist::BandRef::TextGroup(_) | persist::BandRef::Surface(_) => None,
                     })
                     .collect();
                 let routed = self.route_to_doc(page_idx, |doc| {
@@ -572,8 +587,10 @@ impl TypingTextOverlayLayer {
     /// - Overlays: each doc Text node is reconciled onto the existing `TypingOverlayRuntime` with the
     ///   same uid — its MODEL fields are updated from the node while runtime fields (texture, upload
     ///   state, payload tracking) are preserved; the GPU texture is re-uploaded only on a generation
-    ///   change. Runtime REMOVAL stays owned by `remove_overlay` / the disk loader, so the projected
-    ///   overlay indices are stable across a sync.
+    ///   change. A stored `Some(mask_clip)` is projected too (doc-owned since the menu toggle writes
+    ///   it at once; a change re-clips the texture). Runtime REMOVAL stays owned by
+    ///   `remove_overlay` / `remove_overlay_runtime` (an undo that deleted the node) / the disk
+    ///   loader, so the projected overlay indices are stable across a sync.
     /// - Bands: `ordering::doc_page_bands` (one `Raster`/`PinnedText` band per node at its node `z`);
     ///   groups: the page's PS unified groups (`groups_by_page`), the composite plan's group fold.
     pub(super) fn sync_from_doc(
@@ -591,6 +608,9 @@ impl TypingTextOverlayLayer {
         let Some(page) = doc.page(page_idx) else {
             return;
         };
+        // --- Transformation layers first: the layers bound to one whose shape changed (or that
+        // appeared / vanished) re-clip below. ---
+        let changed_surfaces = self.transform_layers.project_page(page_idx, &page.nodes);
 
         // --- Rasters: one projected layer per doc Raster node, texture preserved by generation. ---
         // Capture the OLD positional → uid mapping before the rebuild. `selected_raster_idx`,
@@ -630,13 +650,19 @@ impl TypingTextOverlayLayer {
             }
         });
 
-        let mut prev_rasters: HashMap<String, egui::TextureHandle> = self
+        // Texture, binding and mesh of each projected raster: a texture also carries the outline clip
+        // of a warp-enabled binding, so it is kept only while the clip it was cut with still holds.
+        type PrevRaster = (egui::TextureHandle, Option<ms_models::layer_model::manifest::SurfaceBindingRec>, Option<Vec<[f32; 2]>>);
+        let mut prev_rasters: HashMap<String, PrevRaster> = self
             .raster_layers_by_page
             .remove(&page_idx)
             .map(|layers| {
                 layers
                     .into_iter()
-                    .filter_map(|l| l.texture.map(|t| (l.uid, t)))
+                    .filter_map(|l| {
+                        let points = l.deform.map(|d| d.points_px);
+                        l.texture.map(|t| (l.uid, (t, l.surface_binding, points)))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -660,7 +686,13 @@ impl TypingTextOverlayLayer {
             let gen_unchanged =
                 self.raster_texture_generations.get(&cache_key).copied() == Some(node.generation);
             let texture = if gen_unchanged {
-                prev_rasters.remove(&node.uid)
+                prev_rasters.remove(&node.uid).and_then(|(texture, binding, points)| {
+                    let clip_holds = binding == node.surface_binding
+                        && (!transform_layer::warp_active(node.surface_binding.as_ref())
+                            || (points.as_deref() == node.deform.as_ref().map(|d| d.points_px.as_slice())
+                                && !node.surface_binding.as_ref().is_some_and(|b| changed_surfaces.contains(&b.surface_uid))));
+                    clip_holds.then_some(texture)
+                })
             } else {
                 self.raster_texture_generations
                     .insert(cache_key, node.generation);
@@ -678,8 +710,10 @@ impl TypingTextOverlayLayer {
                 deform: node.deform.clone(),
                 mask_clip_enabled: mask_clip.unwrap_or(false),
                 group_uid: node.group_uid.clone(),
+                surface_binding: node.surface_binding.clone(),
                 // A generation change (e.g. a mask-clip toggle) invalidates the cached clipped image.
                 clipped_image: None,
+                clip_stale: false,
                 texture,
             });
         }
@@ -786,13 +820,30 @@ impl TypingTextOverlayLayer {
                     let pixels_changed = self.raster_texture_generations.get(&cache_key).copied()
                         != Some(node.generation);
                     let rt = &mut self.overlays[idx];
+                    // The outline clip of a warp-enabled binding is cut into the texture: a changed
+                    // binding, mesh or transformation-layer shape re-uploads it.
+                    let surface_clip_changed = rt.surface_binding != node.surface_binding
+                        || (transform_layer::warp_active(node.surface_binding.as_ref())
+                            && (rt.deform_mesh != deform_mesh
+                                || node.surface_binding.as_ref().is_some_and(|b| changed_surfaces.contains(&b.surface_uid))));
                     rt.center_page_px = center;
                     rt.angle_deg = angle_deg;
                     rt.user_scale = user_scale;
                     rt.deform_mesh = deform_mesh;
+                    rt.surface_binding.clone_from(&node.surface_binding);
                     rt.render_data_json = render_data_json;
                     rt.group_uid = node.group_uid.clone();
                     rt.visible = node.visible;
+                    // A stored mask clip is doc-owned (the menu toggle writes it at once and an undo
+                    // restores it); `None` is an older node that never stored one and leaves the
+                    // runtime's value alone. A change re-clips the texture.
+                    let mask_clip_changed = mask_clip.is_some_and(|stored| stored != rt.mask_clip_enabled);
+                    if let Some(stored) = *mask_clip {
+                        rt.mask_clip_enabled = stored;
+                    }
+                    if mask_clip_changed || surface_clip_changed {
+                        rt.display_texture_stale = true;
+                    }
                     rt.kind = if *is_image {
                         TypingOverlayKind::Image
                     } else {
@@ -811,6 +862,8 @@ impl TypingTextOverlayLayer {
                         rt.display_texture_stale = true;
                         self.raster_texture_generations
                             .insert(cache_key, node.generation);
+                        to_requeue.push(idx);
+                    } else if mask_clip_changed || surface_clip_changed {
                         to_requeue.push(idx);
                     }
                     // Centering-assist guide frame (schema v4): the RUNTIME is the live owner, so the
@@ -852,6 +905,7 @@ impl TypingTextOverlayLayer {
                     // Composite metadata (PS group + own visibility), same rationale.
                     runtime.group_uid = node.group_uid.clone();
                     runtime.visible = node.visible;
+                    runtime.surface_binding.clone_from(&node.surface_binding);
                     self.overlays.push(runtime);
                     let idx = self.overlays.len() - 1;
                     // Mark the texture generation as projected so a subsequent sync doesn't needlessly
@@ -932,6 +986,9 @@ impl TypingTextOverlayLayer {
     /// no-op edit as changed costs a whole-page re-projection plus a redundant rewrite of
     /// `layers.json` on the next flush.
     ///
+    /// A page whose projection is stale is re-projected from the doc BEFORE that reconcile (the doc
+    /// wins over older runtime state, ARCHITECTURE §12).
+    ///
     /// Returns `true` when the doc was wired, the page resident, AND either `edit` reported a change or
     /// the pre-edit geometry reconcile below found live geometry the doc did not have.
     pub(super) fn route_to_doc_reporting<F>(&mut self, page_idx: usize, edit: F) -> bool
@@ -947,6 +1004,14 @@ impl TypingTextOverlayLayer {
         if guard.page(page_idx).is_none() {
             // The page is not resident in the doc; let the caller fall back to its legacy path.
             return false;
+        }
+        // INVARIANT (ARCHITECTURE §12): the runtime writes placement into the doc only while its
+        // projection of the page is current. A stale page (a PS-tab edit or a doc undo not projected
+        // yet) means the doc wins: re-project it first, so the reconcile below writes back exactly
+        // what the doc holds instead of the runtime's older state.
+        if self.projection_stale(page_idx, &guard) {
+            ms_log::trace_log!(cat::SYNC, "route_to_doc page={} stale projection: doc wins, re-projecting first", page_idx);
+            self.sync_from_doc(page_idx, &guard);
         }
         // INVARIANT (see `reconcile_page_text_geometry_into_doc`): no re-projection may run while a
         // runtime holds text geometry the doc does not have. This is the single funnel every structural
@@ -991,12 +1056,12 @@ impl TypingTextOverlayLayer {
         if w == 0 || h == 0 {
             return;
         }
-        // Use the mask-clipped image when mask-clip is on (precomputed in `prepare_raster_mask_clips`),
-        // else the plain display image.
+        // The clipped image while a clip applies (page mask and / or the transformation-layer outline;
+        // precomputed in `prepare_raster_mask_clips`, which clears it when none does), else the plain
+        // display image.
         let upload_image = layer
             .clipped_image
             .as_ref()
-            .filter(|_| layer.mask_clip_enabled)
             .unwrap_or(&layer.image)
             .clone();
         let texture = layer.texture.get_or_insert_with(|| {
@@ -1168,6 +1233,15 @@ impl TypingTextOverlayLayer {
                     (TypingLayerRow::Overlay(overlay_idx), text_composite_key(&overlay.uid, overlay.layer_idx))
                 }),
         );
+        // Transformation layers are listed by their own Z (they render nothing; the list is the
+        // only composite consumer that builds a `Surface` key).
+        rows.extend(
+            self.transform_layers
+                .page_surfaces(page_idx)
+                .iter()
+                .enumerate()
+                .map(|(surface_idx, surface)| (TypingLayerRow::Surface(surface_idx), ms_models::layer_model::ordering::CompositeKey::Surface { uid: &surface.uid })),
+        );
         order_unified_layer_rows(bands, &rows)
     }
 
@@ -1176,7 +1250,7 @@ impl TypingTextOverlayLayer {
     /// The text node's `visible` is doc-owned and shared with the PS editor's text eye, so the edit
     /// goes through the doc (`set_visibility`) and the runtime is re-projected from it; the text
     /// payload carries `visible`, so the change is persisted by the ordinary deferred text save
-    /// (`mark_placement_save_dirty`). The typing tab has no undo history, so none is recorded. With
+    /// (`mark_placement_save_dirty`). The flip is ONE `Visibility` undo step. With
     /// no doc wired, or the page not resident, nothing changes (a runtime-only flip would show a
     /// state the save would never write) and a warning is logged. Returns whether the doc changed.
     pub(super) fn toggle_overlay_visibility(&mut self, page_idx: usize, overlay_idx: usize) -> bool {
@@ -1200,6 +1274,7 @@ impl TypingTextOverlayLayer {
             differs
         });
         if changed {
+            self.record_layer_edit(ms_models::layer_model::history::LayerEditOp::Visibility { page: page_idx, uid, before: visible, after: !visible });
             self.mark_placement_save_dirty();
         } else {
             ms_log::runtime_log::log_warn(format!(
@@ -1636,8 +1711,9 @@ impl TypingTextOverlayLayer {
 /// follows then makes the revert durable. Reconciling first makes the re-projection write back exactly
 /// what it read.
 ///
-/// Only fields `sync_from_doc`'s reconcile branch overwrites are pushed. `mask_clip`, `layer_idx` and the
-/// centering frame are NOT: that branch leaves them alone on an existing runtime, and
+/// Only fields `sync_from_doc`'s reconcile branch overwrites are pushed, and only for UNBOUND layers (a
+/// layer bound to a transformation layer reaches the doc through its settle's
+/// `set_layer_placement`). `mask_clip`, `layer_idx` and the centering frame are NOT: that branch leaves them alone on an existing runtime, and
 /// `sync_overlay_state_into_doc` remains their owner at save time.
 ///
 /// Comparison is EXACT (`!=` on the raw `f32`s): the question is not "are these nearly equal" but "does
@@ -1665,6 +1741,12 @@ pub(super) fn reconcile_page_text_geometry_into_doc(
             continue;
         };
         if !matches!(node.body, NodeBody::Text { .. }) {
+            continue;
+        }
+        // A layer bound to a transformation layer is placed only through
+        // `LayerDoc::set_layer_placement` (its settle): its runtime mesh is a clamped preview of the
+        // binding's materialized cache, and writing it here would desynchronize the two.
+        if overlay.surface_binding.is_some() || node.surface_binding.is_some() {
             continue;
         }
         if node.transform.cx != transform.cx

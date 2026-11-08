@@ -6,11 +6,12 @@ Selection-driven operations: text-layer drag, the selection marquee and context 
 ops and merge-down.
 
 Key functions:
-- `handle_text_layer_drag()`: translate-only drag of the topmost text layer.
+- `handle_text_layer_drag()`: move / rotate / scale drag of the topmost text layer (a bound one in
+  its transformation layer's flat space); `begin_bound_drag()` starts such a flat-space drag.
 - `draw_selection_marquee()`: static dashed marquee (see `marquee.rs`).
 - `draw_selection_menu()`, `clip_op_submenu()`, `clip_layer_picker()`, `perform_clip()`,
   `clear_selection()`.
-- `merge_down()`: merges a raster into the raster below it by band Z.
+- `merge_down()`: merges a raster into the raster below it by band Z, as drawn (through meshes).
 
 Notes:
 All methods are inherent methods of `PsEditorTabState`.
@@ -21,10 +22,15 @@ A child of the crate root (`lib.rs`); reaches the root's types, constants and im
 use super::*;
 
 impl PsEditorTabState {
-    /// Drags the topmost text layer under the pointer (translate only). Returns true while a drag is
-    /// active so the raster tool is bypassed. On release, routes the new transform to the shared doc
-    /// (bumping its version so the typing tab re-projects) and flushes the doc's inline text payload to
-    /// `layers.json`.
+    /// Drags the topmost text layer under the pointer (translate; Shift rotates, Ctrl/Cmd scales).
+    /// Returns true while a drag is active so the raster tool is bypassed. On release, settles the new
+    /// placement into the shared doc as ONE undoable `Geometry` step (bumping the page revision so the
+    /// typing tab re-projects) and flushes the doc's inline text payload to `layers.json`.
+    ///
+    /// A text BOUND to a transformation layer is dragged like the typing tab drags it: in the
+    /// surface's flat (u, v) space (`bound_drag::BoundDrag`), previewed through its materialized
+    /// placement every frame and settled with `PlacementIntent::Uv` (dragged off every surface it
+    /// unbinds, by the doc's rule). Only a text with its OWN mesh is not draggable here.
     pub(crate) fn handle_text_layer_drag(
         &mut self,
         input: &CanvasInput,
@@ -41,9 +47,11 @@ impl PsEditorTabState {
                 && let Some(idx) = self
                     .text_layers
                     .iter()
-                    .rposition(|l| l.visible && !l.has_deform() && l.contains_world(world))
+                    .rposition(|l| l.visible && l.contains_world(world) && (!l.has_deform() || self.begin_bound_drag(&l.uid, world).is_some()))
             {
                 self.dragging_text_layer = Some(idx);
+                // `None` for an unbound text, which keeps the page-space drag below.
+                self.bound_drag = self.text_layers.get(idx).and_then(|l| self.begin_bound_drag(&l.uid, world));
                 self.text_drag_mode = if input.modifiers.shift {
                     TextDragMode::Rotate
                 } else if input.modifiers.command {
@@ -68,7 +76,36 @@ impl PsEditorTabState {
             return false;
         };
         if input.primary_down {
-            if let (Some(world), Some(layer)) = (pointer_world, self.text_layers.get_mut(idx)) {
+            let bound = self
+                .bound_drag
+                .as_mut()
+                .filter(|drag| self.text_layers.get(idx).is_some_and(|l| l.uid == drag.uid()));
+            if let (Some(world), Some(layer), Some(drag)) = (pointer_world, self.text_layers.get_mut(idx), bound) {
+                // Bound: propose in the surface's flat space; a rejected proposal (beyond the
+                // horizon) keeps the previous preview.
+                let preview = match self.text_drag_mode {
+                    TextDragMode::Translate => drag.update(Some([world.x, world.y]), 0.0, 1.0),
+                    TextDragMode::Rotate => {
+                        let c = layer.center();
+                        let angle = (world.y - c.y).atan2(world.x - c.x);
+                        let delta = drag.rotation_delta() + (angle - self.text_drag_ref);
+                        self.text_drag_ref = angle;
+                        drag.update(None, delta, 1.0)
+                    }
+                    TextDragMode::Scale => {
+                        let c = layer.center();
+                        let dist = (world - c).length();
+                        let factor = if self.text_drag_ref > 1e-3 { drag.scale_factor() * dist / self.text_drag_ref } else { drag.scale_factor() };
+                        self.text_drag_ref = dist.max(1e-3);
+                        drag.update(None, 0.0, factor)
+                    }
+                };
+                if let Some((transform, deform)) = preview {
+                    layer.transform = rec_to_transform(transform);
+                    layer.deform = deform;
+                }
+                self.text_drag_last = world;
+            } else if let (Some(world), Some(layer)) = (pointer_world, self.text_layers.get_mut(idx)) {
                 match self.text_drag_mode {
                     TextDragMode::Translate => layer.translate(world - self.text_drag_last),
                     TextDragMode::Rotate => {
@@ -97,10 +134,26 @@ impl PsEditorTabState {
             .text_layers
             .get(idx)
             .map(|l| (l.uid.clone(), l.center(), l.rotation(), l.scale()));
-        if let Some((uid, center, rotation, scale)) = target {
-            // Update the shared doc's Text node transform in memory (bumping its version, so the typing
-            // tab re-projects), then flush the doc's INLINE text payload to `layers.json`. The doc is
-            // the sole text writer — PS no longer writes `text_info.json`.
+        let bound = self.bound_drag.take().filter(|drag| target.as_ref().is_some_and(|(uid, ..)| uid == drag.uid()));
+        if let (Some(drag), Some(page_idx)) = (bound, self.active_page_idx) {
+            // A bound text settles in the surface's flat space; an unmoved one writes nothing (the
+            // re-projection drops whatever a rejected frame left in the runtime).
+            if drag.changed() {
+                self.edit_doc_node(page_idx, |doc| {
+                    settle_layer_placement(doc, page_idx, drag.uid(), |_| drag.intent(), true);
+                });
+                self.flush_text_page(page_idx, project);
+            } else {
+                self.sync_view_from_doc(page_idx);
+            }
+        } else if let Some((uid, center, rotation, scale)) = target {
+            // Settle the placement into the shared doc in memory (one page bump, so the typing tab
+            // re-projects; one undo step when it moved), then flush the doc's INLINE text payload to
+            // `layers.json`. The doc is the sole text writer — PS no longer writes `text_info.json`.
+            // The doc's placement until now is the pre-drag one: the drag moved only the runtime.
+            // The doc resolves the transformation-layer binding (`set_layer_placement`): released on
+            // a surface the text binds and is warped now — the drag previewed it flat. A bound text
+            // took the flat-space branch above; a text with its own mesh is never dragged.
             if let Some(page_idx) = self.active_page_idx {
                 let rec = TransformRec {
                     cx: center.x,
@@ -109,13 +162,28 @@ impl PsEditorTabState {
                     scale,
                 };
                 self.edit_doc_node(page_idx, |doc| {
-                    doc.set_transform(page_idx, &uid, rec);
+                    settle_layer_placement(
+                        doc,
+                        page_idx,
+                        &uid,
+                        |current| PlacementIntent::Affine { transform: rec, deform: own_deform(current) },
+                        true,
+                    );
                 });
                 self.flush_text_page(page_idx, project);
             }
         }
         self.dragging_text_layer = None;
         true
+    }
+
+    /// Starts a flat-space drag of node `uid` with the pointer at page point `pointer`, when the node
+    /// is bound to an active transformation layer on the shown page; `None` otherwise (also with no
+    /// doc wired or a poisoned lock). One brief doc lock, at the press only.
+    pub(crate) fn begin_bound_drag(&self, uid: &str, pointer: Vec2) -> Option<bound_drag::BoundDrag> {
+        let page_idx = self.active_page_idx?;
+        let guard = self.layer_doc.as_ref()?.lock().ok()?;
+        bound_drag::BoundDrag::begin(&guard, page_idx, uid, [pointer.x, pointer.y])
     }
 
     /// Draws the selection as a thin alternating black/white dashed marquee along its boundary
@@ -357,9 +425,13 @@ impl PsEditorTabState {
         } else {
             Vec::new()
         };
+        // Recorded as one `RasterPixels` step per cut source raster, then the add — so the shared
+        // history meets the page exactly as it is (an unrecorded add would take the Z a later
+        // delete-undo needs). The `Клин` part is recorded by the clean model (below).
         if let Some(node) = new_node {
             self.route_to_doc(page_idx, project, |doc| {
                 for (uid, img) in &cleared {
+                    let before = doc.raster_base_image(page_idx, uid);
                     doc.set_raster_pixels(
                         page_idx,
                         uid,
@@ -368,8 +440,16 @@ impl PsEditorTabState {
                         Vec::new(),
                         true,
                     );
+                    if let Some(diff) = before.and_then(|before| edit_op::whole_image_diff(&before, img, page_idx, uid)) {
+                        doc.record_edit(LayerEditOp::RasterPixels {
+                            page: page_idx,
+                            uid: uid.clone(),
+                            diff: Arc::new(diff),
+                            dir: ApplyDirection::Forward,
+                        });
+                    }
                 }
-                doc.add_node(page_idx, node);
+                record_node_add(doc, page_idx, node);
             });
         }
 
@@ -408,8 +488,10 @@ impl PsEditorTabState {
     }
 
     /// Merges the raster layer `id` down onto the layer directly beneath it on the unified band-Z
-    /// axis. The lower layer becomes a page-sized identity layer holding both composited (src-over);
-    /// the upper layer is removed. No-op when `id` is a base layer or has nothing beneath it.
+    /// axis. The lower layer becomes a page-sized identity layer holding both composited (src-over)
+    /// exactly as drawn — a participant with a deform mesh (its own, or a transformation layer's
+    /// materialized warp) is composited through it — and is left without a mesh and unbound; the
+    /// upper layer is removed. No-op when `id` is a base layer or has nothing beneath it.
     ///
     /// The lower participant may be the `Клин` base layer (the bottom-most raster merges into it),
     /// in which case the merged pixels go to the shared `CleanOverlaysModel` instead of the doc —
@@ -455,7 +537,9 @@ impl PsEditorTabState {
                 ms_log::runtime_log::log_warn("[ps_editor] Сначала запеките слой");
                 return false;
             }
-            // Bottom-to-top: below then upper, so the upper composites OVER the below.
+            // Bottom-to-top: below then upper, so the upper composites OVER the below. Each is
+            // sampled as drawn: through its deform mesh — its own, or a transformation layer's
+            // materialized warp — when it has one.
             let merged = composite_to_page(&[below, upper], size);
             (
                 below.id,
@@ -478,6 +562,14 @@ impl PsEditorTabState {
                 let identity = transform_to_rec(LayerTransform::identity_for(size));
                 let below_uid_for_doc = below_uid.clone();
                 self.edit_doc_node(page_idx, |doc| {
+                    // The merged pixels are already in page space (both meshes were applied), so the
+                    // lower layer becomes a flat, page-sized identity layer: NO mesh and NO
+                    // transformation-layer binding, written verbatim (`set_node_geometry`; an unbound
+                    // `NodeGeometry::new`). Placed BEFORE the pixels, so the resize does not
+                    // re-materialize a binding the merge is about to drop.
+                    if let Err(err) = doc.set_node_geometry(page_idx, &below_uid_for_doc, NodeGeometry::new(identity, None)) {
+                        ms_log::runtime_log::log_warn(format!("[ps_editor] merge down: placement of {below_uid_for_doc} not reset: {err}"));
+                    }
                     doc.set_raster_pixels(
                         page_idx,
                         &below_uid_for_doc,
@@ -486,7 +578,6 @@ impl PsEditorTabState {
                         Vec::new(),
                         true,
                     );
-                    doc.set_transform(page_idx, &below_uid_for_doc, identity);
                     doc.remove_node(page_idx, &upper_uid);
                 });
             }

@@ -163,6 +163,7 @@ fn flatten_composites_raster_from_on_screen_snapshot() {
     .unwrap_or_else(|err| panic!("could not seed deferred-raster test layer: {err}"));
     // A 10x10 RED straight-alpha snapshot centered at (10,10), no disk dirs.
     let snap = TypingExportRasterSnapshot {
+        surface_clip: None,
         visible: true,
         opacity: 1.0,
         transform: ms_models::layer_model::manifest::TransformRec {
@@ -221,6 +222,7 @@ fn flatten_clips_mask_clip_enabled_raster_in_export() {
 
     // A 10x10 RED raster centered at (10,10) → covers page px [5..15]x[5..15].
     let make_snap = |mask_clip: bool| TypingExportRasterSnapshot {
+        surface_clip: None,
         visible: true,
         opacity: 1.0,
         transform: ms_models::layer_model::manifest::TransformRec {
@@ -448,6 +450,7 @@ fn order_unified_layer_rows_is_the_composite_plan_order_top_first() {
 fn layers_panel_rows_equal_the_canvas_fill_order_for_equal_z_ties() {
     use ms_models::layer_model::ordering::Band;
     let raster = |uid: &str| TypingRasterLayer {
+        surface_binding: None,
         uid: uid.into(),
         name: uid.into(),
         visible: true,
@@ -460,6 +463,7 @@ fn layers_panel_rows_equal_the_canvas_fill_order_for_equal_z_ties() {
         mask_clip_enabled: false,
         group_uid: None,
         clipped_image: None,
+        clip_stale: false,
         texture: None,
     };
     let text = |uid: &str, page_idx: usize| {
@@ -516,6 +520,7 @@ fn doc_with_grouped_raster_and_texts() -> ms_models::layer_model::layer_doc::Lay
                 extra_centers: Default::default(),
                 centering_frame: None,
             },
+            NodeKind::Surface => panic!("this fixture builds raster and text nodes only"),
         };
         LayerNode {
             uid: uid.to_string(),
@@ -532,6 +537,7 @@ fn doc_with_grouped_raster_and_texts() -> ms_models::layer_model::layer_doc::Lay
             deform: None,
             generation: 0,
             pixels_dirty: false,
+            surface_binding: None,
             body,
         }
     };
@@ -774,8 +780,8 @@ fn raster_identity_deform_seed_is_a_valid_grid_over_the_affine_quad() {
     let center = [100.0_f32, 50.0];
     let size = [40usize, 20];
     let mesh = default_deform_mesh_for_page(center, size, 1.0, 0.0, page_size);
-    assert_eq!(mesh.cols, TEXT_OVERLAY_DEFORM_SURFACE_COLS);
-    assert_eq!(mesh.rows, TEXT_OVERLAY_DEFORM_SURFACE_ROWS);
+    assert_eq!(mesh.cols, DEFORM_EDIT_GRID[0]);
+    assert_eq!(mesh.rows, DEFORM_EDIT_GRID[1]);
     assert_eq!(mesh.points_px.len(), mesh.cols * mesh.rows);
     // The 4 grid corners are the affine image quad corners (centered, unrotated, unit scale).
     let tl = mesh.point(0, 0);
@@ -838,8 +844,8 @@ fn deform_mesh_clamps_to_page_size_not_text_bitmap_size() {
     // deformed text vanishes on the first idle frame after release. This asserts the invariant the
     // fix restores: page-size construction preserves lower/right-page points; bitmap-size
     // construction collapses them.
-    let cols = TEXT_OVERLAY_DEFORM_SURFACE_COLS;
-    let rows = TEXT_OVERLAY_DEFORM_SURFACE_ROWS;
+    let cols = DEFORM_EDIT_GRID[0];
+    let rows = DEFORM_EDIT_GRID[1];
     let page_size = [800usize, 1200];
     // A grid placed in the lower-right region of the page — outside the small bitmap's clamp range.
     let (x0, x1) = (350.0_f32, 650.0);
@@ -948,6 +954,7 @@ fn raster_selection_tracks_by_uid_across_a_reorder() {
         snap_applied: false,
         strict_pixel_movement: false,
         has_changes: false,
+        undo_before: None,
     });
 
     // Reorder r0 UP past r1 in the doc, then reproject.
@@ -1281,7 +1288,7 @@ fn real_interleave_doc_text_survives_empty_loader_completion() {
 /// legitimately race it. Correctness does not depend on this call at all — it is the fixture's PRE-wipe
 /// (`layer_with_doc_text_nodes`) that guarantees a clean manifest, and that one panics on failure. A
 /// failure here is therefore only temp-dir hygiene, and is logged rather than failing a passing test.
-fn remove_fixture_dir(dir: &std::path::Path) {
+pub(in crate::tab) fn remove_fixture_dir(dir: &std::path::Path) {
     if let Err(err) = std::fs::remove_dir_all(dir)
         && err.kind() != std::io::ErrorKind::NotFound
     {
@@ -1295,7 +1302,7 @@ fn remove_fixture_dir(dir: &std::path::Path) {
 ///
 /// The duplication tests need a REAL doc (the copy IS a doc node) and a REAL dir (the band order is
 /// written to disk, the authority both tabs read back), so they cannot run against a bare default.
-fn layer_with_doc_text_nodes(dir: &std::path::Path, uids: &[&str]) -> (TypingTextOverlayLayer, Arc<Mutex<ms_models::layer_model::layer_doc::LayerDoc>>) {
+pub(in crate::tab) fn layer_with_doc_text_nodes(dir: &std::path::Path, uids: &[&str]) -> (TypingTextOverlayLayer, Arc<Mutex<ms_models::layer_model::layer_doc::LayerDoc>>) {
     use ms_models::layer_model::layer_doc::LayerDoc;
     use ms_models::layer_model::persist;
 
@@ -1443,7 +1450,7 @@ fn a_duplicate_lands_directly_above_its_source_in_the_unified_z_order() {
             .filter_map(|b| match b {
                 ms_models::layer_model::ordering::Band::PinnedText { uid, .. } => Some(uid.clone()),
                 ms_models::layer_model::ordering::Band::Raster { uid, .. } => Some(uid.clone()),
-                ms_models::layer_model::ordering::Band::TextGroup { .. } => None,
+                ms_models::layer_model::ordering::Band::TextGroup { .. } | ms_models::layer_model::ordering::Band::Surface { .. } => None,
             })
             .collect()
     };
@@ -1456,28 +1463,15 @@ fn a_duplicate_lands_directly_above_its_source_in_the_unified_z_order() {
     remove_fixture_dir(&dir);
 }
 
-/// Reproduces the state a finished text drag leaves behind: the runtime carries the new center, the doc
-/// node still carries the old one, and the gesture has been settled (so `reapply_layer_move_after_reproject`
-/// no longer protects it). `settle_layer_move`'s overlay branch deliberately writes nothing to the doc —
-/// it only marks the deferred placement save — which is exactly the divergence this fixture needs.
+/// Reproduces a runtime-only placement edit the doc has not seen yet: the runtime carries the new
+/// center, the doc node still carries the old one, and the deferred text save is marked. A settled
+/// move no longer leaves this state (its settle pushes the geometry into the doc at once), but the
+/// deferred non-gesture edits still do — the visibility-limit clamp and the centering reconcile — and
+/// the doc funnel's reconcile must keep protecting them.
 fn settle_a_text_drag(layer: &mut TypingTextOverlayLayer, overlay_idx: usize, to: [f32; 2]) {
-    let from = layer.overlays[overlay_idx].center_page_px;
-    // The per-frame apply the drag would have done (`write_layer_move_geometry`), runtime-only.
     layer.overlays[overlay_idx].center_page_px = to;
-    layer.move_session = Some(TypingLayerMoveSession {
-        target: TypingLayerMoveTarget::Overlay(overlay_idx),
-        page_idx: layer.overlays[overlay_idx].page_idx,
-        source: TypingLayerMoveSource::Pointer,
-        base: TypingLayerMoveBase::Center(from),
-        page_size_px: [100, 100],
-        pointer_start_scene: Some(Pos2::ZERO),
-        delta_page_px: [to[0] - from[0], to[1] - from[1]],
-        snap_applied: true,
-        strict_pixel_movement: false,
-        has_changes: true,
-    });
-    layer.settle_layer_move();
-    assert!(layer.move_session.is_none(), "fixture: the gesture is settled, as it is before Ctrl+D");
+    layer.mark_placement_save_dirty();
+    assert!(layer.move_session.is_none(), "fixture: no gesture is open, as it is before Ctrl+D");
 }
 
 /// The `cx`/`cy` the shared doc holds for `uid` on page 0.
@@ -1610,6 +1604,7 @@ fn the_band_order_a_duplicate_writes_carries_a_not_yet_flushed_raster() {
                 deform: None,
                 generation: 0,
                 pixels_dirty: true,
+                surface_binding: None,
                 body: NodeBody::Raster {
                     base_image: pixels.clone(),
                     display_image: pixels,
@@ -1633,7 +1628,7 @@ fn the_band_order_a_duplicate_writes_carries_a_not_yet_flushed_raster() {
         .filter_map(|b| match b {
             ms_models::layer_model::ordering::Band::PinnedText { uid, .. }
             | ms_models::layer_model::ordering::Band::Raster { uid, .. } => Some(uid.clone()),
-            ms_models::layer_model::ordering::Band::TextGroup { .. } => None,
+            ms_models::layer_model::ordering::Band::TextGroup { .. } | ms_models::layer_model::ordering::Band::Surface { .. } => None,
         })
         .collect();
     assert_eq!(
@@ -5314,7 +5309,7 @@ fn move_session_snap_defers_to_first_displacement() {
     assert!(!snap_applied);
     match &base {
         TypingLayerMoveBase::Center(center) => assert_eq!(*center, [10.4, 20.6]),
-        TypingLayerMoveBase::Mesh { .. } => panic!("base kind must not change"),
+        TypingLayerMoveBase::Mesh { .. } | TypingLayerMoveBase::Surface { .. } => panic!("base kind must not change"),
     }
 
     // The first real displacement snaps the base exactly once.
@@ -5328,7 +5323,7 @@ fn move_session_snap_defers_to_first_displacement() {
     snap_applied = true;
     match &base {
         TypingLayerMoveBase::Center(center) => assert_eq!(*center, [10.0, 21.0]),
-        TypingLayerMoveBase::Mesh { .. } => panic!("base kind must not change"),
+        TypingLayerMoveBase::Mesh { .. } | TypingLayerMoveBase::Surface { .. } => panic!("base kind must not change"),
     }
 
     // Later frames of the SAME gesture never re-snap, so the base stays the fixed origin the total
@@ -5342,7 +5337,7 @@ fn move_session_snap_defers_to_first_displacement() {
     ));
     match &base {
         TypingLayerMoveBase::Center(center) => assert_eq!(*center, [10.0, 21.0]),
-        TypingLayerMoveBase::Mesh { .. } => panic!("base kind must not change"),
+        TypingLayerMoveBase::Mesh { .. } | TypingLayerMoveBase::Surface { .. } => panic!("base kind must not change"),
     }
 }
 
@@ -5404,6 +5399,7 @@ fn tab_leave_flush_settles_an_open_move_and_reports_it_as_pending() {
         snap_applied: true,
         strict_pixel_movement: false,
         has_changes: true,
+        undo_before: None,
     });
     assert!(
         layer.has_unsettled_layer_move(),
@@ -5451,6 +5447,7 @@ fn discard_drops_an_open_move_without_marking_anything() {
         snap_applied: true,
         strict_pixel_movement: false,
         has_changes: true,
+        undo_before: None,
     });
 
     layer.discard_pending_placement_save();
@@ -5515,6 +5512,7 @@ fn reproject_reapplies_an_open_raster_move() {
         snap_applied: true,
         strict_pixel_movement: false,
         has_changes: true,
+        undo_before: None,
     });
     layer.raster_layers_by_page.get_mut(&0).unwrap()[0]
         .transform
@@ -5645,6 +5643,7 @@ fn whole_document_flush_settles_an_open_move() {
         snap_applied: true,
         strict_pixel_movement: false,
         has_changes: true,
+        undo_before: None,
     });
 
     // The flush itself cannot run on this bare layer (no layers dir), which is precisely the case
@@ -5823,7 +5822,12 @@ fn a_failed_raster_write_is_queued_and_retried_at_the_next_flush_point() {
 fn the_default_dock_layout_groups_the_typing_tabs_into_two_columns() {
     let layout = typing_default_dock_layout();
     assert_eq!(layout.validate(), Ok(()));
-    assert_eq!(layout.panels().len(), 8);
+    assert_eq!(layout.panels().len(), 9);
+    // «Слой трансформации» closes the left column, under the layout editor (never shown together).
+    let transform_layer = layout.panel(PanelId::new(8)).expect("the transformation-layer panel exists");
+    assert_eq!(transform_layer.tabs, vec![TYPING_TRANSFORM_LAYER_TAB]);
+    assert_eq!(transform_layer.anchor, PanelAnchor::Panel { target: PanelId::new(6), edge: DockEdge::Bottom, align: 0.0 });
+    assert_eq!(transform_layer.size_override, None);
 
     // The canvas' own «Лента» tab heads the left column, where the canvas controls
     // panel used to float. It is content-sized: four rows need no pinned height.
@@ -5957,7 +5961,7 @@ fn the_default_dock_layout_groups_the_typing_tabs_into_two_columns() {
 
     // The conditional panels follow their content instead of a pinned size: they
     // are the ones that give way when the column does not fit the dock area.
-    for id in [PanelId::new(4), PanelId::new(5), PanelId::new(6), PanelId::new(7)] {
+    for id in [PanelId::new(4), PanelId::new(5), PanelId::new(6), PanelId::new(7), PanelId::new(8)] {
         let panel = layout.panel(id).expect("a conditional panel exists");
         assert_eq!(panel.size_override, None, "{id} must stay content-sized");
     }
@@ -6032,6 +6036,7 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
         (PanelId::new(5), TYPING_DEFORM_TAB_INITIAL_SIZE_PX),
         (PanelId::new(6), TYPING_LAYOUT_EDITOR_TAB_INITIAL_SIZE_PX),
         (PanelId::new(7), TYPING_HYBRID_FONT_TAB_INITIAL_SIZE_PX),
+        (PanelId::new(8), TYPING_TRANSFORM_LAYER_TAB_INITIAL_SIZE_PX),
     ]
     .into_iter()
     .collect();
@@ -6044,6 +6049,7 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
         (PanelId::new(5), TYPING_DEFORM_TAB_MIN_SIZE_PX),
         (PanelId::new(6), TYPING_LAYOUT_EDITOR_TAB_MIN_SIZE_PX),
         (PanelId::new(7), TYPING_HYBRID_FONT_TAB_MIN_SIZE_PX),
+        (PanelId::new(8), TYPING_TRANSFORM_LAYER_TAB_MIN_SIZE_PX),
     ]
     .into_iter()
     .collect();
@@ -6071,7 +6077,7 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
 
     let layout = typing_default_dock_layout();
     let solved = solve_default(&layout);
-    assert_eq!(solved.len(), 8, "every panel of the layout is placed");
+    assert_eq!(solved.len(), 9, "every panel of the layout is placed");
     assert_pairwise_disjoint(&solved, "every tab visible");
     // On a dock area of a typical maximized window the whole arrangement — pinned
     // sizes included — still fits, so nothing is pushed off screen or shrunk on the
@@ -6138,7 +6144,7 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
         .remove_panel(PanelId::new(5))
         .expect("the deformation panel is part of the default layout");
     let solved = solve_default(&without_deform);
-    assert_eq!(solved.len(), 7);
+    assert_eq!(solved.len(), 8);
     assert_pairwise_disjoint(&solved, "deformation hidden");
     let actions = solved
         .get(PanelId::new(3))
@@ -6166,7 +6172,7 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
         &mins,
         PanelChrome::default(),
     );
-    assert_eq!(solved.len(), 8);
+    assert_eq!(solved.len(), 9);
     assert_pairwise_disjoint(&solved, "cramped dock area");
 }
 
@@ -6174,7 +6180,7 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
 /// aside for the layout editor), pinned as a pure rule set.
 #[test]
 fn the_conditional_dock_tabs_follow_their_modes() {
-    let idle = TypingDockTabVisibility::resolve(false, false, false, false);
+    let idle = TypingDockTabVisibility::resolve(false, false, false, false, false);
     assert_eq!(
         idle,
         TypingDockTabVisibility {
@@ -6183,25 +6189,33 @@ fn the_conditional_dock_tabs_follow_their_modes() {
             mask: false,
             deform: false,
             layout_editor: false,
+            transform_layer: false,
         }
     );
 
-    let creating = TypingDockTabVisibility::resolve(true, false, false, false);
+    let creating = TypingDockTabVisibility::resolve(true, false, false, false, false);
     assert!(creating.preview && creating.layers);
 
-    let masking = TypingDockTabVisibility::resolve(false, true, false, false);
+    let masking = TypingDockTabVisibility::resolve(false, true, false, false, false);
     assert!(masking.mask);
     assert!(!masking.deform && !masking.layout_editor);
 
-    let deforming = TypingDockTabVisibility::resolve(false, false, true, false);
+    let deforming = TypingDockTabVisibility::resolve(false, false, true, false, false);
     assert!(deforming.deform);
     assert!(deforming.layers, "the layer list stays available while deforming");
 
     // The layout editor owns the canvas: its own tab appears and the layer list,
     // whose body is a no-op then, steps aside.
-    let editing_layout = TypingDockTabVisibility::resolve(false, false, false, true);
+    let editing_layout = TypingDockTabVisibility::resolve(false, false, false, true, false);
     assert!(editing_layout.layout_editor);
     assert!(!editing_layout.layers);
+
+    // A selected transformation layer in the edit mode shows its own tab, but never while the mask
+    // or the layout editor owns the canvas.
+    let transform_layer = TypingDockTabVisibility::resolve(false, false, false, false, true);
+    assert!(transform_layer.transform_layer && transform_layer.layers);
+    assert!(!TypingDockTabVisibility::resolve(false, true, false, false, true).transform_layer);
+    assert!(!TypingDockTabVisibility::resolve(false, false, false, true, true).transform_layer);
 }
 
 /// The Editing/Preview switch inside the layout-editor tab is a MODE switch, not a
@@ -6907,7 +6921,7 @@ fn a_band_move_enqueues_a_structural_job_and_mirrors_order_and_pins_into_the_doc
         .filter_map(|b| match b {
             ms_models::layer_model::ordering::Band::PinnedText { uid, .. }
             | ms_models::layer_model::ordering::Band::Raster { uid, .. } => Some(uid.clone()),
-            ms_models::layer_model::ordering::Band::TextGroup { .. } => None,
+            ms_models::layer_model::ordering::Band::TextGroup { .. } | ms_models::layer_model::ordering::Band::Surface { .. } => None,
         })
         .collect();
     assert_eq!(uids, vec!["tb".to_string(), "ta".to_string()], "the saver wrote the order");
@@ -7005,6 +7019,7 @@ fn raster_menu_actions_absorb_keeps_earlier_choices_and_lets_later_ones_win() {
     assert_eq!(
         frame,
         RasterMenuActions {
+            toggle_warp: None,
             enter_transform: None,
             exit_transform: true,
             reset_transform: None,
@@ -7013,4 +7028,329 @@ fn raster_menu_actions_absorb_keeps_earlier_choices_and_lets_later_ones_win() {
             delete: Some(2),
         }
     );
+}
+
+/// B4: export composites a stored mesh at its STORED density. A 33×33 mesh is rasterized cell by
+/// cell, so the overlay texel at layer parameter `(tu, tv)` lands on the page at the shared owner's
+/// sample of that grid (`MeshGrid::sample`): the overlay's left half (red) and right half (blue)
+/// appear where the owner places them, and nothing is painted outside the mesh.
+#[test]
+fn export_composites_a_dense_mesh_at_the_owner_sampled_geometry() {
+    let page = [400usize, 300];
+    let (cols, rows) = (33usize, 33usize);
+    let mesh = TypingOverlayDeformMesh::new(cols, rows, bowed_grid_points(cols, rows, [40.0, 30.0], [300.0, 200.0]), page)
+        .expect("valid 33x33");
+    let overlay_size = [16usize, 16];
+    let mut overlay = Vec::with_capacity(overlay_size[0] * overlay_size[1] * 4);
+    for _y in 0..overlay_size[1] {
+        for x in 0..overlay_size[0] {
+            overlay.extend_from_slice(if x < overlay_size[0] / 2 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
+        }
+    }
+    let mut base = vec![0u8; page[0] * page[1] * 4];
+    composite_overlay_mesh_over_page(&mut base, page, &overlay, overlay_size, &mesh);
+
+    let grid = ms_models::layer_model::geometry::MeshGrid::new(cols, rows, &mesh.points_px).expect("valid 33x33");
+    let pixel_at = |p: [f32; 2]| {
+        // Sample points lie well inside the page, so the floor is a valid non-negative index.
+        let (x, y) = (p[0].floor() as usize, p[1].floor() as usize);
+        let idx = (y * page[0] + x) * 4;
+        [base[idx], base[idx + 1], base[idx + 2], base[idx + 3]]
+    };
+    for (tu, tv) in [(0.2_f32, 0.3_f32), (0.1, 0.8), (0.35, 0.5)] {
+        assert_eq!(pixel_at(grid.sample(tu, tv)), [255, 0, 0, 255], "left half at ({tu}, {tv})");
+    }
+    for (tu, tv) in [(0.8_f32, 0.3_f32), (0.9, 0.85), (0.65, 0.5)] {
+        assert_eq!(pixel_at(grid.sample(tu, tv)), [0, 0, 255, 255], "right half at ({tu}, {tv})");
+    }
+    // Above the bowed top edge's middle, and outside the box: untouched.
+    let top_mid = grid.sample(0.5, 0.0);
+    assert_eq!(pixel_at([top_mid[0], top_mid[1] - 20.0])[3], 0, "above the bowed top edge");
+    assert_eq!(pixel_at([10.0, 10.0])[3], 0, "outside the mesh");
+}
+
+// --- Layer undo / redo on the shared `LayerDoc` history (`tab/undo.rs`) ---------------------------
+
+/// A 100×100 page drawn at zoom 1 from the scene origin (page px == scene px).
+pub(in crate::tab) fn undo_test_view() -> PageView {
+    PageView { page_idx: 0, image_rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0)), zoom: 1.0 }
+}
+
+/// Polls the placement-save worker a structural edit dispatched until it lands (bounded): an undo is
+/// refused while a text save is in flight, exactly as on the GUI thread.
+fn wait_for_placement_save(layer: &mut TypingTextOverlayLayer) {
+    let ctx = egui::Context::default();
+    for _ in 0..1000 {
+        if layer.save_rx.is_none() {
+            return;
+        }
+        layer.poll_save_jobs(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the placement save did not land within 5 s");
+}
+
+/// The runtime index of the overlay `uid` on page 0.
+pub(in crate::tab) fn overlay_idx_of(layer: &TypingTextOverlayLayer, uid: &str) -> usize {
+    layer.overlays.iter().position(|o| o.uid == uid && o.page_idx == 0).expect("the overlay runtime")
+}
+
+#[test]
+fn a_nudge_session_is_one_undo_step_and_undo_restores_runtime_and_doc() {
+    let dir = std::env::temp_dir().join(format!("typ_undo_nudge_{}", std::process::id()));
+    let (mut layer, doc) = layer_with_doc_text_nodes(&dir, &["ta"]);
+    let idx = overlay_idx_of(&layer, "ta");
+    let start = layer.overlays[idx].center_page_px;
+    layer.selected_overlay_idx = Some(idx);
+
+    // Two key presses of ONE held arrow: one keyboard move session.
+    assert!(layer.nudge_selected_layer([1.0, 0.0], undo_test_view(), false));
+    assert!(layer.nudge_selected_layer([1.0, 0.0], undo_test_view(), false));
+    let moved = [start[0] + 2.0, start[1]];
+    assert_eq!(layer.overlays[idx].center_page_px, moved);
+    assert!(!layer.undo_layer_edit(undo::UndoDirection::Undo), "the gate refuses while the move session is open");
+    assert_eq!(layer.overlays[idx].center_page_px, moved, "a refused undo changes nothing");
+
+    layer.settle_layer_move();
+    assert_eq!(doc_center(&doc, "ta"), moved, "the settle pushed the geometry into the doc at once");
+
+    assert!(layer.undo_layer_edit(undo::UndoDirection::Undo));
+    assert_eq!(layer.overlays[idx].center_page_px, start, "the runtime is back at the session base");
+    assert_eq!(doc_center(&doc, "ta"), start, "and so is the doc");
+    assert!(!doc.lock().unwrap().can_undo(), "the whole nudge sequence was ONE step");
+    assert!(layer.page_projection_current(0), "the undo re-projected the page");
+
+    assert!(layer.undo_layer_edit(undo::UndoDirection::Redo));
+    assert_eq!(layer.overlays[idx].center_page_px, moved);
+    assert_eq!(doc_center(&doc, "ta"), moved);
+
+    remove_fixture_dir(&dir);
+}
+
+#[test]
+fn a_pointer_move_undo_restores_the_pre_gesture_geometry() {
+    let dir = std::env::temp_dir().join(format!("typ_undo_pointer_{}", std::process::id()));
+    let (mut layer, doc) = layer_with_doc_text_nodes(&dir, &["ta"]);
+    let idx = overlay_idx_of(&layer, "ta");
+    let start = layer.overlays[idx].center_page_px;
+    assert!(layer.begin_layer_move(TypingLayerMoveTarget::Overlay(idx), 0, TypingLayerMoveSource::Pointer, Some(Pos2::new(10.0, 20.0)), undo_test_view()));
+    layer.drive_pointer_layer_move(TypingLayerMoveTarget::Overlay(idx), 0, Pos2::new(30.0, 35.0), undo_test_view(), true);
+    layer.settle_layer_move();
+    let moved = layer.overlays[idx].center_page_px;
+    assert_ne!(moved, start, "fixture: the drag moved the layer");
+    assert_eq!(doc_center(&doc, "ta"), moved);
+
+    assert!(layer.undo_layer_edit(undo::UndoDirection::Undo));
+    assert_eq!(layer.overlays[idx].center_page_px, start);
+    assert_eq!(doc_center(&doc, "ta"), start);
+    assert!(!layer.undo_layer_edit(undo::UndoDirection::Undo), "nothing left to undo");
+
+    remove_fixture_dir(&dir);
+}
+
+#[test]
+fn the_eye_toggle_is_undoable() {
+    let dir = std::env::temp_dir().join(format!("typ_undo_eye_{}", std::process::id()));
+    let (mut layer, doc) = layer_with_doc_text_nodes(&dir, &["ta"]);
+    let idx = overlay_idx_of(&layer, "ta");
+    assert!(layer.toggle_overlay_visibility(0, idx));
+    assert!(!layer.overlays[idx].visible);
+
+    assert!(layer.undo_layer_edit(undo::UndoDirection::Undo));
+    assert!(layer.overlays[idx].visible, "the runtime shows the layer again");
+    assert_eq!(doc.lock().unwrap().node(0, "ta").map(|n| n.visible), Some(true), "the doc node is visible again");
+
+    remove_fixture_dir(&dir);
+}
+
+#[test]
+fn a_unified_z_move_is_undoable() {
+    let dir = std::env::temp_dir().join(format!("typ_undo_z_{}", std::process::id()));
+    // Seeded bottom-to-top: "ta" under "tb".
+    let (mut layer, _doc) = layer_with_doc_text_nodes(&dir, &["ta", "tb"]);
+    let ta = overlay_idx_of(&layer, "ta");
+    layer.move_overlay_in_unified_z(0, ta, true);
+    assert!(layer.overlay_band_z(0, "ta", 0) > layer.overlay_band_z(0, "tb", 0), "fixture: ta was raised above tb");
+
+    assert!(layer.undo_layer_edit(undo::UndoDirection::Undo));
+    assert!(layer.overlay_band_z(0, "ta", 0) < layer.overlay_band_z(0, "tb", 0), "the undo puts ta back under tb");
+
+    remove_fixture_dir(&dir);
+}
+
+#[test]
+fn undoing_a_delete_rematerializes_the_overlay_with_its_texture() {
+    let dir = std::env::temp_dir().join(format!("typ_undo_delete_{}", std::process::id()));
+    let (mut layer, doc) = layer_with_doc_text_nodes(&dir, &["ta", "tb"]);
+    let ta = overlay_idx_of(&layer, "ta");
+    let pixels = layer.overlays[ta].source_rgba.clone();
+    layer.remove_overlay(ta);
+    assert!(layer.overlays.iter().all(|o| o.uid != "ta"));
+    assert!(doc.lock().unwrap().node(0, "ta").is_none());
+    assert!(!layer.undo_layer_edit(undo::UndoDirection::Undo), "the delete's eager save is still in flight: refused");
+    wait_for_placement_save(&mut layer);
+
+    assert!(layer.undo_layer_edit(undo::UndoDirection::Undo));
+    let back = overlay_idx_of(&layer, "ta");
+    assert_eq!(layer.overlays[back].source_rgba, pixels, "the runtime carries the deleted layer's pixels");
+    assert!(layer.overlays[back].display_texture_stale && layer.pending_upload_set.contains(&back), "its texture is queued for upload");
+    assert!(doc.lock().unwrap().node(0, "ta").is_some(), "the doc node is back");
+    assert!(layer.overlay_band_z(0, "ta", 0) < layer.overlay_band_z(0, "tb", 0), "at its old Z");
+
+    // Redo deletes it again, runtime included (a re-projection never drops runtimes by itself).
+    assert!(layer.undo_layer_edit(undo::UndoDirection::Redo));
+    assert!(layer.overlays.iter().all(|o| o.uid != "ta"));
+    assert!(doc.lock().unwrap().node(0, "ta").is_none());
+
+    remove_fixture_dir(&dir);
+}
+
+#[test]
+fn a_stale_projection_never_writes_placement_into_the_doc() {
+    // ARCHITECTURE §12: the runtime writes placement into the doc only while its projection of the
+    // page is current; otherwise the doc wins and the page is re-projected first.
+    let dir = std::env::temp_dir().join(format!("typ_undo_stale_{}", std::process::id()));
+    let (mut layer, doc) = layer_with_doc_text_nodes(&dir, &["ta", "tb"]);
+    let ta = overlay_idx_of(&layer, "ta");
+    let doc_wins = ms_models::layer_model::manifest::TransformRec { cx: 70.0, cy: 70.0, rotation: 0.0, scale: 1.0 };
+    // A doc edit behind the runtime's back (the PS tab, or an undo): the page revision moves.
+    doc.lock().unwrap().set_transform(0, "ta", doc_wins);
+    assert!(!layer.page_projection_current(0), "fixture: the projection is stale");
+    // The runtime still holds older geometry it would otherwise push.
+    layer.overlays[ta].center_page_px = [5.0, 5.0];
+
+    layer.sync_overlay_state_into_doc();
+    assert_eq!(doc_center(&doc, "ta"), [70.0, 70.0], "the deferred placement sync skipped the stale page");
+
+    // The doc funnel re-projects first, so a structural edit of ANOTHER layer neither writes the stale
+    // geometry nor leaves the runtime showing it.
+    let tb = overlay_idx_of(&layer, "tb");
+    assert!(layer.toggle_overlay_visibility(0, tb));
+    assert_eq!(doc_center(&doc, "ta"), [70.0, 70.0], "the funnel's reconcile did not overwrite the doc");
+    assert_eq!(layer.overlays[ta].center_page_px, [70.0, 70.0], "the runtime was re-projected from the doc");
+    assert!(layer.page_projection_current(0));
+
+    remove_fixture_dir(&dir);
+}
+
+#[test]
+fn the_undo_gate_refuses_while_an_edit_is_in_flight() {
+    let mut layer = TypingTextOverlayLayer::default();
+    assert_eq!(layer.undo_blocker(), None);
+    layer.move_session = Some(TypingLayerMoveSession {
+        target: TypingLayerMoveTarget::Overlay(0),
+        page_idx: 0,
+        source: TypingLayerMoveSource::Pointer,
+        base: TypingLayerMoveBase::Center([0.0, 0.0]),
+        page_size_px: [100, 100],
+        pointer_start_scene: Some(Pos2::ZERO),
+        delta_page_px: [0.0, 0.0],
+        snap_applied: false,
+        strict_pixel_movement: false,
+        has_changes: false,
+        undo_before: None,
+    });
+    assert!(layer.undo_blocker().is_some());
+    assert!(!layer.undo_layer_edit(undo::UndoDirection::Undo));
+    layer.move_session = None;
+    let (_tx, rx) = mpsc::channel::<Result<(), String>>();
+    layer.save_rx = Some(rx);
+    assert!(layer.undo_blocker().is_some(), "an in-flight text save blocks too");
+    assert!(!layer.undo_layer_edit(undo::UndoDirection::Redo));
+}
+
+#[test]
+fn every_undo_kind_has_a_localized_label() {
+    use ms_models::layer_model::history::LayerEditKind;
+    let _locale = ms_config::locale_store::GLOBAL_LOCALE_LOCK.lock().expect("locale lock");
+    ms_i18n::set_locale(&ms_i18n::LocaleTag::english()).expect("embedded English catalog installs");
+    let kinds = [
+        LayerEditKind::Geometry,
+        LayerEditKind::Visibility,
+        LayerEditKind::Opacity,
+        LayerEditKind::MaskClip,
+        LayerEditKind::GroupVisibility,
+        LayerEditKind::GroupOpacity,
+        LayerEditKind::ZOrder,
+        LayerEditKind::AddLayer,
+        LayerEditKind::DeleteLayer,
+        LayerEditKind::RasterPixels,
+        LayerEditKind::SurfaceParams,
+    ];
+    for kind in kinds {
+        let label = undo::layer_edit_kind_label(kind);
+        assert!(!label.starts_with("typing."), "{kind:?} has a catalog entry, got {label}");
+    }
+}
+
+#[test]
+fn a_raster_wheel_gesture_is_recorded_only_while_its_projection_is_current() {
+    use ms_models::layer_model::manifest::TransformRec;
+    let doc = Arc::new(Mutex::new(doc_with_grouped_raster_and_texts()));
+    let mut layer = TypingTextOverlayLayer::default();
+    layer.sync_from_doc(0, &doc.lock().unwrap());
+    layer.set_layer_doc(Arc::clone(&doc));
+    let r_idx = layer.raster_layers_by_page[&0].iter().position(|l| l.uid == "r").expect("raster r");
+    layer.select_raster(0, r_idx);
+    let rotated = TransformRec { cx: 1.0, cy: 1.0, rotation: 0.5, scale: 1.0 };
+
+    // A notch through the doc funnel keeps the projection current: the gesture is recorded.
+    layer.note_wheel_geometry_change(0.0);
+    assert!(layer.route_to_doc(0, |d| d.set_transform(0, "r", rotated)));
+    layer.settle_geometry_stream();
+    assert!(doc.lock().unwrap().can_undo(), "a current gesture is one step");
+
+    // Another tab edits the same raster after the notch: the page is stale, the doc's newer step wins
+    // and the gesture is dropped instead of being recorded out of order.
+    let mut fresh = TypingTextOverlayLayer::default();
+    let doc2 = Arc::new(Mutex::new(doc_with_grouped_raster_and_texts()));
+    fresh.sync_from_doc(0, &doc2.lock().unwrap());
+    fresh.set_layer_doc(Arc::clone(&doc2));
+    fresh.select_raster(0, r_idx);
+    fresh.note_wheel_geometry_change(0.0);
+    assert!(fresh.route_to_doc(0, |d| d.set_transform(0, "r", rotated)));
+    doc2.lock().unwrap().set_transform(0, "r", TransformRec { cx: 9.0, cy: 9.0, rotation: 0.5, scale: 1.0 });
+    fresh.settle_geometry_stream();
+    assert!(!doc2.lock().unwrap().can_undo(), "a stale gesture is not recorded");
+}
+
+#[test]
+fn leaving_the_tab_records_an_open_wheel_gesture() {
+    let dir = std::env::temp_dir().join(format!("typ_undo_wheel_leave_{}", std::process::id()));
+    let (mut layer, doc) = layer_with_doc_text_nodes(&dir, &["ta"]);
+    let idx = overlay_idx_of(&layer, "ta");
+    layer.selected_overlay_idx = Some(idx);
+    layer.note_wheel_geometry_change(0.0);
+    // The notch: runtime-only, as `rotate_selected_overlay_by_wheel` leaves it.
+    layer.overlays[idx].angle_deg = 10.0;
+    layer.mark_placement_save_dirty();
+
+    layer.flush_text_layers_if_dirty(TypingSaveFlushReason::TabLeave);
+    let guard = doc.lock().unwrap();
+    assert!(guard.can_undo(), "the wheel gesture became one step at tab leave");
+    let rotation = guard.node(0, "ta").map(|n| n.transform.rotation).expect("ta node");
+    assert!((rotation - 10.0_f32.to_radians()).abs() < 1e-6, "and its geometry reached the doc");
+    drop(guard);
+
+    remove_fixture_dir(&dir);
+}
+
+#[test]
+fn a_deleted_overlay_comes_back_with_its_unsaved_placement() {
+    // The delete snapshot is taken after the doc funnel reconciled the runtime's not-yet-pushed
+    // placement (a visibility-limit clamp lives only in the runtime until the deferred save).
+    let dir = std::env::temp_dir().join(format!("typ_undo_delete_unsaved_{}", std::process::id()));
+    let (mut layer, doc) = layer_with_doc_text_nodes(&dir, &["ta"]);
+    let idx = overlay_idx_of(&layer, "ta");
+    layer.overlays[idx].center_page_px = [33.0, 44.0];
+    layer.mark_placement_save_dirty();
+    layer.remove_overlay(idx);
+    wait_for_placement_save(&mut layer);
+
+    assert!(layer.undo_layer_edit(undo::UndoDirection::Undo));
+    let back = overlay_idx_of(&layer, "ta");
+    assert_eq!(layer.overlays[back].center_page_px, [33.0, 44.0], "the runtime is back where the user saw it");
+    assert_eq!(doc_center(&doc, "ta"), [33.0, 44.0]);
+
+    remove_fixture_dir(&dir);
 }

@@ -23,11 +23,14 @@ Key items:
 Notes:
 - No handler here checks keyboard focus: key chords never match while a text field has focus
   (`ms-input` P1), and commands never fire while a popup is open.
-- Pointer gestures on layers, the layout editor and the mask resolve through
-  `InputFrame::gesture_for` at their widgets (`draw_page.rs`, `selection_rasters.rs`,
-  `vector_transform.rs`, `panels.rs` + `layout_editor.rs`, `mask.rs`); the create rectangle is a
-  canvas-wide gesture the router claims and the canvas captures (`create_upload.rs`).
-- Shadowing: `typing.layer.rotate` (Sub) takes over Ctrl+wheel from the `view.zoom` axis only
+- Pointer gestures on layers, the layout editor, the mask, transformation layers and the page menu
+  resolve through `InputFrame::gesture_for` at their widgets (`draw_page.rs`, `selection_rasters.rs`,
+  `vector_transform.rs`, `panels.rs` + `layout_editor.rs`, `mask.rs`, `transform_layer/editor.rs`);
+  the create rectangle is a canvas-wide gesture the router claims and the canvas captures
+  (`create_upload.rs`).
+- Shadowing: `typing.undo` / `typing.redo` (Tab) shadow the canvas bubble undo / redo chords (the
+  canvas set needs `canvas.editable`, never published here, so they never compete).
+  `typing.layer.rotate` (Sub) takes over Ctrl+wheel from the `view.zoom` axis only
   while a rotatable layer is selected and the pointer is on the canvas; Ctrl+= / Z+wheel / Ctrl+drag
   keep zooming. `typing.font_size` (Tab) takes over Shift+wheel from egui's horizontal scroll while
   it has a target, and yields to the mask brush (`brush.size`, Sub) while the mask is edited.
@@ -43,6 +46,7 @@ use ms_input::{
 };
 use ms_tools::mask_brush::BRUSH_ACTIVE;
 
+use super::undo::UndoDirection;
 use super::{TypingTabState, TypingTextOverlayLayer, canvas_page_view, context_menu_popup};
 use super::{arrow_nudge_step_px, egui, Pos2};
 
@@ -69,6 +73,9 @@ pub(crate) const CREATE_AVAILABLE: ContextId = ContextId("typing.create_availabl
 /// Context: the quick font-size axis has a target: the create panel in create mode, or the edit
 /// panel of a selected TEXT layer.
 pub(crate) const FONT_SIZE_TARGET: ContextId = ContextId("typing.font_size_target");
+/// Context: the transformation-layer edit mode is on (Actions panel «Слои трансформации») and no
+/// mask or layout editor owns the canvas. Layer tools stay available alongside it.
+pub(crate) const TRANSFORM_LAYERS: ContextId = ContextId("typing.transform_layers");
 
 // --- Tab actions --------------------------------------------------------------------------------
 
@@ -84,6 +91,11 @@ pub(crate) const CREATE_MODE: ActionId = ActionId("typing.create_mode");
 pub(crate) const CREATE_RECT: ActionId = ActionId("typing.create_rect");
 /// Axis: quick font size of the create panel / the selected text layer (default Shift+wheel).
 pub(crate) const FONT_SIZE: ActionId = ActionId("typing.font_size");
+/// Command: undo the last layer edit of the chapter's shared layer history (default Ctrl+Z).
+/// Off while the layout editor or the mask is edited (each has its own editing).
+pub(crate) const UNDO: ActionId = ActionId("typing.undo");
+/// Command: redo the last undone layer edit (default Ctrl+Shift+Z, Ctrl+Y).
+pub(crate) const REDO: ActionId = ActionId("typing.redo");
 
 // --- Selected-layer actions ---------------------------------------------------------------------
 
@@ -189,10 +201,41 @@ pub(crate) const MASK_FILL: ActionId = ActionId("typing.mask.fill");
 /// Target: a page under the open mask tab.
 pub(crate) const TARGET_MASK_PAGE: TargetId = TargetId("typing.mask.page");
 
+// --- Transformation layers and the page menu ------------------------------------------------------
+
+/// Gesture: select a transformation layer (LMB click on it, edit mode).
+pub(crate) const TRANSFORM_LAYER_SELECT: ActionId = ActionId("typing.transform_layer.select");
+/// Gesture: open a transformation layer's menu (RMB click on it, edit mode).
+pub(crate) const TRANSFORM_LAYER_MENU: ActionId = ActionId("typing.transform_layer.menu");
+/// Gesture: move a transformation layer's whole grid (LMB drag inside its outline, edit mode).
+pub(crate) const TRANSFORM_LAYER_MOVE: ActionId = ActionId("typing.transform_layer.move");
+/// Gesture: move where the selected layer's source is drawn (LMB drag on the source; cosmetic).
+pub(crate) const TRANSFORM_LAYER_MOVE_SOURCE: ActionId = ActionId("typing.transform_layer.move_source");
+/// Gesture: drag a handle of the selected transformation layer: a grid corner, a source vertex or a
+/// source box corner.
+pub(crate) const TRANSFORM_LAYER_DRAG: ActionId = ActionId("typing.transform_layer.drag");
+/// Gesture: open a source vertex's menu (RMB click on the vertex; removes it).
+pub(crate) const TRANSFORM_LAYER_VERTEX_MENU: ActionId = ActionId("typing.transform_layer.vertex_menu");
+/// Gesture: add a source vertex (LMB double-click on an edge of the selected layer's source).
+pub(crate) const TRANSFORM_LAYER_ADD_VERTEX: ActionId = ActionId("typing.transform_layer.add_vertex");
+/// Gesture: open the menu of an empty part of the page (RMB click where no layer is).
+pub(crate) const PAGE_MENU: ActionId = ActionId("typing.page.menu");
+/// Target: a handle of the selected transformation layer (grid corner, source vertex, source corner).
+pub(crate) const TARGET_TRANSFORM_HANDLE: TargetId = TargetId("typing.transform_layer.handle");
+/// Target: near an edge of the selected layer's source.
+pub(crate) const TARGET_TRANSFORM_EDGE: TargetId = TargetId("typing.transform_layer.edge");
+/// Target: inside the selected layer's drawn source.
+pub(crate) const TARGET_TRANSFORM_SOURCE: TargetId = TargetId("typing.transform_layer.source");
+/// Target: inside a transformation layer's derived outline (edit mode).
+pub(crate) const TARGET_TRANSFORM_BODY: TargetId = TargetId("typing.transform_layer.body");
+/// Target: a page where no layer took the pointer.
+pub(crate) const TARGET_PAGE: TargetId = TargetId("typing.page");
+
 const SECTION_TAB: &str = "typing.input.section_tab";
 const SECTION_LAYER: &str = "typing.input.section_layer";
 const SECTION_LAYOUT: &str = "typing.input.section_layout";
 const SECTION_MASK: &str = "typing.input.section_mask";
+const SECTION_TRANSFORM_LAYERS: &str = "typing.input.section_transform_layers";
 
 const TAB: Scope = Scope::Tab(AppTab::Typing);
 const SUB: Scope = Scope::Sub(Some(AppTab::Typing));
@@ -200,8 +243,9 @@ const SUB: Scope = Scope::Sub(Some(AppTab::Typing));
 /// The declared targets with their priorities (higher wins among the hit candidates of one
 /// widget): a centering corner over a width tick over a deformation handle over the brush area
 /// over the rotation handle over the body; a frame handle over the last point over any point over
-/// the frame inside.
-const TARGETS: [(TargetId, u16); 11] = [
+/// the frame inside; a transformation-layer handle over a source edge over the source over the
+/// layer's inside over the bare page.
+const TARGETS: [(TargetId, u16); 16] = [
     (TARGET_CENTERING_CORNER, 95),
     (TARGET_WIDTH_TICK, 90),
     (TARGET_DEFORM_HANDLE, 85),
@@ -213,6 +257,11 @@ const TARGETS: [(TargetId, u16); 11] = [
     (TARGET_LAYOUT_POINT, 70),
     (TARGET_LAYOUT_FRAME, 20),
     (TARGET_MASK_PAGE, 10),
+    (TARGET_TRANSFORM_HANDLE, 88),
+    (TARGET_TRANSFORM_EDGE, 58),
+    (TARGET_TRANSFORM_SOURCE, 57),
+    (TARGET_TRANSFORM_BODY, 55),
+    (TARGET_PAGE, 5),
 ];
 
 fn meta(id: ActionId, title_key: &'static str, section_key: &'static str, scope: Scope, when: Vec<Condition>, defaults: Vec<Binding>) -> ActionMeta {
@@ -262,6 +311,10 @@ pub fn declarations() -> Declarations {
     let selected_text = || vec![Condition::Context(LAYER_SELECTED), Condition::Context(LAYER_SELECTED_TEXT)];
     let layout = || vec![Condition::Context(LAYOUT_EDITING)];
     let mask = || vec![Condition::Context(MASK_EDIT)];
+    let transform_layers = || vec![Condition::Context(TRANSFORM_LAYERS)];
+    let transform_gesture = |id: ActionId, title_key: &'static str, target: TargetId, defaults: Vec<Binding>| {
+        gesture(meta(id, title_key, SECTION_TRANSFORM_LAYERS, SUB, transform_layers(), defaults), target, Vec::new())
+    };
     let nudge = |id: ActionId, title_key: &'static str, arrow: egui::Key, fast: bool| {
         let buttons = if fast { vec![shift(), key(arrow)] } else { vec![key(arrow)] };
         command(meta(id, title_key, SECTION_LAYER, SUB, selected(), vec![single(buttons)]), true)
@@ -269,6 +322,7 @@ pub fn declarations() -> Declarations {
     let layer_gesture = |id: ActionId, title_key: &'static str, target: TargetId, defaults: Vec<Binding>| gesture(meta(id, title_key, SECTION_LAYER, TAB, Vec::new(), defaults), target, Vec::new());
     let accepts_extend = || vec![Accept { mode: LAYOUT_EXTEND_MODE, sample: Sample::AtPress }];
     let extend = || Chord::default().with_modes([LAYOUT_EXTEND_MODE]);
+    let not_editing = || vec![Condition::NotContext(LAYOUT_EDITOR), Condition::NotContext(MASK_EDIT)];
     let actions = vec![
         command(meta(TOGGLE_CLEAN, "typing.input.toggle_clean_title", SECTION_TAB, TAB, vec![Condition::NotContext(LAYOUT_EDITOR)], vec![single(vec![key(egui::Key::C)])]), false),
         command(
@@ -278,6 +332,18 @@ pub fn declarations() -> Declarations {
         mode(
             meta(CREATE_MODE, "typing.input.create_mode_title", SECTION_TAB, TAB, vec![Condition::NotContext(MASK_EDIT), Condition::NotContext(LAYOUT_EDITING)], vec![Binding::mode([shift()])]),
             ModeEffect::OnDragStart,
+        ),
+        command(meta(UNDO, "typing.input.undo_title", SECTION_TAB, TAB, not_editing(), vec![single(vec![Button::Modifier(Cmd), key(egui::Key::Z)])]), false),
+        command(
+            meta(
+                REDO,
+                "typing.input.redo_title",
+                SECTION_TAB,
+                TAB,
+                not_editing(),
+                vec![single(vec![Button::Modifier(Cmd), shift(), key(egui::Key::Z)]), single(vec![Button::Modifier(Cmd), key(egui::Key::Y)])],
+            ),
+            false,
         ),
         gesture(
             meta(
@@ -386,6 +452,35 @@ pub fn declarations() -> Declarations {
             Vec::new(),
         ),
         gesture(meta(MASK_FILL, "typing.input.mask_fill_title", SECTION_MASK, SUB, mask(), vec![mouse(Chord::default(), MouseButton::Left, GestureKind::Click)]), TARGET_MASK_PAGE, Vec::new()),
+        transform_gesture(TRANSFORM_LAYER_SELECT, "typing.input.transform_layer_select_title", TARGET_TRANSFORM_BODY, vec![mouse(Chord::default(), MouseButton::Left, GestureKind::Click)]),
+        transform_gesture(TRANSFORM_LAYER_MENU, "typing.input.transform_layer_menu_title", TARGET_TRANSFORM_BODY, vec![mouse(Chord::default(), MouseButton::Right, GestureKind::Click)]),
+        transform_gesture(TRANSFORM_LAYER_MOVE, "typing.input.transform_layer_move_grid_title", TARGET_TRANSFORM_BODY, left_drag()),
+        transform_gesture(TRANSFORM_LAYER_MOVE_SOURCE, "typing.input.transform_layer_move_source_title", TARGET_TRANSFORM_SOURCE, left_drag()),
+        transform_gesture(TRANSFORM_LAYER_DRAG, "typing.input.transform_layer_drag_handle_title", TARGET_TRANSFORM_HANDLE, left_drag()),
+        transform_gesture(
+            TRANSFORM_LAYER_VERTEX_MENU,
+            "typing.input.transform_layer_source_vertex_menu_title",
+            TARGET_TRANSFORM_HANDLE,
+            vec![mouse(Chord::default(), MouseButton::Right, GestureKind::Click)],
+        ),
+        transform_gesture(
+            TRANSFORM_LAYER_ADD_VERTEX,
+            "typing.input.transform_layer_add_source_vertex_title",
+            TARGET_TRANSFORM_EDGE,
+            vec![mouse(Chord::default(), MouseButton::Left, GestureKind::DoubleClick)],
+        ),
+        gesture(
+            meta(
+                PAGE_MENU,
+                "typing.input.page_menu_title",
+                SECTION_TAB,
+                TAB,
+                vec![Condition::NotContext(MASK_EDIT), Condition::NotContext(LAYOUT_EDITING)],
+                vec![mouse(Chord::default(), MouseButton::Right, GestureKind::Click)],
+            ),
+            TARGET_PAGE,
+            Vec::new(),
+        ),
     ];
     let targets = TARGETS.iter().map(|&(id, priority)| TargetSpec { id, priority, canvas_wide: false }).collect();
     Declarations {
@@ -426,6 +521,8 @@ pub(super) struct TypingInputState {
     pub(super) create_available: bool,
     /// `TypingTopPanelState::font_size_wheel_target`.
     pub(super) font_size_wheel_target: bool,
+    /// The transformation-layer edit mode is on (the Actions panel's flag).
+    pub(super) transform_layers_open: bool,
 }
 
 /// The contexts the tab publishes for `state` (its own; the canvas's and the brush's are added by
@@ -460,6 +557,9 @@ pub(super) fn contexts_for(state: TypingInputState) -> Vec<ContextId> {
     if layer_tools && state.font_size_wheel_target {
         contexts.push(FONT_SIZE_TARGET);
     }
+    if layer_tools && state.transform_layers_open {
+        contexts.push(TRANSFORM_LAYERS);
+    }
     contexts
 }
 
@@ -475,6 +575,10 @@ pub(crate) struct TypingInputLabels {
     pub(crate) mask_paint: String,
     pub(crate) mask_erase: String,
     pub(crate) mask_fill: String,
+    pub(crate) undo: String,
+    pub(crate) redo: String,
+    pub(crate) transform_layer_add_vertex: String,
+    pub(crate) transform_layer_vertex_menu: String,
 }
 
 impl TypingInputLabels {
@@ -490,6 +594,10 @@ impl TypingInputLabels {
             mask_paint: registry.label(MASK_PAINT),
             mask_erase: registry.label(MASK_ERASE),
             mask_fill: registry.label(MASK_FILL),
+            undo: registry.label(UNDO),
+            redo: registry.label(REDO),
+            transform_layer_add_vertex: registry.label(TRANSFORM_LAYER_ADD_VERTEX),
+            transform_layer_vertex_menu: registry.label(TRANSFORM_LAYER_VERTEX_MENU),
         }
     }
 }
@@ -655,6 +763,7 @@ impl TypingTabState {
             selection_in_transform_mode: layers.selection_in_transform_mode(),
             create_available: layers.touch_create_selection_available(),
             font_size_wheel_target: self.top_panel.font_size_wheel_target(),
+            transform_layers_open: self.top_panel.is_transform_layers_open(),
         }
     }
 
@@ -699,6 +808,13 @@ impl TypingTabState {
         }
         if fired(LAYOUT_DELETE_POINT) {
             changed |= self.text_overlays.layout_editor_delete_last_point(ctx);
+        }
+        // The layer history is chapter-wide: it needs no selection and acts on whichever page its
+        // step names (the gate refuses while any layer edit is in flight).
+        if fired(UNDO) {
+            changed |= self.text_overlays.undo_layer_edit(UndoDirection::Undo);
+        } else if fired(REDO) {
+            changed |= self.text_overlays.undo_layer_edit(UndoDirection::Redo);
         }
         // Everything below acts on the selected layer, on the page it lives on.
         let Some(view) = self.text_overlays.selected_layer_page().and_then(|page_idx| canvas_page_view(&self.canvas, page_idx)) else {
@@ -801,6 +917,8 @@ mod tests {
             ("typing.toggle_clean", Command, TAB, "C".to_owned()),
             ("typing.toggle_centering_assist", Command, TAB, "H".to_owned()),
             ("typing.create_mode", Mode, TAB, "Shift".to_owned()),
+            ("typing.undo", Command, TAB, format!("{ctrl}+Z")),
+            ("typing.redo", Command, TAB, format!("{ctrl}+Shift+Z / {ctrl}+Y")),
             ("typing.create_rect", Gesture, TAB, "Shift+LMB drag / Long press and drag".to_owned()),
             ("typing.font_size", Axis, TAB, "Shift+Wheel / Shift+Horizontal wheel".to_owned()),
             ("typing.layer.autotype", Command, SUB, "V".to_owned()),
@@ -836,6 +954,14 @@ mod tests {
             ("typing.mask.paint", Gesture, SUB, "LMB drag".to_owned()),
             ("typing.mask.erase", Gesture, SUB, "RMB drag / Shift+LMB drag".to_owned()),
             ("typing.mask.fill", Gesture, SUB, "LMB click".to_owned()),
+            ("typing.transform_layer.select", Gesture, SUB, "LMB click".to_owned()),
+            ("typing.transform_layer.menu", Gesture, SUB, "RMB click".to_owned()),
+            ("typing.transform_layer.move", Gesture, SUB, "LMB drag".to_owned()),
+            ("typing.transform_layer.move_source", Gesture, SUB, "LMB drag".to_owned()),
+            ("typing.transform_layer.drag", Gesture, SUB, "LMB drag".to_owned()),
+            ("typing.transform_layer.vertex_menu", Gesture, SUB, "RMB click".to_owned()),
+            ("typing.transform_layer.add_vertex", Gesture, SUB, "LMB double-click".to_owned()),
+            ("typing.page.menu", Gesture, TAB, "RMB click".to_owned()),
         ];
         let actual: Vec<(&str, ActionKind, Scope, String)> = registry
             .actions()
@@ -936,6 +1062,41 @@ mod tests {
         let mut state = MatchState::default();
         press(&mut state, &registry, &selected, shift());
         assert_eq!(press(&mut state, &registry, &selected, key(egui::Key::ArrowLeft)), vec![LAYER_NUDGE_FAST_LEFT], "Shift+arrow is the fast nudge");
+    }
+
+    /// The layer history commands: Ctrl+Z undoes, Ctrl+Shift+Z and Ctrl+Y redo, with or without a
+    /// selected layer, never while the layout editor or the mask is edited. The canvas bubble undo
+    /// shares the chords one scope level further out (a reported shadow the tab-level command wins,
+    /// never a conflict); it also needs the canvas `editable` context, which the typing canvas never
+    /// publishes.
+    #[test]
+    fn undo_and_redo_fire_outside_the_layout_editor_and_the_mask() {
+        let registry = registry();
+        let ctrl = || Button::Modifier(ModifierKey::Command);
+        for contexts in [&[][..], &[LAYER_SELECTED, LAYER_SELECTED_TEXT, LAYER_ROTATABLE][..]] {
+            let env = typing_env(contexts);
+            let mut state = MatchState::default();
+            press(&mut state, &registry, &env, ctrl());
+            assert_eq!(press(&mut state, &registry, &env, key(egui::Key::Z)), vec![UNDO], "{contexts:?}");
+            let mut state = MatchState::default();
+            press(&mut state, &registry, &env, ctrl());
+            assert_eq!(press(&mut state, &registry, &env, key(egui::Key::Y)), vec![REDO]);
+            let mut state = MatchState::default();
+            press(&mut state, &registry, &env, ctrl());
+            press(&mut state, &registry, &env, shift());
+            assert_eq!(press(&mut state, &registry, &env, key(egui::Key::Z)), vec![REDO]);
+        }
+        for contexts in [&[LAYOUT_EDITOR, LAYOUT_EDITING][..], &[LAYOUT_EDITOR][..], &[MASK_EDIT, BRUSH_ACTIVE][..]] {
+            let env = typing_env(contexts);
+            let mut state = MatchState::default();
+            press(&mut state, &registry, &env, ctrl());
+            assert!(press(&mut state, &registry, &env, key(egui::Key::Z)).is_empty(), "no layer undo under {contexts:?}");
+        }
+        let shadows = registry.shadows_for(UNDO);
+        assert!(
+            !shadows.is_empty() && shadows.iter().all(|shadow| shadow.inner == UNDO && shadow.outer == ms_canvas::input::BUBBLE_UNDO),
+            "Ctrl+Z overlaps only the canvas bubble undo, and the tab-level layer undo is the inner one: {shadows:?}"
+        );
     }
 
     /// Each nudge command moves its own direction: 1 px plain, 5 px fast; opposite ones cancel.

@@ -9,7 +9,7 @@ Key functions:
 - `collect_brush_key_actions()`, `sample_layer_world()`, `raster_below_by_band_z()`,
   `page_footprint_rect()`.
 - `clip_into_new_layer()`, `clear_selected_pixels()`, `layer_touches_selection()`.
-- `transform_to_rec()`, `rec_to_transform()`, `layer_to_raster_node()`, `pixel_region_edit_op()`.
+- `transform_to_rec()`, `rec_to_transform()`, `layer_to_raster_node()`, `deform_eq()`.
 - `blend_premul_region()`, `lerp_premul()`, `page_pixel_index()`, `overlay_pointer()`,
   `non_empty_selection()`.
 
@@ -20,6 +20,8 @@ A child of the crate root (`lib.rs`); reaches the root's types, constants and im
 */
 
 use super::*;
+
+use ms_models::layer_model::geometry::MeshGrid;
 
 /// Decodes this frame's key events into brush parameter changes, in event order.
 ///
@@ -126,11 +128,10 @@ pub(crate) fn raster_below_by_band_z(rasters: &[(String, u32)], target_uid: &str
 /// `layer`, clamped to a `size` page. `None` when the layer's footprint misses the page entirely.
 ///
 /// This is a strict SUPERSET of the pixels the layer can alter, which is what makes it safe to
-/// bound a merge write-back with: `composite_to_page` samples through [`sample_layer_world`], which
-/// maps a page point back with the AFFINE `LayerTransform` only — `Layer::deform` is not consulted
-/// there — so the four affine `world_corners()` bound every sample that can return a non-transparent
-/// pixel, deformed layer or not. Should `sample_layer_world` ever become deform-aware, this bound
-/// must grow with it or a merge will silently lose pixels.
+/// bound a merge write-back with. `composite_to_page` samples a layer as it is drawn
+/// (`composite::PageSampler`): a layer with a valid deform mesh through that mesh — every drawn
+/// point is a bilinear blend of the mesh's control points, so their bounds hold it — and any other
+/// layer through its affine transform, whose four `world_corners()` bound it.
 ///
 /// The box is rounded OUTWARD by a whole pixel on each side: a page pixel contributes when its
 /// CENTRE falls inside the quad, and the margin also absorbs the `f32` rounding of the corner math.
@@ -141,7 +142,10 @@ pub(crate) fn page_footprint_rect(layer: &Layer, size: [usize; 2]) -> Option<(us
         return None;
     }
     let whole_page = Some((0, 0, pw, ph));
-    let corners = layer.world_corners();
+    let corners: Vec<Pos2> = match layer.deform.as_ref().filter(|d| MeshGrid::of(d).is_some()) {
+        Some(mesh) => mesh.points_px.iter().map(|p| Pos2::new(p[0], p[1])).collect(),
+        None => layer.world_corners().to_vec(),
+    };
     if corners.iter().any(|c| !c.x.is_finite() || !c.y.is_finite()) {
         return whole_page;
     }
@@ -315,7 +319,8 @@ pub(crate) fn usize_pair_to_u32(pair: [usize; 2]) -> Option<[u32; 2]> {
 
 /// Structural equality of two optional deform meshes (`DeformRec` has no `PartialEq`): both `None`,
 /// or both `Some` with equal grid dimensions and identical control points. Used to detect whether a
-/// deform gesture actually changed the mesh before recording an undo step.
+/// deform gesture (or any placement, `history::geometry_eq`) actually changed before recording an
+/// undo step.
 pub(crate) fn deform_eq(
     a: &Option<ms_models::layer_model::manifest::DeformRec>,
     b: &Option<ms_models::layer_model::manifest::DeformRec>,
@@ -356,6 +361,8 @@ pub(crate) fn layer_to_raster_node(layer: &Layer) -> ms_models::layer_model::lay
         deform: None,
         generation: 0,
         pixels_dirty: true,
+        // A stack layer carries no transformation-layer binding; a new raster starts unbound.
+        surface_binding: None,
         body: NodeBody::Raster {
             base_image: layer.base_image.clone(),
             display_image: layer.image.clone(),
@@ -376,47 +383,6 @@ pub(crate) fn layer_to_raster_node(layer: &Layer) -> ms_models::layer_model::lay
 #[must_use]
 pub(crate) fn non_empty_selection(selection: Selection) -> Option<Selection> {
     selection.any().then_some(selection)
-}
-
-/// The undo op that records a pixel-region edit of a layer of `kind`, or `None` when that kind
-/// accepts no pixel edit at all.
-///
-/// The pure decision behind `PsEditorTabState::record_pixel_region`, split out so the variant
-/// choice — which also NAMES the write-back route the commit takes — can be exercised without a
-/// tab state, a stack or a history. The two are one decision and must not drift:
-/// * [`LayerKind::Raster`] ⇒ [`PsEditOp::RasterPixels`], keyed on the layer's stable doc uid,
-///   because a user raster is a doc node and its commit goes to the shared `LayerDoc`;
-/// * [`LayerKind::Clean`] ⇒ [`PsEditOp::CleanPixels`], carrying NO uid, because base-layer uids are
-///   regenerated on every page load and the commit goes to `CleanOverlaysModel` instead;
-/// * [`LayerKind::Source`] ⇒ `None`: it is immutable (`Layer::can_edit_pixels`), so it is
-///   unreachable here, but a real `match` (no `_ =>`) forces a new paintable kind to be handled.
-///
-/// `dir` is always `Forward`: recording is observer-style, the forward edit having already been
-/// applied live.
-#[must_use]
-pub(crate) fn pixel_region_edit_op(
-    kind: LayerKind,
-    page_idx: usize,
-    layer_uid: String,
-    diff: Arc<RasterDiff>,
-    label: String,
-) -> Option<PsEditOp> {
-    match kind {
-        LayerKind::Raster => Some(PsEditOp::RasterPixels {
-            page_idx,
-            layer_uid,
-            diff,
-            dir: ApplyDirection::Forward,
-            label,
-        }),
-        LayerKind::Clean => Some(PsEditOp::CleanPixels {
-            page_idx,
-            diff,
-            dir: ApplyDirection::Forward,
-            label,
-        }),
-        LayerKind::Source => None,
-    }
 }
 
 /// Whether the ACTIVE TOOL's own dock tab is drawn this frame.

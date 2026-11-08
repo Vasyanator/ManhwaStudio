@@ -37,6 +37,9 @@ Two rules govern the conversion, both about not destroying user data:
 And one rule governs the legacy NORMALIZER: it rebuilds `text_params` from a
 whitelist, so every key of the frozen schema-2 default set must appear in it or the
 stored value dies on load.
+
+A stored `deform_mesh` decodes at its STORED density (any valid `cols, rows >= 2`): mesh density
+is an edit-mode property, resampled to the edit grid only on entering the layer's transform mode.
 */
 
 use super::*;
@@ -2301,11 +2304,12 @@ pub(super) fn normalize_overlay_storage_entry(
     let center_page_px = [placement.transform.cx, placement.transform.cy];
     let rotation_deg = placement.transform.rotation.to_degrees();
     let scale = placement.transform.scale;
+    // Kept at its STORED density: only entering the layer's own transform mode resamples it to the
+    // edit grid (`normalize_deform_mesh_resolution`); drawing and export work at any valid density.
     let deform_mesh = placement
         .deform
         .as_ref()
-        .and_then(|rec| TypingOverlayDeformMesh::from_deform_rec(rec, page_size))
-        .map(|mesh| normalize_deform_mesh_resolution(&mesh, page_size));
+        .and_then(|rec| TypingOverlayDeformMesh::from_deform_rec(rec, page_size));
     let mask_clip_enabled = obj
         .get("mask_clip_enabled")
         .and_then(Value::as_bool)
@@ -2393,11 +2397,12 @@ pub(super) fn decode_overlay_from_storage_entry(
     let center_page_px = [placement.transform.cx, placement.transform.cy];
     let user_scale = placement.transform.scale;
     let angle_deg = placement.transform.rotation.to_degrees();
+    // Kept at its STORED density: only entering the layer's own transform mode resamples it to the
+    // edit grid (`normalize_deform_mesh_resolution`); drawing and export work at any valid density.
     let deform_mesh = placement
         .deform
         .as_ref()
-        .and_then(|rec| TypingOverlayDeformMesh::from_deform_rec(rec, page_size))
-        .map(|mesh| normalize_deform_mesh_resolution(&mesh, page_size));
+        .and_then(|rec| TypingOverlayDeformMesh::from_deform_rec(rec, page_size));
     let mask_clip_enabled = obj
         .get("mask_clip_enabled")
         .and_then(Value::as_bool)
@@ -2528,5 +2533,52 @@ mod tests {
         // A stray recipe next to a real font changes nothing.
         let params = text_render_params_from_render_data(&layer("Alpha-Regular", Some(recipe().to_json()))).expect("decodes");
         assert_eq!(params.font_name, "Alpha-Regular");
+    }
+
+    const MESH_PAGE: [usize; 2] = [400, 300];
+
+    /// A legacy storage entry carrying a `cols × rows` bowed `deform_mesh` inside `MESH_PAGE`.
+    fn entry_with_mesh(cols: usize, rows: usize) -> (Map<String, Value>, Vec<[f32; 2]>) {
+        let points = bowed_grid_points(cols, rows, [40.0, 30.0], [300.0, 200.0]);
+        let rec = ms_models::layer_model::manifest::DeformRec { cols, rows, points_px: points.clone() };
+        let entry = json!({
+            "img_idx": 0,
+            "file": "layer_0.png",
+            "img_x_px": 190.0,
+            "img_y_px": 130.0,
+            "deform_mesh": ms_models::layer_model::text_payload::encode_deform_mesh(&rec),
+        });
+        (entry.as_object().cloned().expect("a json! object literal"), points)
+    }
+
+    /// B4: the legacy normalizer keeps a stored mesh at its STORED density, bit-identical — the edit
+    /// grid (13×13) as before, and also a coarser (5×5) and a denser (33×33) one.
+    #[test]
+    fn the_storage_normalizer_keeps_a_mesh_at_its_stored_density() {
+        for (cols, rows) in [(13usize, 13usize), (5, 5), (33, 33)] {
+            let (obj, points) = entry_with_mesh(cols, rows);
+            let out = normalize_overlay_storage_entry(&obj, MESH_PAGE).expect("a valid entry normalizes");
+            let rec = ms_models::layer_model::text_payload::decode_deform_mesh(out.get("deform_mesh"), MESH_PAGE)
+                .expect("the rewritten entry still carries the mesh");
+            assert_eq!([rec.cols, rec.rows], [cols, rows], "{cols}x{rows}: density kept");
+            assert_eq!(rec.points_px, points, "{cols}x{rows}: points untouched");
+        }
+    }
+
+    /// B4: decoding a legacy overlay for display keeps a dense (33×33) mesh as stored.
+    #[test]
+    fn the_storage_decoder_keeps_a_mesh_at_its_stored_density() {
+        let dir = std::env::temp_dir().join(format!("typ_codec_mesh_density_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        image::save_buffer(dir.join("layer_0.png"), &[255u8; 4 * 4 * 4], 4, 4, image::ColorType::Rgba8)
+            .expect("fixture png");
+        let (obj, points) = entry_with_mesh(33, 33);
+        let decoded = decode_overlay_from_storage_entry(&dir, &obj, MESH_PAGE);
+        // Cleanup before asserting, so a failure leaves nothing behind.
+        let removed = std::fs::remove_dir_all(&dir);
+        let mesh = decoded.expect("the entry decodes").deform_mesh.expect("the mesh decodes");
+        removed.expect("temp dir removed");
+        assert_eq!([mesh.cols, mesh.rows], [33, 33]);
+        assert_eq!(mesh.points_px, points);
     }
 }

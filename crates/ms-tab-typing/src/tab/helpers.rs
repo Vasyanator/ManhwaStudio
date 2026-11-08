@@ -304,6 +304,8 @@ pub(super) fn text_runtime_from_doc_node(
         user_scale: placement.scale,
         angle_deg: placement.rotation_deg,
         deform_mesh: placement.deform_mesh,
+        // Doc-only placement metadata: like `extra`, assigned by `sync_from_doc` right after this call.
+        surface_binding: None,
         file_name: ms_models::layer_model::persist::text_image_file_name(page_idx, uid),
         original_file_name: None,
         render_data_json,
@@ -338,6 +340,8 @@ pub(super) fn runtime_from_decoded(entry: TypingOverlayDecoded) -> TypingOverlay
         user_scale: entry.user_scale,
         angle_deg: entry.angle_deg,
         deform_mesh: entry.deform_mesh,
+        // Legacy `text_info.json` predates transformation layers; the doc projection owns the binding.
+        surface_binding: None,
         file_name: entry.file_name,
         original_file_name: entry.original_file_name,
         render_data_json: entry.render_data_json,

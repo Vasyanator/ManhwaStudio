@@ -176,6 +176,7 @@ impl TypingTextOverlayLayer {
                 if let Some(state) = self.drag_state.as_ref() {
                     self.flush_overlay_texture_if_stale(state.overlay_idx);
                 }
+                self.settle_overlay_drag_undo();
                 // EDIT (move/rotate drag released off-widget): deferred.
                 self.mark_placement_save_dirty();
             }
@@ -731,7 +732,12 @@ impl TypingTextOverlayLayer {
                             menu_ui.close();
                         }
                         menu_ui.separator();
-                        if !is_transform_mode {
+                        // Own deform and a warp-enabled transformation-layer binding are mutually
+                        // exclusive: both transform modes are offered disabled, with the reason.
+                        let own_transform_blocked = Self::own_transform_blocked(self.overlay_binding(entry.idx));
+                        if !is_transform_mode && own_transform_blocked {
+                            transform_layer::draw_blocked_transform_mode_items(menu_ui, vector_menu_state.is_some());
+                        } else if !is_transform_mode {
                             if menu_ui
                                 .button(t!("typing.context_menu.enter_transform_mode_raster"))
                                 .clicked()
@@ -812,9 +818,7 @@ impl TypingTextOverlayLayer {
                                     "overlay_transform_reset idx={}",
                                     entry.idx
                                 );
-                                if let Some(overlay) = self.overlays.get_mut(entry.idx) {
-                                    overlay.deform_mesh = None;
-                                }
+                                self.reset_overlay_deform_recorded(entry.idx);
                                 self.mark_overlay_geometry_changed(entry.idx, false);
                                 // EDIT (reset raster transform from the context menu): deferred.
                                 self.mark_placement_save_dirty();
@@ -831,22 +835,12 @@ impl TypingTextOverlayLayer {
                                 t!("typing.context_menu.enable_mask_clip")
                             };
                             if menu_ui.button(toggle_label).clicked() {
-                                let mut new_state = false;
-                                if let Some(overlay) = self.overlays.get_mut(entry.idx) {
-                                    overlay.mask_clip_enabled = !overlay.mask_clip_enabled;
-                                    new_state = overlay.mask_clip_enabled;
-                                }
-                                ms_log::trace_log!(
-                                    cat::TYPING,
-                                    "overlay_mask_clip_toggle idx={} enabled={}",
-                                    entry.idx,
-                                    new_state
-                                );
-                                self.mark_overlay_pixels_dirty(entry.idx);
-                                // EDIT (mask-clip toggle from the context menu): deferred.
-                                self.mark_placement_save_dirty();
+                                self.toggle_overlay_mask_clip_recorded(entry.idx);
                                 menu_ui.close();
                             }
+                        }
+                        if self.draw_warp_menu_item(menu_ui, page_idx, transform_layer::BoundLayerRef::Overlay(entry.idx)) {
+                            menu_ui.close();
                         }
                         menu_ui.separator();
                         {
@@ -945,7 +939,9 @@ impl TypingTextOverlayLayer {
                             self.overlays.get(entry.idx).map(|overlay| {
                                 (
                                     overlay.angle_deg,
-                                    overlay.deform_mesh.is_some(),
+                                    // Only an OWN mesh is rotated as points; a transformation-layer
+                                    // binding's mesh follows the angle (re-materialized live).
+                                    overlay.deform_mesh.is_some() && !transform_layer::warp_active(overlay.surface_binding.as_ref()),
                                     overlay.deform_mesh.clone().unwrap_or_else(|| {
                                         default_overlay_quad_mesh(overlay, view)
                                     }),
@@ -1034,6 +1030,7 @@ impl TypingTextOverlayLayer {
                                             start_angle_deg,
                                             start_pointer_angle_rad,
                                             start_mesh: current_mesh,
+                                            undo_before: self.overlay_undo_geometry(entry.idx),
                                         });
                                         self.drag_has_changes = false;
                                     }
@@ -1083,6 +1080,7 @@ impl TypingTextOverlayLayer {
                                 start_angle_deg,
                                 start_pointer_angle_rad,
                                 start_mesh,
+                                undo_before: self.overlay_undo_geometry(entry.idx),
                             });
                             self.drag_has_changes = false;
                         } else {
@@ -1392,6 +1390,7 @@ impl TypingTextOverlayLayer {
                     }
                     if self.drag_has_changes {
                         self.flush_overlay_texture_if_stale(entry.idx);
+                        self.settle_overlay_drag_undo();
                         // EDIT (move/rotate drag end): deferred.
                         self.mark_placement_save_dirty();
                     }
@@ -1677,6 +1676,7 @@ impl TypingTextOverlayLayer {
             // with no arrow held, and without a repaint that frame may never be drawn — stranding
             // the write until some unrelated interaction.
             || self.move_session.is_some()
+            || self.transform_layers.drag_open()
             || self.vector_transform_drag.is_some()
             || self.vector_transform_base_rx.is_some()
             || self
@@ -1697,6 +1697,11 @@ impl TypingTextOverlayLayer {
             return false;
         };
         if !image_rect.is_positive() || overlay.size_px[0] == 0 || overlay.size_px[1] == 0 {
+            return false;
+        }
+        // A layer bound to a transformation layer is placed by its binding (the transformation
+        // layer's outline keeps it where the user put it); a pull here would desynchronize the two.
+        if overlay.surface_binding.is_some() {
             return false;
         }
 

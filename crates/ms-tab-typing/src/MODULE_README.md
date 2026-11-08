@@ -52,7 +52,7 @@ straight on to `CanvasDrawParams::panel_dock`, and the canvas hands it back as a
 sub-window `ViewportId`s are derived from a per-state index counter, and the persisted window list
 is global (`crates/ms-widgets/src/panel_dock/MODULE_README.md`, «Sub-windows in the file»).
 
-Nine tabs in seven default panels (`typing_default_dock_layout`), two columns. The first is not
+Eleven tabs in nine default panels (`typing_default_dock_layout`), two columns. The first is not
 this tab's own: `canvas.ribbon` is the CANVAS' controls tab, declared by all three canvas program
 tabs through the one canvas-owned helper `canvas::declare_ribbon_tab` (this tab only tells it where
 its dock context keeps the canvas and the page count), and its body, sizes and title live in
@@ -69,11 +69,15 @@ its dock context keeps the canvas and the page count), and its body, sizes and t
 | `typing.mask` | «Маска обрезки» | `TypingMaskLayer::draw_mask_tab_body` | `#4`, under panel `#2` |
 | `typing.deform` | «Режим деформации» | `TypingTextOverlayLayer::draw_deformation_tab_body` | `#5`, under panel `#3` |
 | `typing.layout_editor` | «Редактирование раскладки» | `TypingTextOverlayLayer::draw_layout_editor_tab_body` | `#6`, under panel `#5` |
+| `typing.hybrid_font` | «Гибридный шрифт» | `TypingTopPanelState::draw_hybrid_font_tab_body` | `#7`, under panel `#4` |
+| `typing.transform_layer` | «Слой трансформации» | `TypingTextOverlayLayer::draw_transform_layer_tab_body` | `#8`, under panel `#6` |
 
 Which tabs are drawn is ONE pure rule set, `TypingDockTabVisibility::resolve`: «Превью текста» in
 «Создание» mode, «Маска» while the mask editor is open, «Режим деформации» while an overlay is in
-transform mode, «Редактирование раскладки» while that editor owns the canvas, and «Слои» everywhere
-EXCEPT while it does (its body is a no-op then). A panel with no visible tab drops out of the
+transform mode, «Редактирование раскладки» while that editor owns the canvas, «Слой трансформации»
+while the transformation-layer edit mode is on and one is selected (never with the mask or the
+layout editor), and «Слои» everywhere EXCEPT while the layout editor owns the canvas (its body is a
+no-op then). A panel with no visible tab drops out of the
 frame's chain and its dependants inherit its anchor, so each column closes over the hole — «Действия/
 Слои» rises into the preview's place while editing, and the layout editor sits directly under it
 because deformation and layout editing are never active together. The conditional panels are
@@ -250,8 +254,12 @@ The main data flow is:
    "Включить/Выключить обрезание маской" (raster mask-clip, **DEFAULT OFF** — `NodeBody::Raster.mask_clip`
    round-trips through `LayerRec.mask_clip`; `set_raster_mask_clip` bumps generation so
    `prepare_raster_mask_clips` re-clips via `mask_layer::clip_overlay_color_image_in_place` — which
-   clips straight into a REUSED `ColorImage` buffer, because this path also runs every frame a
-   mask-clipped raster is moved — and re-uploads);
+   clips straight into the raster's previous clipped `ColorImage` (reused while its size holds; a move
+   only marks it `clip_stale`; no straight-RGBA round trip), because this path also runs every frame a
+   mask-clipped raster is moved; "has the page mask a painted pixel" is an O(1) count kept by `mask.rs`; the same pass applies the transformation-layer outline
+   clip of a bound raster — and re-uploads); "Отключить / Включить искривление" for a raster bound to a
+   transformation layer (`toggle_layer_warp`), with «Войти в режим трансформации» disabled while it
+   warps;
    "Порядок" ▲▼ (`move_raster_in_unified_z` → the shared uid-based band-Z core `move_node_in_unified_z`,
    reused with the overlay reorder); "Удалить слой" (`remove_raster` → `doc.remove_node` +
    `enqueue_page_save_dropping_raster`, enqueued eagerly; its `removed_uids` survive saver coalescing, so
@@ -266,8 +274,8 @@ The main data flow is:
    overlay above raster at an equal Z and newest-on-top among equal ranks match the canvas; hidden rows
    stay listed). A text/image row carries the doc visibility eye (`toggle_overlay_visibility`:
    `LayerDoc::set_visibility` through `route_to_doc_reporting`, persisted by the deferred text save
-   `mark_placement_save_dirty`; shared with the PS text eye; the typing tab has no undo history, so it
-   records none), and a hidden row is drawn dimmed — the row is the only way back to a text the canvas
+   `mark_placement_save_dirty`; shared with the PS text eye; recorded as one `Visibility` undo step,
+   see "Undo"), and a hidden row is drawn dimmed — the row is the only way back to a text the canvas
    no longer draws. Every row has ⬆/⬇ moving it one step in the unified Z (overlay →
    `move_overlay_in_unified_z`, raster → `move_raster_in_unified_z`; both route through the shared doc band
    reorder so kinds interleave), at most one move per frame; clicking a row selects it (opening the
@@ -534,7 +542,7 @@ saving, and export.
     move onto the two geometry stores. Its pure math lives in `mesh_geometry.rs`; see the "Layer move"
     contract below.
   - `vector_transform.rs`: on-canvas VECTOR transform mode for text overlays (Phase 3a + 3b) — seeds a
-    transient 13x13 working mesh over the overlay's oriented source-rect footprint, reuses the shared
+    transient edit-grid (13x13) working mesh over the overlay's oriented source-rect footprint, reuses the shared
     deform handles/brushes to edit it, and bakes the result into
     `render_data.text_params.raster_transform` via the background edit-render. The convert → inject →
     dispatch step is `inject_working_mesh_and_rerender` (shared by settle and the live path). The sharp
@@ -831,7 +839,8 @@ saving, and export.
   - `tests.rs`: `#[cfg(test)]` unit tests for the panel.
 - `mask.rs`: per-page binary clipping masks stored as `mask_page_{idx}.png`,
   tiled mask preview textures, brush/fill editing, async loading/saving, and export
-  snapshots. The brush radius follows the shared brush actions (`ms_tools::mask_brush`):
+  snapshots. The clip maps a layer's own `(u, v)` onto page UV through the shared mesh sampler
+  (`ms_models::layer_model::geometry::MeshGrid`, run directly on the UV control points). The brush radius follows the shared brush actions (`ms_tools::mask_brush`):
   `studio_tab` publishes `BRUSH_ACTIVE` while the panel is open and the tab applies them before
   drawing (`apply_brush_input`). Its UI is the `typing.mask` dock tab body (`draw_mask_tab_body`); the
   status line's TTL is ticked every frame by `expire_status_error`, since the body only
@@ -883,7 +892,10 @@ The tab reads NO key, modifier or wheel itself: the studio's `InputRouter::begin
 everything before any tab draws; `TypingDrawParams::{input, input_registry}` hand the frame and the
 registry to `draw`. Everything is declared in `tab/input.rs` (ids are persistence keys):
 - **Tab** (`Scope::Tab(Typing)`): commands `typing.toggle_clean` (C) and
-  `typing.toggle_centering_assist` (H) outside the layout editor; mode `typing.create_mode` (Shift)
+  `typing.toggle_centering_assist` (H) outside the layout editor; `typing.undo` (Ctrl+Z) and
+  `typing.redo` (Ctrl+Shift+Z, Ctrl+Y) outside the layout editor and the mask (they shadow the
+  canvas-level `canvas.bubble.undo` / `redo` chords, which need the canvas `editable` context the
+  typing canvas never publishes, so they never compete at runtime); mode `typing.create_mode` (Shift)
   and the canvas-wide gesture `typing.create_rect` on `view.surface` ([create_mode]+LMB drag, or a
   finger long-press drag; needs `typing.create_available`); axis `typing.font_size` (Shift+wheel,
   Shift+horizontal wheel; needs `typing.font_size_target` and the pointer on the canvas); the layer
@@ -908,6 +920,20 @@ registry to `draw`. Everything is declared in `tab/input.rs` (ids are persistenc
   (Shift), gestures `typing.mask.{paint (LMB drag), erase (RMB drag / [erase]+LMB drag), fill (LMB
   click)}` on `typing.mask.page`. The brush senses drags only (a press paints a dot), fill mode clicks
   only; a stroke paints or erases as decided at its press.
+- **Sub `typing.transform_layers`** (the transformation-layer edit mode, outside the mask and the
+  layout editor; the layer tools stay live alongside it): gestures `typing.transform_layer.{select
+  (LMB click), menu (RMB click), move (LMB drag: the grid)}` on `typing.transform_layer.body` (55,
+  inside a layer's derived outline), `move_source` (LMB drag: where the selected source is drawn) on
+  `typing.transform_layer.source` (57), `drag` (LMB drag: a grid corner, a source vertex or a source
+  box corner) and `vertex_menu` (RMB click on a source vertex) on `typing.transform_layer.handle` (88),
+  `add_vertex` (LMB double-click on a source edge) on `typing.transform_layer.edge` (58). **Tab** gesture `typing.page.menu` (RMB click
+  on `typing.page`, 5; not with the mask or the layout editor's Editing): the empty-page menu.
+  Their targets live on ONE page widget created UNDER the layer widgets (but over the canvas' page
+  row) and on handle widgets OVER them (`tab/transform_layer/editor.rs`). egui picks a press's click
+  target from the previous frame, so that widget takes every click of the bare page: it also resolves
+  the canvas' `canvas.page.click` and hands it back, and `draw_canvas_overlay_on_page` runs the one
+  deselect decision (`on_page_click`) after the layer pass. Hit-test glue: its sense adds drags only
+  while the pointer's last position is over a transformation layer in the edit mode.
 - **Contexts** (`StudioTab::input_contexts` = the canvas's + `contexts_for(input_state)` + the brush
   context while the mask is open). The layer contexts hold only while no mask is edited and no
   layout editor is open; the declared exclusive groups `[layer_selected, layout_editing,
@@ -932,6 +958,41 @@ registry to `draw`. Everything is declared in `tab/input.rs` (ids are persistenc
   (`interact_page_rasters`) read egui's primary click — hit-testing glue that assumes
   `typing.layer.select` stays on the left button; widget-owned: the create editor's focus restore,
   the horizontal param strips' wheel (`panel/ui_helpers.rs`), every TextEdit / Wheel widget.
+
+## Undo
+The tab has NO history of its own: every layer edit is one step of the chapter's shared history in
+`LayerDoc` (`ms_models::layer_model::history`, shared with the PS editor; it survives page switches).
+`tab/undo.rs` owns this tab's side of it.
+- **Recorded** (observer style, right after the edit reached the doc): every placement gesture as ONE
+  `Geometry` step — a move session (pointer, nudge hold, finger), an overlay rotation / deform-handle /
+  brush drag, a raster rotation / perspective drag, a scale command, a Ctrl+wheel spin (coalesced: one
+  step after 0.5 s of quiet, before any other record or undo, and at the tab-leave / exit /
+  save-to-project flushes; dropped by DISCARD, and dropped when its page went stale meanwhile, so it
+  never lands after a newer step of another tab), raster perspective-mode entry and «Сбросить трансформацию» of both kinds;
+  the eye (`Visibility`), mask clip of overlays and rasters (`MaskClip`), ⬆/⬇ (`ZOrder`), delete and
+  create / duplicate / image import (`NodeLifecycle`, the create after its render landed in the doc).
+  An overlay's `before` is its runtime placement at gesture start (`undo_before` of the move session /
+  drag state); a raster's is the doc's value at the write.
+- **Transformation layers**: create / delete (`SurfaceLifecycle`), grid, source and source-position
+  edits (`SurfaceGeometry`), name / transform kind (`SurfaceParams`), and the warp switch of a bound layer
+  (`Geometry`) are one step each; a placement of a bound layer carries its binding, and the gate also
+  refuses during a transformation-layer editor drag (`tab/transform_layer/`).
+- **Not recorded**: text content and render-parameter edits (incl. vector transform, width drags,
+  auto-typing), the image panel's raster transform fields, the automatic clamps.
+- **The push is synchronous at settle**: an overlay's settled geometry goes into the doc through
+  `LayerDoc::set_node_geometry` (brief lock, no I/O); the deferred text save stays the persistence
+  trigger. A current projection adopts the new revision (no re-projection); a stale one re-projects.
+- **Commands** `typing.undo` / `typing.redo` (see "Input") and the «Слои» panel's row run
+  `undo_layer_edit` (the row is disabled while the mask is edited, like the commands; the layout editor
+  hides the panel body). The GATE (`undo_blocker`) refuses — false + trace log — while a move session, any
+  drag, a vector-transform session, the layout editor, or a load / save / render job is in flight
+  (the same work `maybe_reproject_from_doc_version` backs off for). The doc applies and PERSISTS the
+  step itself; the tab only re-projects the step's page (removing the runtime of a text layer the step
+  deleted, since a re-projection never drops runtimes) and never persists it again. Before the undo,
+  live text geometry of every current page is reconciled into the doc so the re-projection cannot drop
+  an unrecorded deferred edit.
+- Text mask clip is doc-owned for re-projection: `sync_from_doc` projects a stored `Some(mask_clip)`
+  onto an existing runtime (the menu toggle writes the doc at once).
 
 ## Contracts and invariants
 
@@ -971,6 +1032,17 @@ registry to `draw`. Everything is declared in `tab/input.rs` (ids are persistenc
   family is `tab/create_upload.rs::editor_font_family_name(identity, content id, face)`, a pure
   hash of its key; `widgets::font_preview::combo_font_family_name` is the same pattern for the
   panel combos (a distinct prefix — the two content discriminants are different quantities).
+- **Transformation layers** (`tab/transform_layer/`, its `MODULE_README.md` holds the contracts):
+  every settled placement of a text or raster goes through `LayerDoc::set_layer_placement` with
+  `transform_layer::placement_intent` (a bound, warp-enabled layer's mesh is the binding's cache;
+  dropping a layer on a transformation layer binds it, dragging it off unbinds it); the runtime's
+  `NodeGeometry` and `undo::same_geometry` carry the binding; the raw reconcile funnels and the
+  visibility limit skip bound layers; a bound layer moves in flat space
+  (`TypingLayerMoveBase::Surface`). A bound, warp-enabled layer is clipped by the layer's outline on
+  the canvas and in PNG / PSD export.
+- **Clips never fall back to the unclipped layer.** A layer with no pixel inside the page mask (mask
+  clip on) or its transformation layer's outline is drawn and exported EMPTY; a page whose mask has
+  no painted pixel clips nothing (`TypingMaskLayer::page_mask_active`).
 - **Layer move: ONE primitive, two input sources, two layer kinds** (`tab/move_layer.rs`). Translating
   a layer — text/image overlay or raster, by pointer drag or by the nudge commands — is a single *move session*
   (`TypingLayerMoveSession`, at most one open). Nothing else may move a layer: rotation, deform-handle,
@@ -1021,9 +1093,11 @@ registry to `draw`. Everything is declared in `tab/input.rs` (ids are persistenc
   - **Per-frame effects are live; the disk write is deferred and happens once per GESTURE.** During the
     gesture the primitive invalidates the moved layer's mask clip (overlay: geometry-changed mark;
     raster: `clipped_image = None`, no doc round-trip) and re-runs the overlay visibility limit. On
-    settle an overlay re-binds its centering frame, flushes a stale texture and only
+    settle an overlay re-binds its centering frame, flushes a stale texture, pushes its settled
+    geometry into the doc synchronously (`commit_overlay_geometry`: brief lock, no I/O) and
     `mark_placement_save_dirty`s; a raster dispatches exactly one `persist_raster_transform_deferred`
-    or `persist_raster_deform_deferred` for the whole gesture. No move performs a synchronous
+    or `persist_raster_deform_deferred` (through `persist_raster_geometry_recorded`) for the whole
+    gesture. Either records ONE `Geometry` undo step (see "Undo"). No move performs a synchronous
     `layers.json` write on the GUI thread. Both deferred persists RETURN a `RasterPersistDispatch`
     for the same reason `request_overlay_placement_save` does: the settle retires the gesture, so it
     may not read an unscheduled write as success. Two things decide that verdict, and BOTH are
@@ -1169,12 +1243,16 @@ registry to `draw`. Everything is declared in `tab/input.rs` (ids are persistenc
   after `draw_entries` has been consumed so no stale index can survive. The change lands one frame
   later; durability is unchanged, since both paths still dispatch their eager structural save.
 - **No re-projection may run while a runtime holds text geometry the doc does not have**
-  (`tab/doc_layers.rs::reconcile_page_text_geometry_into_doc`). A settled text drag lives ONLY in the
-  runtime: `settle_layer_move`'s overlay branch marks the deferred placement save and writes nothing to
-  the doc (a doc write per gesture would cost a whole-page re-projection). Any structural edit routed to
-  the doc before that deferred save lands re-projects the page and overwrites the runtime's
-  center/angle/scale/deform from the STALE node — silently undoing the drag, which the eager structural
-  save then makes permanent. The reconcile pushes the page's live text geometry into the doc FIRST, and
+  (`tab/doc_layers.rs::reconcile_page_text_geometry_into_doc`). A settled gesture reaches the doc at its
+  settle (see "Undo"), but the DEFERRED non-gesture placement edits (the visibility-limit clamp, the
+  centering reconcile) still live only in the runtime until the deferred text save. Any structural edit
+  routed to the doc before that save lands re-projects the page and would overwrite the runtime's
+  center/angle/scale/deform from the STALE node — silently reverting the edit, which the eager
+  structural save then makes permanent. The reconcile pushes the page's live text geometry into the doc
+  FIRST — but only while the page's projection is current: a stale projection (a PS-tab edit or a doc
+  undo not projected yet) is re-projected BEFORE the reconcile, because then the doc wins (ARCHITECTURE
+  §12; `undo.rs::projection_stale`; `sync_overlay_state_into_doc` skips such a page likewise). The
+  reconcile
   it has exactly two call sites, which together cover every path: `route_to_doc_reporting` (the funnel
   every structural doc edit passes through — delete, duplicate, ▲▼, raster transform/deform/mask-clip,
   effects) and `persist_current_page_rasters` (which writes doc→disk WITHOUT the funnel, and is the
@@ -1237,6 +1315,15 @@ registry to `draw`. Everything is declared in `tab/input.rs` (ids are persistenc
 - Deformation is represented by a high-resolution page-space mesh. Perspective, bend,
   frame, grid, and brush tools edit the shared mesh rather than storing separate tool
   parameters as persistent transform state.
+- Mesh DENSITY is an edit-mode property, not a storage property. A stored mesh of any valid density
+  (`cols, rows >= 2`) is loaded, drawn (egui triangle mesh), mask-clipped, flattened and exported at
+  its stored density, through the shared `MeshGrid` sampler. Only entering a TEXT overlay's own
+  transform mode (`ensure_overlay_deform_mesh`) resamples it to the edit grid
+  (`ms_models::layer_model::geometry::DEFORM_EDIT_GRID`, 13×13) via `normalize_deform_mesh_resolution`;
+  a raster's perspective mode edits its stored mesh's corners at the stored density
+  (`ensure_raster_deform_mesh` never resamples). The edit
+  grid and the out-of-page UV allowance (`MAX_OUT_OF_BOUNDS_UV`) are the geometry owner's constants,
+  shared with the legacy overlay codec.
 - On-canvas transform mode has TWO independent kinds that COMPOSE (`transform_mode_kind`,
   gated by `transform_mode_overlay_idx`): RASTER edits the runtime `deform_mesh` (post-process,
   baked on top of the PNG — legacy path, unchanged), while VECTOR edits a transient working mesh

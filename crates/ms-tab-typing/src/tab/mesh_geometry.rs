@@ -37,6 +37,10 @@ Key enums:
 - TypingLayerRow
 
 Notes:
+Layer geometry is the shared owner's (`ms_models::layer_model::geometry`): the bilinear sampler
+(`MeshGrid`; `sample_deform_mesh_page_px_for_size` and `sample_points_norm_bilinear` add only their
+fallbacks and page clamp) and the quad homography expansion (`deform_mesh_from_quad` adds the UV clamp
+and page scaling). `default_overlay_quad_scene` stays here as scene-space display math.
 Extracted verbatim from `tab.rs`. Free fns and enums are `pub(super)` so `tab.rs`
 and sibling submodules of `tab` can use them. `PageView` is
 `pub(crate)` and re-exported by `tab.rs` so the sibling `mask.rs`
@@ -877,9 +881,48 @@ fn build_textured_deform_mesh(
     Some(mesh)
 }
 
+/// Test fixture: a `cols × rows` control grid (row-major, page px) over the box `origin + size`,
+/// bowed downward in the middle (a parabola in `tu`) so a resample to another density moves its
+/// interior points. Every coordinate is a multiple of 1/64 (exact in f32 and through JSON).
+#[cfg(test)]
+pub(super) fn bowed_grid_points(cols: usize, rows: usize, origin: [f32; 2], size: [f32; 2]) -> Vec<[f32; 2]> {
+    let mut points = Vec::with_capacity(cols * rows);
+    for row in 0..rows {
+        for col in 0..cols {
+            let tu = col as f32 / (cols - 1) as f32;
+            let tv = row as f32 / (rows - 1) as f32;
+            let bow = 4.0 * tu * (1.0 - tu) * size[1] * 0.25;
+            let quantize = |v: f32| (v * 64.0).round() / 64.0;
+            points.push([quantize(origin[0] + size[0] * tu), quantize(origin[1] + size[1] * tv + bow)]);
+        }
+    }
+    points
+}
+
 #[cfg(test)]
 mod mesh_tint_tests {
     use super::*;
+
+    /// The egui triangle mesh of a stored mesh is built at the STORED density (B4: no resample on
+    /// load or draw): a 33×33 grid yields 33×33 vertices at the grid's own positions with the layer
+    /// UV `(col / 32, row / 32)`, and two triangles per cell.
+    #[test]
+    fn build_textured_deform_mesh_draws_a_dense_grid_at_its_own_density() {
+        let (cols, rows) = (33usize, 33usize);
+        let scene: Vec<Pos2> = bowed_grid_points(cols, rows, [10.0, 20.0], [320.0, 160.0])
+            .into_iter()
+            .map(|p| Pos2::new(p[0], p[1]))
+            .collect();
+        let mesh = build_textured_deform_mesh(egui::TextureId::default(), &scene, cols, rows, Color32::WHITE)
+            .expect("a 33x33 grid is non-degenerate");
+        assert_eq!(mesh.vertices.len(), cols * rows);
+        assert_eq!(mesh.indices.len(), (cols - 1) * (rows - 1) * 2 * 3);
+        for (col, row) in [(0usize, 0usize), (32, 0), (16, 16), (7, 25), (32, 32)] {
+            let vertex = mesh.vertices[row * cols + col];
+            assert_eq!(vertex.pos, scene[row * cols + col], "({col}, {row}) position");
+            assert_eq!(vertex.uv, Pos2::new(col as f32 / 32.0, row as f32 / 32.0), "({col}, {row}) uv");
+        }
+    }
 
     #[test]
     fn build_textured_deform_mesh_applies_tint_to_every_vertex() {
@@ -1143,12 +1186,14 @@ pub fn text_preview_label(text: &str, max_chars: usize) -> String {
     prefix
 }
 
-/// One row in the unified "Слои страницы" list: a text/image overlay (index into `self.overlays`) or a
-/// raster (index into `raster_layers_by_page[page]`).
+/// One row in the unified "Слои страницы" list: a text/image overlay (index into `self.overlays`), a
+/// raster (index into `raster_layers_by_page[page]`) or a transformation layer (index into the page's
+/// projected transformation layers, `TypingTransformLayerState::page_surfaces`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TypingLayerRow {
     Overlay(usize),
     Raster(usize),
+    Surface(usize),
 }
 
 /// Orders the page's layer rows for the «Слои» panel TOP-first, as exactly the canvas composite order
@@ -1969,12 +2014,8 @@ pub(super) fn default_overlay_deform_mesh(
     overlay: &TypingOverlayRuntime,
     view: PageView,
 ) -> TypingOverlayDeformMesh {
-    deform_mesh_from_quad(
-        default_overlay_quad_uv(overlay, view),
-        TEXT_OVERLAY_DEFORM_SURFACE_COLS,
-        TEXT_OVERLAY_DEFORM_SURFACE_ROWS,
-        view.page_size_px(),
-    )
+    let [cols, rows] = DEFORM_EDIT_GRID;
+    deform_mesh_from_quad(default_overlay_quad_uv(overlay, view), cols, rows, view.page_size_px())
 }
 
 pub(super) fn default_deform_mesh_for_page(
@@ -1992,8 +2033,8 @@ pub(super) fn default_deform_mesh_for_page(
             angle_deg,
             page_size,
         ),
-        TEXT_OVERLAY_DEFORM_SURFACE_COLS,
-        TEXT_OVERLAY_DEFORM_SURFACE_ROWS,
+        DEFORM_EDIT_GRID[0],
+        DEFORM_EDIT_GRID[1],
         page_size,
     )
 }
@@ -2004,57 +2045,50 @@ pub(super) fn deform_mesh_from_quad(
     rows: usize,
     page_size: [usize; 2],
 ) -> TypingOverlayDeformMesh {
-    let mut points_px = Vec::with_capacity(cols.saturating_mul(rows));
-    for row in 0..rows {
-        let tv = row as f32 / (rows - 1) as f32;
-        for col in 0..cols {
-            let tu = col as f32 / (cols - 1) as f32;
-            points_px.push(uv_to_page_px(
-                projective_quad_uv(quad_uv, tu, tv),
-                page_size,
-            ));
-        }
-    }
-    TypingOverlayDeformMesh::new(cols, rows, points_px, page_size).unwrap_or_else(|| {
-        TypingOverlayDeformMesh {
+    // The homography expansion is the geometry owner's; the UV clamp + page scaling and the page
+    // clamp of `TypingOverlayDeformMesh::new` are this runtime's.
+    ms_models::layer_model::geometry::projective_mesh_points(quad_uv, cols, rows)
+        .and_then(|points_uv| {
+            let points_px = points_uv.into_iter().map(|uv| uv_to_page_px(uv, page_size)).collect();
+            TypingOverlayDeformMesh::new(cols, rows, points_px, page_size)
+        })
+        .unwrap_or_else(|| TypingOverlayDeformMesh {
             cols: 2,
             rows: 2,
             points_px: quad_uv
                 .into_iter()
                 .map(|point| uv_to_page_px(point, page_size))
                 .collect(),
-        }
-    })
+        })
 }
 
+/// Resamples `mesh` onto the edit grid ([`DEFORM_EDIT_GRID`]) through the shared bilinear sampler,
+/// clamped to `page_size`; a mesh already at the edit density is returned unchanged (cloned).
+///
+/// Called ONLY where a text overlay enters its own transform mode (`ensure_overlay_deform_mesh`;
+/// a raster's corner-only perspective mode keeps its stored density): mesh density is an edit-mode property, so the load path, drawing
+/// and export keep a stored mesh at its own density. A grid that cannot be rebuilt (unreachable for
+/// a validated mesh) falls back to a unit default mesh.
 pub(super) fn normalize_deform_mesh_resolution(
     mesh: &TypingOverlayDeformMesh,
     page_size: [usize; 2],
 ) -> TypingOverlayDeformMesh {
-    if mesh.cols == TEXT_OVERLAY_DEFORM_SURFACE_COLS
-        && mesh.rows == TEXT_OVERLAY_DEFORM_SURFACE_ROWS
-    {
+    let [cols, rows] = DEFORM_EDIT_GRID;
+    if mesh.cols == cols && mesh.rows == rows {
         return mesh.clone();
     }
 
-    let mut points_px = Vec::with_capacity(
-        TEXT_OVERLAY_DEFORM_SURFACE_COLS.saturating_mul(TEXT_OVERLAY_DEFORM_SURFACE_ROWS),
-    );
-    for row in 0..TEXT_OVERLAY_DEFORM_SURFACE_ROWS {
-        let tv = row as f32 / (TEXT_OVERLAY_DEFORM_SURFACE_ROWS - 1) as f32;
-        for col in 0..TEXT_OVERLAY_DEFORM_SURFACE_COLS {
-            let tu = col as f32 / (TEXT_OVERLAY_DEFORM_SURFACE_COLS - 1) as f32;
+    let mut points_px = Vec::with_capacity(cols.saturating_mul(rows));
+    for row in 0..rows {
+        let tv = row as f32 / (rows - 1) as f32;
+        for col in 0..cols {
+            let tu = col as f32 / (cols - 1) as f32;
             points_px.push(sample_deform_mesh_page_px_for_size(mesh, tu, tv, page_size));
         }
     }
 
-    TypingOverlayDeformMesh::new(
-        TEXT_OVERLAY_DEFORM_SURFACE_COLS,
-        TEXT_OVERLAY_DEFORM_SURFACE_ROWS,
-        points_px,
-        page_size,
-    )
-    .unwrap_or_else(|| default_deform_mesh_for_page([0.5, 0.5], [1, 1], 1.0, 0.0, [1, 1]))
+    TypingOverlayDeformMesh::new(cols, rows, points_px, page_size)
+        .unwrap_or_else(|| default_deform_mesh_for_page([0.5, 0.5], [1, 1], 1.0, 0.0, [1, 1]))
 }
 
 pub(super) fn scene_mesh_points(mesh: &TypingOverlayDeformMesh, view: PageView) -> Vec<Pos2> {
@@ -2108,17 +2142,6 @@ pub(super) fn clamp_page_point(point: [f32; 2], page_size: [usize; 2]) -> [f32; 
     [
         clamp_overlay_page_coord(point[0], page_size[0]),
         clamp_overlay_page_coord(point[1], page_size[1]),
-    ]
-}
-
-pub(super) fn clamp_quad_uv(quad: [[f32; 2]; 4]) -> [[f32; 2]; 4] {
-    quad.map(clamp_uv_point)
-}
-
-pub(super) fn clamp_uv_point(point: [f32; 2]) -> [f32; 2] {
-    [
-        clamp_overlay_uv_coord(point[0]),
-        clamp_overlay_uv_coord(point[1]),
     ]
 }
 
@@ -2188,30 +2211,24 @@ pub(super) fn sample_deform_mesh_page_px(mesh: &TypingOverlayDeformMesh, tu: f32
     sample_deform_mesh_page_px_for_size(mesh, tu, tv, mesh_page_size_hint(mesh))
 }
 
+/// Bilinear sample of the runtime mesh at grid parameter `(tu, tv)` (each clamped to `[0, 1]`),
+/// clamped to the overlay page bounds of `page_size` (the runtime's own policy). The bilinear core
+/// is the shared owner's (`ms_models::layer_model::geometry::MeshGrid::sample`). A degenerate grid
+/// (fewer than 2 columns or rows, or fewer points than `cols * rows`) samples the fixed `[0.5, 0.5]`.
 pub(super) fn sample_deform_mesh_page_px_for_size(
     mesh: &TypingOverlayDeformMesh,
     tu: f32,
     tv: f32,
     page_size: [usize; 2],
 ) -> [f32; 2] {
-    if mesh.cols < 2 || mesh.rows < 2 {
-        return [0.5, 0.5];
-    }
-    let u = tu.clamp(0.0, 1.0) * (mesh.cols - 1) as f32;
-    let v = tv.clamp(0.0, 1.0) * (mesh.rows - 1) as f32;
-    let col0 = u.floor().clamp(0.0, (mesh.cols - 2) as f32) as usize;
-    let row0 = v.floor().clamp(0.0, (mesh.rows - 2) as f32) as usize;
-    let col1 = (col0 + 1).min(mesh.cols - 1);
-    let row1 = (row0 + 1).min(mesh.rows - 1);
-    let local_u = u - col0 as f32;
-    let local_v = v - row0 as f32;
-    let quad = [
-        mesh.point(col0, row0),
-        mesh.point(col1, row0),
-        mesh.point(col1, row1),
-        mesh.point(col0, row1),
-    ];
-    clamp_page_point(bilinear_quad_page_px(quad, local_u, local_v), page_size)
+    // Only the first `cols * rows` points are the grid: a struct-literal mesh built from an
+    // unvalidated stored raster `DeformRec` may carry extra points, which sampling has always ignored.
+    let grid = mesh
+        .cols
+        .checked_mul(mesh.rows)
+        .and_then(|count| mesh.points_px.get(..count))
+        .and_then(|points| ms_models::layer_model::geometry::MeshGrid::new(mesh.cols, mesh.rows, points));
+    grid.map_or([0.5, 0.5], |grid| clamp_page_point(grid.sample(tu, tv), page_size))
 }
 
 pub(super) fn sample_deform_mesh_uv(
@@ -2574,43 +2591,6 @@ pub(super) fn normalize_or_zero_scene(v: Vec2) -> Vec2 {
 }
 
 
-pub(super) fn projective_quad_uv(quad_uv: [[f32; 2]; 4], tu: f32, tv: f32) -> [f32; 2] {
-    let p0 = quad_uv[0];
-    let p1 = quad_uv[1];
-    let p2 = quad_uv[2];
-    let p3 = quad_uv[3];
-
-    let a1 = p2[0] - p1[0];
-    let b1 = p2[0] - p3[0];
-    let c1 = p1[0] + p3[0] - p0[0] - p2[0];
-    let a2 = p2[1] - p1[1];
-    let b2 = p2[1] - p3[1];
-    let c2 = p1[1] + p3[1] - p0[1] - p2[1];
-    let det = a1 * b2 - a2 * b1;
-
-    if det.abs() <= 1e-6 {
-        return export_bilinear_quad_uv(quad_uv, tu, tv);
-    }
-
-    let g = (c1 * b2 - c2 * b1) / det;
-    let h = (a1 * c2 - a2 * c1) / det;
-
-    let a = p1[0] * (g + 1.0) - p0[0];
-    let b = p3[0] * (h + 1.0) - p0[0];
-    let c = p0[0];
-    let d = p1[1] * (g + 1.0) - p0[1];
-    let e = p3[1] * (h + 1.0) - p0[1];
-    let f = p0[1];
-
-    let u = tu.clamp(0.0, 1.0);
-    let v = tv.clamp(0.0, 1.0);
-    let denom = g * u + h * v + 1.0;
-    if denom.abs() <= 1e-6 {
-        return export_bilinear_quad_uv(quad_uv, u, v);
-    }
-    [(a * u + b * v + c) / denom, (d * u + e * v + f) / denom]
-}
-
 pub(super) fn deform_mesh_bounds(mesh_scene: &[Pos2]) -> Rect {
     let Some(first) = mesh_scene.first().copied() else {
         return Rect::NOTHING;
@@ -2654,11 +2634,11 @@ pub(super) fn rotate_mesh_scene(mesh_scene: &[Pos2], center: Pos2, angle_rad: f3
 }
 
 pub(super) fn overlay_uv_min() -> f32 {
-    -TEXT_OVERLAY_MAX_OUT_OF_BOUNDS_UV
+    -MAX_OUT_OF_BOUNDS_UV
 }
 
 pub(super) fn overlay_uv_max() -> f32 {
-    1.0 + TEXT_OVERLAY_MAX_OUT_OF_BOUNDS_UV
+    1.0 + MAX_OUT_OF_BOUNDS_UV
 }
 
 pub(super) fn clamp_overlay_uv_coord(value: f32) -> f32 {
@@ -2752,7 +2732,7 @@ pub(super) fn vector_footprint_local_uv(
 
 /// Bilinearly sample a stored `points_norm` grid (row-major, `cols*rows`) at identity coords
 /// `(u, v)` in `[0, 1]`, returning the WARPED normalized position at that identity location. Used to
-/// resample a stored warp of arbitrary resolution onto the fixed 13x13 working lattice. Clamps
+/// resample a stored warp of arbitrary resolution onto the edit-grid working lattice. Clamps
 /// out-of-range and returns `(u, v)` unchanged for a degenerate grid. Pure.
 pub(super) fn sample_points_norm_bilinear(
     points_norm: &[[f32; 2]],
@@ -2761,21 +2741,134 @@ pub(super) fn sample_points_norm_bilinear(
     u: f32,
     v: f32,
 ) -> [f32; 2] {
-    if cols < 2 || rows < 2 || points_norm.len() != cols.saturating_mul(rows) {
-        return [u, v];
+    // The bilinear core is the shared mesh sampler (`MeshGrid::sample`); the identity fallback for
+    // a degenerate grid is this lattice's own.
+    ms_models::layer_model::geometry::MeshGrid::new(cols, rows, points_norm)
+        .map_or([u, v], |grid| grid.sample(u, v))
+}
+
+/// Characterization of the typing sampler's contract around the shared owner
+/// (`ms_models::layer_model::geometry`): the bilinear core is the owner's, pinned bit-exact there;
+/// the page clamp and the degenerate-grid fallback are this runtime's own policy.
+#[cfg(test)]
+mod sampler_characterization_tests {
+    use super::*;
+
+    fn mesh_13_points() -> Vec<[f32; 2]> {
+        let mut points = Vec::new();
+        for r in 0..13usize {
+            for c in 0..13usize {
+                points.push([
+                    120.0 + c as f32 * 37.25 + (r * r) as f32 * 0.75,
+                    64.0 + r as f32 * 41.5 + (c * r) as f32 * 0.3125 + (c * c) as f32 * 0.125,
+                ]);
+            }
+        }
+        points
     }
-    let gx = (u.clamp(0.0, 1.0) * (cols - 1) as f32).clamp(0.0, (cols - 1) as f32);
-    let gy = (v.clamp(0.0, 1.0) * (rows - 1) as f32).clamp(0.0, (rows - 1) as f32);
-    let j0 = (gx.floor() as usize).min(cols - 2);
-    let i0 = (gy.floor() as usize).min(rows - 2);
-    let fx = (gx - j0 as f32).clamp(0.0, 1.0);
-    let fy = (gy - i0 as f32).clamp(0.0, 1.0);
-    let p00 = points_norm[i0 * cols + j0];
-    let p10 = points_norm[i0 * cols + j0 + 1];
-    let p01 = points_norm[(i0 + 1) * cols + j0];
-    let p11 = points_norm[(i0 + 1) * cols + j0 + 1];
-    [
-        lerp(lerp(p00[0], p10[0], fx), lerp(p01[0], p11[0], fx), fy),
-        lerp(lerp(p00[1], p10[1], fx), lerp(p01[1], p11[1], fx), fy),
-    ]
+
+    /// Bits recorded from this sampler before it delegated to the owner (same inputs as the owner's
+    /// `sampler_is_bit_exact_with_the_former_typing_sampler`).
+    #[test]
+    fn typing_sampler_output_is_unchanged() {
+        let page = [4000usize, 4000usize];
+        let mesh = TypingOverlayDeformMesh::new(13, 13, mesh_13_points(), page).expect("valid 13x13");
+        let cases: [([f32; 2], [u32; 2]); 5] = [
+            ([0.0, 0.0], [0x42f00000, 0x42800000]),
+            ([0.123, 0.987], [0x438c251f, 0x440c52b9]),
+            ([0.618_034, 0.381_966_1], [0x43ce19a9, 0x4387dfbd]),
+            ([-0.2, 0.4], [0x43096666, 0x4383999a]),
+            ([0.95, 1.25], [0x44232999, 0x441b419a]),
+        ];
+        for (tuv, want) in cases {
+            let got = sample_deform_mesh_page_px_for_size(&mesh, tuv[0], tuv[1], page);
+            assert_eq!([got[0].to_bits(), got[1].to_bits()], want, "{tuv:?}");
+        }
+        let quad = TypingOverlayDeformMesh::new(2, 2, vec![[10.5, 20.25], [300.75, 15.0], [5.0, 400.5], [310.0, 390.0]], page)
+            .expect("valid 2x2");
+        let got = sample_deform_mesh_page_px_for_size(&quad, 0.333, 0.25, page);
+        assert_eq!([got[0].to_bits(), got[1].to_bits()], [0x42d6032b, 0x42e24120]);
+    }
+
+    /// The sampled point is clamped to the overlay page bounds, and a degenerate grid samples the
+    /// fixed `[0.5, 0.5]` fallback.
+    #[test]
+    fn typing_sampler_keeps_its_page_clamp_and_degenerate_fallback() {
+        let page = [100usize, 100usize];
+        // Built with a struct literal to skip `new`'s per-point clamp, so the SAMPLE clamp is observable.
+        let mesh = TypingOverlayDeformMesh {
+            cols: 2,
+            rows: 2,
+            points_px: vec![[-150.0, -150.0], [250.0, -150.0], [-150.0, 250.0], [250.0, 250.0]],
+        };
+        assert_eq!(sample_deform_mesh_page_px_for_size(&mesh, 0.0, 0.0, page), clamp_page_point([-150.0, -150.0], page));
+        assert_ne!(clamp_page_point([-150.0, -150.0], page), [-150.0, -150.0]);
+        assert_eq!(sample_deform_mesh_page_px_for_size(&mesh, 1.0, 1.0, page), clamp_page_point([250.0, 250.0], page));
+        assert_eq!(sample_deform_mesh_page_px_for_size(&mesh, 0.5, 0.5, page), [50.0, 50.0]);
+        let degenerate = TypingOverlayDeformMesh { cols: 1, rows: 3, points_px: vec![[1.0, 2.0]; 3] };
+        assert_eq!(sample_deform_mesh_page_px_for_size(&degenerate, 0.3, 0.3, page), [0.5, 0.5]);
+    }
+
+    fn bits(p: [f32; 2]) -> [u32; 2] {
+        [p[0].to_bits(), p[1].to_bits()]
+    }
+
+    /// The default (un-deformed) overlay quad in page UV and its 13×13 projective mesh, recorded
+    /// before both delegated to `ms_models::layer_model::geometry`: unrotated, 90° with scale 2, an
+    /// arbitrary rotation, a clamped off-page placement, and the scale floor + sub-EPSILON angle skip.
+    #[test]
+    fn default_overlay_mesh_output_is_unchanged() {
+        type Case = ([f32; 2], [usize; 2], f32, f32, [usize; 2], [[u32; 2]; 4], [[u32; 2]; 5]);
+        let cases: [Case; 5] = [
+            (
+                [500.5, 700.25], [301, 157], 1.0, 0.0, [1200, 1800],
+                [[0x3e955555, 0x3eb0da74], [0x3f0ae148, 0x3eb0da74], [0x3f0ae148, 0x3edd82d8], [0x3e955555, 0x3edd82d8]],
+                [[0x43af0000, 0x441b7000], [0x43bb8aaa, 0x441eb555], [0x43fa4000, 0x442f1000], [0x440ff000, 0x44325555], [0x4422c000, 0x4442b000]],
+            ),
+            (
+                [500.5, 700.25], [301, 157], 2.0, 90.0, [1200, 1800],
+                [[0x3f0c4444, 0x3e6320ff], [0x3f0c4444, 0x3f0e6666], [0x3e928f5c, 0x3f0e6666], [0x3e928f5c, 0x3e6320ff]],
+                [[0x44246000, 0x43c7a000], [0x441dd556, 0x43e0b556], [0x43fa4000, 0x442f1000], [0x43ed2aaa, 0x4454afff], [0x43abc000, 0x447a4fff]],
+            ),
+            (
+                [1234.75, 88.5], [640, 96], 0.85, 40.107, [1500, 900],
+                [[0x3f33b622, 0xbe062e5d], [0x3f7ab8b4, 0x3e844764], [0x3f71bff8, 0x3ea7c8ad], [0x3f2abd66, 0xbd7caf28]],
+                [[0x44839fe6, 0xc2ebdd7f], [0x44876940, 0xc2a70dea], [0x449a5800, 0x42b10003], [0x44a6cc6a, 0x4335507f], [0x44b1101a, 0x43937760]],
+            ),
+            (
+                [10.0, 10.0], [33, 77], 1.5, -143.24, [200, 300],
+                [[0xbcc1dbae, 0x3e729d3c], [0xbe63468d, 0x3e0d7f66], [0x3dfd43b8, 0xbe2e58f7], [0x3ea4d67a, 0xbd927644]],
+                [[0xc09773a0, 0x428e2821], [0xc011c0b4, 0x42739837], [0x41200002, 0x411fffff], [0x40bb1263, 0xc0a3beec], [0x41c5dce9, 0xc24c5043]],
+            ),
+            (
+                [300.0, 300.0], [100, 50], 0.005, 1e-8, [600, 600],
+                [[0x3eff92c6, 0x3effc963], [0x3f00369d, 0x3effc963], [0x3f00369d, 0x3f001b4f], [0x3eff92c6, 0x3f001b4f]],
+                [[0x4395c000, 0x4395e000], [0x4395caaa, 0x4395e555], [0x4395ffff, 0x43960001], [0x43961fff, 0x43960556], [0x43964000, 0x43962003]],
+            ),
+        ];
+        for (center, size, scale, deg, page, want_quad, want_mesh) in cases {
+            assert_eq!(default_quad_uv_for_page(center, size, scale, deg, page).map(bits), want_quad, "{center:?} {deg}");
+            let mesh = default_deform_mesh_for_page(center, size, scale, deg, page);
+            assert_eq!((mesh.cols, mesh.rows), (13, 13));
+            let got = [0usize, 14, 84, 100, 168].map(|i| bits(mesh.points_px[i]));
+            assert_eq!(got, want_mesh, "{center:?} {deg}");
+        }
+    }
+
+    /// The vector-warp lattice sampler, bit-exact with the mesh sampler on the same grid (bits recorded
+    /// before it delegated), and its own identity fallback for a degenerate grid.
+    #[test]
+    fn vector_lattice_sampler_output_is_unchanged() {
+        let points = mesh_13_points();
+        let cases: [([f32; 2], [u32; 2]); 4] = [
+            ([0.123, 0.987], [0x438c251f, 0x440c52b9]),
+            ([0.618_034, 0.381_966_1], [0x43ce19a9, 0x4387dfbd]),
+            ([-0.2, 0.4], [0x43096666, 0x4383999a]),
+            ([0.95, 1.25], [0x44232999, 0x441b419a]),
+        ];
+        for (tuv, want) in cases {
+            assert_eq!(bits(sample_points_norm_bilinear(&points, 13, 13, tuv[0], tuv[1])), want, "{tuv:?}");
+        }
+        assert_eq!(sample_points_norm_bilinear(&points, 13, 12, 0.4, 0.6), [0.4, 0.6]);
+    }
 }

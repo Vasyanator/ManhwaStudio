@@ -1333,6 +1333,10 @@ pub(super) fn blend_source_over(dst: &mut [u8], src: &[u8]) {
     dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
+/// The default (un-deformed) overlay quad in page UV, clockwise TL, TR, BR, BL: the geometry owner's
+/// `footprint_quad_uv` under this tab's overlay policy — centre clamped to the overlay page bounds,
+/// scale floored at 0.01, an angle within `f32::EPSILON` degrees of zero not applied, corners clamped
+/// to the overlay out-of-page UV allowance.
 pub(super) fn default_quad_uv_for_page(
     center_page_px: [f32; 2],
     overlay_size_px: [usize; 2],
@@ -1340,52 +1344,21 @@ pub(super) fn default_quad_uv_for_page(
     angle_deg: f32,
     page_size: [usize; 2],
 ) -> [[f32; 2]; 4] {
-    let page_w = page_size[0].max(1) as f32;
-    let page_h = page_size[1].max(1) as f32;
-    let center_scene = clamp_page_point(center_page_px, page_size);
-    let half_w = overlay_size_px[0] as f32 * user_scale.max(0.01) * 0.5;
-    let half_h = overlay_size_px[1] as f32 * user_scale.max(0.01) * 0.5;
-    let mut quad_scene = [
-        [center_scene[0] - half_w, center_scene[1] - half_h],
-        [center_scene[0] + half_w, center_scene[1] - half_h],
-        [center_scene[0] + half_w, center_scene[1] + half_h],
-        [center_scene[0] - half_w, center_scene[1] + half_h],
-    ];
-    if angle_deg.abs() > f32::EPSILON {
-        let angle = angle_deg.to_radians();
-        let (sin_a, cos_a) = angle.sin_cos();
-        for point in &mut quad_scene {
-            let dx = point[0] - center_scene[0];
-            let dy = point[1] - center_scene[1];
-            point[0] = center_scene[0] + dx * cos_a - dy * sin_a;
-            point[1] = center_scene[1] + dx * sin_a + dy * cos_a;
-        }
-    }
-
-    let quad_uv = quad_scene.map(|point| [point[0] / page_w, point[1] / page_h]);
-    clamp_quad_uv(quad_uv)
+    let center = clamp_page_point(center_page_px, page_size);
+    let rotation = if angle_deg.abs() > f32::EPSILON { angle_deg.to_radians() } else { 0.0 };
+    let transform = ms_models::layer_model::manifest::TransformRec {
+        cx: center[0],
+        cy: center[1],
+        rotation,
+        scale: user_scale.max(0.01),
+    };
+    ms_models::layer_model::geometry::footprint_quad_uv(&transform, overlay_size_px, page_size, MAX_OUT_OF_BOUNDS_UV)
 }
 
-pub(super) fn export_bilinear_quad_uv(quad_uv: [[f32; 2]; 4], tu: f32, tv: f32) -> [f32; 2] {
-    let t = tu.clamp(0.0, 1.0);
-    let v = tv.clamp(0.0, 1.0);
-    let top_u = quad_uv[0][0] + (quad_uv[1][0] - quad_uv[0][0]) * t;
-    let top_v = quad_uv[0][1] + (quad_uv[1][1] - quad_uv[0][1]) * t;
-    let bot_u = quad_uv[3][0] + (quad_uv[2][0] - quad_uv[3][0]) * t;
-    let bot_v = quad_uv[3][1] + (quad_uv[2][1] - quad_uv[3][1]) * t;
-    [top_u + (bot_u - top_u) * v, top_v + (bot_v - top_v) * v]
-}
-
-pub(super) fn bilinear_quad_page_px(quad_px: [[f32; 2]; 4], tu: f32, tv: f32) -> [f32; 2] {
-    let t = tu.clamp(0.0, 1.0);
-    let v = tv.clamp(0.0, 1.0);
-    let top_x = quad_px[0][0] + (quad_px[1][0] - quad_px[0][0]) * t;
-    let top_y = quad_px[0][1] + (quad_px[1][1] - quad_px[0][1]) * t;
-    let bot_x = quad_px[3][0] + (quad_px[2][0] - quad_px[3][0]) * t;
-    let bot_y = quad_px[3][1] + (quad_px[2][1] - quad_px[3][1]) * t;
-    [top_x + (bot_x - top_x) * v, top_y + (bot_y - top_y) * v]
-}
-
+/// The export form of `TypingMaskLayer::clip_overlay_rgba_if_needed`: straight `overlay_rgba` clipped
+/// against `mask` through the layer's page mesh. `Some` with the clipped pixels even when none
+/// survived (the layer exports EMPTY); `None` when the mask has no painted pixel or the shapes do not
+/// match (the layer exports unclipped).
 pub(super) fn export_clip_overlay_rgba_if_needed(
     mask: &TypingMaskExportPage,
     overlay_size: [usize; 2],
@@ -1398,12 +1371,12 @@ pub(super) fn export_clip_overlay_rgba_if_needed(
     if overlay_rgba.len() != overlay_size[0] * overlay_size[1] * 4 {
         return None;
     }
-    if mask.width == 0 || mask.height == 0 || mask.data.len() != mask.width * mask.height {
+    // A page whose mask has no painted pixel clips nothing (a cleared mask is no mask).
+    if mask.width == 0 || mask.height == 0 || mask.data.len() != mask.width * mask.height || !mask.data.iter().any(|v| *v > 0) {
         return None;
     }
 
     let mut out = overlay_rgba.to_vec();
-    let mut touched_active = false;
     for y in 0..overlay_size[1] {
         let tv = (y as f32 + 0.5) / overlay_size[1] as f32;
         for x in 0..overlay_size[0] {
@@ -1413,15 +1386,13 @@ pub(super) fn export_clip_overlay_rgba_if_needed(
                 continue;
             }
             let uv = sample_deform_mesh_uv(overlay_deform_mesh, tu, tv, [mask.width, mask.height]);
-            let active = export_sample_mask_active(mask, uv[0], uv[1]);
-            if active {
-                touched_active = true;
-            } else {
+            if !export_sample_mask_active(mask, uv[0], uv[1]) {
                 out[px_idx + 3] = 0;
             }
         }
     }
-    if touched_active { Some(out) } else { None }
+    // Returned even when no pixel survived: a layer fully outside the mask exports EMPTY.
+    Some(out)
 }
 
 pub(super) fn export_sample_mask_active(mask: &TypingMaskExportPage, u: f32, v: f32) -> bool {
@@ -1504,9 +1475,21 @@ impl TypingTextOverlayLayer {
     /// Contract: the caller MUST have made the page resident first (`ensure_raster_layers_for_page`),
     /// because a page's text overlays for migrated/v3 chapters are materialized into `self.overlays`
     /// only on load. Snapshotting before that silently drops their text.
+    /// Test-only: the export builds its snapshots with the job's shared clips (`build_page_job`).
+    #[cfg(test)]
     pub(super) fn export_overlay_snapshots_for_page(
         &self,
         page_idx: usize,
+    ) -> Vec<TypingExportOverlaySnapshot> {
+        self.export_overlay_snapshots_with_clips(page_idx, &self.export_surface_clips(page_idx))
+    }
+
+    /// [`Self::export_overlay_snapshots_for_page`] with the page's transformation-layer outline
+    /// clips already built (shared with the raster snapshots of the same job).
+    fn export_overlay_snapshots_with_clips(
+        &self,
+        page_idx: usize,
+        clips: &HashMap<String, std::sync::Arc<transform_layer::clip::ExportSurfaceClip>>,
     ) -> Vec<TypingExportOverlaySnapshot> {
         let mut snapshots: Vec<TypingExportOverlaySnapshot> = Vec::new();
         for overlay in &self.overlays {
@@ -1533,6 +1516,7 @@ impl TypingTextOverlayLayer {
                 uid: overlay.uid.clone(),
                 group_uid: overlay.group_uid.clone(),
                 visible: overlay.visible,
+                surface_clip: transform_layer::clip::export_surface_clip_for(overlay.surface_binding.as_ref(), clips),
             });
         }
         // Bottom-to-top by the UNIFIED manual band-Z (same as the on-screen draw order), so the export
@@ -1592,6 +1576,7 @@ impl TypingTextOverlayLayer {
         let saved_pending_select = self.pending_select_raster_uid.clone();
 
         self.ensure_raster_layers_for_page(page_idx);
+        let clips = self.export_surface_clips(page_idx);
         let rasters: Vec<TypingExportRasterSnapshot> = self
             .raster_layers_by_page
             .get(&page_idx)
@@ -1608,6 +1593,7 @@ impl TypingTextOverlayLayer {
                         rgba: color_image_to_rgba(&l.image),
                         size_px: l.image.size,
                         mask_clip_enabled: l.mask_clip_enabled,
+                        surface_clip: transform_layer::clip::export_surface_clip_for(l.surface_binding.as_ref(), &clips),
                     })
                     .collect()
             })
@@ -1622,7 +1608,7 @@ impl TypingTextOverlayLayer {
         // The overlay snapshot comes AFTER the residency pass above (ordering fix): the pass
         // (`ensure_raster_layers_for_page` -> `sync_from_doc`) MATERIALIZES the doc's text nodes of a
         // never-visited page into `self.overlays`; snapshotting earlier dropped that text.
-        let overlays = self.export_overlay_snapshots_for_page(page_idx);
+        let overlays = self.export_overlay_snapshots_with_clips(page_idx, &clips);
         Some(TypingExportPageJob {
             page_idx,
             page_path: page.path.clone(),
@@ -1874,6 +1860,9 @@ pub(crate) fn resolve_flatten_input(job: &TypingExportPageJob) -> Result<Flatten
                         transform: l.transform,
                         deform: l.deform,
                         mask_clip_enabled: l.mask_clip.unwrap_or(false),
+                        // The disk fallback projects no transformation layers (known gap: a raster
+                        // flattened from disk exports without its outline clip).
+                        surface_clip: None,
                     })
                     .collect();
                 (Cow::Owned(rasters), Cow::Owned(disk_bands), Cow::Owned(loaded.groups))
@@ -1970,7 +1959,7 @@ pub(crate) fn flatten_page_rgba(input: FlattenPageInput<'_>) -> image::RgbaImage
             FlattenItem::Overlay(i) => {
                 let overlay = &overlays[i];
                 let deform_mesh = export_overlay_deform_mesh_for_page(overlay, [base_w, base_h]);
-                let mut clipped_rgba = export_overlay_clipped_rgba(mask, overlay, &deform_mesh);
+                let mut clipped_rgba = export_overlay_clipped_rgba(mask, overlay, &deform_mesh, [base_w, base_h]);
                 scale_alpha_in_place(&mut clipped_rgba, step.opacity);
                 if let Some(top_left_px) = direct_overlay_blit_top_left_px(overlay) {
                     composite_overlay_at_page_position_over(
@@ -1996,32 +1985,14 @@ pub(crate) fn flatten_page_rgba(input: FlattenPageInput<'_>) -> image::RgbaImage
                 if w == 0 || h == 0 || r.rgba.len() != w * h * 4 {
                     continue;
                 }
-                // Honor the deform mesh when present (matching the canvas), else build the affine quad.
-                let mesh = if let Some(d) = &r.deform {
-                    TypingOverlayDeformMesh {
-                        cols: d.cols,
-                        rows: d.rows,
-                        points_px: d.points_px.clone(),
-                    }
-                } else {
-                    let (s, c) = r.transform.rotation.sin_cos();
-                    let hw = w as f32 * 0.5 * r.transform.scale;
-                    let hh = h as f32 * 0.5 * r.transform.scale;
-                    let rot = |dx: f32, dy: f32| {
-                        [
-                            r.transform.cx + dx * c - dy * s,
-                            r.transform.cy + dx * s + dy * c,
-                        ]
-                    };
-                    // Row-major TL, TR, BL, BR. Construct the mesh directly (not via
-                    // `TypingOverlayDeformMesh::new`) to skip its page clamping — a raster may extend
-                    // off-page.
-                    let points_px = vec![rot(-hw, -hh), rot(hw, -hh), rot(-hw, hh), rot(hw, hh)];
-                    TypingOverlayDeformMesh {
-                        cols: 2,
-                        rows: 2,
-                        points_px,
-                    }
+                // The layer's effective mesh from the one geometry owner: the deform mesh when present
+                // (matching the canvas), else the 2×2 affine quad. Constructed directly (not via
+                // `TypingOverlayDeformMesh::new`) to skip its page clamping — a raster may extend off-page.
+                let effective = ms_models::layer_model::geometry::effective_mesh(&r.transform, r.deform.as_ref(), [w, h]);
+                let mesh = TypingOverlayDeformMesh {
+                    cols: effective.cols,
+                    rows: effective.rows,
+                    points_px: effective.points_px,
                 };
                 // Mask-clip ON → clip the raster to the page mask through its mesh (same as on-screen
                 // `clipped_image` and the text-overlay export clip), so it exports WITHOUT pixels outside
@@ -2034,6 +2005,11 @@ pub(crate) fn flatten_page_rgba(input: FlattenPageInput<'_>) -> image::RgbaImage
                 } else {
                     r.rgba.clone()
                 };
+                // Composed with the mask clip: only the part inside the transformation layer's
+                // outline exports (nothing when no pixel of the raster is inside).
+                if let Some(coverage) = r.surface_clip.as_deref().and_then(|clip| clip.coverage([base_w, base_h])) {
+                    transform_layer::clip::apply_coverage_to_rgba(&mut rgba, [w, h], mesh.cols, mesh.rows, &mesh.points_px, coverage);
+                }
                 scale_alpha_in_place(&mut rgba, step.opacity);
                 composite_overlay_mesh_over_page(base_rgba, [base_w, base_h], &rgba, [w, h], &mesh);
             }
@@ -2056,14 +2032,17 @@ fn scale_alpha_in_place(rgba: &mut [u8], opacity: f32) {
     }
 }
 
-/// Применяет маску обрезки к оверлею, если она включена и доступна; иначе
-/// возвращает исходный RGBA. Общая логика для PNG- и PSD-экспорта.
+/// The overlay's pixels as the PNG and PSD export write them: clipped by the page mask when its mask
+/// clip is on and the page has a painted mask, and by its transformation layer's outline when it is
+/// bound with the warp on (`page_size` = the flattened page's `[width, height]`). A layer with no
+/// pixel left inside its clips comes back fully transparent, never unclipped.
 pub(crate) fn export_overlay_clipped_rgba(
     mask: Option<&TypingMaskExportPage>,
     overlay: &TypingExportOverlaySnapshot,
     deform_mesh: &TypingOverlayDeformMesh,
+    page_size: [usize; 2],
 ) -> Vec<u8> {
-    if overlay.mask_clip_enabled {
+    let mut rgba = if overlay.mask_clip_enabled {
         mask
             .and_then(|mask| {
                 export_clip_overlay_rgba_if_needed(
@@ -2076,7 +2055,11 @@ pub(crate) fn export_overlay_clipped_rgba(
             .unwrap_or_else(|| overlay.source_rgba.clone())
     } else {
         overlay.source_rgba.clone()
+    };
+    if let Some(coverage) = overlay.surface_clip.as_deref().and_then(|clip| clip.coverage(page_size)) {
+        transform_layer::clip::apply_coverage_to_rgba(&mut rgba, overlay.size_px, deform_mesh.cols, deform_mesh.rows, &deform_mesh.points_px, coverage);
     }
+    rgba
 }
 
 pub(crate) fn composite_overlay_full_image_over(
@@ -2312,6 +2295,7 @@ mod custom_font_export_tests {
 
     fn overlay(text_params: Value) -> TypingExportOverlaySnapshot {
         TypingExportOverlaySnapshot {
+            surface_clip: None,
             page_idx: 0,
             center_page_px: [0.0, 0.0],
             mask_clip_enabled: false,

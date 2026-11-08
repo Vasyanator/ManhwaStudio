@@ -119,6 +119,9 @@ use ms_memory::{
 use ms_models::bubbles_model::BubblesModel;
 use ms_models::SessionCapabilities;
 use ms_models::clean_overlays_model::CleanOverlaysModel;
+// The deform edit-grid density and the out-of-page UV allowance have one owner, shared with the
+// legacy overlay codec in `ms-models`.
+use ms_models::layer_model::geometry::{DEFORM_EDIT_GRID, MAX_OUT_OF_BOUNDS_UV};
 use ms_sysprobe::paste_image;
 use ms_project::{Bubble, ProjectData};
 use ms_config::app_tab::AppTab;
@@ -175,6 +178,10 @@ mod selection_rasters;
 mod autotype;
 mod draw_page;
 mod move_layer;
+// Undo / redo of layer edits on the chapter's shared `LayerDoc` history, and its recording sites' helpers.
+mod undo;
+// Transformation layers: projection, edit mode, editor, dock panel, outline clip.
+mod transform_layer;
 mod touch_layers;
 use touch_layers::{TypingTouchFrame, TypingTouchGates, TypingTouchLayerMenu, TypingTouchLayerMove, canvas_page_view, canvas_page_view_at};
 mod vector_transform;
@@ -230,6 +237,9 @@ const TYPING_LAYOUT_EDITOR_TAB: TabId = TabId::new("typing.layout_editor");
 /// only while the user opened it AND that panel's font is the ad-hoc entry
 /// (`TypingTopPanelState::hybrid_font_tab_visible`).
 const TYPING_HYBRID_FONT_TAB: TabId = TabId::new("typing.hybrid_font");
+/// «Слой трансформации» — the parameters of the selected transformation layer; shown only while
+/// the transformation-layer edit mode is on and one is selected.
+const TYPING_TRANSFORM_LAYER_TAB: TabId = TabId::new("typing.transform_layer");
 
 /// Outer width, in points, the preview panel starts at — the width its own
 /// floating panel used before the migration.
@@ -292,6 +302,12 @@ const TYPING_HYBRID_FONT_TAB_INITIAL_SIZE_PX: egui::Vec2 = egui::Vec2::new(435.0
 /// the commit line.
 const TYPING_HYBRID_FONT_TAB_MIN_SIZE_PX: egui::Vec2 = egui::Vec2::new(340.0, 120.0);
 
+/// Outer size, in points, the «Слой трансформации» panel starts at (content-sized afterwards).
+const TYPING_TRANSFORM_LAYER_TAB_INITIAL_SIZE_PX: egui::Vec2 = egui::Vec2::new(300.0, 220.0);
+/// Smallest outer size, in points, of the «Слой трансформации» panel: the name field and the
+/// preset buttons stay on their rows.
+const TYPING_TRANSFORM_LAYER_TAB_MIN_SIZE_PX: egui::Vec2 = egui::Vec2::new(240.0, 140.0);
+
 /// Outer size, in points, the DEFAULT arrangement pins the «Превью текста» panel
 /// to (`typing_default_dock_layout`). Taken from the hand-tuned arrangement the
 /// default reproduces and rounded to whole points; it shares its width with
@@ -324,7 +340,6 @@ const TEXT_OVERLAY_BEND_HANDLE_RADIUS_PX: f32 = 6.0;
 const TEXT_OVERLAY_ROTATE_HANDLE_RADIUS_PX: f32 = 7.0;
 const TEXT_OVERLAY_ROTATE_HANDLE_OFFSET_PX: f32 = 24.0;
 const TEXT_OVERLAY_MIN_SELECTION_SIDE_SCREEN_PX: f32 = 60.0;
-const TEXT_OVERLAY_MAX_OUT_OF_BOUNDS_UV: f32 = 0.90;
 const TEXT_OVERLAY_MIN_VISIBLE_FRACTION: f32 = 0.10;
 const TEXT_CREATE_SELECTION_MIN_SIDE_PX: f32 = 4.0;
 /// Floor for the on-canvas create editor's DISPLAYED font size
@@ -385,8 +400,6 @@ const CENTERING_FRAME_HANDLE_HIT_RADIUS_PX: f32 = 10.0;
 const CENTERING_ROTATE_HANDLE_CLEARANCE_PX: f32 =
     TEXT_OVERLAY_ROTATE_HANDLE_RADIUS_PX + CENTERING_FRAME_HANDLE_HIT_RADIUS_PX + 4.0;
 const TEXT_LAYOUT_EDITOR_POINT_RADIUS_PX: f32 = 6.0;
-const TEXT_OVERLAY_DEFORM_SURFACE_COLS: usize = 13;
-const TEXT_OVERLAY_DEFORM_SURFACE_ROWS: usize = 13;
 const TEXT_OVERLAY_WIDTH_GUIDE_GAP_PX: f32 = 10.0;
 const TEXT_OVERLAY_WIDTH_GUIDE_TICK_HALF_PX: f32 = 5.0;
 const TEXT_OVERLAY_WIDTH_GUIDE_LABEL_GAP_PX: f32 = 4.0;
@@ -1453,6 +1466,18 @@ pub fn typing_default_dock_layout() -> DockLayout {
             },
             None,
         ),
+        // Under the layout editor, the last of the left column: never visible together with it
+        // (the edit mode publishes nothing while the layout editor owns the canvas).
+        (
+            PanelId::new(8),
+            vec![TYPING_TRANSFORM_LAYER_TAB],
+            PanelAnchor::Panel {
+                target: PanelId::new(6),
+                edge: DockEdge::Bottom,
+                align: 0.0,
+            },
+            None,
+        ),
     ];
     for (id, tabs, anchor, size) in panels {
         let node = match PanelNode::new(id, HostId::MainWindow, tabs) {
@@ -1502,6 +1527,9 @@ struct TypingDockTabVisibility {
     deform: bool,
     /// «Редактирование раскладки»: only while the vector layout editor is open.
     layout_editor: bool,
+    /// «Слой трансформации»: only while the transformation-layer edit mode is on and one is
+    /// selected, and neither the mask nor the layout editor owns the canvas.
+    transform_layer: bool,
 }
 
 impl TypingDockTabVisibility {
@@ -1513,6 +1541,7 @@ impl TypingDockTabVisibility {
         mask_panel_open: bool,
         transform_mode_active: bool,
         layout_editor_active: bool,
+        transform_layer_selected: bool,
     ) -> Self {
         Self {
             preview: create_text_mode,
@@ -1520,15 +1549,16 @@ impl TypingDockTabVisibility {
             mask: mask_panel_open,
             deform: transform_mode_active,
             layout_editor: layout_editor_active,
+            transform_layer: transform_layer_selected && !mask_panel_open && !layout_editor_active,
         }
     }
 }
 
 /// Per-frame context the panel dock hands to one «Текст» tab body at a time.
 ///
-/// The bodies capture nothing of their own on purpose: five of the nine tabs
-/// need `&mut TypingTopPanelState` (preview, params, effects, actions, hybrid font), three
-/// need `&mut TypingTextOverlayLayer` («Слои», deformation, layout editor) and
+/// The bodies capture nothing of their own on purpose: five of the eleven tabs
+/// need `&mut TypingTopPanelState` (preview, params, effects, actions, hybrid font), four
+/// need `&mut TypingTextOverlayLayer` («Слои», deformation, layout editor, transformation layer) and
 /// «Маска» needs `&mut TypingMaskLayer`. Closures capturing those borrows
 /// directly could not coexist in the dock's queue; exclusive, sequential access
 /// through this context lets every body reach exactly what it needs without
@@ -1540,8 +1570,8 @@ impl TypingDockTabVisibility {
 struct TypingDockCx<'a> {
     /// Owner of the preview, parameters, effects, actions and hybrid-font bodies.
     top_panel: &'a mut TypingTopPanelState,
-    /// Owner of the «Слои», «Режим деформации» and «Редактирование раскладки»
-    /// bodies.
+    /// Owner of the «Слои», «Режим деформации», «Редактирование раскладки» and
+    /// «Слой трансформации» bodies.
     text_overlays: &'a mut TypingTextOverlayLayer,
     /// Owner of the «Маска» body.
     mask_layer: &'a mut TypingMaskLayer,
@@ -1626,9 +1656,22 @@ impl CanvasHooks for TypingHooks<'_> {
             image_rect,
             zoom,
         };
+        // Transformation layers: the page widget (page menu, edit-mode body hits) goes UNDER the
+        // layer widgets, the outlines and handles OVER them (`tab/transform_layer/editor.rs`).
+        let transform_layers_live = !policy.mask_panel_open && !self.text_overlays.layout_editor_active();
+        self.text_overlays.refresh_bound_layer_previews(page_idx);
+        let page_click = if transform_layers_live { self.text_overlays.transform_layer_page_input(ui, view, self.input) } else { None };
         let occluders = self.text_overlays.draw_page_overlays(ui, view, &policy, self.input);
+        if transform_layers_live {
+            self.text_overlays.transform_layer_page_overlay(ui, view, self.input);
+        }
         self.page_overlay_occluders.insert(page_idx, occluders);
         self.page_views.insert(page_idx, view);
+        // The page widget lies over the canvas row and took its page click: the same deselect
+        // decision the canvas would have asked for, after the layer pass decided who took the pointer.
+        if let Some(pos) = page_click {
+            self.on_page_click(page_idx, pos);
+        }
     }
 
     /// The ONE deselect owner: a `canvas.page.click` that reached the page row (no layer, handle,
@@ -1792,11 +1835,15 @@ impl CanvasHooks for TypingHooks<'_> {
         let mask_panel_open = self.top_panel.is_mask_panel_open();
         self.mask_layer.set_panel_open(ctx, mask_panel_open);
         // (The mask status line's TTL is expired at the start of `TypingTabState::draw`.)
+        // The transformation-layer edit mode: the panel owns the flag, the layer state mirrors it
+        // and its page menu may ask to turn it on (`tab/transform_layer/`).
+        self.text_overlays.sync_transform_layer_mode(self.top_panel, canvas, project, ctx);
         let tabs_visible = TypingDockTabVisibility::resolve(
             self.top_panel.is_create_text_mode(),
             mask_panel_open,
             self.text_overlays.transform_mode_overlay_idx.is_some(),
             self.text_overlays.layout_editor_active(),
+            self.text_overlays.transform_layer_tab_wanted(),
         );
         // The panel's per-frame prologue runs first, then the dock: the tab bodies must
         // see THIS frame's polled render results, not the previous frame's.
@@ -1867,7 +1914,7 @@ impl CanvasHooks for TypingHooks<'_> {
                 .min_size(TYPING_ACTIONS_TAB_MIN_SIZE_PX)
                 .initial_size(TYPING_LAYERS_TAB_INITIAL_SIZE_PX)
                 .show(|ui, cx: &mut TypingDockCx<'_>| {
-                    cx.text_overlays.draw_layers_tab_body(ui, cx.page_idx);
+                    cx.text_overlays.draw_layers_tab_body(ui, cx.page_idx, cx.mask_layer.is_panel_open());
                 });
             dock.tab(TYPING_MASK_TAB)
                 .title(|| t!("typing.mask.panel_title"))
@@ -1892,6 +1939,14 @@ impl CanvasHooks for TypingHooks<'_> {
                 .initial_size(TYPING_LAYOUT_EDITOR_TAB_INITIAL_SIZE_PX)
                 .show(|ui, cx: &mut TypingDockCx<'_>| {
                     cx.text_overlays.draw_layout_editor_tab_body(ui);
+                });
+            dock.tab(TYPING_TRANSFORM_LAYER_TAB)
+                .title(|| t!("typing.transform_layer.panel_title"))
+                .visible(tabs_visible.transform_layer)
+                .min_size(TYPING_TRANSFORM_LAYER_TAB_MIN_SIZE_PX)
+                .initial_size(TYPING_TRANSFORM_LAYER_TAB_INITIAL_SIZE_PX)
+                .show(|ui, cx: &mut TypingDockCx<'_>| {
+                    cx.text_overlays.draw_transform_layer_tab_body(ui);
                 });
             dock.tab(TYPING_HYBRID_FONT_TAB)
                 .title(|| t!("typing.hybrid_font.dock_tab_title"))
@@ -2516,9 +2571,17 @@ struct TypingRasterLayer {
     /// PS unified group this raster belongs to (`LayerNode::group_uid`), folded by
     /// `ordering::composite_plan` with the page's `groups_by_page` entry. `None` = ungrouped.
     group_uid: Option<String>,
+    /// The transformation layer this raster is bound to (`LayerNode::surface_binding`), projected by
+    /// `sync_from_doc`. While bound and warp-enabled, `deform` is the MATERIALIZED mesh of the binding,
+    /// never an own mesh (`tab/transform_layer/`).
+    surface_binding: Option<ms_models::layer_model::manifest::SurfaceBindingRec>,
     /// Cached mask-clipped DISPLAY image, rebuilt when the doc node `generation` (which the mask-clip
     /// toggle bumps) changes. `None` until first computed / when `mask_clip_enabled` is false.
     clipped_image: Option<ColorImage>,
+    /// The clip of `clipped_image` no longer matches the raster's geometry (a move, a live warp
+    /// preview, a transformation-layer edit): `prepare_raster_mask_clips` recomputes it INTO the same
+    /// buffer, so a raster moved every frame allocates no new image per frame.
+    clip_stale: bool,
     /// Lazily uploaded on first draw.
     texture: Option<egui::TextureHandle>,
 }
@@ -2541,6 +2604,11 @@ struct TypingOverlayRuntime {
     user_scale: f32,
     angle_deg: f32,
     deform_mesh: Option<TypingOverlayDeformMesh>,
+    /// The transformation layer this text is bound to (`LayerNode::surface_binding`), projected by
+    /// `sync_from_doc` and kept LIVE by a move session in surface space. While bound and
+    /// warp-enabled, `deform_mesh` is the MATERIALIZED mesh of the binding, never an own mesh
+    /// (`tab/transform_layer/`); `None` for an unbound text and for a runtime no doc node reached.
+    surface_binding: Option<ms_models::layer_model::manifest::SurfaceBindingRec>,
     file_name: String,
     // Для image-оверлеев — имя файла исходной (до эффектов) картинки, если эффекты применялись.
     original_file_name: Option<String>,
@@ -2705,6 +2773,9 @@ pub(super) struct TypingExportOverlaySnapshot {
     pub(super) group_uid: Option<String>,
     /// The doc text node's own visibility; an invisible text is omitted by the composite plan.
     pub(super) visible: bool,
+    /// The outline of the transformation layer this text is bound to with its warp on, shared by
+    /// every layer of the page bound to it; the export clips the text by it (`None`: no outline clip).
+    pub(super) surface_clip: Option<std::sync::Arc<transform_layer::clip::ExportSurfaceClip>>,
 }
 
 /// A snapshot of one on-screen PS raster layer for export, taken from the doc-projected
@@ -2731,6 +2802,10 @@ pub(super) struct TypingExportRasterSnapshot {
     /// set, the export composite masks the raster via `export_clip_overlay_rgba_if_needed`, so a
     /// mask-clipped raster exports clipped (not with pixels outside the mask).
     pub(super) mask_clip_enabled: bool,
+    /// The outline clip of a warp-enabled transformation-layer binding (see
+    /// `TypingExportOverlaySnapshot::surface_clip`). `None` on the disk fallback, which projects no
+    /// transformation layers.
+    pub(super) surface_clip: Option<std::sync::Arc<transform_layer::clip::ExportSurfaceClip>>,
 }
 
 /// Output format chosen in the typing tab export flow.
@@ -2933,6 +3008,17 @@ enum TypingLayerMoveBase {
         /// center from the moved mesh centroid and ignores this field.
         center: [f32; 2],
     },
+    /// Bound to an ACTIVE transformation layer: the move happens in its flat `(u, v)` space and the
+    /// live preview is the binding re-materialized every frame (`tab/transform_layer/`). No page
+    /// clamp, pixel snap or visibility limit applies there.
+    Surface {
+        /// The layer's binding at session start.
+        binding: ms_models::layer_model::manifest::SurfaceBindingRec,
+        /// Page point the delta is measured from: the press for a pointer / finger session, the
+        /// layer centre for a keyboard one. The flat step is `inverse(anchor + delta) -
+        /// inverse(anchor)`.
+        anchor_page_px: [f32; 2],
+    },
 }
 
 /// ONE layer-move gesture, shared by the pointer drag and the arrow nudge and by both layer kinds.
@@ -2962,6 +3048,9 @@ struct TypingLayerMoveSession {
     strict_pixel_movement: bool,
     /// Whether any geometry actually changed — gates the settle-time persist.
     has_changes: bool,
+    /// An OVERLAY's placement at session start, the `before` of the undo step its settle records
+    /// (`tab/undo.rs`). `None` for a raster, whose `before` is read from the doc at the write.
+    undo_before: Option<ms_models::layer_model::history::NodeGeometry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3059,6 +3148,8 @@ struct TypingOverlayDragState {
     start_angle_deg: f32,
     start_pointer_angle_rad: f32,
     start_mesh: TypingOverlayDeformMesh,
+    /// The overlay's placement at drag start, the `before` of the undo step the drag end records.
+    undo_before: Option<ms_models::layer_model::history::NodeGeometry>,
 }
 
 /// Active drag of a width-guide end tick, resizing the selected TEXT overlay's configured `width_px`.
@@ -3412,6 +3503,12 @@ pub(super) struct TypingTextOverlayLayer {
     centering_show_center: bool,
     /// Active centering-frame corner-handle drag, if any. Mutually exclusive with the placement drag.
     centering_frame_drag: Option<TypingCenteringFrameDragState>,
+    /// The tab's side of the shared layer undo history (`tab/undo.rs`): the open coalesced wheel
+    /// gesture whose undo step is not recorded yet.
+    undo: undo::TypingUndoState,
+    /// Transformation layers: the per-page projection, the edit mode, its selection and editor drag
+    /// (`tab/transform_layer/`).
+    transform_layers: transform_layer::TypingTransformLayerState,
 }
 
 impl Default for TypingTextOverlayLayer {
@@ -3516,6 +3613,8 @@ impl Default for TypingTextOverlayLayer {
             centering_assist_kind: CenteringAssistCenterKind::Mean,
             centering_show_center: true,
             centering_frame_drag: None,
+            undo: undo::TypingUndoState::default(),
+            transform_layers: transform_layer::TypingTransformLayerState::default(),
         }
     }
 }

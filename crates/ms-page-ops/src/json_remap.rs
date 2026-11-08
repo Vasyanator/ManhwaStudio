@@ -14,7 +14,9 @@ Key functions:
 - remap_text_info(): typing overlay entries kept/remapped/deleted.
 - remap_layers_manifest(): layer-manifest pages remapped, deleted pages split
   off, stitched pages merged into one entry, a split page partitioned into one
-  entry per part.
+  entry per part. Transformation layers (the page entry's `surfaces` side
+  table) ride along: points mapped, routed / kept by their outline, archived
+  like layer records; a page without the table never gains it.
 - split_layer_routing(): which layer node / layer PNG of the split page belongs
   to which part (the exact-area rule); refuses one PNG claimed by records of
   different surviving parts, and reports the PNGs claimed only by deleted ones.
@@ -43,11 +45,14 @@ confused:
 - page-normalized uv (bubble `img_u`/`img_v`, `rect_coords`, `text_areas`,
   `crop_rect`, legacy `u`/`v`, `points_uv`, `transform_uv`) -> `map_uv`;
 - absolute page pixels (`transform.cx/cy`, `deform.points_px`,
-  `centering_frame.cx/cy`, detector `blocks`, `img_x_px`/`img_y_px`) ->
-  `map_point`;
+  `centering_frame.cx/cy`, `surfaces[*].outline_px` / `mapping.quad_px` /
+  `source.display_px`,
+  detector `blocks`, `img_x_px`/`img_y_px`) -> `map_point`;
 - layer-image-local pixels (`image_size`, `text_centers`, `render_data` text
   params, `raster_transform`) -> UNTOUCHED, because the layer PNGs are never
-  resampled. Scalar page-pixel MAGNITUDES (`transform.scale`, a centering
+  resampled. Surface-local values (`surface_binding` `u`/`v`/`scale`,
+  `mapping.uv_size`, the flat `source.points`) follow their surface's mapped quad and change only by a
+  placement's SCALE (`map_extent`), never by its translation or rotation. Scalar page-pixel MAGNITUDES (`transform.scale`, a centering
   frame's half-extents, a legacy overlay's `scale`) are not coordinates and use
   `map_extent`, which applies the scale but never the rotation.
 Both coordinate mappings take a POINT, never one axis at a time, because a
@@ -222,6 +227,24 @@ fn map_uv_rect(value: &mut Value, placement: &PlacementMap) -> bool {
     true
 }
 
+/// Maps one `[x, y]` ABSOLUTE page-pixel point array in place. Returns true
+/// when it was rewritten; a malformed point is left alone.
+fn map_px_point(value: &mut Value, placement: &PlacementMap) -> bool {
+    let Some(pair) = value.as_array_mut() else {
+        return false;
+    };
+    let (Some(x), Some(y)) = (
+        pair.first().and_then(read_f64),
+        pair.get(1).and_then(read_f64),
+    ) else {
+        return false;
+    };
+    let (mapped_x, mapped_y) = placement.map_point(x, y);
+    pair[0] = number(mapped_x);
+    pair[1] = number(mapped_y);
+    true
+}
+
 /// Maps an array of `[x, y]` ABSOLUTE page-pixel points in place.
 fn map_px_points(value: &mut Value, placement: &PlacementMap) -> bool {
     let Some(points) = value.as_array_mut() else {
@@ -229,21 +252,29 @@ fn map_px_points(value: &mut Value, placement: &PlacementMap) -> bool {
     };
     let mut changed = false;
     for point in points.iter_mut() {
+        changed |= map_px_point(point, placement);
+    }
+    changed
+}
+
+/// Multiplies every coordinate of an array of `[x, y]` points by the
+/// placement's SCALE only (`map_extent`): the form for points in a flat,
+/// origin-free frame such as a surface's `source.points`, which no
+/// translation or rotation of the page reaches.
+fn scale_points(value: &mut Value, placement: &PlacementMap) {
+    let Some(points) = value.as_array_mut() else {
+        return;
+    };
+    for point in points.iter_mut() {
         let Some(pair) = point.as_array_mut() else {
             continue;
         };
-        let (Some(x), Some(y)) = (
-            pair.first().and_then(read_f64),
-            pair.get(1).and_then(read_f64),
-        ) else {
-            continue;
-        };
-        let (mapped_x, mapped_y) = placement.map_point(x, y);
-        pair[0] = number(mapped_x);
-        pair[1] = number(mapped_y);
-        changed = true;
+        for coord in pair.iter_mut().take(2) {
+            if let Some(value) = read_f64(coord) {
+                *coord = number(placement.map_extent(value));
+            }
+        }
     }
-    changed
 }
 
 /// Maps an array of `[u, v]` page-normalized points in place.
@@ -1251,6 +1282,13 @@ fn offset_layer_idx(obj: &mut Map<String, Value>, offset: u32) {
     );
 }
 
+/// The manifest page-entry arrays whose records carry a band on the page's
+/// shared `z` axis: raster and pinned text nodes (`tree`), text-group bands
+/// (`text_groups`) and transformation layers (`surfaces`, a side table on disk
+/// but a band like any node in `ordering::page_bands`). Every dense re-rank
+/// scans exactly these, so no band owner can be left with a stale rank.
+const BAND_KEYS: [&str; 3] = ["tree", "text_groups", "surfaces"];
+
 /// Result of remapping `layers.json`.
 #[derive(Debug)]
 pub(crate) struct LayersRemap {
@@ -1280,7 +1318,7 @@ pub(crate) struct LayersRemap {
 /// For every surviving page entry: `img_idx` is rewritten and every
 /// `base_file` / `rendered_file` in its `tree` gets its `ps_p{page:04}_`
 /// prefix rewritten to the file's new page index (the prefix is load-bearing:
-/// `persist.rs::prune_orphan_pngs` prunes by it, so a stale prefix would let a
+/// `layer_model::persist::prune_orphan_pngs` prunes by it, so a stale prefix would let a
 /// later save of the page now holding the OLD index delete the moved page's
 /// PNGs). Page entries kept sorted by `img_idx` (a `LayersManifest` invariant,
 /// see `manifest.rs::upsert_page`). Entries of deleted pages are split off.
@@ -1463,12 +1501,21 @@ pub(crate) fn remap_layers_manifest(
 /// preserves angles, a rotation does not, and a layer whose angle did not turn
 /// with its page would be drawn unrotated on a rotated page; and
 /// `image_size`, `text_centers`, `render_data` are layer-image-local, so they
-/// are left exactly as they are — the layer PNG is not resampled.
+/// are left exactly as they are — the layer PNG is not resampled. Per
+/// transformation layer (`surfaces[*]`): `outline_px` and `mapping.quad_px` are
+/// absolute page pixels and move with the placement, as does the source's
+/// `source.display_px`; the surface-local (u, v) frame — `mapping.uv_size`,
+/// the flat `source.points` and the bound records' `surface_binding` `u`, `v`,
+/// `scale` — is rescaled by the placement's scale (only a stitch has one) and
+/// otherwise left exactly as it is.
 fn apply_page_layers_geometry(
     page: &mut Map<String, Value>,
     placement: &PlacementMap,
     layer_idx_offset: u32,
 ) {
+    // Exact comparison on purpose: an unscaled placement stores exactly 1, and
+    // only a real scale may rewrite the surface-local values.
+    let rescales_uv = placement.map_extent(1.0) != 1.0;
     if let Some(tree) = page.get_mut("tree").and_then(Value::as_array_mut) {
         for rec in tree.iter_mut() {
             let Some(rec) = rec.as_object_mut() else {
@@ -1478,7 +1525,7 @@ fn apply_page_layers_geometry(
                 map_px_keys(transform, "cx", "cy", placement);
                 scale_key(transform, "scale", placement);
                 // `TransformRec::rotation` is stored in RADIANS
-                // (`layer_model/persist.rs`), unlike `text_info`'s degrees.
+                // (`layer_model::persist`), unlike `text_info`'s degrees.
                 add_stored_angle(
                     transform,
                     &["rotation"],
@@ -1501,7 +1548,76 @@ fn apply_page_layers_geometry(
                 scale_key(frame, "half_w", placement);
                 scale_key(frame, "half_h", placement);
             }
+            if rescales_uv
+                && let Some(bound) = rec
+                    .get_mut("surface_binding")
+                    .and_then(Value::as_object_mut)
+            {
+                // The (u, v) frame scales with the page (see below), so the
+                // bound point and the binding's scale do too; `rotation` is an
+                // angle and the page turns nothing here that the quad does not.
+                scale_key(bound, "u", placement);
+                scale_key(bound, "v", placement);
+                scale_key(bound, "scale", placement);
+            }
             offset_layer_idx(rec, layer_idx_offset);
+        }
+    }
+    // Transformation layers store their outline and homography quad in
+    // absolute page pixels, so both move with the page like any other point.
+    // A crop's rotation turns the POINTS (the quad's corner order is kept, so
+    // the homography turns with them); there is no stored angle to adjust.
+    // A SCALING placement (a stitch with k != 1) also scales the surface's
+    // (u, v) frame — `uv_size` and the flat `source.points` here, the binding's
+    // `u` / `v` / `scale` above — by the same k, so `uv_size` stays the source's
+    // bbox size. That keeps "one (u, v) unit = one page px on an
+    // un-foreshortened surface", and it is the only choice under which the
+    // placement the reader re-derives from the binding (`materialize`,
+    // `flat_transform`: centre `forward(u, v)`, scale `binding.scale`) equals
+    // the scaled `transform` / `deform` written above; an unscaled frame would
+    // snap a bound layer back to 1/k of its size at its next placement. Without
+    // a scale nothing surface-local is touched, so split, crop and an unscaled
+    // stitch keep it byte-identical.
+    if let Some(surfaces) = page.get_mut("surfaces").and_then(Value::as_array_mut) {
+        for surface in surfaces.iter_mut() {
+            let Some(surface) = surface.as_object_mut() else {
+                continue;
+            };
+            if let Some(outline) = surface.get_mut("outline_px") {
+                map_px_points(outline, placement);
+            }
+            if let Some(quad) = surface
+                .get_mut("mapping")
+                .and_then(Value::as_object_mut)
+                .and_then(|mapping| mapping.get_mut("quad_px"))
+            {
+                map_px_points(quad, placement);
+            }
+            // `source.display_px` is where the flat source drawing sits on the
+            // page: a page point like the outline. `source.points` are FLAT
+            // units of the (u, v) frame (`uv_size` is their bbox), so only a
+            // scaling placement touches them, together with `uv_size`.
+            if let Some(source) = surface.get_mut("source").and_then(Value::as_object_mut) {
+                if let Some(display) = source.get_mut("display_px") {
+                    map_px_point(display, placement);
+                }
+                if rescales_uv && let Some(points) = source.get_mut("points") {
+                    scale_points(points, placement);
+                }
+            }
+            if rescales_uv
+                && let Some(uv_size) = surface
+                    .get_mut("mapping")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|mapping| mapping.get_mut("uv_size"))
+                    .and_then(Value::as_array_mut)
+            {
+                for side in uv_size.iter_mut().take(2) {
+                    if let Some(length) = read_f64(side) {
+                        *side = number(placement.map_extent(length));
+                    }
+                }
+            }
         }
     }
     if let Some(groups) = page.get_mut("text_groups").and_then(Value::as_array_mut) {
@@ -1520,10 +1636,12 @@ fn apply_page_layers_geometry(
 /// merged stack, which is the reading order of the stitched canvas. `tree`,
 /// `groups` and `text_groups` are concatenated in that order; every other key
 /// (`img_idx` included, already set to the merged index) is inherited from the
-/// first entry, so unknown//future fields survive.
+/// first entry, so unknown//future fields survive. Transformation layers
+/// (`surfaces`) are concatenated the same way.
 ///
-/// `z` is a per-page band axis shared by raster nodes, pinned text nodes and
-/// text-group records (`manifest.rs`), so the merged entry re-ranks it densely
+/// `z` is a per-page band axis shared by raster nodes, pinned text nodes,
+/// text-group records and transformation layers (`manifest.rs`), so the merged
+/// entry re-ranks it densely
 /// over `(page order, z)`: relative order inside each page is preserved, equal
 /// bands stay equal, and no two pages can claim the same band by accident.
 ///
@@ -1537,7 +1655,7 @@ fn merge_stitched_pages(
     // Dense re-rank of the shared Z axis across the merged pages.
     let mut bands: std::collections::BTreeSet<(usize, u64)> = std::collections::BTreeSet::new();
     for (order, (_, page)) in pages.iter().enumerate() {
-        for key in ["tree", "text_groups"] {
+        for key in BAND_KEYS {
             for rec in page.get(key).and_then(Value::as_array).into_iter().flatten() {
                 if let Some(z) = rec.get("z").and_then(Value::as_u64) {
                     bands.insert((order, z));
@@ -1560,6 +1678,7 @@ fn merge_stitched_pages(
     let mut tree: Vec<Value> = Vec::new();
     let mut groups: Vec<Value> = Vec::new();
     let mut text_groups: Vec<Value> = Vec::new();
+    let mut surfaces: Vec<Value> = Vec::new();
     let mut seen_uids: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
 
@@ -1569,6 +1688,7 @@ fn merge_stitched_pages(
             ("tree", &mut tree),
             ("groups", &mut groups),
             ("text_groups", &mut text_groups),
+            ("surfaces", &mut surfaces),
         ] {
             let Some(items) = page.remove(key) else {
                 continue;
@@ -1584,8 +1704,10 @@ fn merge_stitched_pages(
                     {
                         obj.insert("z".to_string(), Value::from(*rank));
                     }
-                    // Groups and layers share one uid namespace in the merged
-                    // tree; a collision would also collide their PNG names.
+                    // Groups, layers and transformation layers share one uid
+                    // namespace in the merged tree; a layer collision would also
+                    // collide their PNG names, and a surface collision would
+                    // make a `surface_binding.surface_uid` ambiguous.
                     if key != "text_groups"
                         && let Some(uid) = obj.get("uid").and_then(Value::as_str)
                         && let Some(previous) = seen_uids.insert(uid.to_string(), old_idx)
@@ -1612,6 +1734,7 @@ fn merge_stitched_pages(
     for (key, items) in [
         ("groups", groups),
         ("text_groups", text_groups),
+        ("surfaces", surfaces),
         ("tree", tree),
     ] {
         if items.is_empty() && key != "tree" {
@@ -1648,7 +1771,7 @@ fn merge_stitched_pages(
 /// [`PageOpError::InvalidOp`] when ONE layer PNG of the cut page is referenced
 /// by records that route to DIFFERENT SURVIVING parts. The file can only move
 /// to one `ps_p{page:04}_` prefix, so any other answer would leave a record pointing
-/// at a PNG owned by another page — and `persist.rs::prune_orphan_pngs` prunes
+/// at a PNG owned by another page — and `layer_model::persist::prune_orphan_pngs` prunes
 /// by that prefix, so a later save of the owning page would delete a PNG the
 /// other page still references. There are no shared-file semantics to fall
 /// back on, so the operation is refused (the same rule the stitch applies to a
@@ -1825,7 +1948,7 @@ fn assign_layer_part(
 
 /// Intrinsic pixel size of a layer record's image: the stored `image_size` of a
 /// raster, or the PROBED size of its rendered/base PNG (a TEXT node stores
-/// `image_size: None`, `models/layer_model/persist.rs::text_payload_rec`).
+/// `image_size: None`, `layer_model::persist::text_payload_rec`).
 fn layer_image_size(
     rec: &Map<String, Value>,
     layer_png_sizes: &std::collections::BTreeMap<String, [u32; 2]>,
@@ -1868,6 +1991,123 @@ fn layer_world_quad(
         place(half_w, half_h),
         place(-half_w, half_h),
     ]
+}
+
+/// The `surface_uid` a layer record's `surface_binding` names, if it has one.
+///
+/// Read only to COUNT bindings an operation cuts off; the binding itself is
+/// never rewritten (its `u`/`v`, rotation and scale are surface-local).
+fn bound_surface_uid(rec: &Value) -> Option<&str> {
+    rec.get("surface_binding")?.get("surface_uid")?.as_str()
+}
+
+/// Reads an array of `[x, y]` page-pixel points as a polygon ring, or `None`
+/// when any point is malformed or the ring has fewer than three points.
+fn px_ring(value: Option<&Value>) -> Option<Vec<[f64; 2]>> {
+    let ring: Vec<[f64; 2]> = value?
+        .as_array()?
+        .iter()
+        .map(|point| {
+            let pair = point.as_array()?;
+            Some([read_f64(pair.first()?)?, read_f64(pair.get(1)?)?])
+        })
+        .collect::<Option<_>>()?;
+    (ring.len() >= 3).then_some(ring)
+}
+
+/// The page-pixel rings that describe a transformation layer's footprint,
+/// strongest evidence first: its `outline_px` (the region it actually covers,
+/// a simple polygon by the data contract), then its homography `quad_px`.
+fn surface_rings(surface: &Map<String, Value>) -> [Option<Vec<[f64; 2]>>; 2] {
+    [
+        px_ring(surface.get("outline_px")),
+        px_ring(
+            surface
+                .get("mapping")
+                .and_then(|mapping| mapping.get("quad_px")),
+        ),
+    ]
+}
+
+/// Vertex mean of a ring: the point fallback for a footprint that encloses no
+/// area (a degenerate, collinear outline).
+fn ring_centroid(ring: &[[f64; 2]]) -> Option<[f64; 2]> {
+    let count = u32::try_from(ring.len()).ok().filter(|count| *count > 0)?;
+    let count = f64::from(count);
+    let (sum_x, sum_y) = ring
+        .iter()
+        .fold((0.0, 0.0), |(x, y), point| (x + point[0], y + point[1]));
+    Some([sum_x / count, sum_y / count])
+}
+
+/// Geometric part a transformation layer of the SPLIT page moves to, by the
+/// same exact-area rule as a layer.
+///
+/// Order of evidence, strongest first: the `outline_px` polygon, the
+/// `mapping.quad_px` polygon, the vertex mean of whichever of them is readable
+/// (a degenerate footprint, warned), and finally the first SURVIVING part when
+/// the record carries no readable geometry at all (warned) — never the literal
+/// part 0, which the request may have deleted.
+fn split_surface_part(
+    surface: &Map<String, Value>,
+    geo: &SplitGeometry,
+    warnings: &mut Vec<String>,
+) -> usize {
+    let name = surface.get("uid").and_then(Value::as_str).unwrap_or("<no uid>");
+    let rings = surface_rings(surface);
+    if let Some(part) = rings
+        .iter()
+        .flatten()
+        .find_map(|ring| geo.part_for_polygon(ring))
+    {
+        return part;
+    }
+    if let Some([x, y]) = rings.iter().flatten().find_map(|ring| ring_centroid(ring)) {
+        warnings.push(format!(
+            "transformation layer '{name}' of the split page encloses no area; it was assigned \
+             by its centre point instead of by area"
+        ));
+        return geo.part_for_point(x, y);
+    }
+    warnings.push(format!(
+        "transformation layer '{name}' of the split page has no readable outline or quad; it \
+         follows the first surviving part"
+    ));
+    geo.first_kept_part()
+}
+
+/// Whether a transformation layer of the CROPPED page keeps any of its
+/// footprint inside the kept region.
+///
+/// The crop mirror of [`split_surface_part`], with the same order of evidence.
+/// A record with no readable geometry at all is KEPT (warned): dropping it would
+/// destroy user data as a side effect of a fallback.
+fn surface_survives_crop(
+    surface: &Map<String, Value>,
+    geo: &CropGeometry,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let name = surface.get("uid").and_then(Value::as_str).unwrap_or("<no uid>");
+    let rings = surface_rings(surface);
+    if let Some(keeps) = rings
+        .iter()
+        .flatten()
+        .find_map(|ring| geo.keeps_polygon(ring))
+    {
+        return keeps;
+    }
+    if let Some([x, y]) = rings.iter().flatten().find_map(|ring| ring_centroid(ring)) {
+        warnings.push(format!(
+            "transformation layer '{name}' of the cropped page encloses no area; it was judged \
+             by its centre point instead of by area"
+        ));
+        return geo.keeps_point(x, y);
+    }
+    warnings.push(format!(
+        "transformation layer '{name}' of the cropped page has no readable outline or quad; it \
+         is kept on the page instead of being judged by area"
+    ));
+    true
 }
 
 /// The `groups` / `text_groups` records of `page` that `tree`'s records belong
@@ -1933,7 +2173,10 @@ fn page_groups_for(page: &Map<String, Value>, tree: &[Value]) -> (Vec<Value>, Ve
 /// pre-operation space, because the geometry mapping is applied per surviving
 /// set and never touches these — and the group / text-group records those
 /// layers belonged to, whose names and bands are not recoverable from a layer
-/// record alone. Every other key of the page entry is inherited, so
+/// record alone. `dropped_surfaces` are the transformation layers removed with
+/// them, verbatim as well; `surfaces` is REPLACED by that list (omitted when
+/// empty), because the inherited one would archive the page's surviving
+/// surfaces too. Every other key of the page entry is inherited, so
 /// unknown/future fields survive.
 ///
 /// Archiving is NOT optional: only a dropped layer's rendered PNG goes to the
@@ -1943,6 +2186,7 @@ fn archived_layer_page(
     page: &Map<String, Value>,
     old_idx: usize,
     dropped: Vec<Value>,
+    dropped_surfaces: Vec<Value>,
 ) -> Map<String, Value> {
     let (groups, text_groups) = page_groups_for(page, &dropped);
     let mut entry = page.clone();
@@ -1951,7 +2195,11 @@ fn archived_layer_page(
     entry.insert("img_idx".to_string(), Value::from(old_idx));
     entry.insert("tree".to_string(), Value::Array(dropped));
     // Match the manifest writer, which omits these keys when empty.
-    for (key, items) in [("groups", groups), ("text_groups", text_groups)] {
+    for (key, items) in [
+        ("groups", groups),
+        ("text_groups", text_groups),
+        ("surfaces", dropped_surfaces),
+    ] {
         if items.is_empty() {
             entry.remove(key);
         } else {
@@ -1962,7 +2210,14 @@ fn archived_layer_page(
 }
 
 /// Partitions the already-file-remapped page entry of the SPLIT page into one
-/// entry per part that holds at least one layer.
+/// entry per part that holds at least one layer or transformation layer.
+///
+/// Transformation layers (`surfaces`) are routed by their own outline (see
+/// [`split_surface_part`]) and move whole like layers. A bound layer still
+/// routes by its own footprint; when it lands on another part than its
+/// surface, its `surface_binding` is left as it is (it then names a surface of
+/// another page, which the `ms-models` reader treats as unbound) and a warning
+/// says how many were cut off.
 ///
 /// Layers are never cut: each node moves WHOLE to the part `routing` assigned
 /// it, and its geometry is then mapped through that part's placement — so a
@@ -1999,6 +2254,9 @@ fn split_page_layers(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Value>, PageOpError> {
     let mut per_part: Vec<Vec<Value>> = vec![Vec::new(); geo.part_count()];
+    // Binding target of every record, with the part the record went to, for
+    // the dangling-binding warning below.
+    let mut bindings: Vec<(String, usize)> = Vec::new();
     for rec in page
         .get("tree")
         .and_then(Value::as_array)
@@ -2015,9 +2273,52 @@ fn split_page_layers(
             // warned. It must not default to part 0, which may be deleted —
             // the record would then vanish without the user asking for it.
             .unwrap_or_else(|| geo.first_kept_part());
+        if let Some(surface_uid) = bound_surface_uid(rec) {
+            bindings.push((surface_uid.to_string(), part));
+        }
         if let Some(sink) = per_part.get_mut(part) {
             sink.push(rec.clone());
         }
+    }
+
+    // Transformation layers have no PNG, so no per-tree routing table is
+    // needed: each one is routed here, by its own outline, exactly as a layer
+    // is by its footprint. A bound layer keeps routing by its OWN geometry
+    // (its `transform` / `deform` are the materialized placement), so it may
+    // land on another part than its surface — see the warning below.
+    let mut per_part_surfaces: Vec<Vec<Value>> = vec![Vec::new(); geo.part_count()];
+    let mut surface_part: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for surface in page
+        .get("surfaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let part = surface
+            .as_object()
+            .map_or_else(|| geo.first_kept_part(), |obj| split_surface_part(obj, geo, warnings));
+        if let Some(uid) = surface.get("uid").and_then(Value::as_str) {
+            surface_part.insert(uid.to_string(), part);
+        }
+        if let Some(sink) = per_part_surfaces.get_mut(part) {
+            sink.push(surface.clone());
+        }
+    }
+    let dangling = bindings
+        .iter()
+        .filter(|(surface_uid, part)| {
+            surface_part
+                .get(surface_uid)
+                .is_some_and(|surface_part| surface_part != part)
+        })
+        .count();
+    if dangling > 0 {
+        warnings.push(format!(
+            "{dangling} layer(s) bound to a transformation layer went to a different split part \
+             than that transformation layer; their binding no longer resolves and they read as \
+             unbound, keeping their current placement"
+        ));
     }
 
     let mut out = Vec::with_capacity(geo.part_count());
@@ -2025,8 +2326,9 @@ fn split_page_layers(
     // entry: the archive describes what was removed from the PAGE, not from
     // each part.
     let mut dropped: Vec<Value> = Vec::new();
-    for (part, tree) in per_part.into_iter().enumerate() {
-        if tree.is_empty() {
+    let mut dropped_surfaces: Vec<Value> = Vec::new();
+    for (part, (tree, surfaces)) in per_part.into_iter().zip(per_part_surfaces).enumerate() {
+        if tree.is_empty() && surfaces.is_empty() {
             continue;
         }
         // A deleted part produces no manifest entry: its records are dropped
@@ -2035,12 +2337,22 @@ fn split_page_layers(
         // routing's deleted-file set, and the records themselves are archived
         // below — the PNG alone does not carry the layer's metadata.
         if geo.is_deleted_part(part) {
-            warnings.push(format!(
-                "{} layer record(s) of deleted split part {part} were discarded with it \
-                 and archived in the trash",
-                tree.len()
-            ));
+            if !tree.is_empty() {
+                warnings.push(format!(
+                    "{} layer record(s) of deleted split part {part} were discarded with it \
+                     and archived in the trash",
+                    tree.len()
+                ));
+            }
+            if !surfaces.is_empty() {
+                warnings.push(format!(
+                    "{} transformation layer(s) of deleted split part {part} were discarded \
+                     with it and archived in the trash",
+                    surfaces.len()
+                ));
+            }
             dropped.extend(tree);
+            dropped_surfaces.extend(surfaces);
             continue;
         }
         let (Some(placement), Some(new_idx)) = (geo.placement(part), geo.part_new_idx(part))
@@ -2057,7 +2369,11 @@ fn split_page_layers(
         entry.insert("img_idx".to_string(), Value::from(new_idx));
         entry.insert("tree".to_string(), Value::Array(tree));
         // Match the manifest writer, which omits these keys when empty.
-        for (key, items) in [("groups", groups), ("text_groups", text_groups)] {
+        for (key, items) in [
+            ("groups", groups),
+            ("text_groups", text_groups),
+            ("surfaces", surfaces),
+        ] {
             if items.is_empty() {
                 entry.remove(key);
             } else {
@@ -2068,11 +2384,12 @@ fn split_page_layers(
         apply_page_layers_geometry(&mut entry, placement, 0);
         out.push(Value::Object(entry));
     }
-    if !dropped.is_empty() {
+    if !dropped.is_empty() || !dropped_surfaces.is_empty() {
         archived.push(Value::Object(archived_layer_page(
             page,
             geo.source_old_idx(),
             dropped,
+            dropped_surfaces,
         )));
     }
     Ok(out)
@@ -2247,6 +2564,11 @@ fn layer_survives_crop(
 /// PNG alone does not carry the layer's transform, its group membership or a
 /// text node's typed text.
 ///
+/// Transformation layers (`surfaces`) follow the same keep-or-archive rule by
+/// their own outline (see [`surface_survives_crop`]); a kept layer bound to a
+/// dropped surface keeps its `surface_binding` (the `ms-models` reader treats
+/// it as unbound) and is counted in a warning.
+///
 /// `z` is re-ranked densely afterwards because it is a per-page band axis and
 /// dropping records leaves gaps in it; `GroupRec` / `TextGroupRec` entries whose
 /// last member was dropped are removed, matching the manifest writer, which
@@ -2286,10 +2608,53 @@ fn crop_page_layers(
              PNGs only they referenced went there too",
             dropped.len()
         ));
+    }
+
+    // Transformation layers are judged inline by their own outline (they have
+    // no PNG, so no per-tree routing table is needed) and archived with the
+    // dropped records.
+    let page_surfaces = page.get("surfaces").and_then(Value::as_array);
+    let mut dropped_surfaces: Vec<Value> = Vec::new();
+    let mut kept_surfaces: Vec<Value> = Vec::new();
+    for surface in page_surfaces.into_iter().flatten() {
+        let survives = surface
+            .as_object()
+            .is_none_or(|obj| surface_survives_crop(obj, geo, warnings));
+        if survives {
+            kept_surfaces.push(surface.clone());
+        } else {
+            dropped_surfaces.push(surface.clone());
+        }
+    }
+    if !dropped_surfaces.is_empty() {
+        warnings.push(format!(
+            "{} transformation layer(s) lay entirely outside the kept region of the cropped \
+             page and were dropped with it; they are archived in the trash",
+            dropped_surfaces.len()
+        ));
+        let dropped_uids: std::collections::HashSet<&str> = dropped_surfaces
+            .iter()
+            .filter_map(|surface| surface.get("uid")?.as_str())
+            .collect();
+        let dangling = tree
+            .iter()
+            .filter_map(bound_surface_uid)
+            .filter(|uid| dropped_uids.contains(uid))
+            .count();
+        if dangling > 0 {
+            warnings.push(format!(
+                "{dangling} kept layer(s) were bound to a dropped transformation layer; their \
+                 binding no longer resolves and they read as unbound, keeping their current \
+                 placement"
+            ));
+        }
+    }
+    if !dropped.is_empty() || !dropped_surfaces.is_empty() {
         archived.push(Value::Object(archived_layer_page(
             page,
             geo.source_old_idx(),
             dropped,
+            dropped_surfaces,
         )));
     }
 
@@ -2306,6 +2671,16 @@ fn crop_page_layers(
             entry.insert(key.to_string(), Value::Array(items));
         }
     }
+    // Only a page that HAS the side table is touched: a page without it must
+    // leave the operation byte-identical. An emptied table is omitted, as the
+    // manifest writer does.
+    if page_surfaces.is_some() {
+        if kept_surfaces.is_empty() {
+            entry.remove("surfaces");
+        } else {
+            entry.insert("surfaces".to_string(), Value::Array(kept_surfaces));
+        }
+    }
     rerank_page_bands(&mut entry);
     // `layer_idx` is NOT re-based: a crop keeps ONE page, so its text-group axis
     // cannot collide with another page's.
@@ -2314,11 +2689,11 @@ fn crop_page_layers(
 }
 
 /// Re-ranks the shared per-page Z band axis of one manifest page entry densely
-/// from 0, preserving the relative order of its `tree` and `text_groups`
-/// records and keeping equal bands equal.
+/// from 0, preserving the relative order of its [`BAND_KEYS`] records and
+/// keeping equal bands equal.
 fn rerank_page_bands(page: &mut Map<String, Value>) {
     let mut bands: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    for key in ["tree", "text_groups"] {
+    for key in BAND_KEYS {
         for rec in page.get(key).and_then(Value::as_array).into_iter().flatten() {
             if let Some(z) = rec.get("z").and_then(Value::as_u64) {
                 bands.insert(z);
@@ -2331,7 +2706,7 @@ fn rerank_page_bands(page: &mut Map<String, Value>) {
         // `rank` counts the distinct bands of one page, far below u64::MAX.
         .map(|(rank, z)| (*z, u64::try_from(rank).unwrap_or(u64::MAX)))
         .collect();
-    for key in ["tree", "text_groups"] {
+    for key in BAND_KEYS {
         let Some(items) = page.get_mut(key).and_then(Value::as_array_mut) else {
             continue;
         };
@@ -4298,5 +4673,480 @@ mod tests {
         assert_eq!(out["source_size"], json!([200, 100]));
         assert_eq!(out["mask_size"], json!([200, 100]));
         assert_eq!(out["page_idx"], json!(1));
+    }
+
+    // -----------------------------------------------------------------------
+    // Transformation layers (`surfaces`): a side table of the page entry whose
+    // outline and homography quad are absolute page pixels, while every
+    // `surface_binding` and `uv_size` are surface-local.
+    // -----------------------------------------------------------------------
+
+    /// A transformation-layer record with an axis-aligned outline and quad over
+    /// the page-pixel rect `[x1, y1, x2, y2]`.
+    fn surface(uid: &str, z: u64, rect: [f64; 4]) -> Value {
+        let [x1, y1, x2, y2] = rect;
+        let ring = json!([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]);
+        json!({
+            "uid": uid, "name": "S", "z": z, "visible": true,
+            "outline_px": ring.clone(),
+            "mapping": {"kind": "homography", "quad_px": ring, "uv_size": [80, 60]},
+            "transform_kind": "raster"
+        })
+    }
+
+    /// The `surface_binding` every bound test record carries.
+    fn binding(surface_uid: &str) -> Value {
+        json!({"surface_uid": surface_uid, "u": 12.5, "v": 7.25, "rotation": 0.3,
+               "scale": 1.5, "warp_disabled": false})
+    }
+
+    /// Uids of the records of `key` in one page entry, in stored order.
+    fn uids_of<'a>(page: &'a Value, key: &str) -> Vec<&'a str> {
+        page[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|rec| rec["uid"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn stitch_concatenates_surfaces_with_dense_z() {
+        let manifest = json!({
+            "schema_version": 5,
+            "pages": [
+                {"img_idx": 0, "tree": [{"uid": "a", "z": 0}],
+                 "surfaces": [surface("s0", 1, [10.0, 10.0, 50.0, 50.0])]},
+                {"img_idx": 1, "tree": [{"uid": "c", "z": 0}],
+                 "surfaces": [surface("s1", 2, [10.0, 20.0, 60.0, 80.0])]}
+            ]
+        });
+        let geometry = side_by_side();
+        let out = remap_layers_manifest(&manifest, &stitch_map(), PageGeometry::Stitch(&geometry), "ch1")
+            .expect("merges");
+        let pages = out.manifest["pages"].as_array().expect("pages");
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        // Concatenated in page order, like the tree.
+        assert_eq!(uids_of(page, "surfaces"), vec!["s0", "s1"]);
+        // ONE dense band axis over (page, z): page 0 uses 0/1 -> 0/1, page 1
+        // uses 0/2 -> 2/3, so a surface keeps its place among its page's nodes.
+        assert_eq!(page["tree"][0]["z"], json!(0));
+        assert_eq!(page["surfaces"][0]["z"], json!(1));
+        assert_eq!(page["tree"][1]["z"], json!(2));
+        assert_eq!(page["surfaces"][1]["z"], json!(3));
+        // Page 1's points move onto the right half; page 0's stay.
+        assert_eq!(page["surfaces"][0]["outline_px"][1], json!([50.0, 10.0]));
+        assert_eq!(page["surfaces"][1]["outline_px"][1], json!([160.0, 20.0]));
+        assert_eq!(
+            page["surfaces"][1]["mapping"]["quad_px"][2],
+            json!([160.0, 80.0])
+        );
+        // The (u, v) scale is surface-local.
+        assert_eq!(page["surfaces"][1]["mapping"]["uv_size"], json!([80, 60]));
+
+        // A uid carried by both pages is refused, as for a layer uid: a
+        // binding naming it would become ambiguous.
+        let colliding = json!({
+            "pages": [
+                {"img_idx": 0, "tree": [], "surfaces": [surface("same", 0, [0.0, 0.0, 9.0, 9.0])]},
+                {"img_idx": 1, "tree": [], "surfaces": [surface("same", 0, [0.0, 0.0, 9.0, 9.0])]}
+            ]
+        });
+        let err = remap_layers_manifest(&colliding, &stitch_map(), PageGeometry::Stitch(&geometry), "ch1")
+            .expect_err("a surface uid collision must be refused");
+        assert!(matches!(err, PageOpError::InvalidOp(_)), "got: {err}");
+    }
+
+    /// [`split_manifest`] plus two transformation layers: `lower` mostly below
+    /// the cut (its quad lies entirely above it, so only the outline can route
+    /// it down) and `upper` above it; the top-part raster `top` is bound to
+    /// `lower`.
+    fn split_manifest_with_surfaces() -> Value {
+        let mut manifest = split_manifest();
+        let page = &mut manifest["pages"][0];
+        let mut lower = surface("lower", 3, [10.0, 150.0, 90.0, 390.0]);
+        lower["mapping"]["quad_px"] = json!([[0.0, 0.0], [100.0, 0.0], [100.0, 190.0], [0.0, 190.0]]);
+        page["surfaces"] = json!([lower, surface("upper", 4, [10.0, 10.0, 90.0, 90.0])]);
+        page["tree"][0]["surface_binding"] = binding("lower");
+        manifest
+    }
+
+    #[test]
+    fn split_routes_a_surface_by_its_outline() {
+        let manifest = split_manifest_with_surfaces();
+        let geometry = split_in_half();
+        let (routing, _) = split_layer_routing(Some(&manifest), &text_png_sizes(), &geometry)
+            .expect("routes");
+        // The bound layer routes by its OWN footprint, not by its surface.
+        assert_eq!(routing.node_part("top"), Some(0));
+        let geometry = geometry.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &split_map(), PageGeometry::Split(&geometry), "ch1")
+            .expect("remaps");
+        let pages = out.manifest["pages"].as_array().expect("pages");
+        assert_eq!(pages.len(), 2);
+        let (top, bottom) = (&pages[0], &pages[1]);
+        assert_eq!(uids_of(top, "surfaces"), vec!["upper"]);
+        assert_eq!(uids_of(bottom, "surfaces"), vec!["lower"]);
+        // Mapped into its part (page y 150 -> part y -50: hangs off the edge).
+        assert_eq!(bottom["surfaces"][0]["outline_px"][0], json!([10.0, -50.0]));
+        assert_eq!(bottom["surfaces"][0]["mapping"]["quad_px"][0], json!([0.0, -200.0]));
+        // Dense per-part bands: bottom holds tree 1/2, text band 1, surface 3.
+        assert_eq!(bottom["surfaces"][0]["z"], json!(2));
+        assert_eq!(top["tree"][0]["z"], json!(0));
+        assert_eq!(top["surfaces"][0]["z"], json!(1));
+        // The binding now names a surface of another page: left as it is (the
+        // reader treats it as unbound) and reported.
+        assert_eq!(top["tree"][0]["surface_binding"], binding("lower"));
+        assert!(
+            out.warnings.iter().any(|w| w.contains("different split part")),
+            "{:?}",
+            out.warnings
+        );
+
+        // With the bottom part DELETED, `lower` is archived with that part's
+        // records and the surviving entry carries only `upper`.
+        let geometry = split_half_bottom_deleted();
+        let (routing, _) = split_layer_routing(Some(&manifest), &text_png_sizes(), &geometry)
+            .expect("routes");
+        let geometry = geometry.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &split_deleted_map(), PageGeometry::Split(&geometry), "ch1")
+            .expect("remaps");
+        let pages = out.manifest["pages"].as_array().expect("pages");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(uids_of(&pages[0], "surfaces"), vec!["upper"]);
+        assert_eq!(out.deleted_pages.len(), 1, "{:?}", out.deleted_pages);
+        let archived = &out.deleted_pages[0];
+        assert_eq!(uids_of(archived, "surfaces"), vec!["lower"]);
+        // Verbatim, in the page's pre-operation space.
+        assert_eq!(archived["surfaces"][0]["outline_px"][0], json!([10.0, 150.0]));
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("transformation layer(s) of deleted split part 1")),
+            "{:?}",
+            out.warnings
+        );
+    }
+
+    #[test]
+    fn crop_maps_surface_points_and_archives_the_dropped_one() {
+        // Page y 200..400 survives the quarter turn; (x, y) -> (400 - y, x).
+        let geo = crop_cw90_left_half();
+        let mut bound = json!({"uid": "in", "name": "I", "kind": "raster", "z": 0,
+            "visible": true, "opacity": 1.0, "image_size": [20, 20],
+            "transform": {"cx": 50.0, "cy": 300.0, "rotation": 0.0, "scale": 1.0}});
+        bound["surface_binding"] = binding("gone");
+        let manifest = json!({
+            "schema_version": 5,
+            "pages": [{"img_idx": 1, "tree": [bound],
+                "surfaces": [surface("gone", 1, [10.0, 10.0, 90.0, 90.0]),
+                             surface("kept", 2, [10.0, 250.0, 90.0, 350.0])]}]
+        });
+        let sizes = std::collections::BTreeMap::new();
+        let (routing, _) = crop_layer_routing(Some(&manifest), &sizes, &geo);
+        let geo = geo.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &crop_map(), PageGeometry::Crop(&geo), "ch1")
+            .expect("remaps");
+        let page = &out.manifest["pages"][0];
+        assert_eq!(uids_of(page, "surfaces"), vec!["kept"]);
+        // The rotation turns the POINTS; the corner order is kept.
+        let outline = &page["surfaces"][0]["outline_px"];
+        approx(&outline[0][0], 150.0);
+        approx(&outline[0][1], 10.0);
+        approx(&outline[2][0], 50.0);
+        approx(&outline[2][1], 90.0);
+        approx(&page["surfaces"][0]["mapping"]["quad_px"][1][1], 90.0);
+        // No angle is stored on a surface, so none is added.
+        assert!(page["surfaces"][0].get("rotation").is_none());
+        // The band axis is re-ranked after the drop.
+        assert_eq!(page["surfaces"][0]["z"], json!(1));
+        // The dropped surface is archived; the layer bound to it stays bound
+        // on disk and is reported as cut off.
+        assert_eq!(out.deleted_pages.len(), 1, "{:?}", out.deleted_pages);
+        let archived = &out.deleted_pages[0];
+        assert_eq!(archived["img_idx"], json!(1));
+        assert_eq!(uids_of(archived, "surfaces"), vec!["gone"]);
+        assert_eq!(archived["surfaces"][0]["outline_px"][0], json!([10.0, 10.0]));
+        assert!(uids_of(archived, "tree").is_empty(), "{archived:?}");
+        assert_eq!(page["tree"][0]["surface_binding"], binding("gone"));
+        assert!(
+            out.warnings.iter().any(|w| w.contains("bound to a dropped transformation layer")),
+            "{:?}",
+            out.warnings
+        );
+    }
+
+    /// Every operation whose placement does not SCALE (split, crop, move, an
+    /// unscaled stitch) leaves the surface-local (u, v) frame alone.
+    #[test]
+    fn surface_binding_uv_is_invariant_under_page_ops() {
+        let bound = |cy: f64| {
+            json!({"uid": "b", "name": "B", "kind": "raster", "z": 0, "visible": true,
+                   "opacity": 1.0, "image_size": [20, 20], "surface_binding": binding("s"),
+                   "transform": {"cx": 50.0, "cy": cy, "rotation": 0.0, "scale": 1.0}})
+        };
+        let manifest_at = |img_idx: usize, cy: f64, rect: [f64; 4]| {
+            json!({"pages": [{"img_idx": img_idx, "tree": [bound(cy)],
+                              "surfaces": [surface("s", 1, rect)]}]})
+        };
+        let check = |out: &LayersRemap| {
+            for page in out.manifest["pages"].as_array().expect("pages") {
+                for rec in page["tree"].as_array().expect("tree") {
+                    assert_eq!(rec["surface_binding"], binding("s"), "{rec}");
+                }
+                for surface in page["surfaces"].as_array().into_iter().flatten() {
+                    assert_eq!(surface["mapping"]["uv_size"], json!([80, 60]), "{surface}");
+                }
+            }
+        };
+
+        // Stitch WITHOUT a scale (page 1 shifted onto the right half): page
+        // px change, the (u, v) frame does not. A scaled stitch rescales the
+        // frame instead — see `stitch_scale_rescales_the_surface_frame_with_the_page`.
+        let manifest = manifest_at(1, 100.0, [10.0, 50.0, 90.0, 150.0]);
+        let geometry = side_by_side();
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(0)], PageGeometry::Stitch(&geometry), "ch1")
+            .expect("stitch");
+        assert_eq!(out.manifest["pages"][0]["surfaces"][0]["outline_px"][2], json!([190.0, 150.0]));
+        check(&out);
+
+        // Split: both land on the bottom part and are shifted there.
+        let manifest = manifest_at(1, 300.0, [10.0, 250.0, 90.0, 350.0]);
+        let geometry = split_in_half();
+        let (routing, _) = split_layer_routing(Some(&manifest), &text_png_sizes(), &geometry)
+            .expect("routes");
+        let geometry = geometry.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &split_map(), PageGeometry::Split(&geometry), "ch1")
+            .expect("split");
+        assert!(!out.warnings.iter().any(|w| w.contains("different split part")), "{:?}", out.warnings);
+        check(&out);
+
+        // Crop under a quarter turn: points rotate, the binding does not.
+        let geo = crop_cw90_left_half();
+        let sizes = std::collections::BTreeMap::new();
+        let (routing, _) = crop_layer_routing(Some(&manifest), &sizes, &geo);
+        let geo = geo.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &crop_map(), PageGeometry::Crop(&geo), "ch1")
+            .expect("crop");
+        assert!(out.deleted_pages.is_empty(), "{:?}", out.deleted_pages);
+        check(&out);
+
+        // A plain move: only the index changes.
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(2), Some(1)], PageGeometry::None, "ch1")
+            .expect("move");
+        assert_eq!(out.manifest["pages"][0]["surfaces"][0]["outline_px"][0], json!([10.0, 250.0]));
+        check(&out);
+    }
+
+    #[test]
+    fn a_page_without_surfaces_never_gains_the_key() {
+        // Pins the compatibility contract: a v4-shaped page entry must leave
+        // every operation without a `surfaces` key (in the manifest AND in the
+        // archive), so its bytes match what the engine wrote before the side
+        // table existed.
+        fn assert_no_surfaces(out: &LayersRemap) {
+            let pages = out.manifest["pages"].as_array().expect("pages");
+            for entry in pages.iter().chain(out.deleted_pages.iter()) {
+                assert!(entry.get("surfaces").is_none(), "{entry}");
+            }
+        }
+
+        let stitched = json!({
+            "pages": [
+                {"img_idx": 0, "tree": [{"uid": "a", "z": 0}]},
+                {"img_idx": 1, "tree": [{"uid": "c", "z": 0}]}
+            ]
+        });
+        let geometry = side_by_side();
+        let out = remap_layers_manifest(&stitched, &stitch_map(), PageGeometry::Stitch(&geometry), "ch1")
+            .expect("stitch");
+        assert_no_surfaces(&out);
+
+        let manifest = split_manifest();
+        for geometry in [split_in_half(), split_half_bottom_deleted()] {
+            let map = if geometry.kept_count() == 2 { split_map() } else { split_deleted_map() };
+            let (routing, _) = split_layer_routing(Some(&manifest), &text_png_sizes(), &geometry)
+                .expect("routes");
+            let geometry = geometry.with_routing("ch1", routing);
+            let out = remap_layers_manifest(&manifest, &map, PageGeometry::Split(&geometry), "ch1")
+                .expect("split");
+            assert_no_surfaces(&out);
+        }
+
+        let geo = crop_left_column();
+        let (routing, _) = crop_layer_routing(Some(&manifest), &text_png_sizes(), &geo);
+        let geo = geo.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &crop_map(), PageGeometry::Crop(&geo), "ch1")
+            .expect("crop");
+        assert!(!out.deleted_pages.is_empty(), "the crop drops records here");
+        assert_no_surfaces(&out);
+
+        // An index-only move leaves the entry equal to its input but for
+        // `img_idx`.
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(2), Some(1)], PageGeometry::None, "ch1")
+            .expect("move");
+        let mut expected = manifest["pages"][0].clone();
+        expected["img_idx"] = json!(2);
+        for rec in expected["tree"].as_array_mut().expect("tree") {
+            for key in ["base_file", "rendered_file"] {
+                if let Some(name) = rec[key].as_str() {
+                    rec[key] = json!(name.replace("ps_p0001_", "ps_p0002_"));
+                }
+            }
+        }
+        assert_eq!(out.manifest["pages"][0], expected);
+    }
+
+    #[test]
+    fn stitch_scale_rescales_the_surface_frame_with_the_page() {
+        // Page 1 doubled (k = 2) onto a 200x400 canvas. The surface's quad is
+        // the rect x 10..90, y 50..150 (80x100 px) over a 80x60 (u, v) frame,
+        // so `forward(u, v) = (10 + u, 50 + v * 100 / 60)`. The bound layer's
+        // materialized transform is what the reader derives from its binding:
+        // centre `forward(12.5, 7.25)`, scale = `binding.scale`.
+        let geometry = StitchGeometry::for_tests(
+            vec![(1, placement(1, 0, 2.0, [200, 400]))],
+            vec![(1, 0)],
+            0,
+            [200, 400],
+        );
+        let cy = 50.0 + 7.25 * 100.0 / 60.0;
+        let manifest = json!({"pages": [{"img_idx": 1,
+            "tree": [{"uid": "b", "name": "B", "kind": "raster", "z": 0, "visible": true,
+                      "opacity": 1.0, "image_size": [20, 20], "surface_binding": binding("s"),
+                      "transform": {"cx": 22.5, "cy": cy, "rotation": 0.3, "scale": 1.5}}],
+            "surfaces": [surface("s", 1, [10.0, 50.0, 90.0, 150.0])]}]});
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(0)], PageGeometry::Stitch(&geometry), "ch1")
+            .expect("stitch");
+        let page = &out.manifest["pages"][0];
+        let surface = &page["surfaces"][0];
+        let rec = &page["tree"][0];
+        // The page doubled: the quad doubles, and so do the frame, the bound
+        // point and the binding's scale (px per (u, v) unit stays 1).
+        assert_eq!(surface["mapping"]["quad_px"][2], json!([180.0, 300.0]));
+        approx(&surface["mapping"]["uv_size"][0], 160.0);
+        approx(&surface["mapping"]["uv_size"][1], 120.0);
+        let bound = &rec["surface_binding"];
+        approx(&bound["u"], 25.0);
+        approx(&bound["v"], 14.5);
+        approx(&bound["scale"], 3.0);
+        // Angles and flags are not magnitudes.
+        approx(&bound["rotation"], 0.3);
+        assert_eq!(bound["warp_disabled"], json!(false));
+        assert_eq!(bound["surface_uid"], json!("s"));
+        // Re-deriving the placement from the rewritten binding reproduces the
+        // mapped transform exactly, so the next placement (and a warp-disabled
+        // layer's flat transform, `scale = binding.scale`) does not snap back.
+        let [qx, qy] = [10.0 * 2.0, 50.0 * 2.0];
+        let (qw, qh) = (160.0, 200.0);
+        approx(&rec["transform"]["cx"], qx + 25.0 / 160.0 * qw);
+        approx(&rec["transform"]["cy"], qy + 14.5 / 120.0 * qh);
+        approx(&rec["transform"]["cx"], 45.0);
+        approx(&rec["transform"]["cy"], cy * 2.0);
+        approx(&rec["transform"]["scale"], 3.0);
+    }
+
+    /// [`surface`] with a drawn `source`: flat points whose bbox is the
+    /// 80x60 `uv_size`, shown at page px (20, 260).
+    fn surface_with_source(uid: &str, z: u64, rect: [f64; 4]) -> Value {
+        let mut surface = surface(uid, z, rect);
+        surface["source"] = json!({
+            "points": [[0.0, 0.0], [80.0, 0.0], [80.0, 60.0], [0.0, 60.0]],
+            "display_px": [20.0, 260.0]
+        });
+        surface
+    }
+
+    /// The flat source points [`surface_with_source`] writes.
+    fn flat_source_points() -> Value {
+        json!([[0.0, 0.0], [80.0, 0.0], [80.0, 60.0], [0.0, 60.0]])
+    }
+
+    #[test]
+    fn surface_source_display_follows_the_page_and_its_points_stay_flat() {
+        let rect = [10.0, 250.0, 90.0, 350.0];
+        let manifest = json!({"pages": [{"img_idx": 1, "tree": [],
+            "surfaces": [surface_with_source("s", 0, rect)]}]});
+
+        // A move only re-indexes the page: nothing inside the entry moves.
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(2), Some(1)], PageGeometry::None, "ch1")
+            .expect("move");
+        let source = &out.manifest["pages"][0]["surfaces"][0]["source"];
+        assert_eq!(source["display_px"], json!([20.0, 260.0]));
+        assert_eq!(source["points"], flat_source_points());
+
+        // A quarter-turn crop turns the page point, (x, y) -> (400 - y, x),
+        // and never the flat points.
+        let geo = crop_cw90_left_half();
+        let (routing, _) = crop_layer_routing(Some(&manifest), &std::collections::BTreeMap::new(), &geo);
+        let geo = geo.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &crop_map(), PageGeometry::Crop(&geo), "ch1")
+            .expect("crop");
+        let source = &out.manifest["pages"][0]["surfaces"][0]["source"];
+        approx(&source["display_px"][0], 140.0);
+        approx(&source["display_px"][1], 20.0);
+        assert_eq!(source["points"], flat_source_points());
+
+        // An unscaled stitch shifts page 1 onto the right half.
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(0)], PageGeometry::Stitch(&side_by_side()), "ch1")
+            .expect("stitch");
+        let surface = &out.manifest["pages"][0]["surfaces"][0];
+        assert_eq!(surface["source"]["display_px"], json!([120.0, 260.0]));
+        assert_eq!(surface["source"]["points"], flat_source_points());
+        assert_eq!(surface["mapping"]["uv_size"], json!([80, 60]));
+    }
+
+    #[test]
+    fn scaled_stitch_scales_source_points_with_uv_size() {
+        let geometry = StitchGeometry::for_tests(
+            vec![(1, placement(1, 0, 2.0, [200, 400]))],
+            vec![(1, 0)],
+            0,
+            [200, 400],
+        );
+        let manifest = json!({"pages": [{"img_idx": 1, "tree": [],
+            "surfaces": [surface_with_source("s", 0, [10.0, 50.0, 90.0, 150.0])]}]});
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(0)], PageGeometry::Stitch(&geometry), "ch1")
+            .expect("stitch");
+        let surface = &out.manifest["pages"][0]["surfaces"][0];
+        // `uv_size` stays the bbox size of the source: both doubled.
+        approx(&surface["mapping"]["uv_size"][0], 160.0);
+        approx(&surface["mapping"]["uv_size"][1], 120.0);
+        let points = surface["source"]["points"].as_array().expect("points");
+        approx(&points[2][0], 160.0);
+        approx(&points[2][1], 120.0);
+        approx(&points[0][0], 0.0);
+        approx(&points[0][1], 0.0);
+        // The display point is a page point: scaled about the canvas origin.
+        approx(&surface["source"]["display_px"][0], 40.0);
+        approx(&surface["source"]["display_px"][1], 520.0);
+    }
+
+    #[test]
+    fn a_surface_without_source_never_gains_it() {
+        let geometry = StitchGeometry::for_tests(
+            vec![(1, placement(1, 0, 2.0, [200, 400]))],
+            vec![(1, 0)],
+            0,
+            [200, 400],
+        );
+        let manifest = json!({"pages": [{"img_idx": 1, "tree": [],
+            "surfaces": [surface("s", 0, [10.0, 250.0, 90.0, 350.0])]}]});
+        let stitched = remap_layers_manifest(&manifest, &[Some(0), Some(0)], PageGeometry::Stitch(&geometry), "ch1")
+            .expect("stitch");
+        let geo = crop_cw90_left_half();
+        let (routing, _) = crop_layer_routing(Some(&manifest), &std::collections::BTreeMap::new(), &geo);
+        let geo = geo.with_routing("ch1", routing);
+        let cropped = remap_layers_manifest(&manifest, &crop_map(), PageGeometry::Crop(&geo), "ch1")
+            .expect("crop");
+        let moved = remap_layers_manifest(&manifest, &[Some(0), Some(2), Some(1)], PageGeometry::None, "ch1")
+            .expect("move");
+        for out in [&stitched, &cropped, &moved] {
+            let surface = &out.manifest["pages"][0]["surfaces"][0];
+            assert!(surface.get("source").is_none(), "{surface}");
+        }
+        // A move leaves such a surface exactly as it was.
+        assert_eq!(moved.manifest["pages"][0]["surfaces"], manifest["pages"][0]["surfaces"]);
     }
 }

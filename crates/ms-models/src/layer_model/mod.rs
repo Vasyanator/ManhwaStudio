@@ -32,10 +32,15 @@ Phasing:
 
 pub mod compat;
 pub mod effects;
+pub mod geometry;
+// The chapter's one layer undo/redo history (both tabs), held by `LayerDoc`.
+pub mod history;
 pub mod layer_doc;
 pub mod manifest;
 pub mod migrate;
 pub mod ordering;
 pub mod persist;
 pub mod saver;
+// Transformation layers (schema v5): mapping, binding, materialization, clip and their doc ops.
+pub mod surface;
 pub mod text_payload;

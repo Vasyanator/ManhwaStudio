@@ -39,6 +39,9 @@ ms-actions = { path = "../ms-actions", features = ["raster"] }
 # Background savers of the layer document and the bubble model run on the project's
 # thread wrapper.
 ms-thread = { path = "../ms-thread" }
+# The one polygon rasterizer and box downscale, for a transformation layer's anti-aliased
+# outline coverage (`layer_model::surface::clip`).
+ms-raster = { path = "../ms-raster" }
 # Text-effect rasterization reused by the layer document (`apply_effects_to_image`).
 ms-text-render = { path = "../ms-text-render" }
 # egui is used ONLY as a pixel container (`ColorImage` / `Color32`) and, in

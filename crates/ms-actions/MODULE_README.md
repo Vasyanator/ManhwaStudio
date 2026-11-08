@@ -35,7 +35,7 @@ Two small, independent pieces:
   budgeting.
 - `src/history.rs`: `ActionHistory<A>` (`new`, `with_weight_budget`,
   `set_weight_budget`, `apply`, `record`, `undo`, `redo`, `can_undo`/`can_redo`,
-  `undo_len`/`redo_len`, `limit`, `undo_weight`, `weight_budget`, `peek_*_label`,
+  `undo_len`/`redo_len`, `limit`, `undo_weight`, `weight_budget`, `peek_*_label`, `peek_undo` / `peek_redo` (typed: the recorded original), `redo_actions`, `truncate_redo`,
   `clear`).
 - `src/raster_diff.rs` (feature `raster`): `RasterDiff`, `RasterTileDiff`,
   `DirtyRect`, `ApplyDirection`, `RasterDiffError`. `from_rgba` builds a diff from

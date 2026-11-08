@@ -2,171 +2,451 @@
 File: crates/ms-tab-ps-editor/src/history.rs
 
 Purpose:
-Per-page undo/redo of the PS editor and the doc writers the reversible ops use.
+Undo/redo of the PS editor and the doc writers its edits go through. The tab keeps no undo stack of
+its own: user layers record into the chapter's shared layer history inside `LayerDoc`
+(`ms_models::layer_model::history`, shared with the typing tab, kept across page switches), and
+`Клин` strokes into `CleanOverlaysModel`'s history, stamped with the layer history clock. One
+keypress steps whichever of the two holds the most recent action: ONE chronology.
 
 Key functions:
-- `undo()` / `redo()` (pub), `finish_history_step()`, `take_history()`: the
-  `ActionHistory<PsEditOp>` take-and-restore idiom.
-- `apply_ps_*()`: the `PsEditOp` appliers (raster tiles, clean overlay region, layer lifecycle,
-  field patch, group meta, text visibility).
-- `write_group_meta()`, `write_text_visibility()`, `record_pixel_region()`: doc-level writers that
-  also record undo.
+- `undo()` / `redo()` (pub): the undo gate, then `next_history_source` (the chronology rule) and
+  either `doc_history_step` (+ re-projection of the shown page) or `clean_history_step` (+ in-place
+  `Клин` refresh).
+- `record_doc_edit()`, `settle_layer_placement()`: observer-style recording into the doc history.
+- `own_deform()`: a placement's own mesh (never a transformation layer's materialized one).
+- `write_clean_region_to_model()`: the one write-back path of `Клин` pixels (stamped).
+- `write_group_meta()`, `write_text_visibility()`, `finish_group_opacity_gesture()`: doc-level
+  writers that also record their step.
 - `edit_doc_node()`, `flush_text_page()`, `refresh_view_if_doc_version_changed()`: doc mutation and
   re-projection helpers.
 
 Notes:
-Raster undo is a bounded per-tile delta reversal (`RasterDiff`), safe on the GUI thread.
+A doc undo / redo persists its page itself (`UndoOutcome::persist`); this tab never persists after
+one, it only refreshes its projection (and mirrors a raster delete / re-add into
+`deleted_raster_uids`, which its doc-sourced page persist drops).
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */
 
 use super::*;
 
+use ms_models::layer_model::history::{LayerEditOp, LayerEditKind, NodeGeometry, PagePersist, UndoOutcome};
+use ms_models::layer_model::layer_doc::LayerDoc;
+use ms_models::layer_model::manifest::DeformRec;
+use ms_models::layer_model::surface::PlacementIntent;
+
+/// Which way one history keypress walks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryDir {
+    Undo,
+    Redo,
+}
+
+impl HistoryDir {
+    /// Stable name for logs.
+    fn name(self) -> &'static str {
+        match self {
+            HistoryDir::Undo => "undo",
+            HistoryDir::Redo => "redo",
+        }
+    }
+}
+
+/// Which history holds the step one keypress takes ([`next_history_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistorySource {
+    /// The chapter's shared layer history in `LayerDoc` (PS and typing edits).
+    Doc,
+    /// A `Клин` stroke this tab made, in `CleanOverlaysModel`'s history.
+    Clean,
+}
+
+/// The one-chronology rule: which history a keypress steps, from the stamps on top of the two stacks.
+///
+/// `doc_seq` is the doc entry's record stamp (`LayerDoc::peek_undo_seq` / `peek_redo_seq`);
+/// `clean_stamp` is the stamp of this tab's `Клин` entry on top of the clean stack
+/// (`peek_undo_stamp` / `peek_redo_stamp`; `None` when the top is empty or another writer's): the
+/// layer history clock when the stroke was made. A doc entry stamped ABOVE a stroke's clock was
+/// recorded after it. Undo takes the newer of the two; redo takes the one undone LAST, i.e. the
+/// older of the two tops (a doc entry at or below the stroke's clock).
+#[must_use]
+pub(crate) fn next_history_source(dir: HistoryDir, doc_seq: Option<u64>, clean_stamp: Option<u64>) -> Option<HistorySource> {
+    match (doc_seq, clean_stamp) {
+        (None, None) => None,
+        (Some(_), None) => Some(HistorySource::Doc),
+        (None, Some(_)) => Some(HistorySource::Clean),
+        (Some(seq), Some(stamp)) => {
+            let doc_newer = seq > stamp;
+            let doc = match dir {
+                HistoryDir::Undo => doc_newer,
+                HistoryDir::Redo => !doc_newer,
+            };
+            Some(if doc { HistorySource::Doc } else { HistorySource::Clean })
+        }
+    }
+}
+
+/// What the two histories offer one keypress: the stamps on top and whether the clean stack's top is
+/// another writer's entry (a cleaning-tab stroke), which this tab never undoes.
+#[derive(Debug, Clone, Copy, Default)]
+struct HistoryTops {
+    doc_seq: Option<u64>,
+    doc_kind: Option<LayerEditKind>,
+    clean_stamp: Option<u64>,
+    clean_foreign: bool,
+}
+
 impl PsEditorTabState {
-    /// Undoes the most recent PS-editor edit on the current page, if any. Returns whether anything
-    /// changed. Routes the reverted pixels to the shared doc + enqueues a disk save so cross-tab
-    /// state and persistence stay in sync. Safe on the GUI thread: the raster apply is a bounded,
-    /// per-tile delta reversal (no full-image work beyond the changed tiles).
+    /// Undoes this tab's most recent action and returns whether anything changed: the newest of the
+    /// shared layer history's top entry (a PS or typing layer edit, possibly of a page not shown) and
+    /// this tab's top `Клин` stroke. A cleaning-tab stroke on top of the clean history is never
+    /// undone here (a notice says so in «Горячие клавиши»). Refused while a gesture of this tab is in
+    /// flight (see `history_blocker`).
     pub fn undo(&mut self, project: &ProjectData) -> bool {
-        // Take-and-restore idiom (see `take_history`): the op `Ctx` is `Self` but `history` is a field
-        // of `Self`, so `self.history.undo(self)` would double-borrow. Restore the history
-        // UNCONDITIONALLY (no `?` between take and restore) so the stack is never lost on an error path.
-        let mut history = self.take_history();
-        let mut result = history.undo(self);
-        // An orphaned metadata entry (its group / text was deleted) has already left the stack and can
-        // never apply; step past it so the keypress undoes the next applicable edit. Terminates: each
-        // iteration pops one entry, and an empty stack yields `Ok(false)`.
-        while let Err(edit_op::PsEditOpError::TargetGone { page_idx }) = &result {
-            ms_log::trace_log!(cat::PS_EDITOR, "undo: skipped an entry whose target left page {}", page_idx);
-            result = history.undo(self);
-        }
-        self.history = history;
-        self.finish_history_step(result, project, "undo")
+        self.history_step(HistoryDir::Undo, project)
     }
 
-    /// Redoes the most recently undone PS-editor edit on the current page, if any. See [`Self::undo`]
-    /// (orphaned metadata entries are skipped the same way).
+    /// Redoes the step undone last; the mirror of [`Self::undo`].
     pub fn redo(&mut self, project: &ProjectData) -> bool {
-        let mut history = self.take_history();
-        let mut result = history.redo(self);
-        while let Err(edit_op::PsEditOpError::TargetGone { page_idx }) = &result {
-            ms_log::trace_log!(cat::PS_EDITOR, "redo: skipped an entry whose target left page {}", page_idx);
-            result = history.redo(self);
-        }
-        self.history = history;
-        self.finish_history_step(result, project, "redo")
+        self.history_step(HistoryDir::Redo, project)
     }
 
-    /// Shared tail of `undo`/`redo`: on a real change, persist the active page so the reverted state
-    /// survives a reload / save-to-project (plus the page's text payload when the step changed a text
-    /// node, see `history_text_flush_page`); logs and swallows an apply error (nothing changed).
-    ///
-    /// Uses `persist_current_page` (not a bare doc enqueue) because it reads the reconciled
-    /// `self.stack` and carries the EXPLICIT `removed_uids` from `deleted_raster_uids` — required so a
-    /// `LayerLifecycle` delete/undo drops or keeps the on-disk raster PNG correctly (the doc's own
-    /// `enqueue_page_save` passes an empty removed set, which would resurrect a just-deleted raster).
-    /// The PNG encode still runs off the GUI thread (the saver owns it).
-    pub(crate) fn finish_history_step(
-        &mut self,
-        result: Result<bool, edit_op::PsEditOpError>,
-        project: &ProjectData,
-        op: &str,
-    ) -> bool {
-        // Taken on every outcome so a failed step cannot leak a flush request into a later one.
-        let text_flush_page = self.history_text_flush_page.take();
-        match result {
-            Ok(true) => {
-                self.persist_current_page(project);
-                if let Some(page_idx) = text_flush_page {
-                    self.flush_text_page(page_idx, project);
+    /// The shared body of `undo` / `redo`: the gate, then the chronology rule.
+    fn history_step(&mut self, dir: HistoryDir, project: &ProjectData) -> bool {
+        if let Some(blocker) = self.history_blocker() {
+            ms_log::trace_log!(cat::PS_EDITOR, "{} refused: {} in flight", dir.name(), blocker);
+            return false;
+        }
+        let tops = self.history_tops(dir);
+        // Only this tab's own strokes make the notice relevant: a cleaning-tab stroke above them
+        // hides them from the chronology until it is undone in the cleaning tab.
+        self.history_notice = (tops.clean_foreign && self.made_clean_strokes).then(|| {
+            tf!(
+                "ps_editor.hotkeys.foreign_clean_notice",
+                layer = t!("ps_editor.layers.clean_base_name"),
+                tab = t!("app.tab.cleaning")
+            )
+        });
+        match next_history_source(dir, tops.doc_seq, tops.clean_stamp) {
+            Some(HistorySource::Doc) => self.doc_history_step(dir, project),
+            Some(HistorySource::Clean) => tops.clean_stamp.is_some_and(|stamp| self.clean_history_step(dir, stamp)),
+            None => false,
+        }
+    }
+
+    /// Why a history step must wait, or `None`. A step re-projects the page from the doc (or refreshes
+    /// `Клин`), which would silently discard a gesture whose live state is still only in this tab: a
+    /// brush stroke not yet committed, a text drag, or an opacity drag whose single undo step is
+    /// recorded only when it ends; and an effects render in flight would land its job-start state on
+    /// top of the step. Transform / deform drags are refused at the key dispatch instead
+    /// (`handle_hotkeys`: pointer button held), because their press snapshots can outlive a gesture
+    /// that ended without a release on the canvas.
+    fn history_blocker(&self) -> Option<&'static str> {
+        if self.brush_stroke_dirty.is_some() {
+            Some("brush stroke")
+        } else if self.dragging_text_layer.is_some() {
+            Some("text drag")
+        } else if self.opacity_gesture.is_some() {
+            Some("layer opacity drag")
+        } else if self.group_opacity_gesture.is_some() {
+            Some("group opacity drag")
+        } else if self.raster_effects_state.is_some() || self.pending_raster_effects.is_some() {
+            Some("raster effects render")
+        } else {
+            None
+        }
+    }
+
+    /// Reads the tops of both histories for `dir`, each under its own brief lock (never both at
+    /// once). A poisoned lock reads as an empty history (logged).
+    fn history_tops(&self, dir: HistoryDir) -> HistoryTops {
+        let mut tops = HistoryTops::default();
+        if let Some(doc) = self.layer_doc.as_ref() {
+            match doc.lock() {
+                Ok(guard) => {
+                    (tops.doc_seq, tops.doc_kind) = match dir {
+                        HistoryDir::Undo => (guard.peek_undo_seq(), guard.peek_undo_kind()),
+                        HistoryDir::Redo => (guard.peek_redo_seq(), guard.peek_redo_kind()),
+                    };
                 }
+                Err(_) => ms_log::runtime_log::log_error("[ps_editor] history: the shared layer doc lock is poisoned"),
+            }
+        }
+        if let Some(model) = self.overlays_model.as_ref() {
+            match model.lock() {
+                Ok(locked) => {
+                    let (stamp, any) = match dir {
+                        HistoryDir::Undo => (locked.peek_undo_stamp(), locked.can_undo_overlay_history()),
+                        HistoryDir::Redo => (locked.peek_redo_stamp(), locked.can_redo_overlay_history()),
+                    };
+                    tops.clean_stamp = stamp;
+                    tops.clean_foreign = any && stamp.is_none();
+                }
+                Err(_) => ms_log::runtime_log::log_error("[ps_editor] history: the clean overlay model lock is poisoned"),
+            }
+        }
+        tops
+    }
+
+    /// One step of the shared layer history: the doc applies and persists it; this tab then refreshes
+    /// its projection when the step changed the shown page. Returns whether a step applied.
+    fn doc_history_step(&mut self, dir: HistoryDir, project: &ProjectData) -> bool {
+        let Some(doc) = self.layer_doc.clone() else {
+            return false;
+        };
+        let result = {
+            let Ok(mut guard) = doc.lock() else {
+                ms_log::runtime_log::log_error(format!(
+                    "[ps_editor] {}: the shared layer doc lock is poisoned; nothing was changed",
+                    dir.name()
+                ));
+                return false;
+            };
+            let layers_dir = &project.paths.unsaved_layers_dir;
+            let fallback_dir = Some(project.paths.layers_dir.as_path());
+            match dir {
+                HistoryDir::Undo => guard.undo(layers_dir, fallback_dir),
+                HistoryDir::Redo => guard.redo(layers_dir, fallback_dir),
+            }
+        };
+        match result {
+            Ok(Some(outcome)) => {
+                self.after_doc_history_step(&outcome);
                 true
             }
-            Ok(false) => false,
+            Ok(None) => false,
             Err(err) => {
-                ms_log::runtime_log::log_warn(format!("[ps_editor] {op}: {err}"));
+                // The doc logged the failure and dropped that page's entries. A corrupt pixel payload
+                // may still have changed the page, so the shown page is re-projected regardless.
+                ms_log::runtime_log::log_warn(format!("[ps_editor] {}: {err}", dir.name()));
+                let page_idx = err.page();
+                if self.active_page_idx == Some(page_idx) {
+                    self.materialize_text_runtime_from_doc(page_idx);
+                    self.sync_view_from_doc(page_idx);
+                }
                 false
             }
         }
     }
 
-    /// Move the undo history out of `self`, leaving an empty history that preserves the count limit
-    /// and byte budget. Used only by the take-and-restore undo/redo idiom; the caller MUST put a
-    /// history back before returning.
-    pub(crate) fn take_history(&mut self) -> ActionHistory<PsEditOp> {
-        let limit = self.history.limit();
-        let replacement = match self.history.weight_budget() {
-            Some(budget) => ActionHistory::with_weight_budget(limit, budget),
-            None => ActionHistory::new(limit),
-        };
-        std::mem::replace(&mut self.history, replacement)
+    /// Brings the tab in line with an applied doc step: the deletion bookkeeping its page persist
+    /// reads, then a re-projection of the shown page (which adopts the doc for every layer, since the
+    /// gate guarantees no stroke is open).
+    fn after_doc_history_step(&mut self, outcome: &UndoOutcome) {
+        let page_idx = outcome.page;
+        match &outcome.persist {
+            // The doc saved the page without this raster; mirror the live delete's bookkeeping.
+            PagePersist::WholePageDroppingRaster(uid) => {
+                self.deleted_raster_uids.entry(page_idx).or_default().insert(uid.clone());
+            }
+            PagePersist::Text | PagePersist::WholePage | PagePersist::WholePageThenBandOrder => {}
+        }
+        if outcome.applied == LayerEditKind::AddLayer
+            && let Some(set) = self.deleted_raster_uids.get_mut(&page_idx)
+        {
+            // A re-added raster must not be dropped again by the next page persist.
+            for uid in &outcome.uids {
+                set.remove(uid);
+            }
+        }
+        ms_log::trace_log!(
+            cat::PS_EDITOR,
+            "history step applied page={} kind={} uids={} skipped={} shown={:?}",
+            page_idx,
+            outcome.applied.label_id(),
+            outcome.uids.len(),
+            outcome.skipped,
+            self.active_page_idx
+        );
+        let shown = self.active_page_idx == Some(page_idx)
+            && self.stack.as_ref().is_some_and(|s| s.page_idx() == page_idx);
+        if shown {
+            self.materialize_text_runtime_from_doc(page_idx);
+            self.sync_view_from_doc(page_idx);
+        }
     }
 
-    /// Applies a reversible raster delta to the resident layer identified by `layer_uid` on
-    /// `page_idx`, in `dir`. Mutates the layer's `image` + `base_image` (via
-    /// `edit_op::apply_raster_diff_to_layer`), marks the affected `render_cache` tiles dirty, and
-    /// pushes the resulting pixels to the shared doc (in-memory) so a later reprojection and cross-tab
-    /// consumers see the same result. This is the only mutation path used by PS-editor undo/redo.
-    ///
-    /// # Errors
-    /// - [`edit_op::PsEditOpError::NotResident`] if the stack is absent, on a different page, or the
-    ///   uid is no longer a resident raster.
-    /// - [`edit_op::PsEditOpError::Raster`] if the delta cannot be applied (size mismatch / corrupt).
-    pub(crate) fn apply_ps_raster_edit(
-        &mut self,
-        page_idx: usize,
-        layer_uid: &str,
-        diff: &RasterDiff,
-        dir: ApplyDirection,
-    ) -> Result<(), edit_op::PsEditOpError> {
-        // Resolve the target raster (resident + matching page) and mutate its pixels.
-        let (id, uid, reverted, dirty) = {
-            let stack = self
-                .stack
-                .as_mut()
-                .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?;
-            if stack.page_idx() != page_idx {
-                return Err(edit_op::PsEditOpError::NotResident { page_idx });
-            }
-            let id = stack
-                .layers()
-                .iter()
-                .find(|l| l.kind == LayerKind::Raster && l.uid.to_string() == layer_uid)
-                .map(|l| l.id)
-                .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?;
-            let layer = stack
-                .layer_mut(id)
-                .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?;
-            let dirty = edit_op::apply_raster_diff_to_layer(layer, diff, dir)?;
-            layer.pixels_dirty = true;
-            (id, layer.uid.to_string(), layer.image.clone(), dirty)
+    /// One step of this tab's `Клин` strokes in the clean-overlay model's history, applied only while
+    /// the model's top entry is still the stroke stamped `stamp` (re-checked under the model lock).
+    /// When the step changed the shown page, the `Клин` layer is refreshed in place from the model; a
+    /// step on another page is picked up by that page's next load. Returns whether the model moved.
+    fn clean_history_step(&mut self, dir: HistoryDir, stamp: u64) -> bool {
+        let Some(model) = self.overlays_model.clone() else {
+            return false;
         };
+        let Ok(mut locked) = model.lock() else {
+            ms_log::runtime_log::log_error(format!(
+                "[ps_editor] Клин {}: the clean overlay model lock is poisoned; nothing was changed",
+                dir.name()
+            ));
+            return false;
+        };
+        let top = match dir {
+            HistoryDir::Undo => locked.peek_undo_stamp(),
+            HistoryDir::Redo => locked.peek_redo_stamp(),
+        };
+        if top != Some(stamp) {
+            ms_log::trace_log!(cat::SYNC, "clean {} skipped: the top entry changed since it was read", dir.name());
+            return false;
+        }
+        let shown_page = self.stack.as_ref().map(LayerStack::page_idx);
+        let revision_before = locked.revision();
+        let stamp_before = shown_page.and_then(|page| locked.page_change_revision(page));
+        let moved = match dir {
+            HistoryDir::Undo => locked.undo_overlay_history(),
+            HistoryDir::Redo => locked.redo_overlay_history(),
+        };
+        if !moved {
+            return false;
+        }
+        let Some(page_idx) = shown_page else {
+            return true;
+        };
+        if locked.page_change_revision(page_idx) == stamp_before {
+            ms_log::trace_log!(cat::SYNC, "clean {} changed another page; page {} untouched", dir.name(), page_idx);
+            return true;
+        }
+        // The model's premultiplied display copy, the same pixels a page load builds the layer from.
+        let refreshed = locked.get(page_idx).cloned();
+        // Same adoption rule as `write_clean_region_to_model`: only when no foreign change was
+        // pending, so a background writer's bump still triggers its reconciling reload.
+        let adopt = (self.last_overlay_revision == revision_before).then(|| locked.revision());
+        drop(locked);
+        if self.refresh_clean_layer(page_idx, refreshed)
+            && let Some(revision) = adopt
+        {
+            self.last_overlay_revision = revision;
+        }
+        true
+    }
 
-        // Invalidate only the touched tiles so the next upload re-sends the reverted pixels.
-        if let Some(cache) = self.render_cache.get_mut(&id) {
-            for rect in &dirty {
-                cache.mark_dirty_rect(tools::DirtyRect {
-                    min_x: rect.origin_px[0] as usize,
-                    min_y: rect.origin_px[1] as usize,
-                    max_x: rect.origin_px[0].saturating_add(rect.size_px[0].saturating_sub(1))
-                        as usize,
-                    max_y: rect.origin_px[1].saturating_add(rect.size_px[1].saturating_sub(1))
-                        as usize,
+    /// Replaces the `Клин` layer's pixels of the shown page with `image` (the model's overlay, or
+    /// transparent when the model holds none) and re-uploads it. Returns `false`, leaving the layer
+    /// as it was, when the page is not shown or the overlay's size differs from the page (the legacy
+    /// mismatch a page load answers with a transparent layer; logged, and the stale revision makes
+    /// the next page sync reload it).
+    fn refresh_clean_layer(&mut self, page_idx: usize, image: Option<ColorImage>) -> bool {
+        let Some(stack) = self.stack.as_mut().filter(|s| s.page_idx() == page_idx) else {
+            return false;
+        };
+        let page_size = stack.size();
+        let image = image.unwrap_or_else(|| ColorImage::filled(page_size, Color32::TRANSPARENT));
+        if image.size != page_size {
+            ms_log::runtime_log::log_error(format!(
+                "[ps_editor] Клин history step on page {page_idx}: the model overlay is {}x{} px, the \
+                 editor page is {}x{} px; the layer was not refreshed",
+                image.size[0], image.size[1], page_size[0], page_size[1]
+            ));
+            return false;
+        }
+        let Some(clean_id) = stack.layers().iter().find(|l| l.kind == LayerKind::Clean).map(|l| l.id) else {
+            return false;
+        };
+        let Some(layer) = stack.layer_mut(clean_id) else {
+            return false;
+        };
+        layer.base_image = image.clone();
+        layer.image = image;
+        layer.pixels_dirty = false;
+        if let Some(cache) = self.render_cache.get_mut(&clean_id) {
+            cache.mark_all_dirty();
+        }
+        true
+    }
+
+    /// The «Горячие клавиши» panel's description of what undo / redo act on now: the caption of the
+    /// step each key would take under the one chronology (a layer edit's kind, or a `Клин` stroke),
+    /// and the notice of the last keypress, if any. Takes each history's lock briefly.
+    pub(crate) fn history_status_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for dir in [HistoryDir::Undo, HistoryDir::Redo] {
+            let tops = self.history_tops(dir);
+            let action = match next_history_source(dir, tops.doc_seq, tops.clean_stamp) {
+                Some(HistorySource::Doc) => tops.doc_kind.map(|kind| edit_op::layer_edit_kind_label(kind).to_string()),
+                Some(HistorySource::Clean) => {
+                    Some(tf!("ps_editor.edit_op.clean_stroke", layer = t!("ps_editor.layers.clean_base_name")))
+                }
+                None => None,
+            };
+            if let Some(action) = action {
+                lines.push(match dir {
+                    HistoryDir::Undo => tf!("ps_editor.hotkeys.next_undo_status", action = action),
+                    HistoryDir::Redo => tf!("ps_editor.hotkeys.next_redo_status", action = action),
                 });
             }
         }
-
-        // Route the reverted pixels to the shared doc (in-memory) so cross-tab consumers and the next
-        // `sync_view_from_doc` reprojection agree. A paintable raster has no effects, so
-        // base == display == reverted pixels. Disk persistence is enqueued by the undo/redo caller.
-        if let Some(doc) = self.layer_doc.clone()
-            && let Ok(mut guard) = doc.lock()
-            && guard.page(page_idx).is_some()
-        {
-            guard.set_raster_pixels(page_idx, &uid, reverted.clone(), reverted, Vec::new(), true);
-            guard.mark_page_changed(page_idx);
+        if let Some(notice) = &self.history_notice {
+            lines.push(notice.clone());
         }
-        Ok(())
+        lines
+    }
+
+    /// The shared layer history's clock (`LayerDoc::history_clock`), the stamp of a `Клин` write; 0
+    /// without a doc (no layer history to order against) or with a poisoned lock (logged).
+    fn layer_history_clock(&self) -> u64 {
+        match self.layer_doc.as_ref().map(|doc| doc.lock()) {
+            Some(Ok(guard)) => guard.history_clock(),
+            Some(Err(_)) => {
+                ms_log::runtime_log::log_error("[ps_editor] the shared layer doc lock is poisoned; a Клин stroke is stamped 0");
+                0
+            }
+            None => 0,
+        }
+    }
+
+    /// Records `op` into the chapter's shared layer history, observer style: the edit has ALREADY
+    /// been applied to the doc. A tab-local edit made without a resident doc page (the legacy
+    /// fallbacks) has no doc twin to undo, so its op is not recorded.
+    pub(crate) fn record_doc_edit(&self, op: LayerEditOp) {
+        let Some(doc) = self.layer_doc.as_ref() else {
+            return;
+        };
+        let Ok(mut guard) = doc.lock() else {
+            ms_log::runtime_log::log_error(format!(
+                "[ps_editor] the shared layer doc lock is poisoned; the {} step was not recorded",
+                op.kind().label_id()
+            ));
+            return;
+        };
+        if guard.page(op.page()).is_none() {
+            ms_log::trace_log!(cat::PS_EDITOR, "record skipped: page {} not resident in the doc", op.page());
+            return;
+        }
+        guard.record_edit(op);
+        drop(guard);
+        self.end_clean_redo_future();
+    }
+
+    /// A NEW PS edit recorded in the doc history also ends this tab's redo future in the clean
+    /// history: its own undone `Клин` strokes are dropped from the clean redo branch
+    /// (`CleanOverlaysModel::discard_stamped_redo`; a cleaning-tab step redone before them stays).
+    /// The mirror of the doc-redo clear in `write_clean_region_to_model`. Typing edits do not come
+    /// here, so they leave the clean redo alone.
+    pub(crate) fn end_clean_redo_future(&self) {
+        let Some(model) = self.overlays_model.as_ref() else {
+            return;
+        };
+        match model.lock() {
+            Ok(mut locked) => {
+                if locked.discard_stamped_redo() {
+                    ms_log::trace_log!(cat::PS_EDITOR, "a new layer edit dropped the undone Клин strokes from redo");
+                }
+            }
+            Err(_) => ms_log::runtime_log::log_error("[ps_editor] the clean overlay model lock is poisoned; its redo was not ended"),
+        }
+    }
+
+    /// A NEW PS `Клин` stroke ends the redo future of the doc history as well (the clean model's own
+    /// redo is already cleared by the stroke's record), so a redo never re-applies a layer edit
+    /// undone before the stroke. The doc redo is cleared whole: it is one linear future.
+    fn end_doc_redo_future(&self) {
+        let Some(doc) = self.layer_doc.as_ref() else {
+            return;
+        };
+        match doc.lock() {
+            Ok(mut guard) => guard.clear_redo(),
+            Err(_) => ms_log::runtime_log::log_error("[ps_editor] the shared layer doc lock is poisoned; its redo was not ended"),
+        }
     }
 
     /// Writes the `Клин` base layer's CURRENT pixels over the page-space rect `(x, y, w, h)` back
@@ -174,7 +454,9 @@ impl PsEditorTabState {
     /// rect.
     ///
     /// This is the ONE write-back path for every Clean-layer pixel edit (brush commit, cut,
-    /// merge-into, undo/redo), so the rules below hold exactly once:
+    /// merge-into), so the rules below hold exactly once. The model records each accepted write in
+    /// its own undo history, stamped with the layer history clock, which is how the one chronology
+    /// of this tab's undo finds and orders it:
     /// - only the given rect is pushed — a ribbon page can be ~800x19000 px, so the whole buffer is
     ///   never sent;
     /// - `chunk` is a raw crop of the premultiplied `Layer::image`; the model converts it to
@@ -246,7 +528,10 @@ impl PsEditorTabState {
         }
         let chunk = ColorImage::new([cw, ch], pixels);
 
-        // Phase 2 — push to the shared model.
+        // Phase 2 — push to the shared model, stamped with the layer history clock (read under its
+        // own brief lock BEFORE the model lock: never both at once) so the one chronology can order
+        // this stroke against the layer edits.
+        let stamp = self.layer_history_clock();
         let Some(model) = self.overlays_model.as_ref() else {
             ms_log::runtime_log::log_error(format!(
                 "[ps_editor] no clean overlay model is bound; the Клин edit on page {page_idx} \
@@ -281,7 +566,7 @@ impl PsEditorTabState {
         // a foreign one that landed while this tab was not syncing.
         let revision_before = locked.revision();
         let region = ms_models::clean_overlays_model::RegionPx { x: x0, y: y0, w: cw, h: ch };
-        let accepted = locked.replace_region(page_idx, page_size, region, &chunk);
+        let accepted = locked.replace_region_stamped(page_idx, page_size, region, &chunk, stamp);
         // Same lock scope as the write: adopt the revision our own write just produced, so the next
         // `sync_view_from_canvas` does not mistake it for another tab's edit and reload the page.
         // Conditional on purpose — see the doc comment: if a foreign writer bumped the revision
@@ -309,13 +594,16 @@ impl PsEditorTabState {
             ));
             return false;
         }
+        // A new PS edit: the layer history's redo future ends too (one chronology).
+        self.end_doc_redo_future();
 
         // Phase 3 — the model holds the write, so commit the local bookkeeping.
+        self.made_clean_strokes = true;
         let Some(layer) = self.stack.as_mut().and_then(|s| s.layer_mut(clean_id)) else {
             return false;
         };
-        // The undo "before" is read from `base_image`, so it must track `image` once an edit is
-        // committed — the same invariant `edit_op::apply_raster_diff_to_layer` keeps for rasters.
+        // An editable layer keeps `base_image == image` once an edit is committed (the brush reads the
+        // pre-stroke pixels from `base_image`), the same invariant a committed raster edit keeps.
         if layer.base_image.size == layer.image.size {
             for row in y0..y1 {
                 let start = row * iw + x0;
@@ -332,275 +620,6 @@ impl PsEditorTabState {
         true
     }
 
-    /// Applies a reversible pixel delta to the `Клин` base layer on `page_idx`, in `dir`, and pushes
-    /// the result back to the shared `CleanOverlaysModel` (see [`PsEditOp::CleanPixels`]).
-    ///
-    /// The target is resolved by KIND, never by uid: base-layer uids are regenerated on every page
-    /// load, so a uid recorded at stroke time would not match after a reload. Mutates the layer's
-    /// `image` + `base_image`, marks the affected `render_cache` tiles dirty, and routes each
-    /// changed rect through `write_clean_region_to_model` so an undo is as durable and as
-    /// cross-tab-visible as the forward edit.
-    ///
-    /// # Errors
-    /// - [`edit_op::PsEditOpError::NotResident`] if the stack is absent, on a different page, or has
-    ///   no Clean layer.
-    /// - [`edit_op::PsEditOpError::Raster`] if the delta cannot be applied (size mismatch / corrupt).
-    pub(crate) fn apply_ps_clean_edit(
-        &mut self,
-        page_idx: usize,
-        diff: &RasterDiff,
-        dir: ApplyDirection,
-    ) -> Result<(), edit_op::PsEditOpError> {
-        let (id, dirty) = {
-            let stack = self
-                .stack
-                .as_mut()
-                .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?;
-            if stack.page_idx() != page_idx {
-                return Err(edit_op::PsEditOpError::NotResident { page_idx });
-            }
-            let id = stack
-                .layers()
-                .iter()
-                .find(|l| l.kind == LayerKind::Clean)
-                .map(|l| l.id)
-                .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?;
-            let layer = stack
-                .layer_mut(id)
-                .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?;
-            let dirty = edit_op::apply_raster_diff_to_layer(layer, diff, dir)?;
-            (id, dirty)
-        };
-
-        // Invalidate only the touched tiles so the next upload re-sends the reverted pixels.
-        if let Some(cache) = self.render_cache.get_mut(&id) {
-            for rect in &dirty {
-                cache.mark_dirty_rect(tools::DirtyRect {
-                    min_x: rect.origin_px[0] as usize,
-                    min_y: rect.origin_px[1] as usize,
-                    max_x: rect.origin_px[0].saturating_add(rect.size_px[0].saturating_sub(1))
-                        as usize,
-                    max_y: rect.origin_px[1].saturating_add(rect.size_px[1].saturating_sub(1))
-                        as usize,
-                });
-            }
-        }
-
-        // Share the reverted pixels. NOTE: `replace_region` records its OWN reversible diff in the
-        // clean model's cross-tab history, so this undo also lands there as a further FORWARD edit.
-        // State never diverges; the only oddity is that a later Ctrl+Z on the cleaning tab can
-        // re-apply what PS just reverted. Documented in `MODULE_README.md`.
-        for rect in &dirty {
-            self.write_clean_region_to_model(
-                page_idx,
-                rect.origin_px[0] as usize,
-                rect.origin_px[1] as usize,
-                rect.size_px[0] as usize,
-                rect.size_px[1] as usize,
-            );
-        }
-        Ok(())
-    }
-
-    /// Realizes a whole-raster-layer add/delete for undo/redo (see [`PsEditOp::LayerLifecycle`]).
-    /// `dir == Added` re-inserts `layer` (with its retained pixels) into the shared doc at Z `z` and
-    /// re-projects, so the stack + `render_cache` are rebuilt by `sync_view_from_doc`; `dir == Removed`
-    /// removes the node by uid and re-projects (which drops its cache). Deletion bookkeeping
-    /// (`deleted_raster_uids`) is updated so the next `persist_current_page` drops/keeps the on-disk
-    /// PNG correctly. Never panics.
-    ///
-    /// # Errors
-    /// [`edit_op::PsEditOpError::NotResident`] if no doc is wired, the target page is not resident, or
-    /// the add/remove could not be applied.
-    pub(crate) fn apply_ps_layer_lifecycle(
-        &mut self,
-        page_idx: usize,
-        layer: &Layer,
-        z: u32,
-        dir: LifecycleDir,
-    ) -> Result<(), edit_op::PsEditOpError> {
-        // The op only makes sense while its page's stack is resident (the history is per-page).
-        if self.stack.as_ref().map(LayerStack::page_idx) != Some(page_idx) {
-            return Err(edit_op::PsEditOpError::NotResident { page_idx });
-        }
-        let Some(doc) = self.layer_doc.clone() else {
-            return Err(edit_op::PsEditOpError::NotResident { page_idx });
-        };
-        let uid = layer.uid.to_string();
-        let ok = {
-            let Ok(mut guard) = doc.lock() else {
-                return Err(edit_op::PsEditOpError::NotResident { page_idx });
-            };
-            if guard.page(page_idx).is_none() {
-                return Err(edit_op::PsEditOpError::NotResident { page_idx });
-            }
-            match dir {
-                LifecycleDir::Added => {
-                    // Rebuild the doc node from the retained layer. `pixels_dirty = true` so the next
-                    // persist rewrites its base PNG (the delete pruned it); preserve the deform mesh.
-                    let mut node = layer_to_raster_node(layer);
-                    node.pixels_dirty = true;
-                    if let ms_models::layer_model::layer_doc::NodeBody::Raster {
-                        base_image,
-                        display_image,
-                        ..
-                    } = &mut node.body
-                    {
-                        *base_image = layer.base_image.clone();
-                        *display_image = layer.image.clone();
-                    }
-                    node.deform = layer.deform.clone();
-                    let added = guard.add_node_at_z(page_idx, node, z);
-                    if added {
-                        guard.mark_page_changed(page_idx);
-                    }
-                    added
-                }
-                LifecycleDir::Removed => {
-                    let removed = guard.remove_node(page_idx, &uid);
-                    if removed {
-                        guard.mark_page_changed(page_idx);
-                    }
-                    removed
-                }
-            }
-        };
-        if !ok {
-            return Err(edit_op::PsEditOpError::NotResident { page_idx });
-        }
-        // Keep the deletion bookkeeping consistent so `persist_current_page` drops (Removed) or keeps
-        // (Added) the on-disk raster: `save_page_rasters` preserves manifest rasters not in the stack,
-        // so a removal must be explicit.
-        match dir {
-            LifecycleDir::Added => {
-                if let Some(set) = self.deleted_raster_uids.get_mut(&page_idx) {
-                    set.remove(&uid);
-                }
-            }
-            LifecycleDir::Removed => {
-                self.deleted_raster_uids
-                    .entry(page_idx)
-                    .or_default()
-                    .insert(uid);
-            }
-        }
-        // Rebuild the stack raster layers + text + bands (and prune/create the render cache) from the
-        // mutated doc — the same projection the forward add/delete paths use.
-        self.sync_view_from_doc(page_idx);
-        Ok(())
-    }
-
-    /// Applies a single metadata/geometry field change (visibility / opacity / transform / deform) to
-    /// the raster identified by `layer_uid` on `page_idx`, driving it to the patch's `after` value (see
-    /// [`PsEditOp::FieldPatch`]). Routes through the shared doc setter (so cross-tab consumers agree)
-    /// and re-projects; falls back to a direct stack mutation when no doc page is resident. These
-    /// fields do not change pixels, so no `render_cache` invalidation is needed (compositing re-reads
-    /// them each frame). Never panics.
-    ///
-    /// # Errors
-    /// [`edit_op::PsEditOpError::NotResident`] if the stack is absent, on a different page, or the uid
-    /// is no longer a resident raster.
-    pub(crate) fn apply_ps_field_patch(
-        &mut self,
-        page_idx: usize,
-        layer_uid: &str,
-        field: &LayerFieldPatch,
-    ) -> Result<(), edit_op::PsEditOpError> {
-        // Resolve the target raster (resident + matching page).
-        let id = {
-            let stack = self
-                .stack
-                .as_ref()
-                .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?;
-            if stack.page_idx() != page_idx {
-                return Err(edit_op::PsEditOpError::NotResident { page_idx });
-            }
-            stack
-                .layers()
-                .iter()
-                .find(|l| l.kind == LayerKind::Raster && l.uid.to_string() == layer_uid)
-                .map(|l| l.id)
-                .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?
-        };
-        // Drive the doc to the `after` value (mirrors the forward edit's setter), then re-project.
-        let applied = self.edit_doc_node(page_idx, |doc| match field {
-            LayerFieldPatch::Visibility { after, .. } => {
-                doc.set_visibility(page_idx, layer_uid, *after);
-            }
-            LayerFieldPatch::Opacity { after, .. } => doc.set_opacity(page_idx, layer_uid, *after),
-            LayerFieldPatch::Transform { after, .. } => {
-                doc.set_transform(page_idx, layer_uid, transform_to_rec(*after));
-            }
-            LayerFieldPatch::Deform { after, .. } => {
-                doc.set_deform(page_idx, layer_uid, after.clone());
-            }
-        });
-        if !applied {
-            // No doc page resident: mutate the stack layer directly (matches the forward edits' local
-            // fallback). `edit_doc_node` returning false means the doc was never touched.
-            let layer = self
-                .stack
-                .as_mut()
-                .and_then(|s| s.layer_mut(id))
-                .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?;
-            edit_op::apply_field_patch_to_layer(layer, field);
-        }
-        Ok(())
-    }
-
-    /// Drives the PS unified group `group_uid` on `page_idx` to `after` for undo/redo (see
-    /// [`PsEditOp::GroupMeta`]) through the shared doc (`LayerDoc::set_group_meta`, so the typing tab
-    /// and the export follow) and re-projects; falls back to the stack group when no doc page is
-    /// resident. `finish_history_step` persists the page afterwards. Never panics.
-    ///
-    /// # Errors
-    /// [`edit_op::PsEditOpError::NotResident`] if the stack is absent or on a different page;
-    /// [`edit_op::PsEditOpError::TargetGone`] if the group was deleted (undo/redo skip that entry).
-    pub(crate) fn apply_ps_group_meta(
-        &mut self,
-        page_idx: usize,
-        group_uid: &str,
-        after: GroupMetaValue,
-    ) -> Result<(), edit_op::PsEditOpError> {
-        let stack = self
-            .stack
-            .as_ref()
-            .filter(|s| s.page_idx() == page_idx)
-            .ok_or(edit_op::PsEditOpError::NotResident { page_idx })?;
-        if stack.group_by_uid(group_uid).is_none() {
-            return Err(edit_op::PsEditOpError::TargetGone { page_idx });
-        }
-        self.write_group_meta(page_idx, group_uid, after, None);
-        Ok(())
-    }
-
-    /// Drives the text node `text_uid` on `page_idx` to visibility `after` for undo/redo (see
-    /// [`PsEditOp::TextVisibility`]) through the shared doc and re-projects, and asks
-    /// `finish_history_step` to enqueue the page's text save. Falls back to the local runtime when no
-    /// doc page is resident. Never panics.
-    ///
-    /// # Errors
-    /// [`edit_op::PsEditOpError::NotResident`] if the stack is absent or on a different page;
-    /// [`edit_op::PsEditOpError::TargetGone`] if no local text runtime carries `text_uid` any more
-    /// (the text was deleted; undo/redo skip that entry).
-    pub(crate) fn apply_ps_text_visibility(
-        &mut self,
-        page_idx: usize,
-        text_uid: &str,
-        after: bool,
-    ) -> Result<(), edit_op::PsEditOpError> {
-        if !self.stack.as_ref().is_some_and(|s| s.page_idx() == page_idx) {
-            return Err(edit_op::PsEditOpError::NotResident { page_idx });
-        }
-        if !self.text_layers.iter().any(|t| t.uid == text_uid) {
-            return Err(edit_op::PsEditOpError::TargetGone { page_idx });
-        }
-        if self.write_text_visibility(page_idx, text_uid, after) {
-            self.history_text_flush_page = Some(page_idx);
-        }
-        Ok(())
-    }
-
     /// The composite meta of the stack group `group_uid`, or `None` when the stack has no such group.
     pub(crate) fn group_meta_value(&self, group_uid: &str) -> Option<GroupMetaValue> {
         self.stack
@@ -615,17 +634,18 @@ impl PsEditorTabState {
     /// Writes a PS unified group's composite meta into the shared doc (`LayerDoc::set_group_meta`)
     /// and re-projects the stack from it. With `persist_now = Some(project)` the page save is enqueued
     /// at once (`route_to_doc`: a discrete eye toggle); with `None` persistence is deferred to the
-    /// tab-switch / page-leave flush (`edit_doc_node`: live opacity drag steps, undo/redo, whose
-    /// caller persists). Without a resident doc page the stack group is written directly and the page
-    /// marked dirty (the legacy local path; `persist_current_page` writes stack groups).
+    /// tab-switch / page-leave flush (`edit_doc_node`: live opacity drag steps). Without a resident
+    /// doc page the stack group is written directly and the page marked dirty (the legacy local path;
+    /// `persist_current_page` writes stack groups). Returns whether the doc took the edit (only then
+    /// is it undoable).
     pub(crate) fn write_group_meta(
         &mut self,
         page_idx: usize,
         group_uid: &str,
         value: GroupMetaValue,
         persist_now: Option<&ProjectData>,
-    ) {
-        let edit = |doc: &mut ms_models::layer_model::layer_doc::LayerDoc| {
+    ) -> bool {
+        let edit = |doc: &mut LayerDoc| {
             if !doc.set_group_meta(page_idx, group_uid, value.visible, value.opacity) {
                 // The stack group has no doc twin (or a NaN opacity reached here): the projection that
                 // follows drops / keeps the stack group exactly as the doc says.
@@ -649,15 +669,28 @@ impl PsEditorTabState {
             }
             self.layers_dirty = true;
         }
+        routed
     }
 
-    /// Writes a text node's visibility into the shared doc (`LayerDoc::set_visibility`) and
-    /// re-projects the text runtimes from it. Returns `true` when the doc took the edit (the caller
-    /// then owes the page a text save); `false` means no doc page was resident and only the local
-    /// runtime changed (nothing to persist: such a page has no doc text payload to write).
+    /// Writes a text node's visibility into the shared doc (`LayerDoc::set_visibility`), records it
+    /// as one undo step and re-projects the text runtimes from it. Returns `true` when the doc took
+    /// the edit (the caller then owes the page a text save); `false` means no doc page was resident
+    /// and only the local runtime changed (nothing to persist or undo: such a page has no doc text
+    /// payload).
     pub(crate) fn write_text_visibility(&mut self, page_idx: usize, text_uid: &str, visible: bool) -> bool {
         let routed = self.edit_doc_node(page_idx, |doc| {
+            let Some(before) = node_visible(doc, page_idx, text_uid) else {
+                return;
+            };
             doc.set_visibility(page_idx, text_uid, visible);
+            if before != visible {
+                doc.record_edit(LayerEditOp::Visibility {
+                    page: page_idx,
+                    uid: text_uid.to_owned(),
+                    before,
+                    after: visible,
+                });
+            }
         });
         if !routed && let Some(layer) = self.text_layers.iter_mut().find(|t| t.uid == text_uid) {
             layer.visible = visible;
@@ -666,7 +699,7 @@ impl PsEditorTabState {
     }
 
     /// Closes an open group-opacity drag (`group_opacity_gesture`): records ONE
-    /// [`PsEditOp::GroupMeta`] for the whole gesture when the value actually moved. Called on the
+    /// `LayerEditOp::GroupMeta` for the whole gesture when the value actually moved. Called on the
     /// first panel frame without a group-opacity change, and before a drag on another group starts.
     pub(crate) fn finish_group_opacity_gesture(&mut self) {
         let Some((page_idx, group_uid, before)) = self.group_opacity_gesture.take() else {
@@ -676,122 +709,13 @@ impl PsEditorTabState {
             return;
         };
         if (after.opacity - before.opacity).abs() > f32::EPSILON || after.visible != before.visible {
-            self.history.record(PsEditOp::GroupMeta {
-                page_idx,
+            self.record_doc_edit(LayerEditOp::GroupMeta {
+                page: page_idx,
                 group_uid,
                 before,
                 after,
             });
         }
-    }
-
-    /// Records a just-performed pixel edit of the ACTIVE layer as one reversible undo entry
-    /// (observer style — the forward edit was already applied live).
-    ///
-    /// Builds a region-bounded `RasterDiff` from the pre-edit `base_image` ("before") and the
-    /// edited `image` ("after") over `region` — the ACTIVE LAYER's own pixel grid, like every
-    /// [`tools::DirtyRect`] — so no full-image scan is needed. A no-op edit (empty diff) is not
-    /// recorded. `label` is the already-localized history caption.
-    ///
-    /// Handles BOTH paintable kinds through the pure [`pixel_region_edit_op`]: a user raster
-    /// records a `PsEditOp::RasterPixels` keyed on its stable doc uid; the `Клин` base layer
-    /// records a `PsEditOp::CleanPixels`, which carries NO uid — base-layer uids are regenerated on
-    /// every page load, so only the layer KIND identifies it.
-    ///
-    /// Must be called BEFORE the pixels are pushed onward, while `base_image` still holds the
-    /// pre-edit state. Both callers are in `commit_pixel_region`, whose contract states that.
-    pub(crate) fn record_pixel_region(&mut self, page_idx: usize, union: tools::DirtyRect, label: &str) {
-        // Capture the region-local before/after buffers + uid while borrowing the stack immutably.
-        let captured = {
-            let Some(stack) = self.stack.as_ref() else {
-                return;
-            };
-            if stack.page_idx() != page_idx {
-                return;
-            }
-            let Some(layer) = stack.layer(stack.active_id()) else {
-                return;
-            };
-            // Only a directly-editable layer (raster without effects, or Клин) has
-            // base_image == pre-stroke pixels.
-            if !layer.can_edit_pixels() {
-                return;
-            }
-            let kind = layer.kind;
-            let size = layer.image.size;
-            let max_x = size[0].saturating_sub(1);
-            let max_y = size[1].saturating_sub(1);
-            let x0 = union.min_x.min(max_x);
-            let y0 = union.min_y.min(max_y);
-            let x1 = union.max_x.min(max_x);
-            let y1 = union.max_y.min(max_y);
-            if x1 < x0 || y1 < y0 {
-                return;
-            }
-            let w = x1 - x0 + 1;
-            let h = y1 - y0 + 1;
-            let before = edit_op::copy_region_premul(&layer.base_image, x0, y0, w, h);
-            let after = edit_op::copy_region_premul(&layer.image, x0, y0, w, h);
-            (
-                kind,
-                layer.uid.to_string(),
-                size,
-                [x0, y0],
-                [w, h],
-                before,
-                after,
-            )
-        };
-        let (kind, uid, size, origin, region, before, after) = captured;
-        let (Some(origin), Some(region), Some(image_size)) = (
-            usize_pair_to_u32(origin),
-            usize_pair_to_u32(region),
-            usize_pair_to_u32(size),
-        ) else {
-            return;
-        };
-        match RasterDiff::from_region_pixels(
-            &before,
-            &after,
-            origin,
-            region,
-            image_size,
-            PS_UNDO_TILE_SIDE,
-        ) {
-            Ok(diff) if diff.is_empty() => {}
-            Ok(diff) => {
-                if let Some(op) = pixel_region_edit_op(
-                    kind,
-                    page_idx,
-                    uid,
-                    Arc::new(diff),
-                    label.to_string(),
-                ) {
-                    self.history.record(op);
-                }
-            }
-            Err(err) => {
-                ms_log::runtime_log::log_warn(format!(
-                    "[ps_editor] failed to build the {label} undo diff (page {page_idx}): {err}"
-                ));
-            }
-        }
-    }
-
-    /// The unified Z of the raster band with `uid` from the current `bands` projection, or 0 when
-    /// absent (a just-added raster whose band has not been projected yet, restored on top on redo).
-    ///
-    /// Not a composite lookup: it captures the doc-node Z an undo/redo `LayerLifecycle` re-inserts
-    /// at, so its "absent" answer is a re-insert position, not the owner's past-the-top draw key
-    /// (`ordering::band_z`). Draw order never reads it.
-    pub(crate) fn raster_band_z(&self, uid: &str) -> u32 {
-        self.bands
-            .iter()
-            .find_map(|band| match band {
-                Band::Raster { uid: u, z } if u == uid => Some(*z),
-                Band::Raster { .. } | Band::TextGroup { .. } | Band::PinnedText { .. } => None,
-            })
-            .unwrap_or(0)
     }
 
     /// Resolves a raster `LayerId` to its stable doc uid (the cross-tab identity).
@@ -814,6 +738,8 @@ impl PsEditorTabState {
         let Some(doc) = self.layer_doc.clone() else {
             return false;
         };
+        // Whether `edit` recorded a history step (the doc's history clock moved).
+        let recorded;
         {
             let Ok(mut guard) = doc.lock() else {
                 return false;
@@ -822,13 +748,18 @@ impl PsEditorTabState {
                 return false;
             }
             let revision_before = guard.page_revision(page_idx);
+            let clock_before = guard.history_clock();
             edit(&mut guard);
+            recorded = guard.history_clock() != clock_before;
             // Guarantee a cross-tab notification even if `edit` mutated node fields directly via
             // `node_mut` (which does not bump); skipped when a mutator already bumped THIS page, so
             // one edit (e.g. one opacity drag tick) is one revision step.
             if guard.page_revision(page_idx) == revision_before {
                 guard.mark_page_changed(page_idx);
             }
+        }
+        if recorded {
+            self.end_clean_redo_future();
         }
         // This edit only changed in-memory MODEL state (it deferred disk persistence to page-leave /
         // tab-switch), so the page now needs a flush on the next tab-switch.
@@ -891,8 +822,110 @@ impl PsEditorTabState {
         // Materialize the text-layer RUNTIMES from the doc (so a text layer the typing tab just created
         // has a local `PsTextLayer` for the projection to reconcile onto — no disk read), then project
         // the shared doc over the stack rasters / text model / bands. `sync_view_from_doc` updates
-        // `last_projected_revision` and preserves uncommitted in-memory edits (pixels_dirty layers).
+        // `last_projected_revision` and keeps the live pixels of an open brush stroke.
         self.materialize_text_runtime_from_doc(page_idx);
         self.sync_view_from_doc(page_idx);
     }
+}
+
+/// Settles one placement gesture of raster / text node `uid` into the doc through the ONE placement
+/// entry point, `LayerDoc::set_layer_placement` (`make_intent(current)` names the new placement), so
+/// the doc resolves the layer's binding to a transformation layer and materializes it: a drag that
+/// ends on a surface binds the layer and the warp appears on release (the drag itself previews the
+/// flat affine placement). When `record`, ONE `LayerEditOp::Geometry` is recorded whose `before` is
+/// the placement the doc held until now (the gesture mutated only the tab's runtime) and whose
+/// `after` is what the doc resolved, binding included, so undo restores both.
+///
+/// An `Affine` intent whose transform and mesh equal the doc's current ones writes NOTHING (a click
+/// without a move): re-resolving it could silently rebind or, with the materialized mesh as an own
+/// mesh, unbind the layer. Nothing is recorded when the resolved placement equals the old one.
+/// Returns whether the doc holds the intended placement; a refused write is logged.
+pub(crate) fn settle_layer_placement(
+    doc: &mut LayerDoc,
+    page_idx: usize,
+    uid: &str,
+    make_intent: impl FnOnce(&NodeGeometry) -> PlacementIntent,
+    record: bool,
+) -> bool {
+    let Some(current) = doc.node_geometry(page_idx, uid) else {
+        ms_log::runtime_log::log_warn(format!(
+            "[ps_editor] placement of {uid} on page {page_idx} not written: the node is not in the doc"
+        ));
+        return false;
+    };
+    let intent = make_intent(&current);
+    if let PlacementIntent::Affine { transform, deform } = &intent
+        && transform_eq(*transform, current.transform)
+        && deform_eq(deform, &current.deform)
+    {
+        return true;
+    }
+    match doc.set_layer_placement(page_idx, uid, intent) {
+        Ok(before) => {
+            if record
+                && let Some(after) = doc.node_geometry(page_idx, uid)
+                && !geometry_eq(&before, &after)
+            {
+                doc.record_edit(LayerEditOp::Geometry {
+                    page: page_idx,
+                    uid: uid.to_owned(),
+                    before,
+                    after,
+                });
+            }
+            true
+        }
+        Err(err) => {
+            ms_log::runtime_log::log_warn(format!("[ps_editor] placement of {uid} on page {page_idx} not written: {err}"));
+            false
+        }
+    }
+}
+
+/// The mesh of `geometry` that belongs to the layer itself: its deform grid when unbound, `None`
+/// when it is bound to a transformation layer (that grid is the materialized result of the binding,
+/// a cache the doc recomputes). An `Affine` placement intent carries this, because `Some(mesh)`
+/// there means "own mesh", which the doc never binds.
+#[must_use]
+pub(crate) fn own_deform(geometry: &NodeGeometry) -> Option<DeformRec> {
+    if geometry.surface_binding.is_some() {
+        None
+    } else {
+        geometry.deform.clone()
+    }
+}
+
+/// Adds `node` on top of `page_idx` and records the ADD as one `NodeLifecycle` step, with the node as
+/// the doc now holds it (its Z included): undo deletes it, redo re-adds it at that Z. Returns whether
+/// the doc took the node (a non-resident page refuses it; nothing is recorded then).
+pub(crate) fn record_node_add(doc: &mut LayerDoc, page_idx: usize, node: ms_models::layer_model::layer_doc::LayerNode) -> bool {
+    let uid = node.uid.clone();
+    if !doc.add_node(page_idx, node) {
+        return false;
+    }
+    if let Some(added) = doc.node_snapshot(page_idx, &uid) {
+        doc.record_edit(LayerEditOp::node_lifecycle(page_idx, added, LifecycleDir::Added));
+    }
+    true
+}
+
+/// The doc visibility of node `uid` on `page_idx`, or `None` when the page or node is absent: the
+/// `before` of a recorded eye toggle.
+#[must_use]
+pub(crate) fn node_visible(doc: &LayerDoc, page_idx: usize, uid: &str) -> Option<bool> {
+    doc.page(page_idx)?.nodes.iter().find(|n| n.uid == uid).map(|n| n.visible)
+}
+
+/// Exact equality of two placements (`NodeGeometry` has no `PartialEq`): identical transform
+/// scalars, structurally equal meshes and the same surface binding (a placement that only bound or
+/// unbound the layer is a real change). Decides whether a settled gesture is worth an undo step.
+#[must_use]
+pub(crate) fn geometry_eq(a: &NodeGeometry, b: &NodeGeometry) -> bool {
+    transform_eq(a.transform, b.transform) && deform_eq(&a.deform, &b.deform) && a.surface_binding == b.surface_binding
+}
+
+/// Exact equality of two affine placements (`TransformRec` has no `PartialEq`).
+#[must_use]
+fn transform_eq(a: TransformRec, b: TransformRec) -> bool {
+    a.cx == b.cx && a.cy == b.cy && a.rotation == b.rotation && a.scale == b.scale
 }

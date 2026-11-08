@@ -185,6 +185,48 @@ fn multi_step_sequence_leaves_expected_state() {
     assert_eq!(hist.redo_len(), 1);
 }
 
+/// The typed peeks name the very action the next undo / redo takes: the recorded original on both
+/// stacks, so a field of it (here `new`) reads the same before and after the undo.
+#[test]
+fn peeks_return_the_next_action() {
+    let mut ctx = vec![0, 0];
+    let mut hist: ActionHistory<SetOp> = ActionHistory::new(16);
+    assert!(hist.peek_undo().is_none());
+    assert!(hist.peek_redo().is_none());
+
+    hist.apply(SetOp::new(0, 7), &mut ctx).expect("apply");
+    hist.apply(SetOp::new(1, 9), &mut ctx).expect("apply");
+    assert_eq!(hist.peek_undo().map(|op| (op.index, op.new)), Some((1, 9)));
+
+    hist.undo(&mut ctx).expect("undo");
+    assert_eq!(hist.peek_undo().map(|op| (op.index, op.new)), Some((0, 7)));
+    assert_eq!(hist.peek_redo().map(|op| (op.index, op.new)), Some((1, 9)), "the original, not its inverse");
+}
+
+/// `redo_actions` lists the redo branch next-first, and `truncate_redo` keeps the next steps and
+/// drops the later ones.
+#[test]
+fn redo_actions_and_truncate_redo_keep_the_next_steps() {
+    let mut ctx = vec![0, 0, 0];
+    let mut hist: ActionHistory<SetOp> = ActionHistory::new(16);
+    for (index, value) in [(0, 1), (1, 2), (2, 3)] {
+        hist.apply(SetOp::new(index, value), &mut ctx).expect("apply");
+    }
+    for _ in 0..3 {
+        hist.undo(&mut ctx).expect("undo");
+    }
+    let order: Vec<usize> = hist.redo_actions().map(|op| op.index).collect();
+    assert_eq!(order, [0, 1, 2], "the oldest undone edit is redone first");
+
+    hist.truncate_redo(1);
+    assert_eq!(hist.redo_len(), 1);
+    assert!(hist.redo(&mut ctx).expect("redo"), "the kept step still applies");
+    assert_eq!(ctx, [1, 0, 0]);
+    assert!(!hist.redo(&mut ctx).expect("redo"), "the later steps are gone");
+    hist.truncate_redo(5);
+    assert_eq!(hist.redo_len(), 0);
+}
+
 #[test]
 fn peek_labels_report_next_action() {
     let mut ctx = vec![0];

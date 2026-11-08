@@ -8,8 +8,8 @@ into the overlay's `render_data.text_params.raster_transform` (a `VectorMeshWarp
 text renderer on re-render — not the raster post-process `deform_mesh`.
 
 Main responsibilities:
-- seed the transient 13x13 working mesh from the overlay's oriented source-rect footprint (identity, or
-  resampled from a stored warp) on ENTER;
+- seed the transient edit-grid (`DEFORM_EDIT_GRID`) working mesh from the overlay's oriented
+  source-rect footprint (identity, or resampled from a stored warp) on ENTER;
 - own the vector-transform pointer interaction (handle / brush / whole-mesh-move drags) against the
   working mesh;
 - Phase 3b LIVE PREVIEW: render (once, off-thread) the UN-WARPED base of the overlay and, during an
@@ -66,7 +66,7 @@ impl TypingTextOverlayLayer {
         ]
     }
 
-    /// Build the identity 13x13 working mesh over `overlay`'s oriented source-rect footprint, using the
+    /// Build the identity edit-grid ([`DEFORM_EDIT_GRID`]) working mesh over `overlay`'s oriented source-rect footprint, using the
     /// given content-px source dims. Every lattice node sits at its identity footprint position.
     fn vector_identity_working_mesh(
         overlay: &TypingOverlayRuntime,
@@ -76,7 +76,7 @@ impl TypingTextOverlayLayer {
         Self::vector_working_mesh_from_norm_sampler(overlay, src_px, page_size, |u, v| [u, v])
     }
 
-    /// Build the 13x13 working mesh over the footprint, mapping each identity node `(u, v)` through
+    /// Build the edit-grid ([`DEFORM_EDIT_GRID`]) working mesh over the footprint, mapping each identity node `(u, v)` through
     /// `warped_norm` (identity for a fresh seed, or a resampler of a stored warp) before placing it on
     /// the footprint. Falls back to a page-centered default mesh only if construction degenerates.
     fn vector_working_mesh_from_norm_sampler(
@@ -85,8 +85,7 @@ impl TypingTextOverlayLayer {
         page_size: [usize; 2],
         mut warped_norm: impl FnMut(f32, f32) -> [f32; 2],
     ) -> TypingOverlayDeformMesh {
-        let cols = TEXT_OVERLAY_DEFORM_SURFACE_COLS;
-        let rows = TEXT_OVERLAY_DEFORM_SURFACE_ROWS;
+        let [cols, rows] = DEFORM_EDIT_GRID;
         let mut points_px = Vec::with_capacity(cols * rows);
         for row in 0..rows {
             let v = row as f32 / (rows - 1) as f32;
@@ -116,7 +115,7 @@ impl TypingTextOverlayLayer {
     }
 
     /// Seed the transient vector working mesh on ENTER of vector transform mode for `overlay_idx`.
-    /// Captures the source-rect dims, then seeds the 13x13 mesh from a stored warp (resampled onto the
+    /// Captures the source-rect dims, then seeds the edit-grid mesh from a stored warp (resampled onto the
     /// lattice) or an identity grid. Returns `false` (leaving state untouched) if the overlay is gone.
     pub(super) fn seed_vector_transform_mesh(&mut self, overlay_idx: usize, view: PageView) -> bool {
         let page_size = view.page_size_px();
@@ -124,7 +123,7 @@ impl TypingTextOverlayLayer {
             return false;
         };
         let src_px = Self::vector_transform_src_dims(overlay);
-        // Resample a stored warp of arbitrary resolution onto the fixed 13x13 lattice; identity when
+        // Resample a stored warp of arbitrary resolution onto the edit-grid lattice; identity when
         // there is no stored warp.
         let stored = overlay
             .render_data_json

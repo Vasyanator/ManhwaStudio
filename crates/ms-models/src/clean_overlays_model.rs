@@ -28,7 +28,10 @@ Core behavior:
 - Keeps undo/redo history for cleaning commits via `ms_actions::ActionHistory<CleanOverlayDiffOp>`:
   each edit is stored as a tiled, zstd-compressed, reversible straight-RGBA delta (`RasterDiff`),
   bounded by a 128-step count cap AND a per-memory-profile COMPRESSED byte budget; the redo branch
-  is discarded after a new head commit.
+  is discarded after a new head commit. A region write may carry a caller STAMP
+  (`replace_region_stamped`; the PS editor stamps its writes with the layer history clock) that
+  `peek_undo_stamp` / `peek_redo_stamp` read back, so a caller can tell its own entries from other
+  writers' and order them against another history.
 - `detach_page_overlay` (page-manager clean management) selectively drops the detached page's
   undo/redo entries and bumps the page's detach generation; `OverlaySaveSnapshot` carries the
   generation so lock-free save writers (`save_overlay_snapshots_guarded`, the overlay autosave)
@@ -215,6 +218,9 @@ pub(crate) struct CleanOverlayDiffOp {
     diff: Arc<RasterDiff>,
     dir: ApplyDirection,
     label: String,
+    /// The writer's ordering stamp (`replace_region_stamped`), `None` for an unstamped edit. Kept by
+    /// `inverse`, so it reads the same on both stacks.
+    stamp: Option<u64>,
 }
 
 impl ReversibleAction for CleanOverlayDiffOp {
@@ -234,6 +240,7 @@ impl ReversibleAction for CleanOverlayDiffOp {
                 ApplyDirection::Reverse => ApplyDirection::Forward,
             },
             label: self.label.clone(),
+            stamp: self.stamp,
         }
     }
 
@@ -815,6 +822,61 @@ impl CleanOverlaysModel {
         region: RegionPx,
         chunk: &ColorImage,
     ) -> bool {
+        self.replace_region_with_stamp(idx, size, region, chunk, None)
+    }
+
+    /// [`Self::replace_region`] whose history entry carries the caller's `stamp`, read back by
+    /// [`Self::peek_undo_stamp`] / [`Self::peek_redo_stamp`] while the entry is on top of a stack.
+    /// The PS editor stamps every `Клин` write with the layer history clock, so its one chronology
+    /// can tell its own entries from other writers' and order them against the layer history.
+    pub fn replace_region_stamped(
+        &mut self,
+        idx: usize,
+        size: [usize; 2],
+        region: RegionPx,
+        chunk: &ColorImage,
+        stamp: u64,
+    ) -> bool {
+        self.replace_region_with_stamp(idx, size, region, chunk, Some(stamp))
+    }
+
+    /// The stamp of the entry [`Self::undo_overlay_history`] would reverse, or `None` when there is
+    /// none or it was recorded without a stamp (another writer's edit).
+    #[must_use]
+    pub fn peek_undo_stamp(&self) -> Option<u64> {
+        self.history.peek_undo().and_then(|op| op.stamp)
+    }
+
+    /// Ends the redo future of the stamped writer: drops the first stamped entry in redo order and
+    /// every entry after it, keeping the unstamped entries before it (they precede it in the edit
+    /// chronology, so they stay valid). For the PS editor's new edit in its OTHER history (a layer
+    /// edit), which must not let a later redo re-apply its own undone `Клин` stroke, while a
+    /// cleaning-tab step that would be redone first survives. Returns whether anything was dropped.
+    pub fn discard_stamped_redo(&mut self) -> bool {
+        let Some(first) = self.history.redo_actions().position(|op| op.stamp.is_some()) else {
+            return false;
+        };
+        self.history.truncate_redo(first);
+        true
+    }
+
+    /// The stamp of the entry [`Self::redo_overlay_history`] would re-apply; see
+    /// [`Self::peek_undo_stamp`].
+    #[must_use]
+    pub fn peek_redo_stamp(&self) -> Option<u64> {
+        self.history.peek_redo().and_then(|op| op.stamp)
+    }
+
+    /// The shared body of [`Self::replace_region`] / [`Self::replace_region_stamped`]; `stamp` is
+    /// the recorded entry's stamp.
+    fn replace_region_with_stamp(
+        &mut self,
+        idx: usize,
+        size: [usize; 2],
+        region: RegionPx,
+        chunk: &ColorImage,
+        stamp: Option<u64>,
+    ) -> bool {
         let RegionPx { x, y, w, h } = region;
         if w == 0 || h == 0 || chunk.size[0] == 0 || chunk.size[1] == 0 {
             return false;
@@ -852,11 +914,11 @@ impl CleanOverlaysModel {
         let after_region = self.copy_region_rgba(idx, x0, y0, target_w, target_h);
         self.record_region_diff(
             idx,
-            [x0, y0],
-            [target_w, target_h],
+            RegionPx { x: x0, y: y0, w: target_w, h: target_h },
             target_size,
             &before_region,
             &after_region,
+            stamp,
         );
         self.mark_dirty(idx);
         true
@@ -1456,15 +1518,18 @@ impl CleanOverlaysModel {
     /// Build and record a region overlay delta from region-local `before`/`after`
     /// straight-RGBA buffers. Skips recording when nothing changed (no-op edit) so
     /// `can_undo` stays false, matching the previous behavior.
+    /// `region` is the recorded rect in page pixels; `stamp` the writer's ordering stamp, if any.
     fn record_region_diff(
         &mut self,
         idx: usize,
-        region_origin: [usize; 2],
-        region_size: [usize; 2],
+        region: RegionPx,
         image_size: [usize; 2],
         before: &[u8],
         after: &[u8],
+        stamp: Option<u64>,
     ) {
+        let region_origin = [region.x, region.y];
+        let region_size = [region.w, region.h];
         let (Some(origin), Some(region), Some(dims)) = (
             usize_pair_to_u32(region_origin),
             usize_pair_to_u32(region_size),
@@ -1486,6 +1551,7 @@ impl CleanOverlaysModel {
                 diff: Arc::new(diff),
                 dir: ApplyDirection::Forward,
                 label: overlay_edit_label(),
+                stamp,
             }),
             Err(err) => {
                 eprintln!("Failed to build region clean overlay undo diff (page {idx}): {err}");
@@ -1521,6 +1587,7 @@ impl CleanOverlaysModel {
                 diff: Arc::new(diff),
                 dir: ApplyDirection::Forward,
                 label: overlay_edit_label(),
+                stamp: None,
             }),
             Err(err) => {
                 eprintln!("Failed to build full-page clean overlay undo diff (page {idx}): {err}");
@@ -1704,6 +1771,7 @@ fn overlay_edit_label() -> String {
     "clean overlay edit".to_string()
 }
 
+
 /// Re-derive the `ColorImage` pixels over the changed `dirty` rects from the
 /// straight-RGBA cache, keeping the two representations byte-consistent.
 ///
@@ -1878,6 +1946,41 @@ mod tests {
         let rgba = color_image_to_rgba(&image);
 
         assert_eq!(rgba.as_raw().as_slice(), &[255, 255, 255, 128]);
+    }
+
+    /// Discarding the stamped redo future keeps an unstamped step that is redone before it and drops
+    /// the stamped step and everything after it.
+    #[test]
+    fn discard_stamped_redo_keeps_earlier_unstamped_steps() {
+        let mut model = single_page_model();
+        let region = RegionPx { x: 0, y: 0, w: 1, h: 1 };
+        assert!(model.replace_region(0, [1, 1], region, &ColorImage::filled([1, 1], egui::Color32::RED)));
+        assert!(model.replace_region_stamped(0, [1, 1], region, &ColorImage::filled([1, 1], egui::Color32::BLUE), 3));
+        assert!(model.undo_overlay_history());
+        assert!(model.undo_overlay_history());
+        assert!(model.discard_stamped_redo());
+        assert!(model.redo_overlay_history(), "the unstamped step undone last is still redoable");
+        assert!(!model.redo_overlay_history(), "the stamped step is gone");
+        assert!(!model.discard_stamped_redo(), "nothing stamped is left");
+    }
+
+    /// A stamped write is read back on top of the undo stack, then of the redo stack after an undo;
+    /// an unstamped write on top reads as no stamp.
+    #[test]
+    fn a_stamped_region_write_peeks_its_stamp_on_both_stacks() {
+        let mut model = single_page_model();
+        let chunk = ColorImage::filled([1, 1], egui::Color32::RED);
+        let region = RegionPx { x: 0, y: 0, w: 1, h: 1 };
+        assert!(model.replace_region_stamped(0, [1, 1], region, &chunk, 7));
+        assert_eq!(model.peek_undo_stamp(), Some(7));
+        assert!(model.undo_overlay_history());
+        assert_eq!(model.peek_undo_stamp(), None);
+        assert_eq!(model.peek_redo_stamp(), Some(7), "the undone entry keeps its stamp");
+        assert!(model.redo_overlay_history());
+        let other = ColorImage::filled([1, 1], egui::Color32::BLUE);
+        assert!(model.replace_region(0, [1, 1], region, &other));
+        assert!(model.can_undo_overlay_history());
+        assert_eq!(model.peek_undo_stamp(), None, "another writer's entry carries no stamp");
     }
 
     #[test]

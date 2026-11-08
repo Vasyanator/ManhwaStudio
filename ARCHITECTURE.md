@@ -82,7 +82,8 @@ shared wiki view). The studio never references
 - `ms-theme` — sole owner of semantic colours over egui's dark theme.
 - `ms-gifs` — embedded animated hints, streaming decoder.
 - `ms-raster` — generic raster primitives with one owner each: polygon scanline fill
-  (re-exported as `ms_tools::fill_polygon_spans`), square binary dilation, enclosed-hole fill,
+  (re-exported as `ms_tools::fill_polygon_spans`; also the transformation layer's anti-aliased
+  outline coverage in `ms-models`), square binary dilation, enclosed-hole fill,
   Otsu threshold,
   integer replicate upscale / box downscale, single-channel box blur, RGBA-over-white to RGB
   (used by PDF export and JPEG encoding), exact Euclidean distance transform (text-render
@@ -100,10 +101,9 @@ shared wiki view). The studio never references
   export-time own-kerning rewrite. Bytes in, bytes out; no I/O, no logging.
 - `ms-docstore` — named logical documents (`DocRef`): per-document lock, atomic writes, JSON or
   SQLite. Must not depend on `ms-config`.
-- `ms-download` — native-only resumable HTTP download engine (`RangeFetcher` / `UreqFetcher`,
-  `RetryPolicy`, `ResumableFetch::fetch_part` into a `.part`, process-wide `BusyGuard`) and archive
-  member staging (`unpack`: zip / tar.gz / tar.zst); GUI-free, no i18n; consumers own threads, URLs,
-  verification, publishing and UI text.
+- `ms-download` — native-only resumable HTTP download engine and archive member staging
+  (`unpack`: zip / tar.gz / tar.zst); GUI-free, no i18n; consumers own threads, URLs, verification,
+  publishing and UI text. Detail: `crates/ms-download/src/MODULE_README.md`.
 - `ms-fonts` — the bundled `fonts/ui` stack, shared by egui UI fonts and the text renderer.
 - `ms-memory` — image-memory profiles and eviction policy, host RAM total / available on every
   platform (`current_memory_availability`); owns no pixels.
@@ -140,11 +140,10 @@ shared wiki view). The studio never references
   GPU fact sheet behind the launcher's system-information view (`system_facts`);
   `python_manager` is the only way to find or spawn Python.
 - `ms-onnx-runtime` — locates, downloads and loads the native onnxruntime library per build.
-- `ms-sdcpp` — the stable-diffusion.cpp runtime: the pinned official release (per OS + ggml
-  backend: Vulkan, CPU), its install / removal through `ms-native-package`, the host requirement
-  probes (glibc, Visual C++ runtime, Vulkan loader), the process-global readiness snapshot and the
-  model-family-agnostic generation request types. GUI-free; never depends on `ms-local-ai`
-  (consumers apply `--no-ai` through `AiRouteKind::SdCpp`).
+- `ms-sdcpp` — the stable-diffusion.cpp runtime: the pinned release, install / removal through
+  `ms-native-package`, host requirement probes, the readiness snapshot and the generation request
+  types. GUI-free; never depends on `ms-local-ai` (consumers apply `--no-ai` through
+  `AiRouteKind::SdCpp`). Detail: `crates/ms-sdcpp/src/MODULE_README.md`.
 - `ms-window-geometry` — startup monitor and window geometry; the only direct `winit` user.
 - `ms-os-integration` — the OS records of a program copy (Windows Uninstall / App Paths /
   "Open with" keys, `.lnk` shortcuts, elevation probe and UAC relaunch; Linux `.desktop` entry
@@ -170,16 +169,11 @@ shared wiki view). The studio never references
   global and local CIELAB colour match, inward feather, composite over the original, the cached
   re-derivation `RegionPostprocessor`, the cv2-exact ellipse dilation (also the FLUX.2 latent mask
   built before a run) and the «Постобработка» section body UI. Core GUI-free, no I/O, no logging.
-- `ms-model-store` — the app-managed model download stack shared by the tabs (and, above it, any
-  surface without a tab crate): the per-spec install status and bundle download / verify /
-  adoption controller, how a running model download reads (`status_view`), the download block,
-  the model display names and byte-size text, the Hugging Face token row, the process-global
-  job service (`jobs`: one download / verify / adoption / delete at a time, outliving every
-  screen; a controller is a per-screen view of it) and the before-delete hook (`unload`). Catalog,
-  pins and the blocking downloader stay in `ms-sysprobe`; this crate runs them off the GUI thread
-  and shows them. Below `ms-settings-ui`, the tab crates and `ms-launcher`; `ms-tab-translation`
-  keeps compatibility paths (`ocr_model_download`, `model_download_status`,
-  `panels::ocr_model_download`) that `ms-tab-cleaning` also imports.
+- `ms-model-store` — the app-managed model download stack shared by the tabs: the per-spec
+  install status and bundle download / verify / adoption controller, the download block and token
+  row, the process-global job service (`jobs`: one job at a time, outliving every screen) and the
+  before-delete hook (`unload`). Catalog, pins and the blocking downloader stay in `ms-sysprobe`.
+  Detail: `crates/ms-model-store/src/MODULE_README.md`.
 - `ms-studio-tab` — the `StudioTab` trait: order-free per-tab hooks (input declarations and
   contexts, dock default
   layout, GPU eviction, source-page window, background poll, exit settings, teardown store
@@ -199,17 +193,14 @@ shared wiki view). The studio never references
   capability table (`model_caps`: supported / not supported / unknown), and the shared connection widget
   (`AiApiConnectionState`, `draw_connection`, `AiApiTaskRunner`). Consumers build their own
   requests; persistence of the selected service/model stays with the consumer.
-  `image_edit/` is the GUI-free cloud image-EDIT layer: provider/model catalog (size rule per
-  model, mask support, extra reference images, Russia availability), one adapter per API shape, a single native
-  executor (no retry of paid POSTs, key only to the provider's own hosts) and the exact-size
-  pipeline — integer ×k replicate up / box down only, output must be exactly k·W×k·H, answered
-  as the provider's raw W×H pixels (the cleaning host composites them). The size VALIDITY decision stays with the cleaning frame
-  (`region_edit_v2::geometry`); `image_edit` carries rule data mapped 1:1 onto it.
-  `neurolate/` is the GUI-free NeuroLate cloud OCR / text-detection client (typed form-field
-  protocol, a paid POST that carries a fresh `Idempotency-Key`, is never retried and is abandoned — not aborted — on cancel, with
-  a process-wide cap on unfinished paid requests; the free key/limit fetch; the key + limit
-  panel). Crate-private `http/` is the one native transport, multipart builder and
-  key-origin check shared by `image_edit`, `neurolate` and the OpenRouter account status.
+  `image_edit/` is the GUI-free cloud image-EDIT layer: provider/model catalog, one adapter per
+  API shape, one native executor (no retry of paid POSTs, key only to the provider's own hosts)
+  and the exact-size pipeline (integer ×k replicate up / box down; the provider's raw pixels are
+  composited by the cleaning host). The size VALIDITY decision stays with the cleaning frame
+  (`region_edit_v2::geometry`). `neurolate/` is the GUI-free NeuroLate cloud OCR / text-detection
+  client (a paid POST with a fresh `Idempotency-Key`, never retried, abandoned on cancel).
+  Detail: `crates/ms-ai-api/src/image_edit/MODULE_README.md`,
+  `crates/ms-ai-api/src/neurolate/MODULE_README.md`.
 
 **UI engines and tabs (levels 8-12)**
 - `ms-canvas` — the shared page + bubble canvas; declares `CanvasHooks`.
@@ -289,30 +280,28 @@ shared wiki view). The studio never references
   decodes the images in the given order (EXIF orientation applied; unreadable files are skipped
   and listed) into a throwaway scratch chapter under the OS temp dir, one page per image, and the
   regular load runs on that scratch — never on the user's folders. Writers stay live against the
-  scratch; user files are written only by explicit Save / Save As (flattened composite per page
-  via the typing flatten, atomic write): Save writes each CHANGED page back to its own source
-  (unchanged pixels — `PixelDigest` of the opened image — are skipped), pages without a writable
-  source and Save As of a set go to one chosen folder. The studio screen owns the scratch; the teardown worker
-  deletes it after the app was dropped; stale scratches (marker + released lock) are swept at startup. UI branches
-  (tabs, top bar, exit dialog) live in `src/studio/session/image_set/`.
+  scratch; user files are written only by explicit Save / Save As. The studio screen owns the
+  scratch; the teardown worker deletes it after the app was dropped; stale scratches (marker +
+  released lock) are swept at startup. Detail: `src/studio/session/image_set/MODULE_README.md`.
 - `Page` and `ProjectPaths` are declared in `ms-page-ops` and re-exported by `ms-project`, so a
   pending page-op journal is resolved (`recover_pending_page_op`) before any reconcile or load
   pass. Every path is an `ms_config` name joined onto the chapter or title directory.
 - **Staging rule:** all in-session writes go to `{title}/{chapter}_unsaved/` (bubbles, clean
   layers, layer document, image bubbles). The committed chapter changes only through the
   explicit save-to-project merge (`ms_project::save_merge`). Loaders read staged-over-committed.
-- **Owned documents** (the ten `ms_docstore::DocKind`s: user config, fonts data, font presets,
-  project settings, characters, terms, character favourites, colour presets, layers, bubbles)
-  are touched only through `ms-docstore`.
+- **Owned documents** are touched only through `ms-docstore` (ten `DocKind` values; the
+  enumeration is in `crates/ms-docstore/MODULE_README.md`).
 - **`Bubble` wire contract** (shared by `ms-project`, `ms-models`, `ms-canvas`, the translation
-  and typing tabs and `ms-page-ops::json_remap`): `id`, `img_idx`, image-normalized anchor
-  `img_u` / `img_v`, `side`, `bubble_class` (`text` / `image` / `hint`; unknown reads as `text`),
-  `bubble_type`, `text`, `original_text` and a flattened `extra` map. Class-specific data lives
-  in `extra`; its semantics are owned by `ms-canvas` (see its MODULE_README).
+  and typing tabs and `ms-page-ops::json_remap`): the field list is owned by
+  `crates/ms-project/src/MODULE_README.md`; class-specific data lives in the flattened `extra`
+  map, whose semantics are owned by `ms-canvas` (see its MODULE_README).
 - **Layer document:** `ms_models::layer_model::LayerDoc` is the per-chapter layer tree
   (`layers.json` document): raster layers of the PS editor and inline text nodes of the typing
   tab. Legacy `text_images/` + `text_info.json` is read-only input, migrated in
-  `ms-models::layer_model`.
+  `ms-models::layer_model`. Transformation layers (schema v5, owner `layer_model::surface`) are doc
+  nodes with a Z that render nothing; on disk they are a per-page side table (`surfaces`), and a
+  bound layer stores its flat placement (`surface_binding`) while its `transform` / `deform` hold the
+  materialized warp, so every renderer, page op and older build reads it as an ordinary layer.
 - `ComicType` (`Pages` / `Ribbon`; legacy `Custom`) is the title KIND, set by the first-open
   prompt or Settings › «Тип тайтла», never derived from settings. The canvas LAYOUT (13
   `CanvasSettings` fields) is stored per title (`canvas.layout_per_title` marks a migrated title)
@@ -339,9 +328,10 @@ shared wiki view). The studio never references
   `PendingCloseAction` the shell takes; its teardown (`shutdown_blocking`, `src/studio/shutdown.rs`)
   runs on the shell's worker with the whole `Box<StudioApp>` moved there (`StudioApp: Send` is a
   compile-time guard).
-- **Page loader pipeline** (`PageResidency`, `src/studio/residency/`): one background decode pool for source pages AND clean overlays (page
-  order) -> strictly ordered promotion on the GUI thread -> tiled GPU upload under a per-frame
-  budget. Page dimensions come from `PageImageInfo`; GPU textures are a droppable cache.
+- **Page loader pipeline:** `PageResidency` (`src/studio/residency/`) decodes source pages and
+  clean overlays on one background pool, promotes pages in strict order on the GUI thread and
+  uploads tiled GPU textures under a per-frame budget. Detail:
+  `src/studio/residency/MODULE_README.md`.
 - **Texture lending:** `PageResidency` owns the resident `PageTexture` map; `StudioApp` lends it (`&mut`) to
   the active tab each frame — canvas tabs through the canvas draw params, the page-manager
   viewer through its `draw`. Each tab reports the source-page window it needs
@@ -359,8 +349,13 @@ shared wiki view). The studio never references
   `<stem>.png`, exact-size fit) + `ms_models::clean_assign` (worker I/O, staged-over-committed).
   Loader, writers, page ops, Cleaning status, page manager and typing export all route through
   it.
-- **Undo** everywhere uses `ms-actions`: bubbles as snapshot ops, clean overlays and PS-editor
-  rasters as tiled `RasterDiff`s bounded by count and a memory-profile byte budget.
+- **Undo** everywhere uses `ms-actions`: bubbles as snapshot ops, clean overlays and layer
+  rasters as tiled `RasterDiff`s bounded by count and a memory-profile byte budget. Layer edits of
+  every tab (placement, visibility, opacity, mask clip, group meta, Z, add / delete, raster pixels)
+  share ONE history per chapter held by `LayerDoc` (`ms_models::layer_model::history`): ops carry
+  their page, change the doc only, persist the page through the doc's saver and survive page
+  switches (an evicted page's entries are pruned); tabs re-project from the page revision. Clean
+  (Клин) strokes stay on `CleanOverlaysModel`'s history.
 - **Panel dock:** one `PanelDockState` per studio window, owned by `StudioApp` and lent to the
   active tab per frame; layouts are keyed by `AppTab::key()` and persisted through the
   `PanelLayout` config section.
@@ -438,26 +433,25 @@ change) through `ms_studio_tab::StudioTab`; drawing and every ordered sequence s
   built-in HTTP requests or the user's Chromium through the extension (`ms-browser-bridge`).
 - **Cleaning** — `ms-tab-cleaning`: clean overlays, brush / region tools, two region-edit tools
   on ONE generic host (`tools/region_edit_v2`: `RegionEditHost` + `HostSpec`, engines behind
-  `AiEngine`, one run = one image; the host keeps a frame's pending generation variants and drives
-  the N-variant sequence) — the local AI region editor (`tools/ai_editor`) and the cloud «ИИ редактирование
+  `AiEngine`) — the local AI region editor (`tools/ai_editor`) and the cloud «ИИ редактирование
   (API)» (`tools/ai_api_editor`, no Torch, over `ms_ai_api::image_edit`) — and the watermark
-  engine. The local editor's engines are FLUX.2 klein, LaMa, SDXL, `engines/mask_inpaint` (ONE
-no-prompt engine, one `MaskInpaintDescriptor` per model in `models/`: AOT, ZITS, ZITS++; the backend
-answers final pixels) and `engines/reference_edit`: ONE
-  engine with one `EngineDescriptor` per model (`models/`: FLUX.3 klein, Fibo 2.0 Edit Turbo, Qwen
-  Image 2.1 Turbo), where a capability a descriptor lacks is neither drawn, polled nor sent. FLUX
-  klein, Fibo, Qwen Image and the cloud engine answer RAW model output; the host finishes it through
-  `ms-region-postprocess` with ONE set of post settings per tool (host-owned file and «Постобработка»
-  section, so variants of different engines in one frame derive alike) and re-derives the pending
-  result live when they change. An engine switch keeps the mask stack and the marks when the
-  mask-layer count is equal and is refused only while work is in flight. Writes only through `CleanOverlaysModel`.
+  engine. The local engines are FLUX.2 klein, LaMa, SDXL, `engines/mask_inpaint` (one
+  `MaskInpaintDescriptor` per model) and `engines/reference_edit` (one `EngineDescriptor` per
+  model); a capability a descriptor lacks is neither drawn, polled nor sent. Writes only through
+  `CleanOverlaysModel`; post-processing ownership, the per-tool post settings and the engine
+  switch rule: `crates/ms-tab-cleaning/src/MODULE_README.md`.
 - **Typing** — `ms-tab-typing` (+ renderer `ms-text-render`): text layers in `LayerDoc`, masks,
   export (PNG, PSD, lossless PDF), custom fonts (compile service, the shared hybrid editor hosted
-  as a dock panel here and as a dialog in Settings › Тайп).
+  as a dock panel here and as a dialog in Settings › Тайп), undo/redo over the shared layer
+  history, and the editor of transformation layers (create, outline / perspective handles, panel,
+  move of bound layers in surface space, outline clip on canvas and in every export).
 - **PS Editor** — `ms-tab-ps-editor`: single-page layered raster editor, NOT a `CanvasView`
   (own camera, layer stack, tools, tiled GPU cache). Base layers are the source page and its
   clean; user layers live in `LayerDoc`. Colour correction is a GPU shader pass
-  (`egui-shader-layers`).
+  (`egui-shader-layers`). Layer edits record into the shared layer history and pages persist
+  from the doc; transformation layers are listed and bound layers move in surface space, but
+  surfaces are neither edited nor clipped here (`dev-docs/known_gaps.md`). Detail:
+  `crates/ms-tab-ps-editor/src/MODULE_README.md`.
 - **Characters / Terms / Notes / Wiki** — `ms-tabs-simple`: title documents via `ms-docstore`;
   Notes assembles a prompt from characters and terms; `CharactersChanged` makes the app notify
   Notes and Translation. Wiki is shared with the launcher.
@@ -531,46 +525,22 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
   `AppState` fields (their names are contract). Dependency direction: domains (`ocr`,
   `detection`, `inpaint`, `reline`, `translate`, `watermark`, `browser`) -> `engines/` ->
   `runtime/`. Detail: `modules/ai_backend/MODULE_README.md`.
-- **Backend memory: two peer pools, one arbiter.** Every model the backend holds is a lease of
-  one `ResidencyArbiter` (`runtime/residency/`, the backend's memory-budget ledger; usable
-  host/device memory is read only by `runtime/memory_budget.py`): the small pool
-  (`SmallModelManager`, byte-aware, `General.ai_max_loaded_models` a secondary count cap) and the
-  large pool (`LargeModelManager`, `runtime/large_models/`) reclaim idle holdings from each other.
-  The large-model manager alone decides placement, forecast (per-device-class calibration tables)
-  and degrade for large models; their services declare specs and phases and never move a weight.
-  The user steers it on two axes, «Видеопамять» (max / phase / half / min) and «Оперативная
-  память» (keep / run / min), each with auto, under hard byte caps (`large_models.*`,
-  `PROTOCOL.md` §5.10). FLUX.2 klein and FLUX.3 klein (`inpaint.flux3_klein`, region editing with
-  the region as reference #0) run on it. A model service may pin components to host execution
-  per request (`LargeModelSpec.host_pin`; «Энкодер на CPU», `encoder_on_cpu`, default on for both
-  klein models): a pinned component runs on the CPU at every VRAM step and only the RAM step
-  places it; the pin is part of the residency and learned-floor keys. Both klein models run as two
-  handles, pipeline and text encoder (one rule, `runtime/large_models/paired.py`); a text-only run
-  whose prompts are all served by the prompt library (`runtime/prompt_cache_service.py`) never
-  acquires the encoder handle. FLUX.3 may also show the region and the references to the encoder
-  (two switches, default off); such a run bypasses the library and is served by the encode cache
-  below. Detail:
+- **Backend memory: two peer pools, one arbiter.** Every model the backend holds is a lease of one
+  `ResidencyArbiter` (`runtime/residency/`); usable host/device memory is read only by
+  `runtime/memory_budget.py`. The small pool and the large pool (`runtime/large_models/`) reclaim
+  idle holdings from each other; the large-model manager alone decides placement, forecast and
+  degrade, and its services declare specs and phases instead of moving weights. FLUX.2 klein,
+  FLUX.3 klein, Fibo and Qwen Image run on the large pool, each as two handles (pipeline + text
+  encoder). The user steers it on two axes («Видеопамять» / «Оперативная память») under hard byte
+  caps (`large_models.*`, `PROTOCOL.md` §5.10). Detail:
+  `modules/ai_backend/runtime/residency/MODULE_README.md`,
   `modules/ai_backend/runtime/large_models/MODULE_README.md`.
 - **Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo** (`inpaint/fibo2_edit/`, `inpaint/qwen_image21/`,
-  methods `inpaint.fibo2_edit`, `inpaint.qwen_image21`): two more two-handle large models for region
-  editing, PyTorch only (no sd.cpp route). `inpaint/edit_engine/` owns what they share with FLUX.3
-  (`service_core`, neutral AE and math) and with each other (`vl_service` + `vl_model`: run order,
-  admissions, `.status`, progress, answer); a model writes its DiT, encoder forward, `FIELDS` and phase
-  bodies. `runtime/qwen3vl_encoder.py` builds the truncated Qwen3-VL. Every image of an edit always
-  reaches the model through the VAE, and also through the encoder's vision tower when its switch is on
-  (`region_to_encoder`, `references_to_encoder`; default on, the trained layout; one presence rule,
-  `EncoderImages.effective`). A GGUF encoder is a text half that sees images only with its mmproj
-  vision file (`runtime/qwen3vl_mmproj.py`; a missing one is refused by name); with no image for the
-  encoder a text build without the tower runs and no mmproj is read. Encoding with pixels means no
-  prompt library: the outputs of the last runs stay in a memory cache (`edit_engine/encode_cache.py`,
-  keyed by the prompt, the pixel digests of the images the encoder saw, the switches and the encoder
-  files' identity; FLUX.3's image runs use it too) that serves the variants of one frame and unchanged
-  re-runs, and is no way to run without the encoder files. Fibo's mask is an input (the backend greys
-  the masked pixels for both the VAE and the tower). Qwen has no mask input: the backend draws a red
-  ring around the mask's bounding box on the region for the VAE and the tower, outside the box, so the
-  client's composite, the only guarantee of an untouched outside, never carries it to the page. Qwen's DiT keeps
-  the K and V of the text and reference tokens in a host cache, which the denoise declares as
-  `PhaseWork.extra_host_bytes` and whose `kv_cache_off` rung frees (`Fallback.on_host_failure`).
+  methods `inpaint.fibo2_edit`, `inpaint.qwen_image21`): two more two-handle large models for
+  region editing, PyTorch only (no sd.cpp route). The shared run order, encoder-image rule,
+  encode cache and each model's mask semantics are owned by
+  `modules/ai_backend/inpaint/edit_engine/MODULE_README.md`, `inpaint/fibo2_edit/MODULE_README.md`
+  and `inpaint/qwen_image21/MODULE_README.md`.
 - **One ONNX selection** (`General.ai_onnx_build` / `ai_onnx_provider` / `ai_onnx_device_id`)
   drives both runtimes. An unavailable accelerator falls back to the CPU build with a log; a
   different build needs an app restart.
@@ -593,46 +563,25 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
   network clients in its model domains. Pinned catalog models are downloaded explicitly, never
   implicitly on use (a run with missing files is refused naming the button); main-repo models
   still download on first use, Reline models before processing, waifu2x at its first upscale.
-  **Model registry:** `ai_models::registry` is one static tree (type, model, part, variant leaf ->
-  its artifact, runtimes, dependencies) over the catalog and the main-repo entries; coverage tests
-  require every artifact to have exactly one leaf. `ms_model_store::jobs` runs one job at a time
+  `ai_models::registry` is one static tree (type, model, part, variant leaf) whose coverage tests
+  require exactly one leaf per artifact. `ms_model_store::jobs` runs one job at a time
   process-wide, and `ai_models::store_revision` moves after every install, verify, adoption and
-  delete, so each panel re-probes. Delete is per file with a refcount over sibling specs, under the
-  spec's busy guard, behind a before-delete unload hook; a tombstone keeps a deleted spec from
-  reading partial or being adopted back, and a symlinked directory is refused untouched.
-  **Seed by pin** (`ai_models::seed`): during an explicit download, a catalog file absent at its path
-  whose twin (same size and sha256) lies in another model's directory arrives as a hard link, or a copy
-  when the filesystem refuses one, and still passes the download's keep-by-hash. Directories and
-  markers stay per model; a delete sees names only, so the other model stays installed; disk totals
-  count an inode once. Fibo reuses FLUX.3's VAE and encoder files this way.
-  The main model repo is unpinned (size + server identity, LFS sha256 when announced; pre-download
-  sizes come from the generated `main_repo_manifest.json`). Third-party models — Baberu OCR,
-  the PaddleOCR-VL variants, EasyOCR (one shared dir, detector stored once), Surya, the SDXL configs,
-  the one curated SDXL inpaint repo, FLUX.2 klein 4B and 9B (the BFL packages, the GGUF
-  transformer and Qwen3 encoder quants, the 9B uncensored encoder), FLUX.3 klein (the BFL package,
-  the unsloth DiT and Qwen3-VL encoder GGUF quants), Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo
-  (bf16 and GGUF DiT, Qwen3-VL encoder with its GGUF quants and mmproj), FLUX.1 Fill (GGUF quants + Flex.1-alpha
-  components), ZITS (the authors' Google Drive checkpoints) and ZITS++ (a pinned third-party HF
-  safetensors conversion), the watermark checkpoints (Google Drive) with their upstream source files and the
-  MangaOCR PyTorch export (existing unmarked files are adopted by hash, never re-downloaded) — come
-  from the pinned external catalog
-  (`ai_models::external_catalog`: source, commit/URL, per-file size + sha256; regenerated with
-  `tools/model_pins/`), the one owner of those facts. Rust sends the backend absolute paths and the
-  backend loads them offline only (`local_files_only`, no library downloads); EasyOCR / Surya
-  library versions are pinned to match the catalog. Gated Hugging Face repositories get an
-  access preflight (`ai_models::hf_access`: no token / token rejected / terms not accepted) before
-  any transfer, and a 401/403 maps to the same typed answer. Reline stays a live catalog read by
-  Rust (`ai_models::reline`, unpinned, identity-bound resume, size ceiling); the backend gets
-  `model_path`. waifu2x is a pinned model + library package (`ai_models::waifu2x`) outside the
-  models root. The watermark code pins live in `watermark/code_manifest.json`, read by both sides;
-  the backend re-hashes each file at load and executes the hashed bytes.
-- **GGUF weights.** FLUX.2 klein's (4B and 9B) transformer and text encoder may be GGUF files (format ids
-  from `ms_config::Flux2WeightFormat`, opaque to the backend, which reads the quant from the file).
-  Every weight file goes through ONE container seam (`runtime/tensor_container`: safetensors or
-  GGUF, header `runtime/gguf_stream`); quantized tensors stay quantized in memory as uint8 rows and
-  are dequantized per forward (`runtime/gguf_layers`, diffusers' pure-torch kernels only), so the
-  large-model manager places, parks and streams them like any other weight. Fibo and Qwen Image offer
-  one format list (`ms_config::edit_weight_format`), FLUX.3 its own (`flux3_weight_format`).
+  delete. Delete is per file with a refcount over sibling specs, under the spec's busy guard,
+  behind a before-delete unload hook; a tombstone keeps a deleted spec from reading partial or
+  being adopted back, and a symlinked directory is refused untouched. A catalog file absent at its
+  path whose twin (same size and sha256) lies in another model's directory arrives as a seed
+  (hard link, or a copy), and still passes the download's keep-by-hash; directories and markers
+  stay per model, and Fibo reuses FLUX.3's VAE and encoder files this way. Gated Hugging Face
+  repositories get an access preflight, and a 401/403 maps to
+  the same typed answer. The catalog, pins, per-model sources and the main-repo size manifest are
+  owned by `crates/ms-sysprobe/src/ai_models/MODULE_README.md` and
+  `crates/ms-sysprobe/src/ai_models/external_catalog/MODULE_README.md`.
+- **GGUF weights.** FLUX.2 klein, FLUX.3 klein, Fibo and Qwen Image may use GGUF quant files; the
+  format vocabularies are `ms_config::Flux2WeightFormat` / `flux3_weight_format` /
+  `edit_weight_format`. Every weight file goes through one container seam
+  (`runtime/tensor_container`; header `runtime/gguf_stream`), and quantized tensors are
+  dequantized per forward (`runtime/gguf_layers`). Detail:
+  `modules/ai_backend/runtime/MODULE_README.md`.
 - **Downloaded code.** PaddleOCR-VL model code is vendored (`ocr/paddle_vl_vendor/`, no
   `trust_remote_code`). `modules/ai_backend/watermark/` is the only place that executes
   network-downloaded code (pinned commit, SHA-256 verified, hashed bytes are executed bytes).
@@ -669,18 +618,14 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
   the NeuroLate key) and the Hugging Face token (`ms_sysprobe::hf_token`, a cached
   process-wide value seeded off-thread). Keyring I/O never runs on the GUI thread; a token is
   never logged and reaches the backend only as a per-request field.
-- **Browser bridge** (`ms-browser-bridge`, native) — one process-wide `BridgeService`, started
-  on first use through `app::ensure_started_for_app`: a loopback (`127.0.0.1`) WebSocket server
-  that the user's MV3 extension (`browser-extension/`, unpacked from `ms-browser-ext`) connects
-  to. Pairing is the `bridge.json` file the app writes into the unpacked folder (port + secret);
-  both sides authenticate with HMAC-SHA256 over that secret, and the `Origin` is pinned to the
-  extension id. Compatibility is `PROTOCOL_VERSION` only, owned by `ms_browser_bridge::protocol`
-  and mirrored in `browser-extension/src/core/protocol.ts` (a test guards the mirror); the
-  bundle `build_id` only keeps the folder current and triggers reloads. Feature-agnostic:
-  consumers call modules by name (machine translation's `translate` is the first). The unpacked
-  folder is shared by every app process on the machine: the bridge owner holds an inter-process
-  lock for as long as it listens (a second process starts no server and reports
-  `OwnedByOtherProcess`), and every unpack holds a separate install lock.
+- **Browser bridge** (`ms-browser-bridge`, native) — one process-wide `BridgeService`, started on
+  first use through `app::ensure_started_for_app`: a loopback WebSocket that the user's MV3
+  extension (`browser-extension/`, unpacked from `ms-browser-ext`) connects to. Pairing uses the
+  `bridge.json` file (port + secret); both sides authenticate with HMAC-SHA256 and the `Origin` is
+  pinned to the extension id. Compatibility is the bridge's own `PROTOCOL_VERSION` only (mirrored
+  in `browser-extension/src/core/protocol.ts`; a test guards the mirror); the unpacked folder is
+  shared by every app process, with one listener and one install lock. Detail:
+  `crates/ms-browser-bridge/src/MODULE_README.md`.
 - **Threads** — spawned through `ms_thread` on any path that also runs on wasm; `rayon` for CPU
   work; `tokio` only in `ms-ai-api`.
 - **Versions** — the program version is the commit count of the build (`MS_APP_VERSION`,
@@ -747,7 +692,10 @@ logged error); the GUI thread only polls and applies results.
 - One owner per rule: the page <-> clean binding (`clean_binding` + `clean_assign`), Python
   lookup and spawn (`ms_sysprobe::python_manager`), semantic colours (`ms-theme`), `winit`
   (`ms-window-geometry`), OS integration records (`ms-os-integration`), glyph rendering fonts
-  (`ms-fonts` + `ms-text-render`), atomic file replacement (`ms_atomic_file`), layer composite order / visibility / group fold
+  (`ms-fonts` + `ms-text-render`), atomic file replacement (`ms_atomic_file`), a layer's effective geometry — footprint quad,
+  quad homography, mesh sampler, edit-grid density (`ms_models::layer_model::geometry`),
+  transformation layers — mapping, binding rule, placement, materialized warp, outline coverage
+  (`ms_models::layer_model::surface`), layer composite order / visibility / group fold
   (`ms_models::layer_model::ordering`, consumed by the typing canvas, the typing
   flatten/export and the PS composite, layers tree and structural order), platform
   capability decisions (`ms_platform::PlatformFeature`), file dialogs
@@ -760,6 +708,9 @@ logged error); the GUI thread only polls and applies results.
   `install_guarded`), the extension id, bundle and folder (`ms-browser-ext`), opening URLs and
   folders in other programs (`ms_platform::shell_open`).
   Layer and group visibility/opacity are `LayerDoc` facts, never one tab's view state.
+- A tab's runtime may write layer placement into `LayerDoc` only while its projection of that
+  page is current (its projected revision equals `page_revision(page)`); otherwise the doc wins and
+  the runtime re-projects first, so a deferred sync never overwrites an undo or another tab's edit.
 
 **Documents**
 - Owned documents are touched only through `ms-docstore`: one `update` per read-modify-write;
@@ -772,26 +723,15 @@ logged error); the GUI thread only polls and applies results.
 
 **Staging and autosave** (`{chapter}_unsaved`)
 - Three background writers — layer saver, bubbles saver, clean-overlay autosave — share ONE
-  `AutosaveGate` per project instance. They hold edits in memory and write when the gate is due
-  (interval since the first pending action, or an action threshold; one action = one gesture).
-  A crash loses at most the open window.
-- Durability of a queued write comes ONLY from a saver barrier, which never runs on the GUI
-  thread. Force points: save-to-project, page op, typing export, exit.
-- A flush that could not run is never "nothing to save": save-to-project ABORTS on any
-  unverified flush or barrier (nothing merged, staging kept, user told); a page op aborts on a
-  failed lock or overlay flush, but only logs a warning when the layer-saver barrier reports
-  failed pages (see `src/studio/MODULE_README.md`, save/page-op choreography).
-- DISCARD never flushes: it drops pending state in all three writers before deleting staging
-  (a docstore write would re-create the directory) and latches the discard first (`StagingWriters`); a
-  failed cleanup releases the latch and restarts all three writers.
-- Exit: deferred typing edits are enqueued inline BEFORE the exit barrier; failed pages are
-  reported.
-- An image-set session never merges staging: every close takes the DISCARD quiesce (no
-  flush, no delete job); the main window's teardown worker removes the scratch afterwards. Its dirty state is
-  `AutosaveGate::action_count()` against the baseline of the last successful file write.
-
-Detail: `src/studio/MODULE_README.md`, `crates/ms-models/src/MODULE_README.md`,
-`crates/ms-models/src/layer_model/MODULE_README.md`, `crates/ms-tab-typing/src/MODULE_README.md`.
+  `AutosaveGate` per project instance; durability of a queued write comes ONLY from a saver
+  barrier, which never runs on the GUI thread. Force points: save-to-project, page op, typing
+  export, exit.
+- A flush that could not run is never "nothing to save": save-to-project aborts on any unverified
+  flush or barrier (nothing merged, staging kept, user told); a page op aborts on a failed lock or
+  overlay flush. DISCARD never flushes — it latches first, drops pending state in all three
+  writers, and restarts them on a failed cleanup. An image-set session never merges staging.
+- Detail: `src/studio/MODULE_README.md`, `crates/ms-models/src/MODULE_README.md`,
+  `crates/ms-tab-typing/src/MODULE_README.md`.
 
 **AI backend memory**
 - One owner of the backend memory budget: usable memory `runtime/memory_budget.py`, ledger and

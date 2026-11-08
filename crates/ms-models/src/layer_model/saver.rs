@@ -34,7 +34,8 @@ Key types:
   so the worker holds no borrow into the doc.
 - `PageSaveJob` — one page's owned save payload (its dirs + optional raster part + optional text part
   + effects items + structural edits).
-- `StructuralEdit` — an owned band-order / grouping edit (appended, never coalesced).
+- `StructuralEdit` — an owned band-order / grouping / transformation-layer edit (appended, never
+  coalesced).
 - `SaverMsg` — the worker mailbox protocol (`Job` / `Jobs` (one-pass batch) / `Barrier` /
   `Shutdown { discard }`).
 - `LayerSaver` — owns the worker thread + its `Sender` and `JoinHandle`.
@@ -64,7 +65,7 @@ use eframe::egui::ColorImage;
 use serde_json::Value;
 
 use super::manifest::{CenteringFrameRec, DeformRec, TextCentersRec, TransformRec};
-use super::persist::{self, BandRef, GroupMeta, GroupingEdit, RasterLayerOut};
+use super::persist::{self, BandRef, GroupMeta, GroupingEdit, RasterLayerOut, SurfacesEdit};
 use crate::autosave_gate::AutosaveGate;
 use ms_log::runtime_log;
 use ms_log::trace::cat;
@@ -218,16 +219,20 @@ pub struct EffectsSaveItem {
     pub display_image: Option<ColorImage>,
 }
 
-/// One STRUCTURAL page edit (no pixels): a PS band reorder or a grouping edit, applied to the page
-/// record by `persist::ManifestTxn::save_page_band_order` / `save_page_grouping`. Structural edits
-/// compose (each is relative to the state the previous one left), so jobs never coalesce them: they
-/// are appended and applied in enqueue order, after the page's raster / text / effects parts.
+/// One STRUCTURAL page edit (no pixels): a PS band reorder, a grouping edit or the page's
+/// transformation-layer state, applied to the page record by `persist::ManifestTxn::
+/// save_page_band_order` / `save_page_grouping` / `save_page_surfaces`. Structural edits compose
+/// (each is relative to the state the previous one left), so jobs never coalesce them: they are
+/// appended and applied in enqueue order, after the page's raster / text / effects parts.
 #[derive(Debug, Clone)]
 pub enum StructuralEdit {
     /// A complete unified band order (bottom-to-top).
     BandOrder(Vec<BandRef>),
     /// A batched group-structure edit.
     Grouping(GroupingEdit),
+    /// The page's full transformation-layer state (surfaces + node bindings) from the doc. A full
+    /// state, so a later one supersedes an earlier one; appended like the others anyway.
+    Surfaces(SurfacesEdit),
 }
 
 /// One page's owned save payload. Either or both halves may be present: a whole-page flush sets both,
@@ -408,6 +413,7 @@ impl PageSaveJob {
             match edit {
                 StructuralEdit::BandOrder(order) => txn.save_page_band_order(page, order, fallback_dir),
                 StructuralEdit::Grouping(edit) => txn.save_page_grouping(page, edit, fallback_dir),
+                StructuralEdit::Surfaces(edit) => txn.save_page_surfaces(page, edit, fallback_dir),
             }
             .map(|_changed| ())
         });

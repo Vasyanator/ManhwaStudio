@@ -1536,7 +1536,7 @@ mod tests {
         );
         assert_eq!(write.pixels.size, [4, 4]);
         assert_eq!(write.coverage.as_ref().map(Vec::len), Some(16));
-        assert!(!write.label.trim().is_empty(), "the undo label is localized text");
+        assert!(!write.label.trim().is_empty(), "the edit caption is localized text");
         assert!(
             tool.take_actions().is_empty(),
             "take_actions must DRAIN: a commit handed over twice would be applied twice"

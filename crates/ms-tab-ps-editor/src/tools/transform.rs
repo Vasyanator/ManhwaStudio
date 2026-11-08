@@ -127,14 +127,17 @@ impl PsTool for TransformTool {
         }
 
         let view = ctx.view;
+        let bound = ctx.active_layer_bound;
         let Some(layer) = ctx.stack.active_transformable_mut() else {
             self.drag = None;
             self.gizmo = None;
             return outcome;
         };
-        // A deformed layer is positioned by its mesh (absolute page px), not its affine transform —
-        // mirror the deformed-text rule and refuse affine move/rotate/scale while a mesh is present.
-        if layer.deform.is_some() {
+        // A layer with its OWN mesh is positioned by that mesh (absolute page px), not its affine
+        // transform — mirror the deformed-text rule and refuse affine move/rotate/scale. A layer
+        // bound to a transformation layer is driven anyway: its mesh is the binding's materialized
+        // warp, which the tab recomputes from the gesture every frame (`bound_drag`).
+        if layer.deform.is_some() && !bound {
             self.drag = None;
             self.gizmo = None;
             return outcome;
@@ -325,9 +328,23 @@ mod tests {
         pressed: bool,
         down: bool,
     ) {
+        frame_bound(tool, stack, pointer, in_viewport, pressed, down, false);
+    }
+
+    /// [`frame`] with the tab's "the active raster is bound to a transformation layer" flag.
+    fn frame_bound(
+        tool: &mut TransformTool,
+        stack: &mut LayerStack,
+        pointer: Pos2,
+        in_viewport: bool,
+        pressed: bool,
+        down: bool,
+        bound: bool,
+    ) {
         let mut selection = None;
         let page_size = stack.size();
         let mut ctx = PsToolContext {
+            active_layer_bound: bound,
             // Taken from the stack, like the real call site in `../mod.rs`.
             page_idx: stack.page_idx(),
             page_size,
@@ -351,6 +368,26 @@ mod tests {
             selection: &mut selection,
         };
         tool.interact(&mut ctx);
+    }
+
+    /// A raster with its OWN mesh is refused; the same mesh on a layer the tab reports as bound to a
+    /// transformation layer (the materialized warp) is driven like any affine layer.
+    #[test]
+    fn a_mesh_is_refused_unless_it_is_a_bound_layers_warp() {
+        for bound in [false, true] {
+            let mut tool = TransformTool::default();
+            let mut stack = stack_with_raster();
+            let active = stack.active_id();
+            if let Some(layer) = stack.layer_mut(active) {
+                layer.deform = Some(layer.identity_deform_grid(3, 3));
+            }
+            let start = stack.layer(active).map(|l| l.transform.center);
+            frame_bound(&mut tool, &mut stack, Pos2::new(20.0, 20.0), true, true, true, bound);
+            frame_bound(&mut tool, &mut stack, Pos2::new(30.0, 20.0), true, false, true, bound);
+            let moved = stack.layer(active).map(|l| l.transform.center) != start;
+            assert_eq!(moved, bound, "bound = {bound}");
+            assert_eq!(tool.gesture_in_flight(), bound);
+        }
     }
 
     /// `gesture_in_flight` must track the handle drag from the accepted press to the release: it is

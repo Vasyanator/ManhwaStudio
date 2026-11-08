@@ -373,5 +373,13 @@ impl PsEditorTabState {
             "ps_editor_hotkeys_common",
             &ps_editor_common_hotkey_rows(),
         );
+        // What the undo / redo keys act on right now (`history.rs` routes by the active layer).
+        let status = self.history_status_lines();
+        if !status.is_empty() {
+            ui.separator();
+            for line in status {
+                ui.weak(line);
+            }
+        }
     }
 }

@@ -215,8 +215,8 @@ pub struct ToolRegionWrite {
     /// feathered region edit needs and what makes a coverage of 255 identical to `None`. A
     /// wrongly-sized buffer is REFUSED and logged by the tab, never silently padded.
     pub coverage: Option<Vec<u8>>,
-    /// ALREADY LOCALIZED undo label, as `PsHotkeyRow`'s fields are. It reaches the user through
-    /// `ActionHistory::peek_undo_label`, so the tool owns the wording.
+    /// ALREADY LOCALIZED caption of the edit, as `PsHotkeyRow`'s fields are. Used for logging only:
+    /// the shared layer history captions a pixel step generically (`edit_op::layer_edit_kind_label`).
     pub label: String,
 }
 
@@ -339,6 +339,10 @@ pub struct PsToolContext<'a> {
     pub remove_point_pressed: bool,
     /// The frame's image↔screen transform, for tools that hit-test screen-space handles.
     pub view: ViewTransform,
+    /// The active raster is bound to a transformation layer: its `deform` is the binding's
+    /// materialized warp (a cache the tab recomputes while it drives the gesture in the surface's
+    /// flat space), not an own mesh, so the transform tool may move / rotate / scale it.
+    pub active_layer_bound: bool,
     pub stack: &'a mut LayerStack,
     /// The page selection. Tools may create it on demand via `ensure_selection`.
     pub selection: &'a mut Option<Selection>,
@@ -879,6 +883,7 @@ mod tests {
         );
         let mut selection = None;
         let mut ctx = PsToolContext {
+            active_layer_bound: false,
             page_idx: 7,
             page_size: [4, 4],
             pointer_image: None,

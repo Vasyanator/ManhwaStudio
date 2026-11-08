@@ -98,8 +98,10 @@ candidate.
   residency of a decoded page (`PageTexture` / `TextureTile`). Producing and evicting the
   textures stays in `studio.rs`; only the types live here.
 - `layer_model/`: the chapter layer document (`LayerDoc`, per-page `layers.json` manifest, text
-  payload, migration, background layer saver, and the one owner of layer composite order /
-  visibility / group fold in `ordering.rs`). See `layer_model/MODULE_README.md`.
+  payload, migration, background layer saver, the one owner of layer composite order /
+  visibility / group fold in `ordering.rs`, the chapter's layer undo history in `history/`, and
+  transformation layers — mapping, binding, materialized warp, outline clip — in `surface/`).
+  See `layer_model/MODULE_README.md`.
 - `lib.rs`: module declarations for the shared model layer.
 
 ## Crate boundary
@@ -194,6 +196,18 @@ it from its `[dev-dependencies]`, so no production build carries them.
   revision, so an edit elsewhere costs them no re-projection. Every mutator bumps through the private
   `bump_page(page)`; a raw `node_mut` edit must be followed by `mark_page_changed(page)`. GPU texture
   caches key on the per-node pixel `generation` (`LayerNode::bump_generation`), which is orthogonal.
+- **One layer undo history per chapter, shared by the tabs.** `LayerDoc` holds the only
+  `ActionHistory<LayerEditOp>` for layer edits (`layer_model/history/`): ops carry their page, mutate
+  the DOC only and survive page switches; `evict_page` prunes the evicted page's entries. A tab
+  records observer-style (`record_edit`, after its live doc mutation) and calls `undo` / `redo`,
+  which also persist the page through the doc's saver funnels; it then re-projects from the page
+  revision like after any doc edit. Bookkeeping only: the history never moves a revision by itself
+  and is not page content. Clean-overlay strokes stay on `CleanOverlaysModel`'s own history.
+- **Placement write-back rule.** A tab's runtime may write placement into the doc only while its
+  projection of that page is current (the page revision it last projected equals
+  `page_revision(page)`); otherwise the doc wins and the runtime re-projects first. Without it a
+  deferred runtime -> doc sync would overwrite an undo (or another tab's edit) that landed while the
+  projection was stale.
 - Bubble ids are the stable identity for updates. Maintain the id index whenever the stored bubble
   list changes.
 - Bubble autosave writes the latest snapshot to the unsaved staging path and must preserve
@@ -262,6 +276,8 @@ it from its `[dev-dependencies]`, so no production build carries them.
 - To change bubble persistence or shared canvas settings, edit `bubbles_model.rs`.
 - To change clean overlay painting storage, saving, autosave, or undo/redo, edit
   `clean_overlays_model.rs`.
+- To add or change an undoable layer edit (an op, its apply, its page save), edit
+  `layer_model/history/` (see its `MODULE_README.md`).
 - To change decoded source-page cache behavior for tools, edit `clean_overlays_model.rs`.
 - To change detector mask storage, dimensions, allocation, or revisioning, edit
   `text_mask_model.rs`.

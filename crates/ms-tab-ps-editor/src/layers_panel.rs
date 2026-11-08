@@ -8,7 +8,8 @@ actions.
 Key functions:
 - `selectable_row_order()`, `row_is_selected()`, `group_row_is_selected()`: pure selection/highlight
   rules.
-- `layers_panel_body()`, `build_panel_rows()`, `draw_group_row()`, `draw_leaf_row()`: the panel UI.
+- `layers_panel_body()`, `build_panel_rows()`, `draw_group_row()`, `draw_leaf_row()`,
+  `draw_surface_row()`: the panel UI (a transformation-layer row is listed and reorderable only).
 - `select_row()`, `normalize_panel_primary()`, `active_row_sel()`: the primary row / multi-selection
   contract.
 - `draw_active_controls()`, merge candidates, `apply_panel_actions()`: actions resolved after the
@@ -219,7 +220,7 @@ impl PsEditorTabState {
         let Some(stack) = self.stack.as_ref() else {
             return Vec::new();
         };
-        let tree = tree::build_unified_tree(stack, &self.text_layers, &self.bands);
+        let tree = tree::build_unified_tree(stack, &self.text_layers, &self.surfaces, &self.bands);
         tree.into_iter()
             .map(|item| match item {
                 tree::TreeItem::Group(h) => PanelRow::Group(h),
@@ -281,6 +282,18 @@ impl PsEditorTabState {
                                 false,
                             )
                         }
+                        // Not selectable (no `RowSel`) and renders nothing, so "visible" only means
+                        // the row is not dimmed. An unnamed node falls back to the generic caption.
+                        tree::LeafKind::Surface(i) => (
+                            None,
+                            self.surfaces
+                                .get(*i)
+                                .map(|s| s.name.clone())
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or_else(|| t!("ps_editor.layers_panel.leaf_fallback_surface").into()),
+                            true,
+                            false,
+                        ),
                     };
                     PanelRow::Leaf(PanelLeaf {
                         sel,
@@ -359,6 +372,7 @@ impl PsEditorTabState {
     ///
     /// A base row is clickable and CAN become the primary row (that is how the always-present active
     /// layer is shown), but it returns before the grouping context menu: it is structurally locked.
+    /// A transformation-layer row is drawn by [`Self::draw_surface_row`] instead.
     pub(crate) fn draw_leaf_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -366,12 +380,16 @@ impl PsEditorTabState {
         cx: &PanelRowCx<'_>,
         actions: &mut PanelActions,
     ) {
-        let selected = row_is_selected(leaf.sel.as_ref(), cx.selection, cx.primary);
         // Exhaustive on purpose (no `_ =>`): a new `LeafKind` must be given an icon deliberately.
         let icon = match leaf.kind {
             tree::LeafKind::Text(_) => "🅣",
             tree::LeafKind::Raster(_) | tree::LeafKind::Base(_) => "▦",
+            tree::LeafKind::Surface(index) => {
+                self.draw_surface_row(ui, leaf, index, actions);
+                return;
+            }
         };
+        let selected = row_is_selected(leaf.sel.as_ref(), cx.selection, cx.primary);
         let resp = ui
             .horizontal(|ui| {
                 ui.add_space(leaf.depth as f32 * tree::INDENT + tree::INDENT);
@@ -383,6 +401,8 @@ impl PsEditorTabState {
                             actions.toggle_visible_raster = Some(*id);
                         }
                         tree::LeafKind::Text(i) => actions.toggle_visible_text = Some(*i),
+                        // Drawn by `draw_surface_row` (returned above); it has no eye.
+                        tree::LeafKind::Surface(_) => {}
                     }
                 }
                 let label = ui.selectable_label(selected, format!("{icon} {}", leaf.name));
@@ -410,7 +430,7 @@ impl PsEditorTabState {
                 tree::LeafKind::Raster(id) | tree::LeafKind::Base(id) => {
                     actions.set_active_raster = Some(id);
                 }
-                tree::LeafKind::Text(_) => {}
+                tree::LeafKind::Text(_) | tree::LeafKind::Surface(_) => {}
             }
             // Cover raster, base AND text rows: show the clicked (primary) layer's marquee immediately.
             actions.request_select_active = true;
@@ -452,6 +472,30 @@ impl PsEditorTabState {
                     egui::Popup::close_all(ui.ctx());
                 }
             });
+    }
+
+    /// One transformation-layer row (`surfaces[index]`): no eye (it renders nothing), a plain
+    /// non-selectable name with a hover hint, and ▲▼ that move it through the same structural band
+    /// reorder as every other row. PS never creates, edits, groups or deletes one (phase 1: the
+    /// typing tab owns them).
+    pub(crate) fn draw_surface_row(&self, ui: &mut egui::Ui, leaf: &PanelLeaf, index: usize, actions: &mut PanelActions) {
+        let Some(uid) = self.surfaces.get(index).map(|s| s.uid.clone()) else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            // Indent like a leaf row plus the eye column the row does not have, so names align.
+            ui.add_space(f32::from(leaf.depth) * tree::INDENT + tree::INDENT);
+            // The eye column (`style.rs` `Spacing::icon_width`, an empty checkbox's box).
+            ui.add_space(ui.spacing().icon_width);
+            ui.label(format!("◇ {}", leaf.name))
+                .on_hover_text(tf!("ps_editor.layers_panel.surface_row_tooltip", tab = AppTab::Typing.title()));
+            if ui.add(egui::Button::new("▲").small()).clicked() {
+                actions.move_surface = Some((uid.clone(), true));
+            }
+            if ui.add(egui::Button::new("▼").small()).clicked() {
+                actions.move_surface = Some((uid, false));
+            }
+        });
     }
 
     /// Applies a row click to the panel selection: plain = replace, Ctrl/Cmd = toggle, Shift = range
@@ -819,20 +863,9 @@ impl PsEditorTabState {
                     .map(layer_to_raster_node),
             ) {
                 self.route_to_doc(page_idx, project, |doc| {
-                    doc.add_node(page_idx, node);
+                    // Recorded as one ADD step (observer style).
+                    record_node_add(doc, page_idx, node);
                 });
-                // Record the ADD (observer style — the layer is already live). Undo → inverse
-                // (Removed) deletes it; redo re-adds at the captured Z. Read the Z back from the
-                // re-projected bands (the doc assigned it on top).
-                if let Some(layer) = self.stack.as_ref().and_then(|s| s.layer(id)).cloned() {
-                    let z = self.raster_band_z(&layer.uid.to_string());
-                    self.history.record(PsEditOp::LayerLifecycle {
-                        page_idx,
-                        layer: Box::new(layer),
-                        z,
-                        dir: LifecycleDir::Added,
-                    });
-                }
             }
         }
         if actions.new_empty_group
@@ -892,20 +925,23 @@ impl PsEditorTabState {
                     new_visible
                 );
                 if !self.route_to_doc(page_idx, project, |doc| {
+                    let before = node_visible(doc, page_idx, &uid);
                     doc.set_visibility(page_idx, &uid, new_visible);
+                    // One undo step per toggle that changed the doc node.
+                    if let Some(before) = before
+                        && before != new_visible
+                    {
+                        doc.record_edit(LayerEditOp::Visibility {
+                            page: page_idx,
+                            uid: uid.clone(),
+                            before,
+                            after: new_visible,
+                        });
+                    }
                 }) && let Some(layer) = self.stack.as_mut().and_then(|s| s.layer_mut(id))
                 {
                     layer.visible = new_visible;
                 }
-                // Record the toggle (a toggle always changes value → always record).
-                self.history.record(PsEditOp::FieldPatch {
-                    page_idx,
-                    layer_uid: uid,
-                    field: LayerFieldPatch::Visibility {
-                        before: !new_visible,
-                        after: new_visible,
-                    },
-                });
             }
         }
         if let Some(i) = actions.toggle_visible_text
@@ -922,15 +958,10 @@ impl PsEditorTabState {
             // page's text save persists it.
             match page_idx {
                 Some(page_idx) => {
+                    // Records its own undo step when the doc took the edit.
                     if self.write_text_visibility(page_idx, &uid, !before) {
                         self.flush_text_page(page_idx, project);
                     }
-                    self.history.record(PsEditOp::TextVisibility {
-                        page_idx,
-                        text_uid: uid,
-                        before,
-                        after: !before,
-                    });
                 }
                 None => {
                     if let Some(layer) = self.text_layers.get_mut(i) {
@@ -971,8 +1002,8 @@ impl PsEditorTabState {
                 layer.opacity = value;
             }
         } else if let Some((id, before)) = self.opacity_gesture.take() {
-            // First frame with no further opacity change ⇒ the drag ended. Record one `FieldPatch`
-            // for the whole gesture if the value actually moved.
+            // First frame with no further opacity change ⇒ the drag ended. Record one `Opacity` step
+            // for the whole gesture if the value actually moved (the doc already holds `after`).
             if let (Some(page_idx), Some(uid), Some(after)) = (
                 page_idx,
                 self.raster_uid(id),
@@ -982,10 +1013,11 @@ impl PsEditorTabState {
                     .map(|l| l.opacity),
             ) && (after - before).abs() > f32::EPSILON
             {
-                self.history.record(PsEditOp::FieldPatch {
-                    page_idx,
-                    layer_uid: uid,
-                    field: LayerFieldPatch::Opacity { before, after },
+                self.record_doc_edit(LayerEditOp::Opacity {
+                    page: page_idx,
+                    uid,
+                    before,
+                    after,
                 });
             }
         }
@@ -996,16 +1028,6 @@ impl PsEditorTabState {
                 id,
                 page_idx
             );
-            // Capture the FULL layer (with pixels) + its Z BEFORE removal so an undo can re-add it.
-            let captured = self
-                .stack
-                .as_ref()
-                .and_then(|s| s.layer(id))
-                .filter(|l| l.kind == LayerKind::Raster)
-                .cloned();
-            let captured_z = captured
-                .as_ref()
-                .map(|l| self.raster_band_z(&l.uid.to_string()));
             // Record the deletion (so the manifest save drops it — `flush_page`/`save_page_rasters`
             // preserve unowned rasters, so a removal must be explicit), remove it from the doc in
             // memory + re-project, then persist via `persist_current_page` (which carries the removed
@@ -1013,7 +1035,14 @@ impl PsEditorTabState {
             self.record_raster_deletion(id);
             if let (Some(page_idx), Some(uid)) = (page_idx, self.raster_uid(id)) {
                 self.edit_doc_node(page_idx, |doc| {
-                    doc.remove_node(page_idx, &uid);
+                    // Record the DELETE (observer style) with the FULL node (pixels, Z) captured right
+                    // before it left: undo re-adds it at that Z.
+                    let removed = doc.node_snapshot(page_idx, &uid);
+                    if doc.remove_node(page_idx, &uid)
+                        && let Some(removed) = removed
+                    {
+                        doc.record_edit(LayerEditOp::node_lifecycle(page_idx, removed, LifecycleDir::Removed));
+                    }
                 });
             } else if let Some(stack) = self.stack.as_mut() {
                 stack.remove_layer(id);
@@ -1025,15 +1054,6 @@ impl PsEditorTabState {
             // `sync_view_from_doc`, because the no-doc fallback path above removes the layer from
             // the stack directly and never reaches a projection.
             self.normalize_panel_primary();
-            // Record the DELETE (observer style). Undo → inverse (Added) re-adds it at its prior Z.
-            if let (Some(page_idx), Some(layer), Some(z)) = (page_idx, captured, captured_z) {
-                self.history.record(PsEditOp::LayerLifecycle {
-                    page_idx,
-                    layer: Box::new(layer),
-                    z,
-                    dir: LifecycleDir::Removed,
-                });
-            }
         }
         if let Some(id) = actions.merge_req {
             ms_log::trace_log!(cat::PS_EDITOR, "panel merge_down id={}", id);
@@ -1063,6 +1083,10 @@ impl PsEditorTabState {
         if let Some((sel, up)) = actions.move_band {
             ms_log::trace_log!(cat::PS_EDITOR, "panel move_band sel={:?} up={}", sel, up);
             self.move_band_one(sel, up, project);
+        }
+        if let Some((uid, up)) = actions.move_surface {
+            ms_log::trace_log!(cat::PS_EDITOR, "panel move_surface uid={} up={}", uid, up);
+            self.move_band_ref(persist::BandRef::Surface(uid), up, project);
         }
         // A frame without a group-opacity change ends an open group-opacity drag (one undo step).
         if !matches!(actions.group_op, Some(GroupOp::GroupOpacity(..))) {

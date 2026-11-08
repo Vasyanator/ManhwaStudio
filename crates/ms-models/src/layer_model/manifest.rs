@@ -17,7 +17,9 @@ Layout on disk:
 
 Versioning:
 `schema_version` is explicit (unlike `text_info.json`, which infers format from field presence) so
-groups / effects / typing-sync can evolve the shape with a real migration step.
+groups / effects / typing-sync can evolve the shape with a real migration step. Schema v5 adds the
+transformation-layer side table (`SurfaceRec`) and `LayerRec.surface_binding`; their tagged values
+(`SurfaceMappingRec`, `SurfaceTransformKind`) keep an unknown kind verbatim through a rewrite.
 */
 
 use serde::{Deserialize, Serialize};
@@ -37,7 +39,13 @@ use serde::{Deserialize, Serialize};
 /// renderer-measured mean/median centers) and `centering_frame` (the guide rectangle). Both are
 /// additive serde-default `Option`s, so a v3 file still reads cleanly (both default to `None`, which
 /// is exactly the pre-v4 behaviour: no centers, no frame).
-pub const LAYERS_SCHEMA_VERSION: u32 = 4;
+///
+/// v5 adds transformation layers: a per-page side table `PageLayers.surfaces` (`SurfaceRec`, with its
+/// flat `source` polygon) and
+/// `LayerRec.surface_binding` (`SurfaceBindingRec`) on a bound raster / text node. Both are
+/// serde-default, so a v4 file reads with no surfaces and no bindings; an older build ignores both
+/// and drops them on its next whole-file write (the pre-existing property of every added field).
+pub const LAYERS_SCHEMA_VERSION: u32 = 5;
 
 /// Root of `layers.json`: every page's layer tree in one file (mirrors `text_info.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +109,11 @@ pub struct PageLayers {
     pub text_groups: Vec<TextGroupRec>,
     #[serde(default)]
     pub tree: Vec<LayerRec>,
+    /// Schema v5: the page's transformation layers (surfaces), a side table rather than a node kind
+    /// so an older build keeps reading the page. Each carries its own unified `z`. Empty ⇒ the key
+    /// is omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<SurfaceRec>,
 }
 
 /// A text-group band: all unpinned text nodes sharing `layer_idx` render together at band `z`.
@@ -223,6 +236,12 @@ pub struct LayerRec {
     /// `None` ⇒ no frame yet (the typing tab creates one lazily when the assist is enabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centering_frame: Option<CenteringFrameRec>,
+    /// RASTER and TEXT nodes (schema v5): the transformation layer this node is bound to and its
+    /// placement on that surface. When present, `transform` / `deform` hold the MATERIALIZED result
+    /// (the warped mesh), so a reader that knows nothing of surfaces still renders the node. A
+    /// binding naming no usable surface of the page reads as unbound. `None` ⇒ not bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_binding: Option<SurfaceBindingRec>,
 }
 
 /// Renderer-measured centering-assist centers of a TEXT node's rendered image (schema v4).
@@ -305,4 +324,145 @@ pub struct PayloadRef {
     pub store: String,
     /// Stable id of the referenced item within that store.
     pub uid: String,
+}
+
+/// A layer's placement on a transformation layer (schema v5, `LayerRec.surface_binding`).
+///
+/// `(u, v)` is the CENTRE of the layer in the surface's flat coordinates (the range of the mapping's
+/// `uv_size`); `rotation` (radians, y-down) and `scale` are applied in that flat space exactly as a
+/// `TransformRec` applies them in page space. `warp_disabled` («Отключить искривление»): the layer
+/// keeps the binding but ignores the surface entirely (no warp, no outline clip); it is then placed
+/// flat at the surface point of `(u, v)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceBindingRec {
+    pub surface_uid: String,
+    pub u: f32,
+    pub v: f32,
+    pub rotation: f32,
+    pub scale: f32,
+    #[serde(default)]
+    pub warp_disabled: bool,
+}
+
+/// One transformation layer of a page (schema v5, `PageLayers.surfaces`). Renders nothing itself.
+///
+/// The layer is defined by its grid (`mapping.quad_px`, page px) and its SOURCE (`source.points`,
+/// a flat polygon whose bounding box maps onto the grid; `mapping.uv_size` is that box's size).
+/// `outline_px` is DERIVED and written for readers that know no source (page ops, older builds): the
+/// page image of the source polygon, bounding where bound content shows. `transform_kind` says how
+/// bound layers are warped (`raster` warps the finished layer image; `vector` is stored but inert in
+/// phase 1). `z` is the node's position on the page's unified Z axis. A record without `source` (an
+/// earlier writer) gets one derived on read (`layer_doc` decode).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceRec {
+    pub uid: String,
+    pub name: String,
+    pub z: u32,
+    pub visible: bool,
+    pub outline_px: Vec<[f32; 2]>,
+    pub mapping: SurfaceMappingRec,
+    pub transform_kind: SurfaceTransformKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SurfaceSourceRec>,
+}
+
+/// The SOURCE («исходник») of a transformation layer: a flat polygon in real (un-perspective)
+/// units, normalized so its bounding box starts at `(0, 0)` (at least three points), and the page-px
+/// position where its box's top-left is drawn (`display_px`, cosmetic: it never affects the warp).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceSourceRec {
+    pub points: Vec<[f32; 2]>,
+    pub display_px: [f32; 2],
+}
+
+/// The exact 4-point homography of a transformation layer (`mapping.kind == "homography"`).
+///
+/// `quad_px` is the page-px image of the flat rectangle `[0, uv_size[0]] x [0, uv_size[1]]`, CLOCKWISE
+/// TL, TR, BR, BL: `u` runs along TL -> TR, `v` along TL -> BL. With `uv_size` equal to the quad's own
+/// pixel extent, a layer keeps its page-px size on an un-foreshortened surface.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HomographyRec {
+    pub quad_px: [[f32; 2]; 4],
+    pub uv_size: [f32; 2],
+}
+
+/// The mapping of a transformation layer, tagged by `kind` on disk.
+///
+/// A kind this build does not know (a later phase's cylinder / mesh), or a `homography` record that
+/// does not parse, is kept VERBATIM as `Unknown` and written back unchanged, so a newer build's data
+/// survives an older build's rewrite. The surface is then inert: it binds nothing and every binding
+/// to it reads as unbound.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SurfaceMappingRec {
+    Homography(HomographyRec),
+    Unknown(serde_json::Value),
+}
+
+/// Wire tag of the known mapping kinds (`mapping.kind`).
+const MAPPING_KIND_HOMOGRAPHY: &str = "homography";
+
+impl Serialize for SurfaceMappingRec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        /// `{"kind": .., <record fields>}` — the frozen key order (`kind` first).
+        #[derive(Serialize)]
+        struct Tagged<'a, T: Serialize> {
+            kind: &'static str,
+            #[serde(flatten)]
+            record: &'a T,
+        }
+        match self {
+            SurfaceMappingRec::Homography(record) => Tagged { kind: MAPPING_KIND_HOMOGRAPHY, record }.serialize(serializer),
+            SurfaceMappingRec::Unknown(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SurfaceMappingRec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let homography = (value.get("kind").and_then(serde_json::Value::as_str) == Some(MAPPING_KIND_HOMOGRAPHY))
+            .then(|| HomographyRec::deserialize(&value).ok())
+            .flatten();
+        Ok(match homography {
+            Some(record) => SurfaceMappingRec::Homography(record),
+            None => SurfaceMappingRec::Unknown(value),
+        })
+    }
+}
+
+/// How bound layers are warped by a transformation layer (`transform_kind` on disk).
+///
+/// `Raster` warps the finished layer image through the materialized mesh (phase 1). `Vector` is
+/// stored but inert in phase 1 (bound layers are warped as raster). Any other value is kept verbatim
+/// as `Unknown` (treated as `Raster` for warping) and written back unchanged.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SurfaceTransformKind {
+    Raster,
+    Vector,
+    Unknown(serde_json::Value),
+}
+
+/// Wire values of the known transform kinds.
+const TRANSFORM_KIND_RASTER: &str = "raster";
+const TRANSFORM_KIND_VECTOR: &str = "vector";
+
+impl Serialize for SurfaceTransformKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            SurfaceTransformKind::Raster => serializer.serialize_str(TRANSFORM_KIND_RASTER),
+            SurfaceTransformKind::Vector => serializer.serialize_str(TRANSFORM_KIND_VECTOR),
+            SurfaceTransformKind::Unknown(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SurfaceTransformKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some(TRANSFORM_KIND_RASTER) => SurfaceTransformKind::Raster,
+            Some(TRANSFORM_KIND_VECTOR) => SurfaceTransformKind::Vector,
+            _ => SurfaceTransformKind::Unknown(value),
+        })
+    }
 }

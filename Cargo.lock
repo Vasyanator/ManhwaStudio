@@ -3969,6 +3969,7 @@ dependencies = [
  "ms-memory",
  "ms-page-ops",
  "ms-project",
+ "ms-raster",
  "ms-storage",
  "ms-text-render",
  "ms-thread",

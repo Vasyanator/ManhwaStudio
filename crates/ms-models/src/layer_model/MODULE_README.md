@@ -13,6 +13,8 @@ differing only in metadata and in which operations they permit.
 - **Group** — a folder of layers. A PS-editor group (`GroupRec`, referenced by `LayerRec.group_uid`)
   may now mix raster AND text nodes; it is orthogonal to a text node's `layer_idx` (the typing tab's
   «Группа текста N» axis). See `tabs/ps_editor/tree.rs` for the unified panel tree that consumes it.
+- **Transformation layer** (surface) — a node with a Z that renders nothing but warps the raster /
+  text layers bound to it (schema v5). Owner: `surface/` (see "Transformation layers" below).
 
 Two render types: (1) **text render** regenerates a text layer's base image from its parameters;
 (2) **effects render** applies a post-effects chain over a *preserved* base image and works on any
@@ -26,7 +28,7 @@ Per-kind capability gating (paint / clip / merge / text-render / …) is done in
 ## Persistence
 On disk under `{chapter}/layers/` (staged in `{chapter}_unsaved/layers/`, merged on "save to
 project"):
-- `layers.json` — `LayersManifest`: explicit `schema_version` (now **4**). v2 added
+- `layers.json` — `LayersManifest`: explicit `schema_version` (now **5**). v2 added
   `LayerRec.pinned_by_group` + `GroupRec.collapsed`; **v3 inlines the TEXT payload** onto a text
   `LayerRec` (`render_data`, the rendered-PNG name in `rendered_file`, `mask_clip`,
   `overlay_is_image`, and the reused
@@ -37,8 +39,12 @@ project"):
   — center in PAGE px, half-extents in the frame's LOCAL rotated axes, NO rotation stored: the frame's
   angle is always the overlay's total visual angle, so duplicating it could only go stale). An
   all-`None` measurement is normalized to an ABSENT `text_centers` at both the write and the read
-  boundary, so "measured nothing" and "never measured" are one on-disk state. All v3/v4 fields are
-  serde-default `Option`s, so an older file still reads cleanly.
+  boundary, so "measured nothing" and "never measured" are one on-disk state. **v5 adds
+  transformation layers**: the per-page side table `surfaces` (`SurfaceRec`: uid, name, z, visible,
+  outline, tagged mapping, transform kind) and `LayerRec.surface_binding` on a bound raster / text
+  node, whose `transform` / `deform` hold the materialized warp. All v3/v4/v5 fields are
+  serde-default, so an older file still reads cleanly; an older build ignores surfaces and bindings
+  (and drops them on its next whole-file write, like every newer field).
   Per-page trees of `LayerRec` nodes ordered bottom-to-top by `z`; carries `groups`, `deform`,
   `effects`, `payload_ref` into `text_images/`; `group_uid` is populated on both raster and text nodes.
 - `ps_p{page:04}_{uid}.png` — each raster layer's pre-effects base pixels.
@@ -61,7 +67,7 @@ geometry permanently).
   position `img_x_px`/`img_y_px` (page px) → `img_u`/`img_v` or bare `u`/`v` (center-anchor normalized,
   page-relative) → page center; rotation `rotation_deg` or its `angle` alias (deg→rad); scale `scale`
   or its `user_scale` alias; deform `deform_mesh` (`points_px` or legacy `points_uv`) or a `transform_uv`
-  quad expanded to a 13×13 projective mesh. `decode_deform_mesh` is the single mesh parser.
+  quad expanded to a `geometry::DEFORM_EDIT_GRID` (13×13) projective mesh (`geometry::projective_mesh_points`). A stored `deform_mesh` decodes at its own density. `decode_deform_mesh` is the single mesh parser.
 - CROSS-ENTRY migration — `migrate_overlay_entries` normalizes the oldest families (absolute ribbon
   `x`/`y`+`region_w`/`region_h` via `project::LegacyRibbonGeometry`, and the two top-left-anchored
   `u`/`v` generations) to modern `img_u`/`img_v` BEFORE per-entry decode. Both the typing
@@ -195,29 +201,108 @@ item visibility and the PS unified-group fold. Consumers: the typing canvas draw
 typing CPU flatten / export, and the PS editor GPU composite. Each builds `CompositeItem`s from its
 own runtime and draws the returned `CompositeStep`s; none re-implements a band-Z lookup or a sort.
 - Bands: `doc_page_bands(&DocPage)` for resident pages, `page_bands(&PageLayers)` for disk paths.
+  A transformation layer is a band too (`Band::Surface`, `BandRef::Surface` in a band order).
 - `band_z` — uid-first: raster by uid; text by `PinnedText` uid, else `TextGroup` `layer_idx`;
   no band ⇒ `bands.len()` (top of stack).
 - `composite_plan` — omits an item that is not visible, sits in a hidden group, or whose
   effective opacity (item × group, each clamped to [0, 1]) is `<= 0` or NaN; an unknown group
   folds as visible / 1.0; group nesting (`parent_uid`) is not folded. Order is a stable sort on
-  `composite_rank(z, kind)` (Raster below Text at equal Z), so equal ranks keep INPUT order:
+  `composite_rank(z, kind)` (Raster below Text below Surface at equal Z; only list consumers build
+  a `Surface` item, drawing consumers never do), so equal ranks keep INPUT order:
   rasters in stack order, texts in creation order (newest on top). No page-Y tie-break.
 - Base layers (source page, clean) are not items: every consumer draws them first.
 
+## Effective geometry (one owner)
+`geometry.rs` owns how a layer's canonical `TransformRec` + optional `DeformRec` become page-space
+geometry:
+- the affine footprint quad (`affine_footprint_quad`, row-major TL, TR, BL, BR; centre-anchored,
+  `scale`, then `rotation` in radians about the centre, an exactly-zero rotation not applied) and the
+  same quad in page UV (`footprint_quad_uv`, clockwise, clamped to the caller's out-of-page allowance);
+- the homography of a quad (`projective_quad_point`, bilinear fallback `bilinear_quad_point`) and its
+  expansion into a grid (`projective_mesh_points`). The DEFAULT mesh of an un-deformed text overlay is
+  `projective_mesh_points(footprint_quad_uv(..))`; a legacy `transform_uv` quad expands the same way;
+- the effective mesh a renderer draws (`effective_mesh`: the stored deform verbatim, never resampled or
+  clamped, else the 2×2 affine quad), THE bilinear mesh sampler (`MeshGrid::sample`,
+  `sample_mesh_page_px`) and `mesh_bounds`.
+
+Pure: no egui, no I/O, and no policy. Callers pass their policy in as values or apply it around the
+call: the typing tab's centre clamp, scale floor (0.01) and sub-EPSILON angle skip (on the
+`TransformRec` it builds), its out-of-page UV allowance, the edit-grid density, its page clamp of mesh
+points; the PS editor's AABB hit outline for a deformed text layer; the space a sample lives in (the
+typing mask clip and the vector-warp lattice sample their own points directly). The float evaluation
+order is the persisted / exported default overlay mesh's and is pinned bit-exactly here and next to
+each caller (`mesh_geometry.rs`, `mask.rs`, `text_payload.rs` tests); change it only with those pins.
+
+The two shared policy VALUES are defined here once, so the typing tab and the legacy codec cannot
+drift: `DEFORM_EDIT_GRID` (13×13, the density a mesh is created and edited at) and
+`MAX_OUT_OF_BOUNDS_UV` (0.90, the out-of-page slack in page UV). Density is an EDIT-mode property: a
+stored mesh of any valid density (`cols, rows >= 2`) is drawn, sampled and exported as stored; only
+entering a layer's own transform mode resamples it to the edit grid.
+
+Two pieces of layer geometry deliberately stay with their tab and are NOT second owners:
+- the typing overlay quad drawn on the canvas (`mesh_geometry::default_overlay_quad_scene` and what is
+  built from it): display math in SCENE space (zoom inside the arithmetic) for the frame being drawn;
+- the PS editor's `PsTextLayer::world_corners`: the clockwise outline its own hit-tests and affine
+  draw use, in the PS camera's types.
+Both describe the same footprint as `affine_footprint_quad` within float rounding.
+
+## Transformation layers (one owner: `surface/`)
+A surface is an in-memory node (`NodeKind::Surface`) and an on-disk side table (`PageLayers.surfaces`).
+A surface is a GRID (mapping quad) plus a flat SOURCE polygon whose box maps onto it (`uv_size` = the
+box size); its page outline is derived from them. `LayerDoc::set_layer_placement` is the one placement entry point of a raster / text layer: it binds
+by intersection (nearest Z, tie -> above; never a layer with its own mesh), stores the flat
+placement in `surface_binding` and MATERIALIZES the warp into the node's `transform` / `deform`, so
+every renderer and page op stays surface-agnostic. Surface edits re-materialize bound layers;
+deleting a surface unbinds them. The doc records nothing: tabs record the `Geometry` op /
+the op a surface edit returns. Persistence: every doc save of a page with surface state carries its
+`persist::SurfacesEdit` (structural part, applied last); the raster / text writers preserve surfaces
+and bindings. An unknown mapping kind is kept verbatim (inert surface); a dangling binding reads as
+unbound. Contracts: `surface/MODULE_README.md`.
+
+## Undo history (one per chapter)
+`history/` (held by `LayerDoc`) is the ONE undo/redo history of layer edits for every tab: per
+chapter, survives page switches, pruned per page by `evict_page`. Tabs record after their live doc
+mutation (`record_edit`) and call `undo` / `redo`, which change the doc and persist the page
+themselves; tabs only re-project from the page revision. Placement write-back rule: a tab's runtime
+writes placement into the doc only while its projection of that page is current (its projected
+revision equals `page_revision(page)`); otherwise the doc wins and the runtime re-projects first.
+Contracts: `history/MODULE_README.md`.
+
 ## Files
 - `manifest.rs` — serde schema (`LayersManifest`, `PageLayers`, `LayerRec`, `LayerKindRec`,
-  `TransformRec`, `DeformRec`, `TextCentersRec`, `CenteringFrameRec`, `GroupRec`, `PayloadRef`).
+  `TransformRec`, `DeformRec`, `TextCentersRec`, `CenteringFrameRec`, `GroupRec`, `PayloadRef`, and
+  the v5 `SurfaceRec`, `SurfaceBindingRec`, `SurfaceMappingRec` / `HomographyRec`,
+  `SurfaceTransformKind` with their verbatim-unknown serde).
 - `compat.rs` — isolated backwards-compatibility: `read_manifest` (raw JSON → version-migrated
   canonical manifest) and the `migrate_value` forward-migration chain. `persist::read_manifest`
   delegates here.
 - `ordering.rs` — `Band`, `page_bands`, `doc_page_bands` and the composite owner (`band_z`,
   `composite_rank`, `composite_plan`; see the section above). GUI-free, no I/O.
+- `history/` — the chapter's layer undo/redo history: ops (`LayerEditOp`), their apply, the
+  `LayerDoc` undo / redo driver and the page persistence of a step (see "Undo history").
+- `surface/` — transformation layers: mapping, binding rule, materialization, outline clip and the
+  `LayerDoc` surface operations (see "Transformation layers").
+- `geometry.rs` — the one owner of a layer's effective geometry: footprint quad (page px / UV),
+  quad homography (`QuadHomography`, also under the surface mapping) and its mesh expansion, effective mesh, the bilinear mesh sampler, mesh bounds, the
+  shared `DEFORM_EDIT_GRID` / `MAX_OUT_OF_BOUNDS_UV` values (see "Effective geometry"). GUI-free, no
+  I/O, no policy.
 - `migrate.rs` — eager one-shot chapter migration (`chapter_needs_migration` / `migrate_chapter_to_v3`)
   that converts a legacy `text_info.json` chapter to v3 inline on disk, renaming overlay PNGs (pixels
   preserved) and `.bak`-ing `text_info.json` last. Triggered in the background on chapter open (see the
   Eager migration section). Pure file/manifest ops — no UI/render deps.
-- `persist.rs` — save/load for both node kinds, with a process-wide `MANIFEST_LOCK` so the two
-  writers never corrupt the shared `layers.json`:
+- `persist/` — save/load for both node kinds, with a process-wide `MANIFEST_LOCK` so the two
+  writers never corrupt the shared `layers.json`. A directory module whose public items are all
+  re-exported from `persist/mod.rs`, so callers name them `persist::X`; to change:
+  - the file-name scheme, manifest read / write, the per-page staging -> committed read
+    (`read_page_with_fallback`), `MANIFEST_LOCK` (private, lock order documented there) or the
+    `ManifestTxn` transaction itself (checkpoint, rollback, "unchanged" snapshot, deferred cleanup,
+    commit) -> `mod.rs`;
+  - raster save / load / add / geometry / effects and orphan-PNG pruning -> `rasters.rs`;
+  - the text payload writer / loader and rendered-text PNGs -> `text.rs`;
+  - band order, grouping, the page's surfaces + bindings (`SurfacesEdit`) and staging seeding
+    (`ensure_page_staged`) -> `structural.rs`;
+  - the save-to-project layers merge -> `merge.rs`; PNG read / write -> `png.rs`; tests -> `tests.rs`.
+  Behaviour by node kind:
   - Raster nodes + groups (PS editor): `save_page_rasters` / `load_page_rasters`, PNG IO, orphan
     pruning. Preserves existing text nodes on rewrite. The PS editor is authoritative only over the
     rasters it actually loaded into its stack: a manifest raster whose uid is **not** in the saved
@@ -342,7 +427,9 @@ own runtime and draws the returned `CompositeStep`s; none re-implements a band-Z
     `save_page_rasters`' `groups` argument — no dedicated job, format unchanged. `collapsed` is panel-only
     PS view state with the same single owner (`LayerDoc::set_group_collapsed`, same persistence).
 - `layer_doc.rs` — `LayerDoc`, the shared in-memory per-page layer document (load, in-memory edits,
-  sync flush and the async saver funnel; see the sections above). Its unit tests live in the child
+  sync flush and the async saver funnel; see the sections above), plus the undo history field and the
+  single-bump primitives its ops use (`set_node_geometry`, `node_snapshot`, `z_order_snapshot`,
+  `restore_z_order`). Its unit tests live in the child
   file `layer_doc/tests.rs` (the directory holds only that test module, so it has no readme of its own).
 - `effects.rs` — the "render type 2" seam: `apply_effects_to_color_image(&ColorImage, effects_json)`
   bridges egui `ColorImage` to the typing tab's pure `apply_effects_to_image`. Straight alpha both
@@ -371,7 +458,8 @@ own runtime and draws the returned `CompositeStep`s; none re-implements a band-Z
     express the CLEAR case (empty chain + `display_image: None`) — the whole-page raster reconcile loop
     skips empty chains. The PS/typing effects polls route through it via
     `LayerDoc::enqueue_raster_effects`.
-  - The `structural` half (`Vec<StructuralEdit>`: `BandOrder` / `Grouping`) is APPENDED on coalesce
+  - The `structural` half (`Vec<StructuralEdit>`: `BandOrder` / `Grouping` / `Surfaces`, the last a
+    full page state the doc attaches to its own page jobs of a page with surface state) is APPENDED on coalesce
     (edits compose, so none is dropped) and applied LAST in the pass's per-job order rasters → text →
     effects → structural, as its own rollback unit, inside the transaction and WITHOUT taking the doc
     lock (lock order stays `MANIFEST_LOCK` → document lock). It is acknowledged as its own

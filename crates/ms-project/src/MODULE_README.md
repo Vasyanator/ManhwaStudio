@@ -167,6 +167,13 @@ joined onto a chapter or title directory.
   Settings «Тип тайтла» row (both through `save_comic_type_to_project_file`) and the image-set
   seed (`seed_image_set_title`, which also sets the layout marker, so an image set takes the
   «Pages» values). `Custom` is a legacy value: readable, never written.
+- **`Bubble` wire contract** (shared by `ms-project`, `ms-models`, `ms-canvas`, the translation
+  and typing tabs and `ms_page_ops::json_remap`): `id`, `img_idx`, the image-normalized anchor
+  `img_u` / `img_v`, `side`, `bubble_class` (`text` / `image` / `hint`; an unknown value reads as
+  `text`), `bubble_type`, `text`, `original_text`, and a flattened `extra` map
+  (`#[serde(flatten)]`). `bubble_class` / `bubble_type` are optional and skipped when absent;
+  `text` / `original_text` default to empty. Class-specific data lives in `extra`; its semantics
+  are owned by `ms-canvas`. Fields are added compatibly, and legacy spellings are read forever.
 - **Owned documents.** `settings.json` (`DocKind::ProjectSettings`) and the bubbles document
   (`DocKind::Bubbles`) are read/written through `ms_docstore`, never the seam directly:
   `load_bubbles` reads, `persist_migrated_bubbles` writes (its `*_legacy_xy.json` backup is a

@@ -44,6 +44,9 @@ struct OverlayModelState {
     uid: String,
     transform: ms_models::layer_model::manifest::TransformRec,
     deform: Option<ms_models::layer_model::manifest::DeformRec>,
+    /// Bound to a transformation layer: the geometry (`transform`, `deform`) is NOT pushed (the doc
+    /// holds the binding's materialized placement, set by the settle's `set_layer_placement`).
+    bound: bool,
     /// The «Группа текста N» axis; `None` when the runtime index does not fit a `u32`.
     layer_idx: Option<u32>,
     mask_clip: Option<bool>,
@@ -153,6 +156,10 @@ impl TypingTextOverlayLayer {
         // to the document and enqueue a page save (raster) — re-creating, through the saver's sync
         // fallback, the very staging dir this path deletes, with the edits the user discarded.
         self.discard_layer_move();
+        // Same for an open Ctrl+wheel gesture: recording it would push its geometry into the doc.
+        self.drop_geometry_stream();
+        // And an open transformation-layer editor drag.
+        self.transform_layers.discard_drag();
     }
 
     /// Writes a deferred edit if one is pending, via the normal detached placement-save worker.
@@ -286,6 +293,11 @@ impl TypingTextOverlayLayer {
         // debounce) must NOT do this — the pointer or the arrow key may still be down, and ending the
         // session under a live gesture would freeze it for the rest of the press.
         self.settle_layer_move();
+        // An open transformation-layer editor drag ends here too (its release driver stops with `draw`).
+        self.settle_surface_drag();
+        // An open Ctrl+wheel gesture ends here too (its per-frame idle driver stops with `draw`): record
+        // it now, while this tab's projection still decides whether the doc took it.
+        self.settle_geometry_stream();
         if !self.has_pending_placement_save() {
             return;
         }
@@ -351,6 +363,10 @@ impl TypingTextOverlayLayer {
     /// once. Returns the set of pages that carry text (callers flush exactly those). The render image +
     /// `render_data` are pushed into the doc by `set_text_render` at render time, so this only needs to
     /// reconcile the placement/grouping fields that drag/group edits change.
+    ///
+    /// A page whose projection is STALE (the doc changed it since this tab projected it: a PS-tab edit
+    /// or a doc undo) is skipped — the doc wins (ARCHITECTURE §12), and the page is re-projected on its
+    /// next use instead of having the runtime's older state written over the doc's.
     pub(super) fn sync_overlay_state_into_doc(&mut self) -> std::collections::BTreeSet<usize> {
         let mut pages_with_text: std::collections::BTreeSet<usize> =
             std::collections::BTreeSet::new();
@@ -374,6 +390,7 @@ impl TypingTextOverlayLayer {
                     uid: overlay.uid.clone(),
                     transform: overlay.transform_rec(),
                     deform,
+                    bound: overlay.surface_binding.is_some(),
                     layer_idx: u32::try_from(overlay.layer_idx).ok(),
                     mask_clip: Some(overlay.mask_clip_enabled),
                     // The runtime is the LIVE owner of the frame (see `TypingOverlayRuntime`); this is
@@ -382,12 +399,26 @@ impl TypingTextOverlayLayer {
                     centering_frame: overlay.centering_frame.and_then(CenteringFrame::to_rec),
                 });
         }
+        let stale_pages: std::collections::BTreeSet<usize> = match self.layer_doc.as_ref().map(|doc| doc.lock()) {
+            Some(Ok(guard)) => state_by_page.keys().copied().filter(|page_idx| self.projection_stale(*page_idx, &guard)).collect(),
+            Some(Err(_)) | None => std::collections::BTreeSet::new(),
+        };
         for (page_idx, states) in state_by_page {
+            if stale_pages.contains(&page_idx) {
+                ms_log::trace_log!(cat::SYNC, "sync_overlay_state_into_doc page={} skipped: stale projection, the doc wins", page_idx);
+                continue;
+            }
             self.route_to_doc(page_idx, |doc| {
                 for st in &states {
-                    doc.set_transform(page_idx, &st.uid, st.transform);
+                    // A bound layer's geometry is placed only through `set_layer_placement` (its
+                    // settle); the runtime holds a clamped preview of the doc's materialized cache.
+                    if !st.bound {
+                        doc.set_transform(page_idx, &st.uid, st.transform);
+                    }
                     if let Some(node) = doc.node_mut(page_idx, &st.uid) {
-                        node.deform = st.deform.clone();
+                        if !st.bound {
+                            node.deform = st.deform.clone();
+                        }
                         node.text_layer_idx = st.layer_idx;
                         if let ms_models::layer_model::layer_doc::NodeBody::Text {
                             mask_clip: mc,
@@ -512,6 +543,9 @@ impl TypingTextOverlayLayer {
         // exit) do not come through here — they use `flush_placement_save_if_dirty` — which is what
         // keeps a live gesture from being frozen mid-press by a routine flush.
         self.settle_layer_move();
+        self.settle_surface_drag();
+        // The open Ctrl+wheel gesture is recorded (an overlay's geometry pushed) before the doc sync.
+        self.settle_geometry_stream();
         // A previously failed raster write gets its retry at the same points.
         self.retry_failed_raster_page_saves();
         let mut outcome = TypingTextFlushOutcome::default();

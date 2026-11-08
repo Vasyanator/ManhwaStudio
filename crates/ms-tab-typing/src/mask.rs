@@ -41,6 +41,7 @@ use ms_memory::{
     CacheResourceKind, select_eviction_candidates,
 };
 use ms_models::clean_overlays_model::CleanOverlaysModel;
+use ms_models::layer_model::geometry::MeshGrid;
 use ms_project::ProjectData;
 use crate::tab::PageView;
 use crate::tab::input::{self, TypingInputLabels};
@@ -112,16 +113,54 @@ struct TypingMaskStrokeState {
 struct TypingPageMask {
     width: usize,
     height: usize,
+    /// Row-major mask bytes (0 = off). Written only through the methods below, which keep
+    /// `painted` exact.
     data: Vec<u8>,
+    /// Number of non-zero bytes of `data`: the O(1) answer of `has_active_pixels`, asked every frame
+    /// by the clip passes. Recounted on load / fill result, adjusted by the stroke's rectangle on
+    /// paint and erase, zeroed by a clear.
+    painted: usize,
     tile_textures: HashMap<usize, egui::TextureHandle>,
     dirty_tiles: HashSet<usize>,
     last_texture_used_frame: u64,
 }
 
 impl TypingPageMask {
-    fn has_active_pixels(&self) -> bool {
-        self.data.iter().any(|v| *v > 0)
+    /// A mask of `width` x `height` with `data`, its painted count taken once, every tile dirty
+    /// when `all_tiles_dirty` (a loaded mask has textures to build).
+    fn new(width: usize, height: usize, data: Vec<u8>, all_tiles_dirty: bool) -> Self {
+        let painted = count_painted(&data);
+        let dirty_tiles = if all_tiles_dirty { all_mask_tile_indices(width, height) } else { HashSet::new() };
+        Self { width, height, data, painted, tile_textures: HashMap::new(), dirty_tiles, last_texture_used_frame: 0 }
     }
+
+    /// Whether any pixel is painted (O(1)).
+    fn has_active_pixels(&self) -> bool {
+        self.painted > 0
+    }
+
+    /// Replaces the whole mask contents (a flood-fill result), recounting once.
+    fn replace_data(&mut self, data: Vec<u8>) {
+        self.painted = count_painted(&data);
+        self.data = data;
+    }
+
+    /// Erases every pixel.
+    fn clear_pixels(&mut self) {
+        self.data.fill(0);
+        self.painted = 0;
+    }
+
+    /// Painted bytes inside the half-open box `[x0, x1) x [y0, y1)` (clamped to the mask).
+    fn painted_in(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> usize {
+        let (x1, y1) = (x1.min(self.width), y1.min(self.height));
+        (y0.min(y1)..y1).map(|y| count_painted(self.data.get(y * self.width + x0.min(x1)..y * self.width + x1).unwrap_or(&[]))).sum()
+    }
+}
+
+/// Number of non-zero bytes of `data`.
+fn count_painted(data: &[u8]) -> usize {
+    data.iter().filter(|v| **v > 0).count()
 }
 
 pub struct TypingMaskLayer {
@@ -318,14 +357,7 @@ impl TypingMaskLayer {
                             self.changed_pages.insert(page.page_idx);
                             self.masks.insert(
                                 page.page_idx,
-                                TypingPageMask {
-                                    width: page.width,
-                                    height: page.height,
-                                    data: page.data,
-                                    tile_textures: HashMap::new(),
-                                    dirty_tiles: all_mask_tile_indices(page.width, page.height),
-                                    last_texture_used_frame: 0,
-                                },
+                                TypingPageMask::new(page.width, page.height, page.data, true),
                             );
                         }
                         true
@@ -416,7 +448,7 @@ impl TypingMaskLayer {
                     changed
                 );
                 if changed {
-                    mask.data = job.data;
+                    mask.replace_data(job.data);
                     if let Some((x, y, w, h)) = job.dirty_rect {
                         mark_mask_dirty_rect(mask, x, y, w, h);
                     } else {
@@ -673,11 +705,11 @@ impl TypingMaskLayer {
         mask_changed
     }
 
-    /// Clips `image` IN PLACE against this page's binary mask, returning whether any pixel survived
-    /// (i.e. whether the clipped image is worth keeping at all — `false` mirrors the `None` of
-    /// [`Self::clip_overlay_rgba_if_needed`] and means the caller should keep showing the unclipped
-    /// layer). `false` is also returned, with `image` untouched, when the page has no usable mask or
-    /// the mesh is malformed.
+    /// Clips `image` IN PLACE against this page's binary mask and returns whether it clipped (the
+    /// clipped image replaces the layer's, EVEN when no pixel survived: a layer fully outside the
+    /// mask shows empty). `false`, with `image` untouched, when the page has no mask with a painted
+    /// pixel (a cleared mask clips nothing; `false` mirrors the `None` of
+    /// [`Self::clip_overlay_rgba_if_needed`]) or the mesh is malformed.
     ///
     /// Exists for the LIVE per-frame path (a raster being dragged re-clips every frame it moves).
     /// The `&[u8]` variant costs three full W×H×4 buffers per call — an un-premultiply pass into a
@@ -705,17 +737,16 @@ impl TypingMaskLayer {
         if width == 0 || height == 0 || image.pixels.len() != width * height {
             return false;
         }
-        if mask.data.is_empty() || mask.width == 0 || mask.height == 0 {
+        if mask.data.is_empty() || mask.width == 0 || mask.height == 0 || !mask.has_active_pixels() {
             return false;
         }
-        if deform_mesh_cols < 2
-            || deform_mesh_rows < 2
-            || deform_mesh_points_uv.len() != deform_mesh_cols.saturating_mul(deform_mesh_rows)
-        {
+        // The shared owner validates the grid shape once; its sampler maps the layer's own (tu, tv)
+        // straight onto page UV (bilinear interpolation is linear, so sampling the UV control points
+        // equals sampling page px and dividing by the page size, without the extra rounding).
+        let Some(grid) = MeshGrid::new(deform_mesh_cols, deform_mesh_rows, deform_mesh_points_uv) else {
             return false;
-        }
+        };
 
-        let mut touched_active = false;
         for y in 0..height {
             let tv = (y as f32 + 0.5) / height as f32;
             for x in 0..width {
@@ -726,24 +757,21 @@ impl TypingMaskLayer {
                     continue;
                 }
                 let tu = (x as f32 + 0.5) / width as f32;
-                let uv = sample_deform_mesh_uv(
-                    deform_mesh_cols,
-                    deform_mesh_rows,
-                    deform_mesh_points_uv,
-                    tu,
-                    tv,
-                );
-                if sample_mask_active(mask, uv[0], uv[1]) {
-                    touched_active = true;
-                } else {
+                let uv = grid.sample(tu, tv);
+                if !sample_mask_active(mask, uv[0], uv[1]) {
                     // Premultiplied alpha: zero alpha zeroes the whole pixel.
                     image.pixels[px_idx] = Color32::TRANSPARENT;
                 }
             }
         }
-        touched_active
+        true
     }
 
+    /// Clips straight `overlay_rgba` (`overlay_size`) against this page's binary mask through the
+    /// layer's mesh (`deform_mesh_points_uv`: the layer's own (u, v) onto page UV). `Some` with the
+    /// clipped pixels — EVEN when none survived (a layer fully outside the mask shows empty, S-141);
+    /// `None` when the page has no mask with a painted pixel, or the shapes do not match (the caller
+    /// shows the layer unclipped).
     pub fn clip_overlay_rgba_if_needed(
         &self,
         page_idx: usize,
@@ -760,18 +788,16 @@ impl TypingMaskLayer {
         if overlay_rgba.len() != overlay_size[0] * overlay_size[1] * 4 {
             return None;
         }
-        if mask.data.is_empty() || mask.width == 0 || mask.height == 0 {
+        // A page whose mask has no painted pixel clips nothing (a cleared mask is no mask).
+        if mask.data.is_empty() || mask.width == 0 || mask.height == 0 || !mask.has_active_pixels() {
             return None;
         }
-        if deform_mesh_cols < 2
-            || deform_mesh_rows < 2
-            || deform_mesh_points_uv.len() != deform_mesh_cols.saturating_mul(deform_mesh_rows)
-        {
-            return None;
-        }
+        // The shared owner validates the grid shape once; its sampler maps the layer's own (tu, tv)
+        // straight onto page UV (bilinear interpolation is linear, so sampling the UV control points
+        // equals sampling page px and dividing by the page size, without the extra rounding).
+        let grid = MeshGrid::new(deform_mesh_cols, deform_mesh_rows, deform_mesh_points_uv)?;
 
         let mut out = overlay_rgba.to_vec();
-        let mut touched_active = false;
         for y in 0..overlay_size[1] {
             let tv = (y as f32 + 0.5) / overlay_size[1] as f32;
             for x in 0..overlay_size[0] {
@@ -780,23 +806,22 @@ impl TypingMaskLayer {
                 if out[px_idx + 3] == 0 {
                     continue;
                 }
-                let uv = sample_deform_mesh_uv(
-                    deform_mesh_cols,
-                    deform_mesh_rows,
-                    deform_mesh_points_uv,
-                    tu,
-                    tv,
-                );
-                let active = sample_mask_active(mask, uv[0], uv[1]);
-                if active {
-                    touched_active = true;
-                } else {
+                let uv = grid.sample(tu, tv);
+                if !sample_mask_active(mask, uv[0], uv[1]) {
                     out[px_idx + 3] = 0;
                 }
             }
         }
+        // Returned even when no pixel survived: a layer fully outside the mask shows EMPTY.
+        Some(out)
+    }
 
-        if touched_active { Some(out) } else { None }
+    /// Whether page `page_idx` has a mask with at least one painted pixel (O(1): the mask keeps a
+    /// painted-pixel count). A page without one clips nothing: a mask-clipped layer shows unclipped
+    /// there (a cleared mask is no mask).
+    #[must_use]
+    pub fn page_mask_active(&self, page_idx: usize) -> bool {
+        self.masks.get(&page_idx).is_some_and(|mask| mask.width > 0 && mask.height > 0 && mask.has_active_pixels())
     }
 
     pub fn page_mask_size(&self, page_idx: usize) -> Option<[usize; 2]> {
@@ -863,14 +888,7 @@ impl TypingMaskLayer {
         let [source_w, source_h] = view.page_size_px();
         self.masks.insert(
             page_idx,
-            TypingPageMask {
-                width: source_w,
-                height: source_h,
-                data: vec![0u8; source_w * source_h],
-                tile_textures: HashMap::new(),
-                dirty_tiles: HashSet::new(),
-                last_texture_used_frame: 0,
-            },
+            TypingPageMask::new(source_w, source_h, vec![0u8; source_w * source_h], false),
         );
         self.masks.get_mut(&page_idx)
     }
@@ -883,7 +901,7 @@ impl TypingMaskLayer {
             return;
         }
         ms_log::trace_log!(cat::TYPING, "mask_clear_page page={}", page_idx);
-        mask.data.fill(0);
+        mask.clear_pixels();
         mask.tile_textures.clear();
         mask.dirty_tiles.clear();
         self.changed_pages.insert(page_idx);
@@ -1257,7 +1275,14 @@ fn paint_mask_segment(
         x1: x1.round() as i32,
         y1: y1.round() as i32,
     };
+    // The brush paints within the stroke box up to the endpoint rounding: recount a box two pixels
+    // wider before and after, so the painted count stays exact at the cost of the box, not the page.
+    let (cx0, cy0) = (rx.saturating_sub(2), ry.saturating_sub(2));
+    let (cx1, cy1) = (max_x.saturating_add(2), max_y.saturating_add(2));
+    let before = mask.painted_in(cx0, cy0, cx1, cy1);
     brush.paint_binary_mask_segment(BinaryMaskMut { data: &mut mask.data, width: mask.width, height: mask.height }, segment, erase);
+    let after = mask.painted_in(cx0, cy0, cx1, cy1);
+    mask.painted = (mask.painted + after).saturating_sub(before);
     true
 }
 
@@ -1512,20 +1537,6 @@ fn scene_to_mask_px(
     ))
 }
 
-fn bilinear_quad_uv(quad_uv: [[f32; 2]; 4], tu: f32, tv: f32) -> [f32; 2] {
-    let t = tu.clamp(0.0, 1.0);
-    let v = tv.clamp(0.0, 1.0);
-    let top_u = lerp_f32(quad_uv[0][0], quad_uv[1][0], t);
-    let top_v = lerp_f32(quad_uv[0][1], quad_uv[1][1], t);
-    let bot_u = lerp_f32(quad_uv[3][0], quad_uv[2][0], t);
-    let bot_v = lerp_f32(quad_uv[3][1], quad_uv[2][1], t);
-    [lerp_f32(top_u, bot_u, v), lerp_f32(top_v, bot_v, v)]
-}
-
-fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
 fn sample_mask_active(mask: &TypingPageMask, u: f32, v: f32) -> bool {
     if mask.width == 0 || mask.height == 0 {
         return false;
@@ -1537,34 +1548,6 @@ fn sample_mask_active(mask: &TypingPageMask, u: f32, v: f32) -> bool {
     mask.data
         .get(y.saturating_mul(mask.width).saturating_add(x))
         .is_some_and(|v| *v > 0)
-}
-
-fn sample_deform_mesh_uv(
-    cols: usize,
-    rows: usize,
-    points_uv: &[[f32; 2]],
-    tu: f32,
-    tv: f32,
-) -> [f32; 2] {
-    let u = tu.clamp(0.0, 1.0) * (cols - 1) as f32;
-    let v = tv.clamp(0.0, 1.0) * (rows - 1) as f32;
-    let col0 = u.floor().clamp(0.0, (cols - 2) as f32) as usize;
-    let row0 = v.floor().clamp(0.0, (rows - 2) as f32) as usize;
-    let col1 = (col0 + 1).min(cols - 1);
-    let row1 = (row0 + 1).min(rows - 1);
-    let local_u = u - col0 as f32;
-    let local_v = v - row0 as f32;
-    let idx = |col: usize, row: usize| -> usize { row * cols + col };
-    bilinear_quad_uv(
-        [
-            points_uv[idx(col0, row0)],
-            points_uv[idx(col1, row0)],
-            points_uv[idx(col1, row1)],
-            points_uv[idx(col0, row1)],
-        ],
-        local_u,
-        local_v,
-    )
 }
 
 fn load_masks_from_text_images_dir(
@@ -1672,6 +1655,24 @@ fn mask_file_name_for_page(page_idx: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bits recorded from the mask clip's former private mesh sampler before the clip delegated to the
+    /// shared owner (`MeshGrid::sample`); the points stand in the clip's UV space, the inputs are the
+    /// owner's 2×2 characterization mesh.
+    #[test]
+    fn mask_clip_sampler_output_is_unchanged() {
+        let points = [[10.5f32, 20.25f32], [300.75, 15.0], [5.0, 400.5], [310.0, 390.0]];
+        let cases: [([f32; 2], [u32; 2]); 4] = [
+            ([0.0, 0.0], [0x41280000, 0x41a20000]),
+            ([0.333, 0.25], [0x42d6032b, 0x42e24120]),
+            ([0.618_034, 0.381_966_1], [0x433f43fc, 0x43210233]),
+            ([1.3, 0.7], [0x43999ccd, 0x438ac000]),
+        ];
+        for (tuv, want) in cases {
+            let got = MeshGrid::new(2, 2, &points).expect("valid 2x2").sample(tuv[0], tuv[1]);
+            assert_eq!([got[0].to_bits(), got[1].to_bits()], want, "{tuv:?}");
+        }
+    }
 
     /// The whole-chapter mask loader readiness gate (`masks_loaded_for_dir`) is the deterministic core
     /// used by the whole-project export/save gate. It must report NOT-ready before the loader starts,
@@ -1792,6 +1793,39 @@ mod tests {
         mask_frame(&ctx, &mut router, &mut layer, vec![right(true)]);
         mask_frame(&ctx, &mut router, &mut layer, vec![right(false)]);
         assert!(!layer.masks.get(&0).is_some_and(TypingPageMask::has_active_pixels), "a right-button press erases the dot");
+    }
+
+    /// The O(1) painted count stays exactly the number of painted bytes through paint, a partial and a
+    /// full erase, a clear, a load and a fill result.
+    #[test]
+    fn the_painted_count_tracks_paint_erase_clear_load_and_fill() {
+        let exact = |mask: &TypingPageMask| assert_eq!(mask.painted, count_painted(&mask.data), "the count matches the bytes");
+        let ctx = egui::Context::default();
+        let mut router = mask_router();
+        let mut layer = TypingMaskLayer { panel_open: true, ..TypingMaskLayer::default() };
+        mask_frame(&ctx, &mut router, &mut layer, vec![egui::Event::PointerMoved(Pos2::new(10.0, 10.0))]);
+        mask_frame(&ctx, &mut router, &mut layer, vec![press(Pos2::new(10.0, 10.0), true)]);
+        mask_frame(&ctx, &mut router, &mut layer, vec![egui::Event::PointerMoved(Pos2::new(40.0, 20.0))]);
+        mask_frame(&ctx, &mut router, &mut layer, vec![press(Pos2::new(40.0, 20.0), false)]);
+        let mask = layer.masks.get(&0).expect("painted page");
+        assert!(mask.painted > 0);
+        exact(mask);
+        // A partial erase (right button on one end of the stroke).
+        let right = |pressed: bool| egui::Event::PointerButton { pos: Pos2::new(10.0, 10.0), button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+        mask_frame(&ctx, &mut router, &mut layer, vec![right(true)]);
+        mask_frame(&ctx, &mut router, &mut layer, vec![right(false)]);
+        let mask = layer.masks.get(&0).expect("painted page");
+        exact(mask);
+        assert!(mask.has_active_pixels(), "the rest of the stroke is still painted");
+        layer.clear_mask_page(0);
+        let mask = layer.masks.get_mut(&0).expect("page");
+        assert!(!mask.has_active_pixels());
+        exact(mask);
+        mask.replace_data(vec![255; mask.data.len()]);
+        exact(mask);
+        let loaded = TypingPageMask::new(4, 2, vec![0, 255, 0, 0, 7, 0, 0, 0], true);
+        assert_eq!(loaded.painted, 2, "a load counts once");
+        assert!(TypingPageMask::new(2, 2, vec![0; 4], false).painted == 0);
     }
 
     /// A flood fill joins the 4-connected pixels within tolerance of the seed colour, stops at a

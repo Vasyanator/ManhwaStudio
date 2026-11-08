@@ -5,8 +5,9 @@ Purpose:
 Text/image overlay creation UI and GPU texture upload plumbing for the typing
 tab. Covers the create rectangle, the inline text editor, dispatching the
 create-overlay/create-raster render workers, transient status hints, runtime
-overlay insertion into the doc, raster mask-clip preparation, and the
-per-overlay texture upload/dirty-tracking helpers on `TypingTextOverlayLayer`.
+overlay insertion into the doc, raster clip preparation (page mask and transformation-layer
+outline), and the per-overlay texture upload/dirty-tracking helpers on `TypingTextOverlayLayer`
+(the upload applies the same two clips; a layer with nothing left inside them shows empty).
 
 Input: the create rectangle is the canvas-wide gesture `typing.create_rect` (default LMB drag
 under the `typing.create_mode` modifier, Shift; or a finger long-press drag). The router claims
@@ -823,6 +824,8 @@ impl TypingTextOverlayLayer {
                 generation: 0,
                 // A freshly rendered overlay: mark dirty so the doc flush writes its rendered PNG.
                 pixels_dirty: true,
+                // A new layer is unbound; binding happens at its placement (`set_layer_placement`).
+                surface_binding: None,
                 body: NodeBody::Text {
                     render_data,
                     image,
@@ -856,6 +859,8 @@ impl TypingTextOverlayLayer {
             user_scale: decoded.user_scale,
             angle_deg: decoded.angle_deg,
             deform_mesh: decoded.deform_mesh,
+            // A new text is unbound; it binds at its first placement on a transformation layer.
+            surface_binding: None,
             file_name: decoded.file_name,
             original_file_name: decoded.original_file_name,
             render_data_json: decoded.render_data_json,
@@ -882,32 +887,70 @@ impl TypingTextOverlayLayer {
         self.drag_state = None;
     }
 
-    /// Computes the mask-clipped DISPLAY image for every mask-clip-enabled raster whose clipped image
+    /// Computes the clipped DISPLAY image of every raster with a clip — the page mask (mask clip on)
+    /// and / or the outline of its transformation layer (warp-enabled binding) — whose clipped image
     /// is not yet cached, and drops its GPU texture so `draw_one_raster_layer` re-uploads the clipped
     /// version. Runs before the overlay upload (which already has the mask layer). Mirrors the overlay
     /// clip path (`clip_overlay_rgba_if_needed` with the layer's deform mesh as page-relative UV; an
-    /// affine raster uses an identity quad mesh derived from its transform).
+    /// affine raster uses an identity quad mesh derived from its transform). A raster with nothing
+    /// left inside its clips shows EMPTY.
     pub(super) fn prepare_raster_mask_clips(&mut self, mask_layer: &TypingMaskLayer) {
         let pages: Vec<usize> = self.raster_layers_by_page.keys().copied().collect();
         for page_idx in pages {
-            let Some(page_size) = mask_layer.page_mask_size(page_idx) else {
-                continue;
-            };
+            // The outline coverage of each raster's transformation layer (cached per outline).
+            let bindings: Vec<Option<ms_models::layer_model::manifest::SurfaceBindingRec>> = self
+                .raster_layers_by_page
+                .get(&page_idx)
+                .map(|layers| layers.iter().map(|layer| layer.surface_binding.clone().filter(|_| layer.clipped_image.is_none() || layer.clip_stale)).collect())
+                .unwrap_or_default();
+            let coverages: Vec<_> = bindings.iter().map(|binding| self.surface_coverage_for(page_idx, binding.as_ref())).collect();
             let Some(layers) = self.raster_layers_by_page.get_mut(&page_idx) else {
                 continue;
             };
-            for layer in layers.iter_mut() {
-                if !layer.mask_clip_enabled {
+            // A page without a painted mask clips nothing (scanned once per page, and only when a
+            // raster asks for the mask clip).
+            let mask_page_size = layers
+                .iter()
+                .any(|layer| layer.mask_clip_enabled)
+                .then(|| mask_layer.page_mask_size(page_idx).filter(|_| mask_layer.page_mask_active(page_idx)))
+                .flatten();
+            for (layer, coverage) in layers.iter_mut().zip(coverages) {
+                let mask_clip = layer.mask_clip_enabled && mask_page_size.is_some();
+                let surface_clip = transform_layer::warp_active(layer.surface_binding.as_ref());
+                if !mask_clip && !surface_clip {
                     layer.clipped_image = None;
+                    layer.clip_stale = false;
                     continue;
                 }
-                if layer.clipped_image.is_some() {
-                    continue; // already computed for this generation
+                if layer.clipped_image.is_some() && !layer.clip_stale {
+                    continue; // already computed for this generation / geometry
                 }
+                layer.clip_stale = false;
                 let [w, h] = layer.image.size;
                 if w == 0 || h == 0 {
                     continue;
                 }
+                // Recompute INTO the previous clipped buffer when its size still matches: this runs
+                // every frame a clipped raster moves, so it allocates only on a size change.
+                let mut clipped = match layer.clipped_image.take() {
+                    Some(mut previous) if previous.size == layer.image.size => {
+                        previous.pixels.copy_from_slice(&layer.image.pixels);
+                        previous
+                    }
+                    Some(_) | None => layer.image.clone(),
+                };
+                let mut applied = false;
+                if let Some(coverage) = &coverage {
+                    let mesh = ms_models::layer_model::geometry::effective_mesh(&layer.transform, layer.deform.as_ref(), layer.image.size);
+                    applied |= transform_layer::clip::apply_coverage_to_color_image(&mut clipped, mesh.cols, mesh.rows, &mesh.points_px, coverage);
+                }
+                let Some(page_size) = mask_page_size.filter(|_| mask_clip) else {
+                    if applied {
+                        layer.clipped_image = Some(clipped);
+                        layer.texture = None;
+                    }
+                    continue;
+                };
                 // Deform mesh in page-relative UV (the raster's mesh, or an identity quad for affine).
                 let mesh = match &layer.deform {
                     Some(rec) => TypingOverlayDeformMesh::from_deform_rec(rec, page_size),
@@ -925,23 +968,18 @@ impl TypingTextOverlayLayer {
                     .iter()
                     .map(|&p| page_px_to_uv(p, page_size))
                     .collect();
-                // Clip straight into a `ColorImage`, reusing the previous buffer when its size still
-                // matches. This path runs EVERY frame a mask-clipped raster is being moved, so the
-                // old `ColorImage -> Vec<u8> -> clip's own to_vec -> ColorImage` chain cost three
-                // full W×H×4 buffers plus two per-pixel alpha conversions per frame — tens of MB on
-                // a full-page raster, on the GUI thread. One reused buffer and one copy remain.
-                let mut clipped = match layer.clipped_image.take() {
-                    Some(previous) if previous.size == layer.image.size => previous,
-                    Some(_) | None => layer.image.clone(),
-                };
-                clipped.pixels.copy_from_slice(&layer.image.pixels);
-                if mask_layer.clip_overlay_color_image_in_place(
+                // Clip straight into the `ColorImage` above. This path runs EVERY frame a mask-clipped
+                // raster is being moved, so a `ColorImage -> Vec<u8> -> ColorImage` chain (three full
+                // W×H×4 buffers plus two per-pixel alpha conversions, tens of MB on a full-page raster
+                // on the GUI thread) is avoided.
+                applied |= mask_layer.clip_overlay_color_image_in_place(
                     page_idx,
                     &mut clipped,
                     mesh.cols,
                     mesh.rows,
                     &points_uv,
-                ) {
+                );
+                if applied {
                     layer.clipped_image = Some(clipped);
                     // Force re-upload with the clipped pixels.
                     layer.texture = None;
@@ -967,6 +1005,9 @@ impl TypingTextOverlayLayer {
                 break;
             };
             self.pending_upload_set.remove(&idx);
+            // The outline clip of a warp-enabled transformation-layer binding (cached per outline).
+            let binding = self.overlays.get(idx).and_then(|overlay| overlay.surface_binding.clone().map(|binding| (overlay.page_idx, binding)));
+            let surface_coverage = binding.and_then(|(page_idx, binding)| self.surface_coverage_for(page_idx, Some(&binding)));
             let Some(overlay) = self.overlays.get_mut(idx) else {
                 continue;
             };
@@ -983,7 +1024,7 @@ impl TypingTextOverlayLayer {
                 continue;
             }
 
-            let display_rgba = if overlay.mask_clip_enabled {
+            let mut display_rgba = if overlay.mask_clip_enabled {
                 if let Some(page_size) = mask_layer.page_mask_size(overlay.page_idx) {
                     let deform_mesh = overlay_deform_mesh_for_page(overlay, page_size);
                     let deform_mesh_points_uv = deform_mesh
@@ -1007,6 +1048,11 @@ impl TypingTextOverlayLayer {
             } else {
                 overlay.source_rgba.clone()
             };
+            // Composed with the mask clip: the layer shows only inside its transformation layer's
+            // outline (empty when nothing of it is inside).
+            if let (Some(coverage), Some(mesh)) = (surface_coverage, overlay.deform_mesh.as_ref()) {
+                transform_layer::clip::apply_coverage_to_rgba(&mut display_rgba, overlay.size_px, mesh.cols, mesh.rows, &mesh.points_px, &coverage);
+            }
 
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [overlay.size_px[0], overlay.size_px[1]],
@@ -1044,6 +1090,10 @@ impl TypingTextOverlayLayer {
         uploaded_any
     }
 
+    /// Prepares overlay `overlay_idx` for its own transform mode: seeds the default edit-grid mesh
+    /// when it has none, else resamples a stored mesh of another density onto the edit grid
+    /// (`normalize_deform_mesh_resolution`; the ONLY place an overlay's stored density changes), then
+    /// re-syncs the overlay centre from the mesh. Returns `false` when the overlay is absent.
     pub(super) fn ensure_overlay_deform_mesh(&mut self, overlay_idx: usize, view: PageView) -> bool {
         let Some(overlay) = self.overlays.get_mut(overlay_idx) else {
             return false;
@@ -1079,9 +1129,13 @@ impl TypingTextOverlayLayer {
         self.queue_overlay_texture_upload(idx);
     }
 
+    /// A placement change of overlay `idx`: its texture is re-clipped when a clip follows its
+    /// geometry (page mask, or the outline of a warp-enabled transformation-layer binding), at once
+    /// or at the next flush when `defer_mask_refresh`.
     pub(super) fn mark_overlay_geometry_changed(&mut self, idx: usize, defer_mask_refresh: bool) {
+        let clip_follows = self.overlay_clip_follows_geometry(idx);
         let should_refresh = if let Some(overlay) = self.overlays.get_mut(idx) {
-            if !overlay.mask_clip_enabled {
+            if !clip_follows {
                 false
             } else {
                 overlay.display_texture_stale = true;
@@ -1583,5 +1637,49 @@ mod tests {
             layer.create_status_error.as_ref().map(|(_, hide_at)| *hide_at),
             Some(50.0 + TEXT_EDITOR_STATUS_ERROR_SECONDS)
         );
+    }
+
+    /// A layer holding `mesh` on a page of `page_size`, plus that page's view at zoom 1.
+    fn layer_with_mesh(mesh: TypingOverlayDeformMesh, page_size: [usize; 2]) -> (TypingTextOverlayLayer, PageView) {
+        let mut layer = TypingTextOverlayLayer::default();
+        let placement = OverlayPlacement {
+            center_page_px: [190.0, 130.0],
+            scale: 1.0,
+            rotation_deg: 0.0,
+            deform_mesh: Some(mesh),
+            mask_clip_enabled: false,
+            layer_idx: 0,
+        };
+        layer.overlays.push(text_runtime_from_doc_node("u", 0, placement, false, None, [4, 4], vec![255; 4 * 4 * 4]));
+        // Page sides are small integers, exact in f32.
+        let side = egui::vec2(page_size[0] as f32, page_size[1] as f32);
+        (layer, PageView { page_idx: 0, image_rect: Rect::from_min_size(Pos2::ZERO, side), zoom: 1.0 })
+    }
+
+    /// Entering the layer's own transform mode is where density is normalized (B4): a stored 5×5
+    /// mesh becomes the 13×13 edit grid sampled from it through the shared sampler, while a mesh
+    /// already at the edit density enters untouched.
+    #[test]
+    fn entering_transform_mode_resamples_a_stored_mesh_to_the_edit_grid() {
+        let page = [400usize, 300];
+        let coarse = TypingOverlayDeformMesh::new(5, 5, bowed_grid_points(5, 5, [40.0, 30.0], [300.0, 200.0]), page)
+            .expect("valid 5x5");
+        let (mut layer, view) = layer_with_mesh(coarse.clone(), page);
+        assert!(layer.ensure_overlay_deform_mesh(0, view));
+        let entered = layer.overlays[0].deform_mesh.clone().expect("the overlay keeps a mesh");
+        assert_eq!([entered.cols, entered.rows], DEFORM_EDIT_GRID);
+        let grid = ms_models::layer_model::geometry::MeshGrid::new(5, 5, &coarse.points_px).expect("valid 5x5");
+        let last = [DEFORM_EDIT_GRID[0] - 1, DEFORM_EDIT_GRID[1] - 1];
+        for (col, row) in [(0, 0), (last[0], 0), (last[0], last[1]), (0, last[1]), (6, 6), (3, 9)] {
+            let want = grid.sample(col as f32 / last[0] as f32, row as f32 / last[1] as f32);
+            let got = entered.point(col, row);
+            assert!((got[0] - want[0]).abs() < 1e-3 && (got[1] - want[1]).abs() < 1e-3, "({col}, {row}): {got:?} vs {want:?}");
+        }
+
+        let edit = TypingOverlayDeformMesh::new(13, 13, bowed_grid_points(13, 13, [40.0, 30.0], [300.0, 200.0]), page)
+            .expect("valid 13x13");
+        let (mut layer, view) = layer_with_mesh(edit.clone(), page);
+        assert!(layer.ensure_overlay_deform_mesh(0, view));
+        assert_eq!(layer.overlays[0].deform_mesh.as_ref(), Some(&edit), "an edit-grid mesh enters unchanged");
     }
 }

@@ -232,6 +232,34 @@ impl<A: ReversibleAction> ActionHistory<A> {
         self.redo.last().map(ReversibleAction::label)
     }
 
+    /// The action that a call to `undo` would reverse, if any: the recorded ORIGINAL (undo applies
+    /// its `inverse()`), for a caller that needs a typed field of it (e.g. an ordering stamp).
+    #[must_use]
+    pub fn peek_undo(&self) -> Option<&A> {
+        self.undo.back()
+    }
+
+    /// The action that a call to `redo` would re-apply, if any.
+    #[must_use]
+    pub fn peek_redo(&self) -> Option<&A> {
+        self.redo.last()
+    }
+
+    /// The redo stack in redo order: the action the next `redo` re-applies first, then the one after
+    /// it, and so on (each was undone before the previous one).
+    pub fn redo_actions(&self) -> impl Iterator<Item = &A> {
+        self.redo.iter().rev()
+    }
+
+    /// Keeps only the next `len` redo steps and drops every later one (no-op when `len` is not
+    /// smaller than [`Self::redo_len`]); `0` clears the redo branch. Always valid: a kept step
+    /// precedes every dropped one in the edit chronology, so it never depended on them. For a
+    /// caller whose new edit invalidates only part of a shared redo future.
+    pub fn truncate_redo(&mut self, len: usize) {
+        let drop = self.redo.len().saturating_sub(len);
+        self.redo.drain(..drop);
+    }
+
     /// Drop all undo and redo history. Does not touch any context.
     pub fn clear(&mut self) {
         self.undo.clear();
