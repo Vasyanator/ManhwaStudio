@@ -22,7 +22,8 @@ Main responsibilities:
 Submodules: `editor` (canvas pass: page menu, derived outlines, grid and source with their handles,
 drags), `create` (new layer at a click, geometry writes, source presets), `panel` (the «Слой
 трансформации» dock tab body), `clip` (outline clip
-of bound layers on the canvas and in export).
+of bound layers on the canvas and in export), `vector` (the «Векторный» kind: route owner, page
+mesh, derived page-vector renders of bound texts for the canvas and the exports).
 
 Notes:
 - A bound, warp-enabled layer's `deform` is the MATERIALIZED mesh of its binding (never an own
@@ -35,9 +36,9 @@ use super::*;
 use ms_models::layer_model::history::NodeGeometry;
 use ms_models::layer_model::layer_doc::{LayerDoc, LayerNode};
 use ms_models::layer_model::manifest::{SurfaceBindingRec, SurfaceMappingRec, SurfaceSourceRec, SurfaceTransformKind};
-use ms_models::layer_model::surface::mapping::Homography;
+use ms_models::layer_model::surface::mapping::SurfaceMapping;
 use ms_models::layer_model::surface::materialize::placement_of;
-use ms_models::layer_model::surface::{PlacementError, PlacementIntent};
+use ms_models::layer_model::surface::{PlacementError, PlacementIntent, SurfaceGrid};
 
 pub(super) mod clip;
 mod create;
@@ -45,6 +46,7 @@ mod editor;
 mod panel;
 #[cfg(test)]
 mod tests;
+pub(super) mod vector;
 
 /// One transformation layer of a page as the tab projected it from the doc.
 #[derive(Debug, Clone)]
@@ -57,15 +59,16 @@ pub(super) struct ProjectedSurface {
     /// The DERIVED page outline (forward image of the source; clip and hit test), page px. Never
     /// edited directly.
     pub(super) outline_px: Vec<[f32; 2]>,
-    /// The on-disk mapping (an unknown kind kept verbatim): the grid quad over the source box.
+    /// The on-disk mapping (an unknown kind kept verbatim): the grid (perspective quad or mesh
+    /// lattice) over the source box.
     pub(super) mapping: SurfaceMappingRec,
     /// The flat source (normalized points in real units, and where its box is drawn); `None` only
     /// for an inert record.
     pub(super) source: Option<SurfaceSourceRec>,
     pub(super) transform_kind: SurfaceTransformKind,
-    /// The usable mapping, `None` for an INERT layer (unknown mapping kind, unusable grid or
-    /// source): it binds nothing, cannot be edited and draws dimmed.
-    pub(super) homography: Option<Homography>,
+    /// The usable mapping (either mode), `None` for an INERT layer (unknown mapping kind, unusable
+    /// grid or source): it binds nothing, cannot be edited and draws dimmed.
+    pub(super) active_mapping: Option<SurfaceMapping>,
 }
 
 impl ProjectedSurface {
@@ -81,24 +84,32 @@ impl ProjectedSurface {
             mapping: body.mapping.clone(),
             source: body.source.clone(),
             transform_kind: body.transform_kind.clone(),
-            homography: body.active_homography(),
+            active_mapping: body.active_mapping(),
         })
     }
 
-    /// The grid quad (page px, clockwise TL, TR, BR, BL) and the source of an ACTIVE layer (`None` for an inert one: not editable).
+    /// The grid (perspective quad, clockwise TL, TR, BR, BL, or mesh lattice; page px) and the
+    /// source of an ACTIVE layer (`None` for an inert one: not editable).
     #[must_use]
-    pub(super) fn editable(&self) -> Option<([[f32; 2]; 4], &SurfaceSourceRec)> {
-        Some((self.homography?.quad_px(), self.source.as_ref()?))
+    pub(super) fn editable(&self) -> Option<(SurfaceGrid, &SurfaceSourceRec)> {
+        self.active_mapping.as_ref()?;
+        Some((SurfaceGrid::of_rec(&self.mapping)?, self.source.as_ref()?))
     }
 }
 
 /// Which part of a transformation layer an editor drag moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SurfaceDragKind {
-    /// One grid corner (0..4, clockwise from top-left): the perspective.
+    /// One grid handle: a quad corner (0..4, clockwise from top-left: the perspective), a lattice
+    /// point (row-major index) of a rectangle-grid layer (boundary points always, interior ones only
+    /// while the lattice's interior handles are free), or a contour-grid handle (its
+    /// `ContourGrid::points_px` index: boundary, inner rings, centre).
     GridCorner(usize),
     /// The whole grid (dragged inside the derived outline).
     Grid,
+    /// The rotation handle above the grid's top edge: turns the whole grid about its centre
+    /// (`editor::grid_centre`) by the pointer's angle change around it (the source is not turned).
+    GridRotate,
     /// The drawn source: only where it is drawn (`display_px`), never the warp.
     SourceBody,
     /// One source vertex (its shape).
@@ -106,6 +117,9 @@ pub(super) enum SurfaceDragKind {
     /// One corner of the source box (0..4 clockwise from top-left): scales the source, the opposite
     /// corner fixed (its size; non-uniform).
     SourceCorner(usize),
+    /// The middle of one source box side (0..4: top, right, bottom, left): stretches the source
+    /// along that side's normal only, the opposite side fixed.
+    SourceSide(usize),
 }
 
 /// An open editor drag of a transformation layer (`editor.rs`). The working copy is always rebuilt
@@ -115,9 +129,12 @@ pub(super) struct SurfaceDrag {
     pub(super) page_idx: usize,
     pub(super) uid: String,
     pub(super) kind: SurfaceDragKind,
-    pub(super) base_quad: [[f32; 2]; 4],
-    /// The source's normalized points at the press (flat units).
+    /// The grid at the press (either mode).
+    pub(super) base_grid: SurfaceGrid,
+    /// The source's normalized points at the press (flat units; control points of a smooth source).
     pub(super) base_source: Vec<[f32; 2]>,
+    /// Whether the source is smooth (kept by every source drag).
+    pub(super) smooth: bool,
     /// Where the source box was drawn at the press (page px).
     pub(super) base_display: [f32; 2],
     /// Page point of the press.
@@ -125,9 +142,20 @@ pub(super) struct SurfaceDrag {
     /// The last VALID working copy (an invalid frame keeps the previous one): the grid, the source
     /// points (flat units relative to `base_display`, possibly not normalized yet) and the drawn
     /// position.
-    pub(super) quad: [[f32; 2]; 4],
+    pub(super) grid: SurfaceGrid,
     pub(super) source: Vec<[f32; 2]>,
     pub(super) display: [f32; 2],
+    /// The derived outline and the mapping of the working copy, built ONCE per working-copy change
+    /// (`update_surface_drag`; a contour mapping is a costly solve) and read by the frame's drawing
+    /// and preview; at the press, the projection's cached ones.
+    pub(super) working_outline: Vec<[f32; 2]>,
+    pub(super) working_mapping: SurfaceMapping,
+    /// The doc's mapping at the press: what a contour-mode source edit is re-laid out against
+    /// (`surface::grid_after_source_edit`, the release's own rule).
+    pub(super) base_mapping: SurfaceMapping,
+    /// The pointer's latest source shape is one the release would refuse (a contour-mode source
+    /// that is not star-shaped): the last valid copy stays and the outline is drawn refused.
+    pub(super) refused: bool,
     /// Whether the working copy moved off the base at all (a bare click records nothing).
     pub(super) changed: bool,
 }
@@ -164,9 +192,67 @@ pub(super) struct TypingTransformLayerState {
     /// Shorter side of the visible canvas area in page px (screen size / zoom), measured every
     /// frame; sizes a new layer (`create::default_quad_side`). `None` before the first frame.
     viewport_min_side_px: Option<f32>,
+    /// An explicit selection asked for the «Слой трансформации» dock tab to be brought to the
+    /// front; held until the dock confirms it (`TypingTabState::draw`), dropped with the selection.
+    panel_focus_request: bool,
+    /// The panel's remembered ellipse handle count (`None` = `create::ELLIPSE_HANDLES_DEFAULT`) and
+    /// rotation (degrees, within `create::ellipse_rotation_max_deg`): what the next «Эллипс» press and
+    /// a regeneration use. Tab state, not doc data (a source stores no rotation).
+    ellipse_handles: Option<usize>,
+    ellipse_rotation_deg: f32,
+    /// The smooth source whose ellipse parameters changed and were not written yet (`(page, uid)`):
+    /// the panel writes it once the widget interaction ends (released, unfocused).
+    ellipse_commit_pending: Option<(usize, String)>,
+    /// The lattice size the panel's «Ручек по горизонтали» / «Ручек по вертикали» were set to and
+    /// not written yet (`(page, uid, cols, rows)`): shown instead of the doc's size and written as
+    /// ONE step once the widget interaction ends, like the ellipse parameters.
+    mesh_size_pending: Option<(usize, String, usize, usize)>,
+    /// The contour counts the panel's density field («Ручек на сторону» / «Ручек по контуру») and
+    /// «Внутренние кольца» were set to and not written yet (`(page, uid, density, rings)`): shown
+    /// instead of the doc's counts and written as ONE step once the widget interaction ends.
+    contour_counts_pending: Option<(usize, String, usize, usize)>,
+    /// Where the last canvas select click of a transformation layer landed (`(page, page px)`): a
+    /// click near it again cycles to the next overlapping layer below (`editor::pick_on_click`).
+    last_select_click: Option<(usize, [f32; 2])>,
+    /// The derived vector products of the texts bound to «Векторный» layers (`vector.rs`): never
+    /// persisted, rebuilt on worker threads when their key moves.
+    pub(super) vector: vector::SurfaceVectorRenders,
 }
 
 impl TypingTransformLayerState {
+    /// The remembered ellipse handle count.
+    #[must_use]
+    pub(super) fn ellipse_handles(&self) -> usize {
+        self.ellipse_handles.unwrap_or(create::ELLIPSE_HANDLES_DEFAULT)
+    }
+
+    /// The remembered ellipse rotation, degrees.
+    #[must_use]
+    pub(super) fn ellipse_rotation_deg(&self) -> f32 {
+        self.ellipse_rotation_deg
+    }
+
+    /// Remembers the ellipse parameters: the count clamped into
+    /// `ELLIPSE_HANDLES_MIN..=ELLIPSE_HANDLES_MAX`, the rotation clamped into that count's range (so a
+    /// count change clamps the remembered rotation).
+    pub(super) fn set_ellipse_params(&mut self, handles: usize, rotation_deg: f32) {
+        let handles = handles.clamp(create::ELLIPSE_HANDLES_MIN, create::ELLIPSE_HANDLES_MAX);
+        self.ellipse_handles = Some(handles);
+        self.ellipse_rotation_deg = create::clamp_ellipse_rotation(rotation_deg, handles);
+    }
+
+    /// The page point of the last canvas select click on `page_idx` (`None`: none, or on another
+    /// page).
+    #[must_use]
+    pub(super) fn last_select_click(&self, page_idx: usize) -> Option<[f32; 2]> {
+        self.last_select_click.filter(|(page, _)| *page == page_idx).map(|(_, point)| point)
+    }
+
+    /// Records a canvas select click at `point` on `page_idx` (`None`: no point known, forgets it).
+    pub(super) fn set_last_select_click(&mut self, page_idx: usize, point: Option<[f32; 2]>) {
+        self.last_select_click = point.map(|point| (page_idx, point));
+    }
+
     /// Whether the edit mode is on.
     #[must_use]
     pub(super) fn mode_open(&self) -> bool {
@@ -195,12 +281,14 @@ impl TypingTransformLayerState {
         self.mode_open = open;
         if !open {
             self.selected = None;
+            self.panel_focus_request = false;
             self.drag = None;
             self.name_edit = None;
         }
     }
 
-    /// Whether the selected layer's grid (lines + corner handles) is drawn and editable.
+    /// Whether the selected layer's grid (lines, grid handles and the rotation handle) is drawn and
+    /// editable.
     #[must_use]
     pub(in crate::tab) fn grid_visible(&self) -> bool {
         !self.grid_hidden
@@ -242,10 +330,11 @@ impl TypingTransformLayerState {
         self.page_surfaces(page_idx).iter().find(|surface| surface.uid == uid)
     }
 
-    /// The usable mapping of transformation layer `uid` (`None`: absent or inert).
+    /// The usable mapping (either mode; a cheap clone) of transformation layer `uid` (`None`:
+    /// absent or inert).
     #[must_use]
-    pub(super) fn homography(&self, page_idx: usize, uid: &str) -> Option<Homography> {
-        self.surface(page_idx, uid).and_then(|surface| surface.homography)
+    pub(super) fn mapping(&self, page_idx: usize, uid: &str) -> Option<SurfaceMapping> {
+        self.surface(page_idx, uid).and_then(|surface| surface.active_mapping.clone())
     }
 
     /// The selected transformation layer `(page, uid)`, if any.
@@ -255,11 +344,25 @@ impl TypingTransformLayerState {
     }
 
     /// Selects transformation layer `uid` of `page_idx` (`None` clears the selection).
+    /// Any `Some` (even the already selected layer) requests the panel's dock tab be brought to
+    /// the front, so re-selecting after switching to another tab of that panel shows it again.
     pub(super) fn select(&mut self, selection: Option<(usize, String)>) {
         if self.selected != selection {
             self.name_edit = None;
         }
+        self.panel_focus_request = selection.is_some();
         self.selected = selection;
+    }
+
+    /// Whether a selection is waiting for its dock tab to be brought to the front.
+    #[must_use]
+    pub(in crate::tab) fn panel_focus_requested(&self) -> bool {
+        self.panel_focus_request
+    }
+
+    /// Drops the focus request once the dock brought the tab to the front.
+    pub(in crate::tab) fn clear_panel_focus_request(&mut self) {
+        self.panel_focus_request = false;
     }
 
     /// Whether an editor drag is open.
@@ -348,9 +451,9 @@ pub(super) fn placement_intent(geometry: &NodeGeometry) -> PlacementIntent {
 /// under `anchor` (exact, through the inverse mapping; a keyboard nudge uses the layer centre as
 /// its anchor). `None` when either point has no preimage (beyond the horizon).
 #[must_use]
-pub(super) fn flat_delta(homography: &Homography, anchor_page_px: [f32; 2], delta_page_px: [f32; 2]) -> Option<[f32; 2]> {
-    let from = homography.inverse(anchor_page_px)?;
-    let to = homography.inverse([anchor_page_px[0] + delta_page_px[0], anchor_page_px[1] + delta_page_px[1]])?;
+pub(super) fn flat_delta(mapping: &SurfaceMapping, anchor_page_px: [f32; 2], delta_page_px: [f32; 2]) -> Option<[f32; 2]> {
+    let from = mapping.inverse(anchor_page_px)?;
+    let to = mapping.inverse([anchor_page_px[0] + delta_page_px[0], anchor_page_px[1] + delta_page_px[1]])?;
     Some([to[0] - from[0], to[1] - from[1]])
 }
 
@@ -396,13 +499,13 @@ impl TypingTextOverlayLayer {
             if (rotation - binding.rotation).abs() <= EPS && (overlay.user_scale - binding.scale).abs() <= EPS {
                 continue;
             }
-            let Some(homography) = self.transform_layers.homography(page_idx, &binding.surface_uid) else {
+            let Some(mapping) = self.transform_layers.mapping(page_idx, &binding.surface_uid) else {
                 continue;
             };
             let mut next = binding.clone();
             next.rotation = rotation;
             next.scale = overlay.user_scale;
-            let Ok((transform, deform)) = placement_of(&next, &homography, overlay.size_px) else {
+            let Ok((transform, deform)) = placement_of(&next, &mapping, overlay.size_px) else {
                 continue;
             };
             *binding = next;
@@ -426,13 +529,13 @@ impl TypingTextOverlayLayer {
             if (layer.transform.rotation - binding.rotation).abs() <= EPS && (layer.transform.scale - binding.scale).abs() <= EPS {
                 continue;
             }
-            let Some(homography) = self.transform_layers.homography(page_idx, &binding.surface_uid) else {
+            let Some(mapping) = self.transform_layers.mapping(page_idx, &binding.surface_uid) else {
                 continue;
             };
             let mut next = binding.clone();
             next.rotation = layer.transform.rotation;
             next.scale = layer.transform.scale;
-            let Ok((transform, deform)) = placement_of(&next, &homography, layer.image.size) else {
+            let Ok((transform, deform)) = placement_of(&next, &mapping, layer.image.size) else {
                 continue;
             };
             *binding = next;
@@ -456,10 +559,10 @@ impl TypingTextOverlayLayer {
         delta_page_px: [f32; 2],
         page_size: [usize; 2],
     ) -> bool {
-        let Some(homography) = self.transform_layers.homography(page_idx, &base.surface_uid) else {
+        let Some(mapping) = self.transform_layers.mapping(page_idx, &base.surface_uid) else {
             return false;
         };
-        let Some([du, dv]) = flat_delta(&homography, anchor_page_px, delta_page_px) else {
+        let Some([du, dv]) = flat_delta(&mapping, anchor_page_px, delta_page_px) else {
             return false;
         };
         let mut binding = base.clone();
@@ -473,7 +576,7 @@ impl TypingTextOverlayLayer {
                 if overlay.surface_binding.as_ref() == Some(&binding) {
                     return false;
                 }
-                let Ok((transform, deform)) = placement_of(&binding, &homography, overlay.size_px) else {
+                let Ok((transform, deform)) = placement_of(&binding, &mapping, overlay.size_px) else {
                     return false;
                 };
                 overlay.center_page_px = [transform.cx, transform.cy];
@@ -488,7 +591,7 @@ impl TypingTextOverlayLayer {
                 if layer.surface_binding.as_ref() == Some(&binding) {
                     return false;
                 }
-                let Ok((transform, deform)) = placement_of(&binding, &homography, layer.image.size) else {
+                let Ok((transform, deform)) = placement_of(&binding, &mapping, layer.image.size) else {
                     return false;
                 };
                 layer.transform = transform;

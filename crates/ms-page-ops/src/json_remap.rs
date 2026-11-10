@@ -46,13 +46,14 @@ confused:
   `crop_rect`, legacy `u`/`v`, `points_uv`, `transform_uv`) -> `map_uv`;
 - absolute page pixels (`transform.cx/cy`, `deform.points_px`,
   `centering_frame.cx/cy`, `surfaces[*].outline_px` / `mapping.quad_px` /
-  `source.display_px`,
+  mesh or contour `mapping.points_px` / `source.display_px`,
   detector `blocks`, `img_x_px`/`img_y_px`) -> `map_point`;
 - layer-image-local pixels (`image_size`, `text_centers`, `render_data` text
   params, `raster_transform`) -> UNTOUCHED, because the layer PNGs are never
   resampled. Surface-local values (`surface_binding` `u`/`v`/`scale`,
   `mapping.uv_size`, the flat `source.points`) follow their surface's mapped quad and change only by a
-  placement's SCALE (`map_extent`), never by its translation or rotation. Scalar page-pixel MAGNITUDES (`transform.scale`, a centering
+  placement's SCALE (`map_extent`), never by its translation or rotation; a
+  bound record's angles follow its binding (`apply_page_layers_geometry`). Scalar page-pixel MAGNITUDES (`transform.scale`, a centering
   frame's half-extents, a legacy overlay's `scale`) are not coordinates and use
   `map_extent`, which applies the scale but never the rotation.
 Both coordinate mappings take a POINT, never one axis at a time, because a
@@ -1499,10 +1500,19 @@ pub(crate) fn remap_layers_manifest(
 /// `transform.rotation` (RADIANS) gains the placement's page rotation, which is
 /// zero for a stitch and a split and non-zero only for a crop — a uniform scale
 /// preserves angles, a rotation does not, and a layer whose angle did not turn
-/// with its page would be drawn unrotated on a rotated page; and
+/// with its page would be drawn unrotated on a rotated page — EXCEPT for a
+/// record bound to a surface of this entry, whose `transform` is the cache of
+/// its binding (`ms_models` `surface::materialize::placement_of`) and must stay
+/// equal to it: a warped one turns through its surface's turned points alone,
+/// so neither angle changes; a `warp_disabled` one takes its binding's
+/// rotation as its page angle, so BOTH angles gain the turn (a binding naming
+/// a surface the entry lacks is read as unbound and follows the general rule);
+/// and
 /// `image_size`, `text_centers`, `render_data` are layer-image-local, so they
 /// are left exactly as they are — the layer PNG is not resampled. Per
-/// transformation layer (`surfaces[*]`): `outline_px` and `mapping.quad_px` are
+/// transformation layer (`surfaces[*]`): `outline_px` and `mapping.quad_px` (a
+/// perspective layer) or `mapping.points_px` (a mesh lattice, or a contour
+/// grid's handles; its normalized flat `flat_uv` / `centre_uv` never change) are
 /// absolute page pixels and move with the placement, as does the source's
 /// `source.display_px`; the surface-local (u, v) frame — `mapping.uv_size`,
 /// the flat `source.points` and the bound records' `surface_binding` `u`, `v`,
@@ -1516,22 +1526,47 @@ fn apply_page_layers_geometry(
     // Exact comparison on purpose: an unscaled placement stores exactly 1, and
     // only a real scale may rewrite the surface-local values.
     let rescales_uv = placement.map_extent(1.0) != 1.0;
+    // Surfaces this entry carries (after any drop): only a binding to one of
+    // them is live for the reader, so only it decides a bound record's angle.
+    let live_surfaces: std::collections::BTreeSet<String> = page
+        .get("surfaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|surface| surface.get("uid")?.as_str().map(str::to_owned))
+        .collect();
     if let Some(tree) = page.get_mut("tree").and_then(Value::as_array_mut) {
         for rec in tree.iter_mut() {
             let Some(rec) = rec.as_object_mut() else {
                 continue;
+            };
+            // (turn `transform.rotation`, turn `surface_binding.rotation`) —
+            // see the doc above; an absent `warp_disabled` is serde's `false`.
+            let (turns_transform, turns_binding) = match rec.get("surface_binding") {
+                Some(bound)
+                    if bound
+                        .get("surface_uid")
+                        .and_then(Value::as_str)
+                        .is_some_and(|uid| live_surfaces.contains(uid)) =>
+                {
+                    let flat = bound.get("warp_disabled").and_then(Value::as_bool).unwrap_or(false);
+                    (flat, flat)
+                }
+                _ => (true, false),
             };
             if let Some(transform) = rec.get_mut("transform").and_then(Value::as_object_mut) {
                 map_px_keys(transform, "cx", "cy", placement);
                 scale_key(transform, "scale", placement);
                 // `TransformRec::rotation` is stored in RADIANS
                 // (`layer_model::persist`), unlike `text_info`'s degrees.
-                add_stored_angle(
-                    transform,
-                    &["rotation"],
-                    placement.rotation_radians(),
-                    std::f64::consts::TAU,
-                );
+                if turns_transform {
+                    add_stored_angle(
+                        transform,
+                        &["rotation"],
+                        placement.rotation_radians(),
+                        std::f64::consts::TAU,
+                    );
+                }
             }
             if let Some(points) = rec
                 .get_mut("deform")
@@ -1548,25 +1583,37 @@ fn apply_page_layers_geometry(
                 scale_key(frame, "half_w", placement);
                 scale_key(frame, "half_h", placement);
             }
-            if rescales_uv
-                && let Some(bound) = rec
-                    .get_mut("surface_binding")
-                    .and_then(Value::as_object_mut)
+            if let Some(bound) = rec
+                .get_mut("surface_binding")
+                .and_then(Value::as_object_mut)
             {
                 // The (u, v) frame scales with the page (see below), so the
-                // bound point and the binding's scale do too; `rotation` is an
-                // angle and the page turns nothing here that the quad does not.
-                scale_key(bound, "u", placement);
-                scale_key(bound, "v", placement);
-                scale_key(bound, "scale", placement);
+                // bound point and the binding's scale do too.
+                if rescales_uv {
+                    scale_key(bound, "u", placement);
+                    scale_key(bound, "v", placement);
+                    scale_key(bound, "scale", placement);
+                }
+                // The SAME f64 sum as the transform's above, so the two stay
+                // bit-equal and a re-placement does not snap the layer back.
+                if turns_binding {
+                    add_stored_angle(
+                        bound,
+                        &["rotation"],
+                        placement.rotation_radians(),
+                        std::f64::consts::TAU,
+                    );
+                }
             }
             offset_layer_idx(rec, layer_idx_offset);
         }
     }
-    // Transformation layers store their outline and homography quad in
-    // absolute page pixels, so both move with the page like any other point.
-    // A crop's rotation turns the POINTS (the quad's corner order is kept, so
-    // the homography turns with them); there is no stored angle to adjust.
+    // Transformation layers store their outline and their grid (homography
+    // quad, or the `points_px` of a mesh lattice or a contour grid) in absolute
+    // page pixels, so both
+    // move with the page like any other point. A crop's rotation turns the
+    // POINTS (the quad's corner order and the lattice's row-major order are
+    // kept, so the mapping turns with them); there is no stored angle to adjust.
     // A SCALING placement (a stitch with k != 1) also scales the surface's
     // (u, v) frame — `uv_size` and the flat `source.points` here, the binding's
     // `u` / `v` / `scale` above — by the same k, so `uv_size` stays the source's
@@ -1586,17 +1633,21 @@ fn apply_page_layers_geometry(
             if let Some(outline) = surface.get_mut("outline_px") {
                 map_px_points(outline, placement);
             }
-            if let Some(quad) = surface
-                .get_mut("mapping")
-                .and_then(Value::as_object_mut)
-                .and_then(|mapping| mapping.get_mut("quad_px"))
-            {
-                map_px_points(quad, placement);
+            if let Some(mapping) = surface.get_mut("mapping").and_then(Value::as_object_mut) {
+                // A record holds one of the two grid keys, by its `kind`.
+                for key in ["quad_px", "points_px"] {
+                    if let Some(points) = mapping.get_mut(key) {
+                        map_px_points(points, placement);
+                    }
+                }
             }
             // `source.display_px` is where the flat source drawing sits on the
             // page: a page point like the outline. `source.points` are FLAT
-            // units of the (u, v) frame (`uv_size` is their bbox), so only a
-            // scaling placement touches them, together with `uv_size`.
+            // units of the (u, v) frame (`uv_size` is the bbox of their shape),
+            // so only a scaling placement touches them, together with
+            // `uv_size`. A smooth source's points are curve control points:
+            // the curve rule is linear, so scaling them scales the curve and
+            // its bbox alike; `source.smooth` is carried verbatim.
             if let Some(source) = surface.get_mut("source").and_then(Value::as_object_mut) {
                 if let Some(display) = source.get_mut("display_px") {
                     map_px_point(display, placement);
@@ -2017,16 +2068,55 @@ fn px_ring(value: Option<&Value>) -> Option<Vec<[f64; 2]>> {
 
 /// The page-pixel rings that describe a transformation layer's footprint,
 /// strongest evidence first: its `outline_px` (the region it actually covers,
-/// a simple polygon by the data contract), then its homography `quad_px`.
+/// a simple polygon by the data contract), then its grid: the homography
+/// `quad_px`, the boundary handles of a mesh lattice ([`mesh_boundary_ring`]),
+/// or those of a contour grid ([`contour_boundary_ring`]).
 fn surface_rings(surface: &Map<String, Value>) -> [Option<Vec<[f64; 2]>>; 2] {
+    let mapping = surface.get("mapping");
     [
         px_ring(surface.get("outline_px")),
-        px_ring(
-            surface
-                .get("mapping")
-                .and_then(|mapping| mapping.get("quad_px")),
-        ),
+        px_ring(mapping.and_then(|mapping| mapping.get("quad_px")))
+            .or_else(|| mapping.and_then(mesh_boundary_ring))
+            .or_else(|| mapping.and_then(contour_boundary_ring)),
     ]
+}
+
+/// The boundary handles of a contour grid (`kind == "contour"`): the first
+/// `flat_uv.len()` entries of `points_px`, already in contour order. `None`
+/// for any other record or an unreadable one.
+fn contour_boundary_ring(mapping: &Value) -> Option<Vec<[f64; 2]>> {
+    if mapping.get("kind")?.as_str()? != "contour" {
+        return None;
+    }
+    let boundary = mapping.get("flat_uv")?.as_array()?.len();
+    let points = mapping.get("points_px")?.as_array()?;
+    px_ring(Some(&Value::Array(points.get(..boundary)?.to_vec())))
+}
+
+/// The boundary handles of a mesh mapping's row-major `cols x rows` lattice
+/// (`points_px`), clockwise from the top-left: top row, right column, bottom
+/// row back, left column up. `None` when the record is not a readable lattice
+/// of at least 2 x 2.
+fn mesh_boundary_ring(mapping: &Value) -> Option<Vec<[f64; 2]>> {
+    let cols = usize::try_from(mapping.get("cols")?.as_u64()?).ok()?;
+    let rows = usize::try_from(mapping.get("rows")?.as_u64()?).ok()?;
+    let points = mapping.get("points_px")?.as_array()?;
+    if cols < 2 || rows < 2 || cols.checked_mul(rows)? != points.len() {
+        return None;
+    }
+    let at = |col: usize, row: usize| -> Option<[f64; 2]> {
+        let pair = points.get(row * cols + col)?.as_array()?;
+        Some([read_f64(pair.first()?)?, read_f64(pair.get(1)?)?])
+    };
+    let top = (0..cols).map(|col| (col, 0));
+    let right = (1..rows).map(|row| (cols - 1, row));
+    let bottom = (0..cols - 1).rev().map(|col| (col, rows - 1));
+    let left = (1..rows - 1).rev().map(|row| (0, row));
+    top.chain(right)
+        .chain(bottom)
+        .chain(left)
+        .map(|(col, row)| at(col, row))
+        .collect()
 }
 
 /// Vertex mean of a ring: the point fallback for a footprint that encloses no
@@ -2043,8 +2133,8 @@ fn ring_centroid(ring: &[[f64; 2]]) -> Option<[f64; 2]> {
 /// Geometric part a transformation layer of the SPLIT page moves to, by the
 /// same exact-area rule as a layer.
 ///
-/// Order of evidence, strongest first: the `outline_px` polygon, the
-/// `mapping.quad_px` polygon, the vertex mean of whichever of them is readable
+/// Order of evidence, strongest first: the `outline_px` polygon, the grid ring
+/// (`mapping.quad_px`, or a mesh lattice's boundary), the vertex mean of whichever of them is readable
 /// (a degenerate footprint, warned), and finally the first SURVIVING part when
 /// the record carries no readable geometry at all (warned) — never the literal
 /// part 0, which the request may have deleted.
@@ -4939,6 +5029,62 @@ mod tests {
         check(&out);
     }
 
+    /// A crop's turn (a quarter turn, a straightening angle) keeps a bound
+    /// record's stored `transform` equal to what the reader re-derives from its
+    /// binding (`materialize::placement_of`: centre = the surface image of
+    /// `(u, v)`, rotation = `binding.rotation`): a warped layer turns through
+    /// its surface's points alone; a warp-disabled one turns both angles; a
+    /// binding to a surface the entry lacks is unbound and turns its transform.
+    #[test]
+    fn crop_rotation_keeps_bound_transform_equal_to_binding_rotation() {
+        let bound = |uid: &str, z: u64, surface_uid: &str, warp_disabled: bool| {
+            let mut binding = binding(surface_uid);
+            binding["u"] = json!(40.0);
+            binding["v"] = json!(50.0);
+            binding["warp_disabled"] = json!(warp_disabled);
+            json!({"uid": uid, "name": uid, "kind": "raster", "z": z, "visible": true,
+                   "opacity": 1.0, "image_size": [20, 20], "surface_binding": binding,
+                   "transform": {"cx": 50.0, "cy": 300.0, "rotation": 0.3, "scale": 1.5}})
+        };
+        // One (u, v) unit = one page px: (40, 50) is the quad's centre (50, 300).
+        let mut s = surface("s", 3, [10.0, 250.0, 90.0, 350.0]);
+        s["mapping"]["uv_size"] = json!([80, 100]);
+        let manifest = json!({"schema_version": 5, "pages": [{"img_idx": 1,
+            "tree": [bound("warped", 0, "s", false), bound("flat", 1, "s", true),
+                     bound("dangling", 2, "gone", false)],
+            "surfaces": [s]}]});
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let straighten = 5.0_f64.to_radians();
+        for (geo, turn) in [
+            (crop_cw90_left_half(), quarter),
+            (CropGeometry::for_tests(1, [100, 400], 0, 5.0, [0, 0, 130, 400]), straighten),
+        ] {
+            let sizes = std::collections::BTreeMap::new();
+            let (routing, _) = crop_layer_routing(Some(&manifest), &sizes, &geo);
+            let geo = geo.with_routing("ch1", routing);
+            let out = remap_layers_manifest(&manifest, &crop_map(), PageGeometry::Crop(&geo), "ch1")
+                .expect("remaps");
+            let page = &out.manifest["pages"][0];
+            assert_eq!(uids_of(page, "tree"), vec!["warped", "flat", "dangling"], "{page}");
+            // The re-derived centre: the bilinear (here exactly the homography)
+            // point of the mapped quad at (u, v) / uv_size = (0.5, 0.5).
+            let quad = &page["surfaces"][0]["mapping"]["quad_px"];
+            let mean = |axis: usize| {
+                (0..4).map(|i| read_f64(&quad[i][axis]).expect("a number")).sum::<f64>() / 4.0
+            };
+            for rec in &page["tree"].as_array().expect("tree")[..2] {
+                approx(&rec["transform"]["cx"], mean(0));
+                approx(&rec["transform"]["cy"], mean(1));
+                assert_eq!(rec["transform"]["rotation"], rec["surface_binding"]["rotation"], "{rec}");
+            }
+            approx(&page["tree"][0]["transform"]["rotation"], 0.3);
+            approx(&page["tree"][1]["transform"]["rotation"], 0.3 + turn);
+            // Unbound for the reader: the general rule; its binding stays verbatim.
+            approx(&page["tree"][2]["transform"]["rotation"], 0.3 + turn);
+            approx(&page["tree"][2]["surface_binding"]["rotation"], 0.3);
+        }
+    }
+
     #[test]
     fn a_page_without_surfaces_never_gains_the_key() {
         // Pins the compatibility contract: a v4-shaped page entry must leave
@@ -5123,6 +5269,27 @@ mod tests {
         approx(&surface["source"]["display_px"][1], 520.0);
     }
 
+    /// A smooth source (`source.smooth`, its points are curve CONTROL points) keeps its flag through a
+    /// scaled stitch; scaling the control points scales the curve, so they scale like any source.
+    #[test]
+    fn scaled_stitch_keeps_a_smooth_source_smooth() {
+        let geometry = StitchGeometry::for_tests(
+            vec![(1, placement(1, 0, 2.0, [200, 400]))],
+            vec![(1, 0)],
+            0,
+            [200, 400],
+        );
+        let mut smooth = surface_with_source("s", 0, [10.0, 50.0, 90.0, 150.0]);
+        smooth["source"]["smooth"] = json!(true);
+        let manifest = json!({"pages": [{"img_idx": 1, "tree": [], "surfaces": [smooth]}]});
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(0)], PageGeometry::Stitch(&geometry), "ch1")
+            .expect("stitch");
+        let source = &out.manifest["pages"][0]["surfaces"][0]["source"];
+        assert_eq!(source["smooth"], json!(true));
+        approx(&source["points"][2][0], 160.0);
+        approx(&source["points"][2][1], 120.0);
+    }
+
     #[test]
     fn a_surface_without_source_never_gains_it() {
         let geometry = StitchGeometry::for_tests(
@@ -5148,5 +5315,153 @@ mod tests {
         }
         // A move leaves such a surface exactly as it was.
         assert_eq!(moved.manifest["pages"][0]["surfaces"], manifest["pages"][0]["surfaces"]);
+    }
+
+    /// A grid-mode (`"mesh"`) transformation layer over the page-pixel rect
+    /// `[x1, y1, x2, y2]`: a uniform 3 x 2 lattice, the outline its boundary.
+    fn mesh_surface(uid: &str, z: u64, rect: [f64; 4]) -> Value {
+        let [x1, y1, x2, y2] = rect;
+        let xm = (x1 + x2) * 0.5;
+        json!({
+            "uid": uid, "name": "M", "z": z, "visible": true,
+            "outline_px": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]],
+            "mapping": {"kind": "mesh", "cols": 3, "rows": 2,
+                        "points_px": [[x1, y1], [xm, y1], [x2, y1], [x1, y2], [xm, y2], [x2, y2]],
+                        "uv_size": [80, 60], "interior": false},
+            "transform_kind": "raster"
+        })
+    }
+
+    #[test]
+    fn mesh_lattice_points_move_and_scale_like_the_quad() {
+        // A doubling stitch (k = 2): every lattice point doubles with the
+        // page, and `uv_size` is rescaled exactly as a homography's.
+        let geometry = StitchGeometry::for_tests(
+            vec![(1, placement(1, 0, 2.0, [200, 400]))],
+            vec![(1, 0)],
+            0,
+            [200, 400],
+        );
+        let manifest = json!({"pages": [{"img_idx": 1, "tree": [],
+            "surfaces": [mesh_surface("m", 0, [10.0, 50.0, 90.0, 150.0])]}]});
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(0)], PageGeometry::Stitch(&geometry), "ch1")
+            .expect("stitch");
+        let mapping = &out.manifest["pages"][0]["surfaces"][0]["mapping"];
+        assert_eq!(mapping["points_px"][1], json!([100.0, 100.0]));
+        assert_eq!(mapping["points_px"][5], json!([180.0, 300.0]));
+        approx(&mapping["uv_size"][0], 160.0);
+        approx(&mapping["uv_size"][1], 120.0);
+        // The lattice shape, kind and interior flag are carried verbatim.
+        assert_eq!((&mapping["kind"], &mapping["cols"], &mapping["rows"], &mapping["interior"]), (&json!("mesh"), &json!(3), &json!(2), &json!(false)));
+        assert!(mapping.get("quad_px").is_none(), "a mesh never gains a quad");
+
+        // A crop's quarter turn (x, y) -> (400 - y, x) turns every lattice
+        // point, the row-major order kept.
+        let manifest = json!({"schema_version": 5, "pages": [{"img_idx": 1, "tree": [],
+            "surfaces": [mesh_surface("m", 0, [10.0, 250.0, 90.0, 350.0])]}]});
+        let geo = crop_cw90_left_half();
+        let (routing, _) = crop_layer_routing(Some(&manifest), &std::collections::BTreeMap::new(), &geo);
+        let geo = geo.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &crop_map(), PageGeometry::Crop(&geo), "ch1")
+            .expect("crop");
+        let points = &out.manifest["pages"][0]["surfaces"][0]["mapping"]["points_px"];
+        approx(&points[0][0], 150.0);
+        approx(&points[0][1], 10.0);
+        approx(&points[4][0], 50.0);
+        approx(&points[4][1], 50.0);
+        // Unscaled: the (u, v) frame is untouched.
+        assert_eq!(out.manifest["pages"][0]["surfaces"][0]["mapping"]["uv_size"], json!([80, 60]));
+    }
+
+    #[test]
+    fn a_mesh_without_a_readable_outline_routes_by_its_lattice_boundary() {
+        let mut lower = mesh_surface("lower", 3, [10.0, 250.0, 90.0, 390.0]);
+        lower["outline_px"] = json!("unreadable");
+        let mut manifest = split_manifest();
+        manifest["pages"][0]["surfaces"] = json!([lower]);
+        let rings = surface_rings(manifest["pages"][0]["surfaces"][0].as_object().expect("object"));
+        assert!(rings[0].is_none());
+        assert_eq!(
+            rings[1],
+            Some(vec![[10.0, 250.0], [50.0, 250.0], [90.0, 250.0], [90.0, 390.0], [50.0, 390.0], [10.0, 390.0]])
+        );
+        let geometry = split_in_half();
+        let (routing, _) = split_layer_routing(Some(&manifest), &text_png_sizes(), &geometry)
+            .expect("routes");
+        let geometry = geometry.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &split_map(), PageGeometry::Split(&geometry), "ch1")
+            .expect("remaps");
+        let pages = out.manifest["pages"].as_array().expect("pages");
+        assert_eq!(uids_of(&pages[1], "surfaces"), vec!["lower"], "routed below the cut by its lattice");
+        assert_eq!(pages[1]["surfaces"][0]["mapping"]["points_px"][0], json!([10.0, 50.0]));
+        // A lattice whose size does not match its points is no ring.
+        let mut broken = mesh_surface("b", 0, [0.0, 0.0, 10.0, 10.0]);
+        broken["mapping"]["cols"] = json!(4);
+        assert!(mesh_boundary_ring(&broken["mapping"]).is_none());
+    }
+
+    #[test]
+    fn contour_handles_move_and_flat_layout_stays() {
+        // A contour grid over the rect (10, 50)-(90, 150): 4 corner handles.
+        let rect = [[10.0, 50.0], [90.0, 50.0], [90.0, 150.0], [10.0, 150.0]];
+        let mut contour = mesh_surface("c", 0, [10.0, 50.0, 90.0, 150.0]);
+        contour["mapping"] = json!({"kind": "contour", "per_side": 0, "rings": 0,
+            "flat_uv": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], "centre_uv": [0.5, 0.5],
+            "points_px": rect, "uv_size": [80, 60]});
+        let geometry = StitchGeometry::for_tests(vec![(1, placement(1, 0, 2.0, [200, 400]))], vec![(1, 0)], 0, [200, 400]);
+        let manifest = json!({"pages": [{"img_idx": 1, "tree": [], "surfaces": [contour.clone()]}]});
+        let out = remap_layers_manifest(&manifest, &[Some(0), Some(0)], PageGeometry::Stitch(&geometry), "ch1")
+            .expect("stitch");
+        let mapping = &out.manifest["pages"][0]["surfaces"][0]["mapping"];
+        assert_eq!(mapping["points_px"][2], json!([180.0, 300.0]));
+        approx(&mapping["uv_size"][0], 160.0);
+        for key in ["kind", "per_side", "rings", "flat_uv", "centre_uv"] {
+            assert_eq!(mapping[key], contour["mapping"][key], "{key} is carried verbatim");
+        }
+        // Without a readable outline, its boundary handles are its grid ring.
+        contour["outline_px"] = json!("unreadable");
+        let rings = surface_rings(contour.as_object().expect("object"));
+        assert_eq!(rings[1], Some(rect.to_vec()));
+    }
+
+    #[test]
+    fn contour_surface_points_follow_split_and_crop() {
+        // A contour grid over the rect (10, 250)-(90, 350), below the split cut.
+        let mut contour = mesh_surface("c", 0, [10.0, 250.0, 90.0, 350.0]);
+        contour["mapping"] = json!({"kind": "contour", "per_side": 0, "rings": 0,
+            "flat_uv": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], "centre_uv": [0.5, 0.5],
+            "points_px": [[10.0, 250.0], [90.0, 250.0], [90.0, 350.0], [10.0, 350.0]], "uv_size": [80, 60]});
+        let manifest = json!({"schema_version": 5, "pages": [{"img_idx": 1, "tree": [], "surfaces": [contour.clone()]}]});
+        let verbatim = |mapping: &Value| {
+            for key in ["kind", "per_side", "rings", "flat_uv", "centre_uv", "uv_size"] {
+                assert_eq!(mapping[key], contour["mapping"][key], "{key} is carried verbatim");
+            }
+        };
+
+        // Split at y 200: routed to the bottom part and shifted up by the cut.
+        let geometry = split_in_half();
+        let (routing, _) = split_layer_routing(Some(&manifest), &text_png_sizes(), &geometry).expect("routes");
+        let geometry = geometry.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &split_map(), PageGeometry::Split(&geometry), "ch1").expect("split");
+        // The empty top part gets no entry; the bottom part is new page 2.
+        let pages = out.manifest["pages"].as_array().expect("pages");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0]["img_idx"], json!(2));
+        assert_eq!(uids_of(&pages[0], "surfaces"), vec!["c"]);
+        let mapping = &pages[0]["surfaces"][0]["mapping"];
+        assert_eq!(mapping["points_px"][0], json!([10.0, 50.0]));
+        verbatim(mapping);
+
+        // Crop under a quarter turn: (x, y) -> (400 - y, x), handle order kept.
+        let geo = crop_cw90_left_half();
+        let (routing, _) = crop_layer_routing(Some(&manifest), &std::collections::BTreeMap::new(), &geo);
+        let geo = geo.with_routing("ch1", routing);
+        let out = remap_layers_manifest(&manifest, &crop_map(), PageGeometry::Crop(&geo), "ch1").expect("crop");
+        let mapping = &out.manifest["pages"][0]["surfaces"][0]["mapping"];
+        approx(&mapping["points_px"][0][0], 150.0);
+        approx(&mapping["points_px"][0][1], 10.0);
+        approx(&mapping["points_px"][2][0], 50.0);
+        approx(&mapping["points_px"][2][1], 90.0);
+        verbatim(mapping);
     }
 }

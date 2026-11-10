@@ -24,7 +24,7 @@ fn test_font_path() -> PathBuf {
 
 /// Builds a single-font provider that resolves `params.font_name` to the test
 /// fixture bytes, so the render path never touches the filesystem itself.
-fn font_provider(params: &TextRenderParams) -> FontContentSet {
+pub(super) fn font_provider(params: &TextRenderParams) -> FontContentSet {
     let bytes = std::fs::read(test_font_path()).unwrap_or_default();
     let content_id = font_content_id(&bytes);
     FontContentSet::new(vec![FontContent {
@@ -47,7 +47,7 @@ fn render_text_to_image(
     crate::pipeline::render_text_to_image(params, &font_provider(params), cancel)
 }
 
-fn base_params() -> TextRenderParams {
+pub(super) fn base_params() -> TextRenderParams {
     TextRenderParams {
         text: "Hello world".to_string(),
         text_color: [255, 255, 255, 255],

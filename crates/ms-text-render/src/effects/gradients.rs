@@ -379,6 +379,7 @@ mod tests {
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         }
     }
 
@@ -622,6 +623,7 @@ mod tests {
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         }
     }
 

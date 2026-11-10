@@ -1224,6 +1224,7 @@ mod tests {
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         };
         image.rgba[((4 * 5) + 2) * 4 + 3] = 255;
 
@@ -1242,6 +1243,7 @@ mod tests {
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         };
         image.rgba[(5 + 2) * 4 + 3] = 255;
 

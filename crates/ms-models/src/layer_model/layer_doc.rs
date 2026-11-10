@@ -400,6 +400,14 @@ pub struct LayerDoc {
     saver: Option<LayerSaver>,
     save_epoch: u64,
     latest_epoch: HashMap<(usize, SaveKind), u64>,
+    /// [`SaveKind::Raster`] epochs reserved by an EFFECTS-ONLY save (`enqueue_raster_effects`
+    /// without a raster part). Such a job writes one raster's chain and `_fx` PNG and no base pixels,
+    /// so its SUCCESSFUL acknowledgement retires the epoch but never clears a raster's
+    /// `pixels_dirty` (a failure re-dirties as for any raster epoch): clearing
+    /// the page's flags there dropped a raster painted before it (its pixels were never written). A
+    /// coalesced job that adopted such an epoch is treated the same way (conservative: its raster half
+    /// may predate a later paint). Pruned to the epochs still current in `latest_epoch`.
+    effects_only_epochs: HashSet<u64>,
     save_acks: Option<Arc<Mutex<SaveAckMap>>>,
     /// The chapter's ONE layer undo/redo history, shared by every tab (see `history/`). Bookkeeping,
     /// not page content: it never bumps a revision by itself. Pruned per page by `evict_page`.
@@ -433,6 +441,7 @@ impl LayerDoc {
             saver: None,
             save_epoch: 0,
             latest_epoch: HashMap::new(),
+            effects_only_epochs: HashSet::new(),
             save_acks: None,
             history: new_layer_history(),
             history_seq: 0,
@@ -934,40 +943,42 @@ impl LayerDoc {
 
         // Transformation layers (schema v5 side table): one node per record at its own Z. A surface
         // whose mapping or outline is unusable stays on the page (and round-trips verbatim) but is
-        // INERT; a binding to a missing or inert surface reads as unbound. Neither is an error.
+        // INERT; a binding to a missing or inert surface reads as unbound by the dangling-binding
+        // rule (`surface::settle_binding`). Neither is an error.
         let surfaces = persist::load_page_surfaces(primary_dir, fallback_dir, page_idx)?;
-        let mut active_surfaces: HashSet<String> = HashSet::new();
         // Surfaces whose stored `uv_size` was not their source's box (records written before the
         // source existed): their bindings keep their relative position and are re-materialized.
-        let mut rescaled: HashMap<String, (super::surface::source::BoxResize, super::surface::mapping::Homography)> = HashMap::new();
+        let mut rescaled: HashMap<String, (super::surface::source::BoxResize, super::surface::mapping::SurfaceMapping)> = HashMap::new();
+        // Each surface is classified ONCE, by the reader's own verdict (the mapping it built).
+        let mut surface_active: HashMap<String, bool> = HashMap::new();
         for rec in surfaces {
-            let (node, rescale) = Self::surface_node_from_rec(rec, page_idx);
-            if let Some(homography) = node.surface_body().and_then(SurfaceBody::active_homography) {
-                active_surfaces.insert(node.uid.clone());
-                if let Some(sizes) = rescale {
-                    rescaled.insert(node.uid.clone(), (sizes, homography));
-                }
+            let (node, rescale, mapping) = Self::surface_node_from_rec(rec, page_idx);
+            surface_active.insert(node.uid.clone(), mapping.is_some());
+            if let (Some(sizes), Some(mapping)) = (rescale, mapping) {
+                rescaled.insert(node.uid.clone(), (sizes, mapping));
             }
             nodes.push(node);
         }
         for node in &mut nodes {
-            if let Some(binding) = &node.surface_binding
-                && !active_surfaces.contains(&binding.surface_uid)
+            let target = node.surface_binding.as_ref().map(|b| super::surface::target_of(surface_active.get(&b.surface_uid).copied()));
+            if let Some(target) = target
+                && let Some(binding) = super::surface::settle_binding(node, target)
             {
                 ms_log::runtime_log::log_warn(format!(
-                    "[layer_doc] page {page_idx}: layer '{}' is bound to transformation layer '{}', which is missing or unusable; reading it as unbound",
-                    node.uid, binding.surface_uid
+                    "[layer_doc] page {page_idx}: layer '{}' is bound to transformation layer '{}', which is {}; reading it as unbound",
+                    node.uid,
+                    binding.surface_uid,
+                    if target == super::surface::BindingTarget::Gone { "missing (placed flat)" } else { "unusable (binding kept on disk)" }
                 ));
-                node.surface_binding = None;
             }
             let (Some(binding), Some(size)) = (&node.surface_binding, node.drawn_size()) else {
                 continue;
             };
-            let Some(((old_size, new_size), homography)) = rescaled.get(&binding.surface_uid) else {
+            let Some(((old_size, new_size), mapping)) = rescaled.get(&binding.surface_uid) else {
                 continue;
             };
             let binding = super::surface::source::rescale_binding(binding, *old_size, *new_size);
-            match super::surface::materialize::placement_of(&binding, homography, size) {
+            match super::surface::materialize::placement_of(&binding, mapping, size) {
                 Ok((transform, deform)) => {
                     node.transform = transform;
                     node.deform = deform;
@@ -1029,7 +1040,7 @@ impl LayerDoc {
     /// makes it unique), normalized into the model's invariants by `surface::source::body_from_record`
     /// (a record without `source` gets one). Returns the `uv_size` rescale its bindings still need. An
     /// inert surface (unknown mapping kind, unusable grid or polygon) is kept verbatim and logged.
-    fn surface_node_from_rec(rec: SurfaceRec, page_idx: usize) -> (LayerNode, Option<super::surface::source::BoxResize>) {
+    fn surface_node_from_rec(rec: SurfaceRec, page_idx: usize) -> (LayerNode, Option<super::surface::source::BoxResize>, Option<super::surface::mapping::SurfaceMapping>) {
         let SurfaceRec { uid, name, z, visible, outline_px, mapping, transform_kind, source } = rec;
         let read = super::surface::source::body_from_record(outline_px, mapping, source, transform_kind);
         if let Some(reason) = &read.inert {
@@ -1037,7 +1048,7 @@ impl LayerDoc {
         }
         let mut node = LayerNode::new_surface(&uid, &name, visible, read.body);
         node.z = z;
-        (node, read.uv_rescale)
+        (node, read.uv_rescale, read.mapping)
     }
 
     #[must_use]
@@ -2304,7 +2315,11 @@ impl LayerDoc {
     }
 
     /// Applies completed worker acknowledgements without doing persistence or holding the ack lock
-    /// while mutating resident document pages.
+    /// while mutating resident document pages. A current acknowledgement settles exactly what its job
+    /// wrote: a raster one clears the page's raster `pixels_dirty` (its raster part carried every
+    /// dirty raster), a text one the text flags, and a successful effects-only one
+    /// (`effects_only_epochs`) nothing; a failed raster one (effects-only included) re-dirties the
+    /// page's rasters.
     pub fn poll_save_acks(&mut self) {
         let completions = self.save_acks.as_ref().and_then(|acks| match acks.lock() {
             Ok(mut ack) => Some(ack.take()),
@@ -2320,8 +2335,13 @@ impl LayerDoc {
             // A page that is not resident has no dirty flags to settle, but a current SUCCESSFUL ack
             // still retires its epoch — otherwise a disk-targeted save for a never-loaded page (a
             // structural edit, an effects-only update) would read as pending forever.
+            // An effects-only save wrote no base pixels: it settles no raster's dirty flag.
+            let effects_only = kind == SaveKind::Raster && self.effects_only_epochs.contains(&ack_epoch);
             if self.pages.contains_key(&page_idx) {
                 match (kind, ok) {
+                    // Only the SUCCESS of an effects-only (or merged effects-only) epoch is held back;
+                    // its failure still re-dirties below, which is always conservative.
+                    (SaveKind::Raster, true) if effects_only => {}
                     (SaveKind::Raster, true) => self.clear_page_dirty(page_idx),
                     (SaveKind::Text, true) => self.clear_page_text_dirty(page_idx),
                     // A failed raster write may have been the "pixels not carried" case (a clean raster
@@ -2336,6 +2356,9 @@ impl LayerDoc {
                 self.latest_epoch.remove(&(page_idx, kind));
             }
         }
+        // Only an epoch that is still some page-kind's latest can be acknowledged later.
+        let latest = &self.latest_epoch;
+        self.effects_only_epochs.retain(|epoch| latest.values().any(|current| current == epoch));
     }
 
     /// ASYNC whole-page save: when the background saver is enabled, builds the page's owned save job
@@ -2468,6 +2491,14 @@ impl LayerDoc {
     /// Unlike a whole-page save this does NOT depend on the page being resident in the doc — it targets
     /// the on-disk node by `uid` (mirroring the callers' existing direct `update_raster_effects`).
     ///
+    /// Exception, owned here so no tab re-decides it: when `uid` is a resident raster BOUND to a
+    /// transformation layer, the save also carries the page's raster part (and its surfaces edit) —
+    /// its `transform` / `deform` are the binding's cache, which [`set_effects`](Self::set_effects)
+    /// re-materializes when the effects change the drawn size, and the effects writer alone never
+    /// writes geometry. Without a saver, the fallback then also runs [`flush_page`](Self::flush_page).
+    /// A job without that raster part reserves an EFFECTS-ONLY raster epoch: its acknowledgement
+    /// settles no raster's `pixels_dirty` (`poll_save_acks`).
+    ///
     /// # Errors
     /// Only the synchronous fallback can error; the async path enqueues and returns `Ok`.
     pub fn enqueue_raster_effects(
@@ -2479,16 +2510,24 @@ impl LayerDoc {
         effects: &[serde_json::Value],
         display: Option<&ColorImage>,
     ) -> Result<(), String> {
+        // The bound-raster exception (see the doc comment). A non-resident page has no doc geometry
+        // that could differ from disk.
+        let bound_geometry = self
+            .pages
+            .get(&page_idx)
+            .filter(|page| page.nodes.iter().any(|node| node.uid == uid && node.is_raster() && node.surface_binding.is_some()))
+            .map(|page| Self::build_raster_save_part(page, &[]));
         if self.saver.is_some() {
             let raster_epoch = self.next_save_epoch(page_idx, SaveKind::Raster);
-            let Some(saver) = &self.saver else {
-                return Ok(());
-            };
-                        saver.enqueue(PageSaveJob {
+            let carries_geometry = bound_geometry.is_some();
+            if !carries_geometry {
+                self.effects_only_epochs.insert(raster_epoch);
+            }
+            let mut job = PageSaveJob {
                 page_idx,
                 layers_dir: layers_dir.to_path_buf(),
                 fallback_dir: fallback_dir.map(Path::to_path_buf),
-                raster: None,
+                raster: bound_geometry,
                 raster_epoch: Some(raster_epoch),
                 text: None,
                 text_epoch: None,
@@ -2499,8 +2538,14 @@ impl LayerDoc {
                 }],
                 structural: Vec::new(),
                 structural_epoch: None,
-            });
-            saver.note_action();
+            };
+            if carries_geometry {
+                self.attach_surfaces_edit(&mut job);
+            }
+            if let Some(saver) = &self.saver {
+                saver.enqueue(job);
+                saver.note_action();
+            }
             Ok(())
         } else {
             persist::update_raster_effects(
@@ -2510,7 +2555,11 @@ impl LayerDoc {
                 effects,
                 display,
                 fallback_dir,
-            )
+            )?;
+            if bound_geometry.is_some() {
+                self.flush_page(page_idx, layers_dir, fallback_dir)?;
+            }
+            Ok(())
         }
     }
 

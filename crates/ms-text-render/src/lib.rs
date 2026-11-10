@@ -41,6 +41,8 @@ mod glyph_contour;
 mod inline_styles;
 mod layout;
 mod optical;
+mod outline_warp;
+mod page_warp;
 mod pair_advance;
 mod pair_gap;
 pub mod pipeline;
@@ -151,7 +153,7 @@ const _: fn(&glyph_contour::PlacedContour, &glyph_contour::PlacedContour) -> f32
 // path for all three modes (horizontal/vertical/on-path/formula); these entries
 // keep the full vector API surface compiled even where only a subset is reached
 // at runtime. See `vector.rs` and `VECTOR_ENGINE_REFACTOR.md`.
-const _: fn(&mut swash::scale::ScaleContext, &swash::FontRef, u16, f32) -> Option<vector::Outline> =
+const _: fn(&mut swash::scale::ScaleContext, &swash::FontRef, u16, f32, f32) -> Option<vector::Outline> =
     vector::extract_glyph_outline;
 const _: fn(
     &mut vector::RasterScratch,

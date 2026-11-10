@@ -19,6 +19,8 @@ Covered:
 - `raster_band_z` / `overlay_band_z` lookup rules (uid first, then text group, missing => top).
 - the canvas fill-pass order (WP-0.1's `merged_fill_order` table, now asserted through
   `merged_fill_plan` with one band per item — expected orders unchanged).
+- a text with a ready «Векторный» transformation-layer product exports the product at its page
+  origin instead of its raster.
 - B2 (WP-0.4b, the typing canvas honours the PS group fold): `merged_fill_plan` / `page_fill_plan`
   step opacity for a dimmed group, hidden-group items left out of the draw, and the unified canvas
   hit-test letting a hidden-group overlay or raster fall through; `composite_step_tint`.
@@ -126,6 +128,7 @@ fn overlay_snapshot(uid: &str, center: [f32; 2], size: usize, px: [u8; 4], band_
     let band = Band::PinnedText { uid: uid.to_string(), z: band_z };
     let snap = TypingExportOverlaySnapshot {
         surface_clip: None,
+        surface_vector: None,
         page_idx: 0,
         center_page_px: center,
         mask_clip_enabled,
@@ -780,4 +783,17 @@ fn topmost_overlay_at_skips_overlays_the_composite_plan_omits() {
     assert_eq!(layer.topmost_overlay_at(view, pointer), None, "a hidden text node is not hit");
     layer.overlays[1].group_uid = None;
     assert_eq!(layer.topmost_overlay_at(view, pointer), Some((1, 1)), "ungrouped again: the higher text wins");
+}
+
+#[test]
+fn flatten_draws_a_ready_vector_product_instead_of_the_raster() {
+    let dir = ScratchDir::new("vector");
+    let page = write_source_page(&dir, BLACK);
+    // The raster sits at x 7..13; the product (what the page render drew) at x 2..6, y 2..6.
+    let mut green = overlay_snapshot("g", [10.0, 10.0], 6, GREEN, 1, false);
+    let pixels = transform_layer::vector::VectorPixels { origin_page_px: [2, 2], size_px: [4, 4], rgba: Arc::new(BLUE.repeat(16)) };
+    green.snap.surface_vector = Some(SurfaceVectorExport::Ready(pixels));
+    let rgba = flatten(&export_job(page, vec![green], Vec::new(), None, None));
+    assert_eq!(probe(&rgba, 3, 3), BLUE, "the product is blitted at its page origin");
+    assert_eq!(probe(&rgba, 10, 10), BLACK, "the raster is not drawn as well");
 }

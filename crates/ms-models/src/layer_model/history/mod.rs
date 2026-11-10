@@ -208,8 +208,10 @@ pub enum LayerEditOp {
     /// `remove_surface`). `bound` are the placements of the layers the surface had bound when it was
     /// removed (empty for an add): a re-add rebinds them exactly, a removal unbinds them again.
     SurfaceLifecycle { page: usize, node: Arc<LayerNode>, z: u32, bound: Arc<[BoundGeometry]>, dir: LifecycleDir },
-    /// One edit of a transformation layer's grid, source polygon or source display position (built by
-    /// `LayerDoc::set_surface_quad` / `set_surface_source` / `set_surface_source_display`).
+    /// One edit of a transformation layer's grid (quad or mesh lattice, mode, lattice size, interior
+    /// flag: the whole mapping but `uv_size`), source polygon or source display position (built by
+    /// `LayerDoc::set_surface_grid` and its wrappers, `set_surface_source`,
+    /// `set_surface_source_display`).
     /// `bound_before` / `bound_after` are the placements (binding + geometry) of the layers bound to
     /// the surface on each side (empty for a display move); applying a side restores the shape and
     /// those bindings, re-materialized for the layers' current size, in the same step.

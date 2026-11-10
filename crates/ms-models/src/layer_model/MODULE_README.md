@@ -271,7 +271,7 @@ Contracts: `history/MODULE_README.md`.
 ## Files
 - `manifest.rs` — serde schema (`LayersManifest`, `PageLayers`, `LayerRec`, `LayerKindRec`,
   `TransformRec`, `DeformRec`, `TextCentersRec`, `CenteringFrameRec`, `GroupRec`, `PayloadRef`, and
-  the v5 `SurfaceRec`, `SurfaceBindingRec`, `SurfaceMappingRec` / `HomographyRec`,
+  the v5 `SurfaceRec`, `SurfaceBindingRec`, `SurfaceMappingRec` / `HomographyRec` / `MeshRec`,
   `SurfaceTransformKind` with their verbatim-unknown serde).
 - `compat.rs` — isolated backwards-compatibility: `read_manifest` (raw JSON → version-migrated
   canonical manifest) and the `migrate_value` forward-migration chain. `persist::read_manifest`
@@ -457,7 +457,10 @@ Contracts: `history/MODULE_README.md`.
     wins per uid on coalesce). It never rewrites the page raster set and is the ONLY path that can
     express the CLEAR case (empty chain + `display_image: None`) — the whole-page raster reconcile loop
     skips empty chains. The PS/typing effects polls route through it via
-    `LayerDoc::enqueue_raster_effects`.
+    `LayerDoc::enqueue_raster_effects`, which owns one exception: for a resident raster BOUND to a
+    transformation layer the job also carries the page's raster part (and surfaces edit), because
+    `set_effects` re-materializes its cached `transform` / `deform` when the drawn size changes and
+    the effects writer never writes geometry (no saver: `flush_page` after the effects write).
   - The `structural` half (`Vec<StructuralEdit>`: `BandOrder` / `Grouping` / `Surfaces`, the last a
     full page state the doc attaches to its own page jobs of a page with surface state) is APPENDED on coalesce
     (edits compose, so none is dropped) and applied LAST in the pass's per-job order rasters → text →

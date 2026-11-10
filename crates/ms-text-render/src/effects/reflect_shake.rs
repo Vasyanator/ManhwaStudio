@@ -59,6 +59,9 @@ pub(crate) fn apply_reflect_effect(image: &mut RenderedTextImage, axis: ReflectA
             ReflectAxis::Y => anchor[0] = image.width as f32 - anchor[0],
         }
     }
+    // A mirror is not a translation: the layout->image map can no longer be
+    // described by `layout_origin` (the page render refuses a mirrored text).
+    image.layout_origin = None;
 }
 
 pub(crate) fn apply_shake_effect(image: &mut RenderedTextImage, shake: &ShakeEffectParams) {
@@ -256,6 +259,7 @@ mod tests {
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         }
     }
 

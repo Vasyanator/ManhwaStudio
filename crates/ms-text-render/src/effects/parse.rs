@@ -30,6 +30,96 @@ pub(crate) enum EffectSpec {
     Interference(InterferenceEffectParams),
 }
 
+impl EffectSpec {
+    /// This effect with every LENGTH parameter (px widths, offsets, radii, grain and
+    /// band sizes) multiplied by `scale`, for drawing it in page px after a page warp
+    /// (`pipeline::render_text_to_page`; `scale` = page px per text px). Angles,
+    /// percents, amounts, colours, seeds and step counts are unchanged, so offsets
+    /// and directions are PAGE directions. Integer lengths round to nearest and a
+    /// length that was `>= 1` stays `>= 1` (a band or line never vanishes). The
+    /// mirror has no length and is returned as is (the page render refuses it).
+    #[must_use]
+    pub(crate) fn scaled(self, scale: f32) -> Self {
+        let f = |value: f32| value * scale;
+        let i = |value: i32| scale_i32(value, scale);
+        let u = |value: u32| scale_u32(value, scale);
+        match self {
+            Self::Stroke(p) => Self::Stroke(StrokeEffectParams { width_px: f(p.width_px), ..p }),
+            Self::Shadow(p) => Self::Shadow(ShadowEffectParams {
+                offset_x: i(p.offset_x),
+                offset_y: i(p.offset_y),
+                blur_radius_px: f(p.blur_radius_px),
+                ..p
+            }),
+            Self::Blur(p) => Self::Blur(BlurEffectParams { radius_px: f(p.radius_px) }),
+            Self::MotionBlur(p) => {
+                Self::MotionBlur(MotionBlurEffectParams { distance_px: f(p.distance_px), ..p })
+            }
+            Self::DryMedia(p) => Self::DryMedia(DryMediaEffectParams {
+                grain_scale_px: f(p.grain_scale_px),
+                dust_radius_px: f(p.dust_radius_px),
+                softness_px: f(p.softness_px),
+                ..p
+            }),
+            Self::GlowV1(p) => Self::GlowV1(GlowEffectParams { radius_px: f(p.radius_px), ..p }),
+            Self::GlowV2(p) => Self::GlowV2(GlowEffectParams { radius_px: f(p.radius_px), ..p }),
+            Self::SoftGlow(p) => Self::SoftGlow(SoftGlowEffectParams {
+                radius_px: u(p.radius_px),
+                expand_x_plus: i(p.expand_x_plus),
+                expand_x_minus: i(p.expand_x_minus),
+                expand_y_plus: i(p.expand_y_plus),
+                expand_y_minus: i(p.expand_y_minus),
+                blur_radius_px: f(p.blur_radius_px),
+                ..p
+            }),
+            Self::Gradient2(p) => Self::Gradient2(p),
+            Self::Gradient4(p) => Self::Gradient4(p),
+            Self::Reflect(axis) => Self::Reflect(axis),
+            Self::Shake(p) => Self::Shake(ShakeEffectParams {
+                up_px: f(p.up_px),
+                down_px: f(p.down_px),
+                blur_px: u(p.blur_px),
+                grow_margin_px: u(p.grow_margin_px),
+                ..p
+            }),
+            Self::Interference(p) => Self::Interference(InterferenceEffectParams {
+                scale_px: f(p.scale_px),
+                slice_height_px: i(p.slice_height_px),
+                max_shift_px: f(p.max_shift_px),
+                rgb_split_px: f(p.rgb_split_px),
+                offset_px: f(p.offset_px),
+                line_height_px: i(p.line_height_px),
+                gap_px: i(p.gap_px),
+                jitter_px: f(p.jitter_px),
+                ..p
+            }),
+        }
+    }
+}
+
+/// `value * scale` rounded to nearest; a value `>= 1` (or `<= -1`) keeps at least
+/// that magnitude 1. Saturates at the `i32` range.
+#[must_use]
+fn scale_i32(value: i32, scale: f32) -> i32 {
+    let scaled = (f64::from(value) * f64::from(scale)).round();
+    // Clamped into i32's range first, so the conversion is exact.
+    let mut out = scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    if value != 0 && out == 0 {
+        out = value.signum();
+    }
+    out
+}
+
+/// `value * scale` rounded to nearest; a value `>= 1` stays `>= 1`. Saturates at
+/// the `u32` range.
+#[must_use]
+fn scale_u32(value: u32, scale: f32) -> u32 {
+    let scaled = (f64::from(value) * f64::from(scale)).round();
+    // Clamped into u32's range first, so the conversion is exact.
+    let out = scaled.clamp(0.0, f64::from(u32::MAX)) as u32;
+    if value != 0 { out.max(1) } else { out }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EffectStage {
     Preprocess,
@@ -1871,5 +1961,34 @@ mod tests {
                 "expected a soft_glow.* error for {json}, got {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn scaled_multiplies_lengths_and_keeps_directions() {
+        let effects = parse_effects_json(
+            r#"[{"effect":"stroke","width_px":3},{"effect":"shadow","offset_x":3,"offset_y":-1},{"effect":"gradient2","angle_deg":30}]"#,
+        )
+        .expect("valid effects");
+        let EffectSpec::Shadow(plain_shadow) = &effects[1] else { panic!("shadow second") };
+        let plain_blur = plain_shadow.blur_radius_px;
+        let scaled: Vec<EffectSpec> = effects.into_iter().map(|e| e.scaled(2.5)).collect();
+        let EffectSpec::Stroke(stroke) = &scaled[0] else { panic!("stroke first") };
+        assert!((stroke.width_px - 7.5).abs() < 1e-6);
+        let EffectSpec::Shadow(shadow) = &scaled[1] else { panic!("shadow second") };
+        // 3 * 2.5 = 7.5 rounds to 8; -1 * 2.5 = -2.5 rounds away from zero to -3.
+        assert_eq!((shadow.offset_x, shadow.offset_y), (8, -3));
+        assert!((shadow.blur_radius_px - plain_blur * 2.5).abs() < 1e-5);
+        let EffectSpec::Gradient2(gradient) = &scaled[2] else { panic!("gradient third") };
+        assert!((gradient.angle_deg - 30.0).abs() < 1e-6, "angles are not lengths");
+    }
+
+    #[test]
+    fn scaled_integer_lengths_never_vanish() {
+        assert_eq!(super::scale_i32(1, 0.1), 1);
+        assert_eq!(super::scale_i32(-1, 0.1), -1);
+        assert_eq!(super::scale_i32(0, 5.0), 0);
+        assert_eq!(super::scale_u32(1, 0.1), 1);
+        assert_eq!(super::scale_u32(0, 5.0), 0);
+        assert_eq!(super::scale_u32(u32::MAX, 2.0), u32::MAX);
     }
 }

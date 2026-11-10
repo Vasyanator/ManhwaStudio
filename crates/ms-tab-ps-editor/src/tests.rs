@@ -3185,7 +3185,7 @@ fn surface_mapping() -> SurfaceMappingRec {
 
 /// A doc transformation-layer node `uid` at unified `z` covering [`SURFACE_QUAD`].
 pub(crate) fn surface_node(uid: &str, z: u32) -> LayerNode {
-    let source = ms_models::layer_model::manifest::SurfaceSourceRec { points: ms_models::layer_model::surface::source::rectangle(10.0, 10.0), display_px: [30.0, 0.0] };
+    let source = ms_models::layer_model::manifest::SurfaceSourceRec { points: ms_models::layer_model::surface::source::rectangle(10.0, 10.0), display_px: [30.0, 0.0], smooth: false };
     let body = SurfaceBody { outline_px: SURFACE_QUAD.to_vec(), mapping: surface_mapping(), source: Some(source), transform_kind: SurfaceTransformKind::Raster };
     let mut node = LayerNode::new_surface(uid, uid, true, body);
     node.z = z;
@@ -3202,7 +3202,7 @@ fn add_test_surface(ps: &mut PsEditorTabState, doc: &Arc<Mutex<LayerDoc>>) {
             name: "Surface".to_owned(),
             quad_px: SURFACE_QUAD,
             // The flat space `[0, 10]²` is the source box.
-            source_points: ms_models::layer_model::surface::source::rectangle(10.0, 10.0),
+            source: ms_models::layer_model::surface::source::SourceShape::polygon(ms_models::layer_model::surface::source::rectangle(10.0, 10.0)),
             display_px: None,
             transform_kind: SurfaceTransformKind::Raster,
         };
@@ -3401,8 +3401,15 @@ fn merge_down_composites_through_meshes_and_unbinds() {
     ps.stack = Some(LayerStack::new(0, page, filled(page, Color32::TRANSPARENT), filled(page, Color32::TRANSPARENT)));
     ps.sync_view_from_doc(0);
     add_test_surface(&mut ps, &doc);
-    // R1 (red, 2x2 at centre (1,1)) bound: in flat space it is 2x2, i.e. 4x4 page px over [-1, 3]².
+    // R1 (red, 2x2 at centre (1,1)) bound. Binding keeps its visible size (flat scale 0.5); a
+    // flat-space edit then sets the flat scale to 1: 2x2 flat units, i.e. 4x4 page px over [-1, 3]².
     bind_node(&mut ps, &doc, R1);
+    {
+        let mut guard = doc.lock().expect("doc lock");
+        let bound = find_node(&guard, R1).and_then(|n| n.surface_binding.clone()).expect("R1 is bound");
+        guard.set_layer_placement(0, R1, PlacementIntent::Uv { u: bound.u, v: bound.v, rotation: bound.rotation, scale: 1.0 }).expect("flat scale 1");
+    }
+    ps.sync_view_from_doc(0);
     // R2 (green) with its OWN mesh over [8, 12] x [4, 8], far from its affine footprint [0, 2]².
     let green = solid(2, 2, Color32::GREEN);
     {
@@ -3525,4 +3532,45 @@ fn a_bound_raster_transform_settles_in_flat_space() {
 
     gesture(&mut ps, &|t| t.center.x += 60.0, Vec2::new(61.0, 1.0));
     assert_eq!(doc_binding(&doc, R1), None, "moved off the surface: unbound");
+}
+
+/// An effects render that grows a raster BOUND to a transformation layer keeps its binding exactly
+/// and re-materializes it for the new size (`LayerDoc::set_effects`): no affine re-centre is written
+/// over the binding's cached placement.
+#[test]
+fn effects_on_a_bound_raster_rematerialize_and_keep_the_binding() {
+    let dir = ScratchDir::new("surface_effects");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    add_test_surface(&mut ps, &doc);
+    let materialized = bind_r1(&mut ps, &doc).expect("a bound warp-enabled raster carries a mesh");
+    let binding_before = find_node(&doc.lock().expect("doc lock"), R1).and_then(|n| n.surface_binding.clone()).expect("bound");
+    let r1 = stack_raster_id(&ps, R1);
+    let base_t = ps.stack.as_ref().and_then(|s| s.layer(r1)).map(|l| l.transform).expect("raster resident");
+    let result = PsRasterEffectsResult {
+        page_idx: 0,
+        uid: R1.to_string(),
+        id: r1,
+        new_image: solid(4, 4, Color32::GREEN),
+        origin: [1, 1],
+        base_size: [2, 2],
+        base_t,
+        effects: vec![serde_json::json!({"type": "stroke"})],
+    };
+    ps.apply_ps_raster_effects_result(result, &project);
+
+    let guard = doc.lock().expect("doc lock");
+    let node = find_node(&guard, R1).expect("raster in the doc");
+    assert_eq!(node.surface_binding.as_ref(), Some(&binding_before), "the binding is kept exactly");
+    assert!(matches!(&node.body, NodeBody::Raster { effects, display_image, .. } if !effects.is_empty() && display_image.size == [4, 4]));
+    let mapping = guard
+        .page(0)
+        .and_then(|p| p.nodes.iter().find(|n| n.uid == S))
+        .and_then(LayerNode::surface_body)
+        .and_then(SurfaceBody::active_mapping)
+        .expect("an active surface");
+    let (transform, deform) = ms_models::layer_model::surface::materialize::placement_of(&binding_before, &mapping, [4, 4]).expect("on the surface");
+    assert!(deform_eq(&node.deform, &deform), "re-materialized for the 4x4 render");
+    assert!(!deform_eq(&node.deform, &Some(materialized)), "the mesh changed with the size");
+    assert_eq!([node.transform.cx, node.transform.cy, node.transform.rotation, node.transform.scale], [transform.cx, transform.cy, transform.rotation, transform.scale], "the binding's placement, not a re-centre");
 }

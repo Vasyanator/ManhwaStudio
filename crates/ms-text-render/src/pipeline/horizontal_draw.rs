@@ -18,13 +18,14 @@ keep the `raster.rs` bitmap blit.
 
 use crate::glyph_blit::{
     GlyphBox, glyph_needs_bitmap_fallback, glyph_outline_transform, glyph_subpixel_offset,
-    raster_physical, resolve_outline_for_glyph,
+    raster_physical, resolve_draw_outline_for_glyph,
 };
 use crate::raster::{
     RgbaCanvasView, RgbaView, SwashGlyphView, build_glyph_rgba_buffer, draw_scaled_glyph_rgba,
     rasterize_unscaled_glyph,
 };
-use crate::vector::{MeshWarpContext, OutlinePaint, RasterScratch, rasterize_outline_into};
+use crate::outline_warp::OutlineWarp;
+use crate::vector::{OutlinePaint, RasterScratch, rasterize_outline_into};
 use cosmic_text::{FontSystem, LayoutGlyph};
 use super::{GlyphCaches, GlyphStyle, HorizontalGlyphPlacement};
 use super::faux::faux_bounds_pads;
@@ -98,7 +99,7 @@ pub(super) fn build_horizontal_placement(
     let src_left_i = physical.x + image.placement.left;
     let src_top_i = physical.y - image.placement.top;
     let subpixel = glyph_subpixel_offset(physical.cache_key);
-    let outline = resolve_outline_for_glyph(font_system, &mut caches.outlines, glyph, faux.bold);
+    let outline = resolve_draw_outline_for_glyph(font_system, &mut caches.outlines, glyph, faux.bold);
     // Capture the swash bitmap only for genuinely outline-less glyphs (real
     // color/emoji or a monochrome embedded-bitmap glyph); a glyph whose outline
     // was CONSUMED by a faux thinning offset must draw nothing rather than pop
@@ -142,7 +143,7 @@ pub(super) fn build_horizontal_placement(
 /// Color/emoji glyphs (captured `fallback`) keep the bitmap blit (identity or
 /// center-scaled). `aa_lut` is the coverage->alpha transfer table applied only on
 /// the outline path; the bitmap fallback is unaffected. `scratch` supplies the
-/// reused per-glyph rasterizer buffers. `warp` is the optional vector mesh warp,
+/// reused per-glyph rasterizer buffers. `warp` is the optional outline warp,
 /// applied only on the outline path (the bitmap fallback is not warped in
 /// Phase 1); `None` keeps the byte-identical fast path.
 pub(super) fn draw_horizontal_placement(
@@ -151,7 +152,7 @@ pub(super) fn draw_horizontal_placement(
     placement: &HorizontalGlyphPlacement,
     canvas_offset: [i32; 2],
     aa_lut: &[u8; 256],
-    warp: Option<&MeshWarpContext>,
+    warp: Option<&OutlineWarp<'_>>,
 ) {
     let [x_offset, y_offset] = canvas_offset;
     let glyph_w = placement.glyph_w;
@@ -211,6 +212,10 @@ pub(super) fn draw_horizontal_placement(
     let Some((content, data)) = placement.fallback.as_ref() else {
         return;
     };
+    // A page pass cannot warp a bitmap: report it (the page render refuses).
+    if let Some(warp) = warp {
+        warp.note_unwarped_bitmap(data.as_slice());
+    }
     let draw_x = placement.src_left_i + x_offset;
     let draw_y = placement.src_top_i + y_offset;
     if placement.scale.is_identity() {

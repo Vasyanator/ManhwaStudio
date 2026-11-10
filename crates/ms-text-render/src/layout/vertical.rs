@@ -45,7 +45,7 @@ span no longer feeds — see this module's `MODULE_README.md`.
 
 Mesh warp (`TextRenderParams.raster_transform`):
 Honored on the outline draw seam. The bounds pass captures the un-rotated scaled
-`pre_box` (gated on `raster_transform.is_some()`); `MeshWarpContext::new`
+`pre_box` (gated on `OutlineWarp::is_requested`); `OutlineWarp::for_params`
 normalizes over it and peels/reapplies the SAME `global_rotation_rad` +
 `vertical_layout_centroid` the draw uses, so the warp is exact. `None`/identity is
 byte-identical; the color-glyph bitmap fallback is not warped.
@@ -69,7 +69,7 @@ Source:
 use crate::extra_info::{ExtraInfoAccumulator, rotated_box_samples};
 use crate::glyph_blit::{
     GlyphBox, glyph_needs_bitmap_fallback, glyph_outline_transform, glyph_subpixel_offset,
-    hash_font_id, raster_physical, resolve_outline_for_glyph,
+    hash_font_id, raster_physical, resolve_draw_outline_for_glyph, resolve_outline_for_glyph,
 };
 use crate::glyph_contour::PlacedContour;
 use crate::inline_styles::InlineStyleSpan;
@@ -92,8 +92,9 @@ use crate::raster::{
 use crate::types::{
     KerningMode, RenderedTextImage, TextRenderParams, VerticalLineDirection,
 };
+use crate::outline_warp::{OutlineWarp, PageStage, WarpFrame, draw_flatten_tolerance};
 use crate::vector::{
-    MeshWarpContext, OutlinePaint, RasterScratch, build_aa_lut,
+    OutlinePaint, RasterScratch, build_aa_lut,
     glyph_contour_from_outline, rasterize_outline_into,
 };
 use cosmic_text::{Buffer, FontSystem, LayoutGlyph, SwashCache};
@@ -112,6 +113,9 @@ pub(crate) struct VerticalRasterRequest<'a> {
     pub(crate) base_line_height_px: f32,
     pub(crate) line_extra_spacing_table: &'a [f32],
     pub(crate) direction: VerticalLineDirection,
+    /// Outer page-space warp stage of a `render_text_to_page` pass (`None` for
+    /// every ordinary render).
+    pub(crate) page_stage: Option<&'a PageStage>,
 }
 
 /// The inline lookups the vertical column walk reads: params, remapped inline
@@ -182,6 +186,7 @@ pub(crate) fn render_vertical_text(
         base_line_height_px,
         line_extra_spacing_table,
         direction,
+        page_stage,
     } = request;
     let width_px = layout_text.lines().count().max(1);
     // Per-render glyph caches. The outline cache feeds the draw-pass vector
@@ -191,6 +196,9 @@ pub(crate) fn render_vertical_text(
     // computed with the same caches on the bounds and draw passes. Both are unused
     // (and empty) for non-Optical, non-faux renders.
     let mut caches = GlyphCaches::new();
+    // Drawn outlines are flattened finer when a page stage magnifies them;
+    // measurements keep the default (`outline_warp::draw_flatten_tolerance`).
+    caches.outlines.set_draw_flatten_tolerance(draw_flatten_tolerance(page_stage));
     let columns = collect_vertical_render_columns(
         VerticalInline {
             params,
@@ -244,7 +252,7 @@ pub(crate) fn render_vertical_text(
     // space, so capture the un-rotated scaled-glyph AABB in `pre_box` alongside the
     // (possibly rotated) `bounds`. Gated on `raster_transform` so the no-warp fast
     // path does no extra work and stays byte-identical.
-    let want_warp = params.raster_transform.is_some();
+    let want_warp = OutlineWarp::is_requested(params, page_stage);
     let mut pre_box = PixelBounds::empty();
     let mut bounds = PixelBounds::empty();
     for (column_idx, column) in columns.iter().enumerate() {
@@ -343,27 +351,15 @@ pub(crate) fn render_vertical_text(
     // (`pre_box`) and peel/reapply the SAME global rotation the bounds/draw passes
     // use (`global_rotation_rad` about `vertical_layout_centroid`). `None`, an
     // identity/invalid mesh, or a degenerate box take the byte-identical fast path.
-    let warp_ctx = params.raster_transform.as_ref().and_then(|warp| {
-        if !pre_box.initialized {
-            return None;
-        }
-        let box_min = [pre_box.min_x as f32, pre_box.min_y as f32];
-        let box_size = [
-            (pre_box.max_x - pre_box.min_x) as f32,
-            (pre_box.max_y - pre_box.min_y) as f32,
-        ];
-        MeshWarpContext::new(
-            warp,
-            box_min,
-            box_size,
-            global_rotation_rad,
-            [centroid_x, centroid_y],
-        )
-    });
+    let warp_ctx = OutlineWarp::for_params(
+        params,
+        page_stage,
+        WarpFrame::from_bounds(&pre_box, global_rotation_rad, [centroid_x, centroid_y]),
+    );
     // Grow the canvas to the warped+rotated lattice extent so a strong outward warp
     // never clips (no-op for `None`/identity).
     if let Some(ctx) = warp_ctx.as_ref() {
-        ctx.for_each_warped_bound_point(|x, y| bounds.include_point(x, y));
+        ctx.grow_bounds(&mut bounds);
     }
 
     let horizontal_pad = 2u32;
@@ -453,7 +449,7 @@ pub(crate) fn render_vertical_text(
             // this cell draws warped (outline) or as an UNWARPED color-glyph bitmap
             // fallback, matching the draw branch below.
             let glyph_outline =
-                resolve_outline_for_glyph(font_system, &mut caches.outlines, glyph, faux.bold);
+                resolve_draw_outline_for_glyph(font_system, &mut caches.outlines, glyph, faux.bold);
             // Whether this cell puts ink on the canvas at all: it either has an
             // outline, or it is an outline-less glyph that still gets its bitmap
             // blitted. `false` only for a glyph a faux THINNING offset consumed
@@ -526,6 +522,10 @@ pub(crate) fn render_vertical_text(
             // nothing: blitting its bitmap would restore it at FULL weight.
             if !draws_ink {
                 continue;
+            }
+            // A page pass cannot warp a bitmap: report it (the page render refuses).
+            if let Some(warp) = warp_ctx.as_ref() {
+                warp.note_unwarped_bitmap(image.data.as_slice());
             }
 
             // No fillable outline: blit whatever non-empty bitmap `get_image` gave
@@ -623,7 +623,7 @@ pub(crate) fn render_vertical_text(
     // context the draw pass used, then map to canvas pixels with the pass offset.
     // Runs BEFORE effects; the effects seam self-corrects the centers.
     if let Some(ctx) = warp_ctx.as_ref() {
-        extra_acc.map_points(|point| ctx.warp_world(point));
+        extra_acc.map_points(|point| ctx.warp_point(point));
     }
     let extra = extra_acc.finish(x_offset as f32, y_offset as f32);
 
@@ -640,7 +640,10 @@ pub(crate) fn render_vertical_text(
         font_fallbacks: crate::types::FontFallbackReport::default(),
         // Centre of the warp box in canvas px (`None` without an active warp);
         // `render_text_to_image` pads the finished image around it.
-        warp_anchor: warp_ctx.as_ref().map(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
+        warp_anchor: warp_ctx.as_ref().and_then(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
+        // Where layout point (0, 0) lands on this canvas; trim, effects and the
+        // exit pad move it (`render_text_to_page` reads the plain render's value).
+        layout_origin: Some([x_offset, y_offset]),
     })
 }
 

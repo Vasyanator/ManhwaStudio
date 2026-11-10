@@ -55,7 +55,8 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
 - `transform_layer/` (own `MODULE_README.md`): transformation layers — the per-page projection
   (`sync_from_doc`), the edit mode and its canvas passes (page menu, outlines, handles), the dock tab,
   the binding-aware placement intent every settle uses, flat-space moves of bound layers, the warp
-  switch and the outline clip on canvas and in export.
+  switch, the outline clip on canvas and in export, and the «Векторный» kind (`vector.rs`: bound
+  texts drawn as derived page-vector renders by the canvas and every export).
 - `codec.rs`: overlay JSON <-> typed render params, legacy normalizers, schema-1 -> 2 upgrade.
 - `export.rs`: export routes (one-to-one / collecting), page flatten, export job polling.
 - `flatten_to_file.rs` (native only): flatten ONE page to a file for image-set Save / Save As.
@@ -89,6 +90,10 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
   may be bound.
 - Layer order / visibility on canvas or in export: `ms_models::layer_model::ordering`, then the
   item mapping in `doc_layers.rs`.
+- Whether a bound text draws as page vectors or through its raster mesh: ONLY
+  `transform_layer::vector` (`vector_route` + the render's fallback); the canvas fill pass
+  (`draw_page.rs`), the PNG / PDF flatten (`export.rs`) and the PSD (`crate::psd_export`) ask it
+  through `surface_vector_draw` / `TypingExportOverlaySnapshot::surface_vector`.
 - When an edit is written to disk: `persist.rs` (deferred-save policy in `../MODULE_README.md`).
 - A new layer edit: record it through `undo.rs` right after it reached the doc (an unrecorded edit
   of a recorded kind breaks the shared history; rules in `../MODULE_README.md` "Undo").

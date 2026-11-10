@@ -5,8 +5,10 @@ Purpose:
 The `LayerDoc` operations of transformation layers: the ONE placement entry point of a raster /
 text layer (`set_layer_placement`, binding resolved and geometry materialized in the doc), the
 warp switch (`set_layer_warp_disabled`), the surface lifecycle and edits (`add_surface`,
-`remove_surface`, `set_surface_quad`, `set_surface_source`, `set_surface_source_display`,
-`set_surface_params`), the page's persisted surface state
+`remove_surface`; the grid writes `set_surface_grid`, `set_surface_quad`, `set_surface_mesh_points`,
+`set_surface_mode`, `set_surface_mesh_size`, `set_surface_mesh_interior`,
+`set_surface_contour_points`, `set_surface_contour_counts`; `set_surface_source`,
+`set_surface_source_display`, `set_surface_params`), the page's persisted surface state
 (`SurfacesEdit`) and the internal steps the history ops reuse.
 
 Contracts:
@@ -20,16 +22,21 @@ Contracts:
 - A surface edit re-materializes every layer bound to the surface in the same mutation; it is refused
   when a bound layer would reach beyond the new mapping's horizon. Bindings change only at a
   placement (never because a surface moved).
+- A contour grid's flat layout always comes from its source (`contour::layout_from_source`): a source
+  edit that changes the NORMALIZED shape rebuilds it and resets the bend (the page handles become the
+  "straight" image: the homography of the current box corners' images); a pure box scale keeps it.
 */
 
 use std::sync::Arc;
 
-use super::binding::{BindingProbe, SurfaceProbe, bind, footprint_polygon, resolve};
+use super::binding::{BindingProbe, SurfaceProbe, bind, bind_keeping_visible, probe_footprint, resolve, visible_placement};
+use super::contour::{self, CONTOUR_MAX_RINGS, ContourDensity, ContourGrid, DEFAULT_CONTOUR_RINGS};
 use super::geometry::OutlineError;
-use super::mapping::{Homography, MappingError};
+use super::mapping::{Homography, MappingError, SurfaceMapping};
 use super::materialize::placement_of;
+use super::mesh::check_lattice_size;
 use super::source::{self, SourceError};
-use super::{SurfaceBody, SurfaceParamsValue, SurfaceShape, SurfaceSpec, surface_rec};
+use super::{MeshGrid, SurfaceBody, SurfaceGrid, SurfaceMode, SurfaceParamsValue, SurfaceShape, SurfaceSpec, surface_rec};
 use crate::layer_model::history::{LayerEditOp, LifecycleDir, NodeGeometry};
 use crate::layer_model::layer_doc::{DocPage, LayerDoc, LayerNode, NodeBody, NodeKind};
 use crate::layer_model::manifest::{DeformRec, SurfaceBindingRec, SurfaceSourceRec, TransformRec};
@@ -57,7 +64,7 @@ pub enum PlacementError {
     NotResident { page: usize },
     #[error("layer placement: layer {uid} is not on page {page}")]
     TargetGone { page: usize, uid: String },
-    /// The target is a transformation layer (edited with `set_surface_quad` / `set_surface_source`).
+    /// The target is a transformation layer (edited with `set_surface_grid` / `set_surface_source`).
     #[error("layer placement: {uid} on page {page} is a transformation layer")]
     NotPlaceable { page: usize, uid: String },
     /// A flat-space intent or a warp switch on a layer that is not bound to an active surface.
@@ -95,7 +102,18 @@ pub enum SurfaceEditError {
     /// A layer bound to the surface would reach beyond the new mapping's horizon.
     #[error("transformation layer: bound layer {layer_uid} on page {page} would reach beyond the horizon")]
     BoundLayerBeyondHorizon { page: usize, layer_uid: String },
+    /// The edit belongs to another mapping mode (a quad write on a grid-mode surface, a lattice
+    /// write on a perspective one, a contour write outside the contour mode, ...).
+    #[error("transformation layer: {uid} on page {page} is not in the mode this edit needs")]
+    WrongMode { page: usize, uid: String },
 }
+
+/// Lattice of a surface switched into the grid mode: handles per horizontal side.
+pub const DEFAULT_MESH_COLS: usize = 3;
+/// Lattice of a surface switched into the grid mode: handles per vertical side.
+pub const DEFAULT_MESH_ROWS: usize = 3;
+/// Whether the interior handles of a surface switched into the grid mode are free.
+pub const DEFAULT_MESH_INTERIOR: bool = false;
 
 /// How a shape edit treats the layers bound to the surface.
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +124,116 @@ enum BoundUpdate {
     Rematerialize,
     /// Source change: `(u, v)` rescaled with the source box, then re-materialized.
     RescaleAndRematerialize,
+}
+
+/// Relative tolerance (of the larger new box side) of [`is_pure_box_scale`].
+const BOX_SCALE_TOLERANCE: f32 = 1e-4;
+
+/// Whether the NORMALIZED source `new` is `old` scaled per axis about the box origin (same kind, same
+/// point count, every point `old · new_size / old_size` within `BOX_SCALE_TOLERANCE`): a source edit
+/// that keeps a contour grid's normalized layout.
+fn is_pure_box_scale(old: &SurfaceSourceRec, new: &SurfaceSourceRec) -> bool {
+    if old.smooth != new.smooth || old.points.len() != new.points.len() {
+        return false;
+    }
+    let old_size = source::source_size(&old.points, old.smooth);
+    let new_size = source::source_size(&new.points, new.smooth);
+    if old_size.iter().any(|side| *side <= 0.0) {
+        return false;
+    }
+    let tolerance = BOX_SCALE_TOLERANCE * new_size[0].max(new_size[1]);
+    old.points.iter().zip(&new.points).all(|(a, b)| (0..2).all(|axis| (a[axis] / old_size[axis] * new_size[axis] - b[axis]).abs() <= tolerance))
+}
+
+/// The contour grid of the NORMALIZED `source` with `density` and `rings`: the flat layout
+/// (`contour::layout_from_source`) and, as page handles, the image of every flat handle under
+/// `page_of` (flat units of the source box).
+///
+/// # Errors
+/// `Mapping(LatticeSize)` for counts out of range or a grid above `contour::CONTOUR_MAX_HANDLES`,
+/// `Mapping(NotStarShaped)` for a source that is not star-shaped, `Mapping(Folded)` when a handle has
+/// no image.
+fn contour_grid_of(source: &SurfaceSourceRec, density: ContourDensity, rings: usize, page_of: impl Fn([f32; 2]) -> Option<[f32; 2]>) -> Result<SurfaceGrid, SurfaceEditError> {
+    let vertices = source::shape_polygon(&source.points, source.smooth).len();
+    if rings > CONTOUR_MAX_RINGS || !contour::boundary_handles(vertices, density).is_some_and(|m| contour::within_handle_budget(m, rings)) {
+        return Err(SurfaceEditError::Mapping(MappingError::LatticeSize));
+    }
+    let uv_size = source::source_size(&source.points, source.smooth);
+    let (flat_uv, centre_uv) = contour::layout_from_source(&source.points, source.smooth, density, uv_size).map_err(SurfaceEditError::Mapping)?;
+    let mut grid = ContourGrid { density, rings, flat_uv, centre_uv, points_px: Vec::new() };
+    grid.points_px = grid.flat_handles(uv_size).into_iter().map(page_of).collect::<Option<Vec<_>>>().ok_or(SurfaceEditError::Mapping(MappingError::Folded))?;
+    Ok(SurfaceGrid::Contour(grid))
+}
+
+/// The densest counts not above `density` / `rings` that fit the handle budget for `source`
+/// (`contour::fit_to_budget`).
+///
+/// # Errors
+/// `Mapping(LatticeSize)` when not even the sparsest grid fits (more vertices than the budget).
+fn fit_counts(source: &SurfaceSourceRec, density: ContourDensity, rings: usize) -> Result<(ContourDensity, usize), SurfaceEditError> {
+    let vertices = source::shape_polygon(&source.points, source.smooth).len();
+    contour::fit_to_budget(vertices, density, rings).ok_or(SurfaceEditError::Mapping(MappingError::LatticeSize))
+}
+
+/// The contour grid after a source edit that changed the normalized shape: the layout rebuilt from
+/// the new `source` (same rings; same density when the source kind is unchanged, else the default of
+/// the new kind) with its page handles at the "straight" position, the homography taking the new
+/// source box onto the images of the current box corners under `mapping` (the bend is reset). When
+/// those four images make no usable quad, the affine map of the top-left, top-right and bottom-left
+/// images is used instead; the returned flag says so (the caller logs it). The counts are clamped to
+/// the handle budget.
+///
+/// # Errors
+/// As [`contour_grid_of`]; `Mapping(NotConvex)` when not even the affine fallback is usable.
+fn reset_contour(current: &ContourGrid, mapping: &SurfaceMapping, source: &SurfaceSourceRec) -> Result<(SurfaceGrid, bool), SurfaceEditError> {
+    let [w, h] = mapping.uv_size();
+    let corners = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]].map(|corner| mapping.forward(corner));
+    let new_size = source::source_size(&source.points, source.smooth);
+    let density = if current.density.is_smooth() == source.smooth { current.density } else { ContourDensity::default_for(source.smooth) };
+    // The new source may have more vertices: the counts are clamped to the handle budget (refused
+    // only when not even the sparsest grid fits).
+    let (density, rings) = fit_counts(source, density, current.rings)?;
+    let straight = match corners {
+        [Some(a), Some(b), Some(c), Some(d)] => Homography::from_quad([a, b, c, d], new_size).ok(),
+        _ => None,
+    };
+    if let Some(straight) = straight {
+        return contour_grid_of(source, density, rings, |uv| straight.forward(uv)).map(|grid| (grid, false));
+    }
+    let (Some(tl), Some(tr), Some(bl)) = (corners[0], corners[1], corners[3]) else {
+        return Err(SurfaceEditError::Mapping(MappingError::NotConvex));
+    };
+    let (across, down) = ([tr[0] - tl[0], tr[1] - tl[1]], [bl[0] - tl[0], bl[1] - tl[1]]);
+    if (across[0] * down[1] - across[1] * down[0]).abs() <= 1e-3 || new_size.iter().any(|side| *side <= 0.0) {
+        return Err(SurfaceEditError::Mapping(MappingError::NotConvex));
+    }
+    contour_grid_of(source, density, rings, |uv| {
+        let (a, b) = (uv[0] / new_size[0], uv[1] / new_size[1]);
+        Some([tl[0] + a * across[0] + b * down[0], tl[1] + a * across[1] + b * down[1]])
+    })
+    .map(|grid| (grid, true))
+}
+
+/// The grid `LayerDoc::set_surface_source` writes when the source of a surface with `grid` /
+/// `mapping` changes from `old` to the NORMALIZED `new`: `grid` unchanged for a quad / mesh or for a
+/// pure box scale (`is_pure_box_scale`); otherwise the contour layout of `new` with the bend reset
+/// (`reset_contour`: the "straight" image of the current box corners, counts clamped to the handle
+/// budget). The ONE rule, public so an editor's live preview of a source edit shows exactly what the
+/// release writes.
+///
+/// # Errors
+/// As `reset_contour` (`Mapping(NotStarShaped)` for a source that is not star-shaped,
+/// `Mapping(LatticeSize)` beyond the handle budget, `Mapping(NotConvex)`, `Mapping(Folded)`).
+pub fn grid_after_source_edit(grid: &SurfaceGrid, mapping: &SurfaceMapping, old: &SurfaceSourceRec, new: &SurfaceSourceRec) -> Result<SurfaceGrid, SurfaceEditError> {
+    grid_after_source_edit_flagged(grid, mapping, old, new).map(|(grid, _)| grid)
+}
+
+/// [`grid_after_source_edit`] plus whether the contour reset used the affine fallback.
+fn grid_after_source_edit_flagged(grid: &SurfaceGrid, mapping: &SurfaceMapping, old: &SurfaceSourceRec, new: &SurfaceSourceRec) -> Result<(SurfaceGrid, bool), SurfaceEditError> {
+    match grid {
+        SurfaceGrid::Contour(current) if !is_pure_box_scale(old, new) => reset_contour(current, mapping, new),
+        other @ (SurfaceGrid::Quad(_) | SurfaceGrid::Mesh(_) | SurfaceGrid::Contour(_)) => Ok((other.clone(), false)),
+    }
 }
 
 /// Maps a source / grid refusal onto the edit error vocabulary.
@@ -124,12 +252,12 @@ pub struct BoundGeometry {
     pub geometry: NodeGeometry,
 }
 
-/// The active surfaces of a page as binding candidates: `(probe data, homography)`.
+/// The active surfaces of a page as binding candidates: `(probe data, usable mapping)`.
 struct ActiveSurface {
     uid: String,
     z: u32,
     outline: Vec<[f32; 2]>,
-    homography: Homography,
+    mapping: SurfaceMapping,
 }
 
 /// Every ACTIVE surface of `page` (usable mapping and outline).
@@ -138,23 +266,76 @@ fn active_surfaces(page: &DocPage) -> Vec<ActiveSurface> {
         .iter()
         .filter_map(|node| {
             let body = node.surface_body()?;
-            let homography = body.active_homography()?;
-            Some(ActiveSurface { uid: node.uid.clone(), z: node.z, outline: body.outline_px.clone(), homography })
+            let mapping = body.active_mapping()?;
+            Some(ActiveSurface { uid: node.uid.clone(), z: node.z, outline: body.outline_px.clone(), mapping })
         })
         .collect()
 }
 
-/// Unbinds every node of `page` bound to `surface_uid`: each keeps its `transform` (the flat
-/// placement a materialization puts there) and drops its materialized mesh. Returns each unbound
-/// node's placement as it was BEFORE (for an undo). Does not bump.
+/// What a layer's binding names, as the dangling-binding rule ([`settle_binding`]) sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::layer_model) enum BindingTarget {
+    /// An active surface of the page: the binding stands.
+    Active,
+    /// A surface of the page this build cannot use (`SurfaceBody::active_mapping` is `None`).
+    Inert,
+    /// No surface of the page has that uid.
+    Gone,
+}
+
+/// The state of surface `surface_uid` among a page's `nodes` (the one classification every
+/// dangling-binding path uses).
+#[must_use]
+pub(in crate::layer_model) fn binding_target(nodes: &[LayerNode], surface_uid: &str) -> BindingTarget {
+    target_of(nodes.iter().find(|n| n.uid == surface_uid).and_then(LayerNode::surface_body).map(|body| body.active_mapping().is_some()))
+}
+
+/// The target of a binding by the surface's reader verdict: `None` no surface of that uid, `Some(true)`
+/// an active one, `Some(false)` an inert one (the page decode passes the verdict it already has).
+#[must_use]
+pub(in crate::layer_model) fn target_of(surface_active: Option<bool>) -> BindingTarget {
+    match surface_active {
+        None => BindingTarget::Gone,
+        Some(true) => BindingTarget::Active,
+        Some(false) => BindingTarget::Inert,
+    }
+}
+
+/// THE dangling-binding rule, shared by the page decode, the re-add of a deleted layer (undo) and
+/// the removal of a surface. For `target`:
+/// - `Active`: nothing changes;
+/// - `Inert`: the binding reads as unbound in memory (it binds nothing) and the geometry is kept —
+///   the save never clears a disk binding to an inert surface (`persist::SurfacesEdit`), so it is
+///   written back verbatim;
+/// - `Gone`: the layer becomes unbound and FLAT at its place: binding and materialized mesh are
+///   dropped, `transform` (the flat placement a materialization puts there) is kept.
+///
+/// Returns the binding taken off the node (`None` for `Active` or an unbound node). Does not bump.
+pub(in crate::layer_model) fn settle_binding(node: &mut LayerNode, target: BindingTarget) -> Option<SurfaceBindingRec> {
+    match target {
+        BindingTarget::Active => None,
+        BindingTarget::Inert => node.surface_binding.take(),
+        BindingTarget::Gone => {
+            let binding = node.surface_binding.take();
+            // Only a bound node's mesh is a materialized cache; an unbound node's mesh is its own.
+            if binding.is_some() {
+                node.deform = None;
+            }
+            binding
+        }
+    }
+}
+
+/// Unbinds every node of `page` bound to `surface_uid` by the dangling-binding rule
+/// ([`settle_binding`], `Gone`: flat at its place, no mesh). Returns each unbound node's placement
+/// as it was BEFORE (for an undo). Does not bump.
 pub(in crate::layer_model) fn unbind_all_from(page: &mut DocPage, surface_uid: &str) -> Vec<BoundGeometry> {
     let mut unbound = Vec::new();
     for node in &mut page.nodes {
         if node.surface_binding.as_ref().is_some_and(|b| b.surface_uid == surface_uid) {
-            unbound.push(BoundGeometry {
-                uid: node.uid.clone(),
-                geometry: NodeGeometry::new(node.transform, node.deform.take()).with_surface_binding(node.surface_binding.take()),
-            });
+            let before = NodeGeometry::new(node.transform, node.deform.clone()).with_surface_binding(node.surface_binding.clone());
+            settle_binding(node, BindingTarget::Gone);
+            unbound.push(BoundGeometry { uid: node.uid.clone(), geometry: before });
         }
     }
     unbound
@@ -177,13 +358,19 @@ impl LayerDoc {
     /// Places raster / text layer `uid` on `page_idx` (the ONE placement entry point of both tabs) and
     /// returns the placement it replaced. Rules, in order:
     /// - `Affine` with an own deform mesh: placed as given, never bound;
-    /// - otherwise the page transform of the intent (for `Uv`: the bound surface's image of `(u, v)`,
-    ///   rotation and scale as given) is probed against the page's active surfaces
-    ///   (`surface::binding::resolve`: footprint intersection, nearest Z, tie -> above);
-    /// - no surface: placed flat at that transform, unbound;
+    /// - otherwise the layer's VISIBLE footprint (`surface::binding::probe_footprint`: warped through
+    ///   the surface it is bound to unless warp is disabled, else the plain footprint of the intent's
+    ///   page transform — for `Uv` the bound surface's image of `(u, v)`, rotation and scale as
+    ///   given) is probed against the page's active surfaces (`surface::binding::resolve`:
+    ///   intersection, nearest Z, tie -> above);
+    /// - no surface: placed flat and unbound at what it SHOWED (`binding::visible_placement`: a
+    ///   warped layer keeps its visible size and rotation at its centre, only the warp disappears;
+    ///   an unbound or warp-disabled one keeps its page transform);
     /// - the surface it is bound to already: the binding keeps its `warp_disabled` and takes the new
     ///   `(u, v)` (the intent's own for `Uv`, the preimage of the centre for `Affine`), rotation and
-    ///   scale; another surface: a fresh binding (`warp_disabled` false);
+    ///   scale as given (the cache convention: flat values); another surface, or a layer that was
+    ///   unbound: a fresh binding (`warp_disabled` false) chosen to keep what it showed
+    ///   (`binding::bind_keeping_visible`);
     /// - the binding is materialized (`surface::materialize`) into `transform` / `deform`. If the
     ///   layer would reach beyond the surface's horizon, an `Affine` intent is placed flat and
     ///   unbound (logged), a `Uv` intent is refused.
@@ -217,7 +404,7 @@ impl LayerDoc {
                     return Err(non_finite());
                 }
                 let surface = previous_surface.ok_or_else(|| PlacementError::NotBound { page: page_idx, uid: uid.to_owned() })?;
-                let [cx, cy] = surface.homography.forward([u, v]).ok_or_else(beyond)?;
+                let [cx, cy] = surface.mapping.forward([u, v]).ok_or_else(beyond)?;
                 (TransformRec { cx, cy, rotation, scale }, None, Some((surface.uid.clone(), [u, v])))
             }
         };
@@ -226,9 +413,30 @@ impl LayerDoc {
             (page_transform, own_mesh, None)
         } else {
             let probes: Vec<SurfaceProbe<'_>> = surfaces.iter().map(|s| SurfaceProbe { uid: &s.uid, z: s.z, outline_px: &s.outline }).collect();
-            let probe = BindingProbe { z: node.z, footprint: footprint_polygon(&page_transform, size) };
+            // A layer bound to an active surface is probed where it is SEEN: its flat placement on
+            // that surface (the intent's own for `Uv`, the centre's preimage for `Affine`) warped
+            // through it, unless warp is disabled (`binding::probe_footprint`).
+            let warped_on = previous_surface.zip(previous.as_ref()).and_then(|(surface, current)| {
+                let flat_binding = match &flat {
+                    Some((_, [u, v])) => Some(SurfaceBindingRec {
+                        surface_uid: surface.uid.clone(),
+                        u: *u,
+                        v: *v,
+                        rotation: page_transform.rotation,
+                        scale: page_transform.scale,
+                        warp_disabled: current.warp_disabled,
+                    }),
+                    None => bind(&surface.mapping, &surface.uid, &page_transform, current.warp_disabled),
+                };
+                flat_binding.map(|binding| (binding, &surface.mapping))
+            });
+            let probe = BindingProbe { z: node.z, footprint: probe_footprint(&page_transform, size, warped_on.as_ref().map(|(binding, mapping)| (binding, *mapping))) };
+            // What the layer shows as a flat page placement (`binding::visible_placement`): kept by
+            // an unbind and carried onto another surface, so neither transition makes it jump. An
+            // unbound layer shows its page transform as is.
+            let visible = warped_on.as_ref().and_then(|(binding, mapping)| visible_placement(binding, mapping)).unwrap_or(page_transform);
             match resolve(&probe, &probes).and_then(|chosen| surfaces.iter().find(|s| s.uid == chosen)) {
-                None => (page_transform, None, None),
+                None => (visible, None, None),
                 Some(surface) => {
                     let same_surface = previous.as_ref().is_some_and(|b| b.surface_uid == surface.uid);
                     let warp_disabled = same_surface && previous.as_ref().is_some_and(|b| b.warp_disabled);
@@ -241,19 +449,23 @@ impl LayerDoc {
                             scale: page_transform.scale,
                             warp_disabled,
                         }),
-                        Some(_) | None => bind(&surface.homography, &surface.uid, &page_transform, warp_disabled),
+                        // Re-placed on its own surface: the cache convention (flat rotation / scale).
+                        Some(_) | None if same_surface => bind(&surface.mapping, &surface.uid, &page_transform, warp_disabled),
+                        // Newly bound (from unbound or another surface): keep what it shows.
+                        // A collapsed mapping there has no similarity: the cache convention (`bind`).
+                        Some(_) | None => bind_keeping_visible(&surface.mapping, &surface.uid, &visible).or_else(|| bind(&surface.mapping, &surface.uid, &visible, false)),
                     };
-                    match binding.map(|b| placement_of(&b, &surface.homography, size).map(|(t, d)| (t, d, b))) {
+                    match binding.map(|b| placement_of(&b, &surface.mapping, size).map(|(t, d)| (t, d, b))) {
                         Some(Ok((t, d, b))) => (t, d, Some(b)),
                         // The flat intent named this very surface: the tab must keep the layer inside
                         // the horizon (it clamps); refuse rather than silently unbinding.
                         Some(Err(_)) | None if flat.as_ref().is_some_and(|(flat_uid, _)| *flat_uid == surface.uid) => return Err(beyond()),
                         Some(Err(_)) | None => {
                             ms_log::runtime_log::log_warn(format!(
-                                "[layer_doc] page {page_idx}: layer '{uid}' reaches beyond the horizon of transformation layer '{}'; placed unbound",
+                                "[layer_doc] page {page_idx}: layer '{uid}' reaches beyond the horizon of transformation layer '{}' (or the mapping has no usable local scale there); placed unbound",
                                 surface.uid
                             ));
-                            (page_transform, None, None)
+                            (visible, None, None)
                         }
                     }
                 }
@@ -333,7 +545,7 @@ impl LayerDoc {
         let surfaces = active_surfaces(page);
         let surface = surfaces.iter().find(|s| s.uid == binding.surface_uid).ok_or_else(not_bound)?;
         adjust(&mut binding);
-        let (transform, deform) = placement_of(&binding, &surface.homography, size)
+        let (transform, deform) = placement_of(&binding, &surface.mapping, size)
             .map_err(|_| PlacementError::BeyondHorizon { page: page_idx, uid: uid.to_owned() })?;
         let geometry = NodeGeometry::new(transform, deform).with_surface_binding(Some(binding));
         self.write_node_geometry(page_idx, uid, geometry).ok_or_else(|| PlacementError::TargetGone { page: page_idx, uid: uid.to_owned() })
@@ -373,7 +585,7 @@ impl LayerDoc {
         let Some(surface) = surfaces.iter().find(|s| s.uid == binding.surface_uid) else {
             return;
         };
-        match placement_of(&binding, &surface.homography, size) {
+        match placement_of(&binding, &surface.mapping, size) {
             Ok((transform, deform)) => {
                 if let Some(node) = self.page_mut(page_idx).and_then(|p| p.nodes.iter_mut().find(|n| n.uid == uid)) {
                     node.transform = transform;
@@ -388,8 +600,8 @@ impl LayerDoc {
     }
 
     /// Adds a transformation layer on top of the page's stack and returns the
-    /// `LayerEditOp::SurfaceLifecycle` (added) to record. The source polygon is normalized (box at
-    /// `(0, 0)`), `uv_size` becomes its box size and the page outline is derived. Binds nothing:
+    /// `LayerEditOp::SurfaceLifecycle` (added) to record. The source shape is normalized (box of its
+    /// shape polygon at `(0, 0)`), `uv_size` becomes its box size and the page outline is derived. Binds nothing:
     /// layers bind at their next placement.
     ///
     /// # Errors
@@ -400,10 +612,10 @@ impl LayerDoc {
         if page.nodes.iter().any(|n| n.uid == spec.uid) {
             return Err(SurfaceEditError::Conflict { page: page_idx, uid: spec.uid });
         }
-        let SurfaceSpec { uid, name, quad_px, source_points, display_px, transform_kind } = spec;
-        let (points, _min, _size) = source::normalize(&source_points).map_err(source_error)?;
+        let SurfaceSpec { uid, name, quad_px, source: shape, display_px, transform_kind } = spec;
+        let (points, _min, _size) = source::normalize(&shape.points, shape.smooth).map_err(source_error)?;
         let display_px = display_px.unwrap_or_else(|| source::default_display_px(&quad_px));
-        let (body, _homography) = source::active_body(quad_px, SurfaceSourceRec { points, display_px }, transform_kind).map_err(source_error)?;
+        let (body, _mapping) = source::active_body(SurfaceGrid::Quad(quad_px), SurfaceSourceRec { points, display_px, smooth: shape.smooth }, transform_kind).map_err(source_error)?;
         let node = LayerNode::new_surface(&uid, &name, true, body);
         if !self.add_node(page_idx, node) {
             return Err(SurfaceEditError::NotResident { page: page_idx });
@@ -484,36 +696,210 @@ impl LayerDoc {
         Ok(())
     }
 
-    /// Moves the GRID of transformation layer `uid` (`quad_px`, page px, clockwise TL, TR, BR, BL):
-    /// the source and `uv_size` are unchanged, the page outline is re-derived and every bound layer
+    /// Replaces the GRID of transformation layer `uid` with `grid` (either mode, any orientation:
+    /// a moved, rotated (`SurfaceGrid::rotated_about`) or reshaped quad / lattice; switching the
+    /// variant switches the mode). The source and `uv_size` are unchanged; a mesh with its interior
+    /// off gets its derived interior; the page outline is re-derived and every bound layer
     /// re-materialized, in one mutation. Returns the `LayerEditOp::SurfaceGeometry` to record.
     /// Bindings do not change (a layer stays bound even when the outline no longer covers it; the
     /// clip then hides it).
     ///
     /// # Errors
-    /// `NotResident`, `TargetGone`, `NotASurface`, `Inert`; `Mapping` / `Outline` for an unusable
-    /// grid; `BoundLayerBeyondHorizon` when a bound layer would reach beyond the new horizon.
-    /// Nothing changed.
-    pub fn set_surface_quad(&mut self, page_idx: usize, uid: &str, quad_px: [[f32; 2]; 4]) -> Result<LayerEditOp, SurfaceEditError> {
+    /// `NotResident`, `TargetGone`, `NotASurface`, `Inert`; `Mapping` for an unusable grid
+    /// (`NotConvex` quad, `LatticeSize` / `Folded` mesh, `NonFinite`), `Outline` for an unusable
+    /// derived outline; `BoundLayerBeyondHorizon` when a bound layer would reach beyond the new
+    /// horizon. Nothing changed.
+    pub fn set_surface_grid(&mut self, page_idx: usize, uid: &str, grid: SurfaceGrid) -> Result<LayerEditOp, SurfaceEditError> {
         let before = self.surface_shape(page_idx, uid)?;
-        let after = SurfaceShape { quad_px, ..before.clone() };
+        let after = SurfaceShape { grid, ..before.clone() };
         self.edit_surface_shape(page_idx, uid, before, after, BoundUpdate::Rematerialize)
     }
 
-    /// Replaces the SOURCE polygon of transformation layer `uid` (shape and / or size; any position:
-    /// it is re-normalized so its box starts at `(0, 0)`, and the display position moves by the box's
-    /// former top-left so the drawn polygon stays in place). `uv_size` becomes the new box size, the
+    /// Moves the perspective GRID of transformation layer `uid` (`quad_px`, page px, clockwise TL,
+    /// TR, BR, BL; any orientation): [`Self::set_surface_grid`] with a quad.
+    ///
+    /// # Errors
+    /// `WrongMode` on a grid-mode surface; otherwise as [`Self::set_surface_grid`]. Nothing changed.
+    pub fn set_surface_quad(&mut self, page_idx: usize, uid: &str, quad_px: [[f32; 2]; 4]) -> Result<LayerEditOp, SurfaceEditError> {
+        let before = self.surface_shape(page_idx, uid)?;
+        if !matches!(before.grid, SurfaceGrid::Quad(_)) {
+            return Err(SurfaceEditError::WrongMode { page: page_idx, uid: uid.to_owned() });
+        }
+        let after = SurfaceShape { grid: SurfaceGrid::Quad(quad_px), ..before.clone() };
+        self.edit_surface_shape(page_idx, uid, before, after, BoundUpdate::Rematerialize)
+    }
+
+    /// Moves the lattice of grid-mode transformation layer `uid`: `points_px` is the FULL lattice
+    /// (row-major `cols × rows`, page px, sizes unchanged). With the interior off, the interior
+    /// points given are ignored and re-derived from the boundary of `points_px`. Otherwise as
+    /// [`Self::set_surface_grid`].
+    ///
+    /// # Errors
+    /// `WrongMode` outside the grid mode, `Mapping(LatticeSize)` for a wrong point count, and as
+    /// [`Self::set_surface_grid`]. Nothing changed.
+    pub fn set_surface_mesh_points(&mut self, page_idx: usize, uid: &str, points_px: Vec<[f32; 2]>) -> Result<LayerEditOp, SurfaceEditError> {
+        let before = self.surface_shape(page_idx, uid)?;
+        let SurfaceGrid::Mesh(current) = &before.grid else {
+            return Err(SurfaceEditError::WrongMode { page: page_idx, uid: uid.to_owned() });
+        };
+        check_lattice_size(current.cols, current.rows, points_px.len()).map_err(SurfaceEditError::Mapping)?;
+        let after = SurfaceShape { grid: SurfaceGrid::Mesh(MeshGrid { points_px, ..current.clone() }), ..before.clone() };
+        self.edit_surface_shape(page_idx, uid, before, after, BoundUpdate::Rematerialize)
+    }
+
+    /// Switches transformation layer `uid` to `mode`. Perspective or contour -> grid: the current
+    /// mapping sampled at a `DEFAULT_MESH_COLS × DEFAULT_MESH_ROWS` lattice with the interior
+    /// `DEFAULT_MESH_INTERIOR` (off: the interior is then the Coons patch of the sampled boundary, so
+    /// a strongly foreshortened quad or a bent contour shifts slightly; a contour's box corners lie
+    /// outside a non-rectangular contour and come from its extrapolation). Grid -> perspective: the
+    /// four lattice corners become the quad; contour -> perspective: the images of the four box
+    /// corners (both LOSSY). Perspective or grid -> contour: the current mapping sampled at the flat
+    /// handles of the source's contour layout (`contour::layout_from_source`, the default density of
+    /// the source kind and `DEFAULT_CONTOUR_RINGS`, lowered to fit `contour::CONTOUR_MAX_HANDLES`), so
+    /// the bend is kept. The current mode: the grid is
+    /// written back unchanged (still one step; the tab calls this only on a change). Otherwise as
+    /// [`Self::set_surface_grid`].
+    ///
+    /// # Errors
+    /// `Mapping(NotConvex)` when the corners make no convex quad or a corner has no image,
+    /// `Mapping(NotStarShaped)` for a contour of a source that is not star-shaped,
+    /// `Mapping(LatticeSize)` for a source with more vertices than the contour handle budget, `Mapping`
+    /// when a sample has no image or the result folds, and as [`Self::set_surface_grid`]. Nothing
+    /// changed.
+    pub fn set_surface_mode(&mut self, page_idx: usize, uid: &str, mode: SurfaceMode) -> Result<LayerEditOp, SurfaceEditError> {
+        let (before, mapping) = self.surface_state(page_idx, uid)?;
+        let grid = match (&before.grid, mode) {
+            (SurfaceGrid::Quad(_) | SurfaceGrid::Contour(_), SurfaceMode::Mesh) => {
+                let points_px = mapping.lattice(DEFAULT_MESH_COLS, DEFAULT_MESH_ROWS).ok_or(SurfaceEditError::Mapping(MappingError::NotConvex))?;
+                SurfaceGrid::Mesh(MeshGrid { cols: DEFAULT_MESH_COLS, rows: DEFAULT_MESH_ROWS, points_px, interior: DEFAULT_MESH_INTERIOR })
+            }
+            (SurfaceGrid::Mesh(mesh), SurfaceMode::Perspective) => {
+                let at = |col: usize, row: usize| mesh.points_px[row * mesh.cols + col];
+                SurfaceGrid::Quad([at(0, 0), at(mesh.cols - 1, 0), at(mesh.cols - 1, mesh.rows - 1), at(0, mesh.rows - 1)])
+            }
+            (SurfaceGrid::Contour(_), SurfaceMode::Perspective) => {
+                let [w, h] = mapping.uv_size();
+                let corner = |uv: [f32; 2]| mapping.forward(uv).ok_or(SurfaceEditError::Mapping(MappingError::NotConvex));
+                SurfaceGrid::Quad([corner([0.0, 0.0])?, corner([w, 0.0])?, corner([w, h])?, corner([0.0, h])?])
+            }
+            (SurfaceGrid::Quad(_) | SurfaceGrid::Mesh(_), SurfaceMode::Contour) => {
+                let (density, rings) = fit_counts(&before.source, ContourDensity::default_for(before.source.smooth), DEFAULT_CONTOUR_RINGS)?;
+                contour_grid_of(&before.source, density, rings, |uv| mapping.forward(uv))?
+            }
+            (current @ SurfaceGrid::Quad(_), SurfaceMode::Perspective)
+            | (current @ SurfaceGrid::Mesh(_), SurfaceMode::Mesh)
+            | (current @ SurfaceGrid::Contour(_), SurfaceMode::Contour) => current.clone(),
+        };
+        let after = SurfaceShape { grid, ..before.clone() };
+        self.edit_surface_shape(page_idx, uid, before, after, BoundUpdate::Rematerialize)
+    }
+
+    /// Changes the lattice size of grid-mode transformation layer `uid` to `cols × rows` (each in
+    /// `mesh::MESH_MIN_SIDE..=mesh::MESH_MAX_SIDE`): the CURRENT mapping is resampled at the new
+    /// lattice (uniform flat parameters, so the four corners stay exactly; the interior flag is
+    /// kept, an off interior re-derived from the resampled boundary). Otherwise as
+    /// [`Self::set_surface_grid`].
+    ///
+    /// # Errors
+    /// `WrongMode` on a perspective surface, `Mapping(LatticeSize)` for a size out of range, and as
+    /// [`Self::set_surface_grid`]. Nothing changed.
+    pub fn set_surface_mesh_size(&mut self, page_idx: usize, uid: &str, cols: usize, rows: usize) -> Result<LayerEditOp, SurfaceEditError> {
+        let (before, mapping) = self.surface_state(page_idx, uid)?;
+        let SurfaceGrid::Mesh(current) = &before.grid else {
+            return Err(SurfaceEditError::WrongMode { page: page_idx, uid: uid.to_owned() });
+        };
+        check_lattice_size(cols, rows, cols.saturating_mul(rows)).map_err(SurfaceEditError::Mapping)?;
+        let points_px = mapping.lattice(cols, rows).ok_or(SurfaceEditError::Mapping(MappingError::Folded))?;
+        let after = SurfaceShape { grid: SurfaceGrid::Mesh(MeshGrid { cols, rows, points_px, interior: current.interior }), ..before.clone() };
+        self.edit_surface_shape(page_idx, uid, before, after, BoundUpdate::Rematerialize)
+    }
+
+    /// Sets whether the interior handles of grid-mode transformation layer `uid` are free. On: the
+    /// current (derived) interior is kept as the start. Off: the interior is re-derived from the
+    /// boundary (`mesh::coons_interior`), which may move the warp. Otherwise as
+    /// [`Self::set_surface_grid`].
+    ///
+    /// # Errors
+    /// `WrongMode` on a perspective surface, and as [`Self::set_surface_grid`]. Nothing changed.
+    pub fn set_surface_mesh_interior(&mut self, page_idx: usize, uid: &str, interior: bool) -> Result<LayerEditOp, SurfaceEditError> {
+        let before = self.surface_shape(page_idx, uid)?;
+        let SurfaceGrid::Mesh(current) = &before.grid else {
+            return Err(SurfaceEditError::WrongMode { page: page_idx, uid: uid.to_owned() });
+        };
+        let after = SurfaceShape { grid: SurfaceGrid::Mesh(MeshGrid { interior, ..current.clone() }), ..before.clone() };
+        self.edit_surface_shape(page_idx, uid, before, after, BoundUpdate::Rematerialize)
+    }
+
+    /// Moves the handles of contour-mode transformation layer `uid`: `points_px` is the FULL handle
+    /// list (`ContourGrid::points_px` order: boundary, inner rings, centre; counts unchanged), the flat
+    /// layout is kept. Otherwise as [`Self::set_surface_grid`] (which takes a whole `SurfaceGrid` and
+    /// serves drags, moves and rotations equally).
+    ///
+    /// # Errors
+    /// `WrongMode` outside the contour mode, `Mapping(LatticeSize)` for a wrong point count,
+    /// `Mapping(Folded)` for a folding grid, and as [`Self::set_surface_grid`]. Nothing changed.
+    pub fn set_surface_contour_points(&mut self, page_idx: usize, uid: &str, points_px: Vec<[f32; 2]>) -> Result<LayerEditOp, SurfaceEditError> {
+        let before = self.surface_shape(page_idx, uid)?;
+        let SurfaceGrid::Contour(current) = &before.grid else {
+            return Err(SurfaceEditError::WrongMode { page: page_idx, uid: uid.to_owned() });
+        };
+        if contour::handle_count(current.ring_len(), current.rings) != Some(points_px.len()) {
+            return Err(SurfaceEditError::Mapping(MappingError::LatticeSize));
+        }
+        let after = SurfaceShape { grid: SurfaceGrid::Contour(ContourGrid { points_px, ..current.clone() }), ..before.clone() };
+        self.edit_surface_shape(page_idx, uid, before, after, BoundUpdate::Rematerialize)
+    }
+
+    /// Changes the handle counts of contour-mode transformation layer `uid`: `density` is the extra
+    /// handles per side of a polygon source (`0..=contour::CONTOUR_MAX_PER_SIDE`) or the handle count of
+    /// a smooth one (`contour::CONTOUR_MIN_COUNT..=contour::CONTOUR_MAX_COUNT`), by the source's kind;
+    /// `rings` the inner rings (`0..=CONTOUR_MAX_RINGS`). The layout is rebuilt from the source and the
+    /// CURRENT mapping is sampled at its flat handles (the bend is kept as far as the new handles can
+    /// hold it). Otherwise as [`Self::set_surface_grid`].
+    ///
+    /// # Errors
+    /// `WrongMode` outside the contour mode, `Mapping(LatticeSize)` for a count out of range or a grid
+    /// above `contour::CONTOUR_MAX_HANDLES` (refused, never clamped: the user chose the counts), and as
+    /// [`Self::set_surface_grid`]. Nothing changed.
+    pub fn set_surface_contour_counts(&mut self, page_idx: usize, uid: &str, density: usize, rings: usize) -> Result<LayerEditOp, SurfaceEditError> {
+        let (before, mapping) = self.surface_state(page_idx, uid)?;
+        if !matches!(before.grid, SurfaceGrid::Contour(_)) {
+            return Err(SurfaceEditError::WrongMode { page: page_idx, uid: uid.to_owned() });
+        }
+        let density = ContourDensity::of(before.source.smooth, density);
+        density.check().map_err(SurfaceEditError::Mapping)?;
+        let grid = contour_grid_of(&before.source, density, rings, |uv| mapping.forward(uv))?;
+        let after = SurfaceShape { grid, ..before.clone() };
+        self.edit_surface_shape(page_idx, uid, before, after, BoundUpdate::Rematerialize)
+    }
+
+    /// Replaces the SOURCE of transformation layer `uid` with `shape` (points and the polygon /
+    /// smooth kind, size; any position: it is re-normalized so its shape box starts at `(0, 0)`, and
+    /// the display position moves by the box's former top-left so the drawn shape stays in place). `uv_size` becomes the new box size, the
     /// page outline is re-derived, and every bound layer keeps its RELATIVE position in the box
     /// (`source::rescale_binding`; rotation and scale unchanged, so a bigger source shows it smaller)
     /// and is re-materialized, in one mutation. Returns the `LayerEditOp::SurfaceGeometry` to record.
+    /// In the contour mode a pure box scale keeps the grid (its layout is normalized); any other change
+    /// of the normalized shape (a vertex added, removed or moved, a preset, a regenerated ellipse)
+    /// rebuilds the contour layout from the new source with the same counts (clamped to the handle
+    /// budget) and RESETS the bend (file header, [`grid_after_source_edit`], the one rule), still one
+    /// step.
     ///
     /// # Errors
-    /// As [`Self::set_surface_quad`], `Outline` for an unusable polygon. Nothing changed.
-    pub fn set_surface_source(&mut self, page_idx: usize, uid: &str, points: &[[f32; 2]]) -> Result<LayerEditOp, SurfaceEditError> {
-        let before = self.surface_shape(page_idx, uid)?;
-        let (points, min, _size) = source::normalize(points).map_err(source_error)?;
+    /// As [`Self::set_surface_quad`], `Outline` for an unusable shape; in the contour mode
+    /// `Mapping(NotStarShaped)` for a source that is not star-shaped. Nothing changed.
+    pub fn set_surface_source(&mut self, page_idx: usize, uid: &str, shape: &source::SourceShape) -> Result<LayerEditOp, SurfaceEditError> {
+        let (before, mapping) = self.surface_state(page_idx, uid)?;
+        let (points, min, _size) = source::normalize(&shape.points, shape.smooth).map_err(source_error)?;
         let display_px = [before.source.display_px[0] + min[0], before.source.display_px[1] + min[1]];
-        let after = SurfaceShape { quad_px: before.quad_px, source: SurfaceSourceRec { points, display_px } };
+        let source = SurfaceSourceRec { points, display_px, smooth: shape.smooth };
+        let (grid, affine_fallback) = grid_after_source_edit_flagged(&before.grid, &mapping, &before.source, &source)?;
+        if affine_fallback {
+            ms_log::runtime_log::log_warn(format!(
+                "[layer_doc] page {page_idx}: transformation layer '{uid}': the box corners' images make no usable quad; the contour grid is reset to their affine image"
+            ));
+        }
+        let after = SurfaceShape { grid, source };
         self.edit_surface_shape(page_idx, uid, before, after, BoundUpdate::RescaleAndRematerialize)
     }
 
@@ -536,17 +922,28 @@ impl LayerDoc {
 
     /// The current shape of ACTIVE surface `uid`.
     fn surface_shape(&self, page_idx: usize, uid: &str) -> Result<SurfaceShape, SurfaceEditError> {
+        self.surface_state(page_idx, uid).map(|(shape, _)| shape)
+    }
+
+    /// The current shape and usable mapping of ACTIVE surface `uid`.
+    fn surface_state(&self, page_idx: usize, uid: &str) -> Result<(SurfaceShape, SurfaceMapping), SurfaceEditError> {
         let page = self.page(page_idx).ok_or(SurfaceEditError::NotResident { page: page_idx })?;
         let node = page.nodes.iter().find(|n| n.uid == uid).ok_or_else(|| SurfaceEditError::TargetGone { page: page_idx, uid: uid.to_owned() })?;
         let body = node.surface_body().ok_or_else(|| SurfaceEditError::NotASurface { page: page_idx, uid: uid.to_owned() })?;
-        body.shape().ok_or_else(|| SurfaceEditError::Inert { page: page_idx, uid: uid.to_owned() })
+        let inert = || SurfaceEditError::Inert { page: page_idx, uid: uid.to_owned() };
+        let mapping = body.active_mapping().ok_or_else(inert)?;
+        let shape = body.shape().ok_or_else(inert)?;
+        Ok((shape, mapping))
     }
 
-    /// The live edit shared by the three shape setters: computes every bound layer's new placement
-    /// first (a refusal changes nothing), then writes the shape and the layers in one bump, and
-    /// returns the op carrying both shapes and the bound layers' placements before / after.
+    /// The live edit shared by the shape setters: makes `after`'s grid canonical (a mesh with its
+    /// interior off gets the derived interior, so the op records what is stored), computes every
+    /// bound layer's new placement first (a refusal changes nothing), then writes the shape and the
+    /// layers in one bump, and returns the op carrying both shapes and the bound layers' placements
+    /// before / after.
     fn edit_surface_shape(&mut self, page_idx: usize, uid: &str, before: SurfaceShape, after: SurfaceShape, update: BoundUpdate) -> Result<LayerEditOp, SurfaceEditError> {
-        let old_size = source::source_size(&before.source.points);
+        let after = SurfaceShape { grid: after.grid.canonical(), source: after.source };
+        let old_size = source::source_size(&before.source.points, before.source.smooth);
         let page = self.page(page_idx).ok_or(SurfaceEditError::NotResident { page: page_idx })?;
         let kind = page
             .nodes
@@ -555,8 +952,8 @@ impl LayerDoc {
             .and_then(LayerNode::surface_body)
             .map(|b| b.transform_kind.clone())
             .ok_or_else(|| SurfaceEditError::TargetGone { page: page_idx, uid: uid.to_owned() })?;
-        let (body, homography) = source::active_body(after.quad_px, after.source.clone(), kind).map_err(source_error)?;
-        let new_size = source::source_size(&after.source.points);
+        let (body, mapping) = source::active_body(after.grid.clone(), after.source.clone(), kind).map_err(source_error)?;
+        let new_size = source::source_size(&after.source.points, after.source.smooth);
         let mut bound_before = Vec::new();
         let mut bound_after = Vec::new();
         if !matches!(update, BoundUpdate::None) {
@@ -571,7 +968,7 @@ impl LayerDoc {
                     BoundUpdate::RescaleAndRematerialize => source::rescale_binding(binding, old_size, new_size),
                     BoundUpdate::Rematerialize | BoundUpdate::None => binding.clone(),
                 };
-                let (transform, deform) = placement_of(&binding, &homography, size)
+                let (transform, deform) = placement_of(&binding, &mapping, size)
                     .map_err(|_| SurfaceEditError::BoundLayerBeyondHorizon { page: page_idx, layer_uid: node.uid.clone() })?;
                 bound_before.push(BoundGeometry {
                     uid: node.uid.clone(),
@@ -620,13 +1017,13 @@ impl LayerDoc {
         let page = self.page(page_idx).ok_or(SurfaceEditError::NotResident { page: page_idx })?;
         let node = page.nodes.iter().find(|n| n.uid == uid).ok_or_else(|| SurfaceEditError::TargetGone { page: page_idx, uid: uid.to_owned() })?;
         let kind = node.surface_body().map(|b| b.transform_kind.clone()).ok_or_else(|| SurfaceEditError::NotASurface { page: page_idx, uid: uid.to_owned() })?;
-        let (body, homography) = source::active_body(shape.quad_px, shape.source.clone(), kind).map_err(source_error)?;
+        let (body, mapping) = source::active_body(shape.grid.clone(), shape.source.clone(), kind).map_err(source_error)?;
         let refitted: Vec<BoundGeometry> = bound
             .iter()
             .filter_map(|entry| {
                 let layer = page.nodes.iter().find(|n| n.uid == entry.uid && !matches!(n.kind, NodeKind::Surface))?;
                 let geometry = match (&entry.geometry.surface_binding, layer.drawn_size()) {
-                    (Some(binding), Some(size)) => match placement_of(binding, &homography, size) {
+                    (Some(binding), Some(size)) => match placement_of(binding, &mapping, size) {
                         Ok((transform, deform)) => NodeGeometry::new(transform, deform).with_surface_binding(Some(binding.clone())),
                         Err(err) => {
                             ms_log::runtime_log::log_warn(format!(

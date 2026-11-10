@@ -8,6 +8,9 @@ text/image overlays and interleaved read-only raster layers on a single page,
 plus the small helpers it relies on for repaint gating, pixel snapping, and
 on-screen visibility clamping.
 
+The fill pass draws a text on a «Векторный» transformation layer from its current page-vector
+product (`surface_vector_draw`, `transform_layer/vector.rs`) instead of its raster mesh.
+
 A layer NEVER changes page by being dragged: a drag clamps at the page's overlay
 bound (`clamp_page_point`) and the layer keeps its `page_idx`.
 
@@ -1476,6 +1479,17 @@ impl TypingTextOverlayLayer {
                     // onto the working mesh). Skipping here avoids double-drawing the static + warped
                     // copies. Falls back to drawing the baked PNG when the preview is not active.
                     if self.vector_transform_preview_active(entry.idx) {
+                        continue;
+                    }
+                    // A text on a «Векторный» transformation layer with a current page render: its
+                    // product at its page rectangle instead of the raster warp (which stays the
+                    // preview during edits and the fallback of a refused render).
+                    if let Some((texture_id, [top_left, bottom_right])) = self.surface_vector_draw(entry.idx) {
+                        // Unclamped: the product may reach off the page (the painter clips it).
+                        let scene = |p: [f32; 2]| Pos2::new(view.image_rect.left() + p[0] * view.zoom, view.image_rect.top() + p[1] * view.zoom);
+                        let (a, b) = (scene(top_left), scene(bottom_right));
+                        let rect_scene = [a, Pos2::new(b.x, a.y), Pos2::new(a.x, b.y), b];
+                        draw_textured_deform_mesh(&painter, texture_id, &rect_scene, 2, 2, composite_step_tint(step.opacity));
                         continue;
                     }
                     draw_textured_deform_mesh(

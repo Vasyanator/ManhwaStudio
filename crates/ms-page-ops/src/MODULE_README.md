@@ -394,15 +394,22 @@ relocated and nothing is silently dropped):
 
 TRANSFORMATION LAYERS (`PageLayers.surfaces`, a side table of the page entry,
 NOT a `tree` node, so a pre-v5 build keeps reading the chapter). Every record
-holds absolute page-pixel `outline_px` and `mapping.quad_px` plus a band `z` on
+holds absolute page-pixel `outline_px` and its grid — `mapping.quad_px` (kind
+`homography`), the row-major lattice `mapping.points_px` (kind `mesh`, with
+`cols`/`rows`/`interior` carried verbatim) or the contour handles
+`mapping.points_px` (kind `contour`, boundary first; its normalized flat
+`flat_uv`/`centre_uv` and `per_side`/`count`/`rings` carried verbatim) — plus a band `z` on
 the page's shared Z axis, and optionally its drawn `source`: flat `points` in
 (u, v) units (their bbox is `mapping.uv_size`, an `ms-models` invariant) and the
 page-pixel `display_px` where that drawing sits. A layer record bound to one
 holds `surface_binding` with SURFACE-LOCAL `u`/`v`, rotation and scale. `json_remap.rs` works on the
 JSON shape only (no `ms-models` dependency):
-- every operation maps `outline_px`, `quad_px` and `source.display_px` through
-  the page's `PlacementMap` (a crop's rotation turns the POINTS, corner order
-  kept, so the homography turns with them; a surface stores no angle). The
+- every operation maps `outline_px`, `quad_px` / `points_px` and
+  `source.display_px` through the page's `PlacementMap` (a crop's rotation
+  turns the POINTS, corner / lattice order kept, so the mapping turns with
+  them; a surface stores no angle). Split and crop route a surface by its
+  outline, then by its grid ring (the quad, the lattice boundary, or the
+  contour's boundary handles). The
   surface-local (u, v) frame — `mapping.uv_size`, `source.points` and
   `surface_binding` `u`/`v`/`scale` —
   changes ONLY under a SCALING placement (a stitch with k != 1), and then by
@@ -441,7 +448,12 @@ indistinguishable from the unwrapped one. Without this every layer would be draw
 unrotated on a rotated page. A record that stored no angle gains one, because
 the readers default a missing angle to zero and zero is no longer correct. A
 placement whose rotation is zero writes nothing at all, which is what keeps a
-stitch and a split byte-identical.
+stitch and a split byte-identical. Exception: a record bound to a surface the
+entry still carries keeps `transform` equal to what the `ms-models` reader
+re-derives from its binding (`materialize::placement_of`) — a warped one turns
+through its surface's turned points and neither angle changes; a
+`warp_disabled` one adds the angle to BOTH `transform.rotation` and
+`surface_binding.rotation`. A dangling binding follows the general rule.
 
 FINE-ANGLE DEGRADATIONS, applied ONLY when `angle_deg != 0.0` and each reported
 as a `runtime_log` warning naming what was degraded:

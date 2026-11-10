@@ -20,7 +20,9 @@ Key structures:
 - GlyphTransform: local->world affine (scale, faux-italic baseline shear,
   rotation, translation), same convention as `PlacedContour`.
 - OutlineKey / OutlineCache: resolution-independent outline cache keyed per
-  faux-bold variant (`faux_bits`, 0 = plain); `OutlineCache` also owns the
+  faux-bold variant (`faux_bits`, 0 = plain) and per flattening tolerance
+  (`tol_bits`, 0 = `DEFAULT_FLATTEN_TOLERANCE_PX`; a finer one only for a page
+  pass's drawn outlines, `OutlineCache::draw_flatten_tolerance`); `OutlineCache` also owns the
   reusable swash `ScaleContext` used on a cache miss and memoizes the per-glyph
   "plain outline has a counter" flag.
 - FauxOutlineParams: quantized (1/64 px) SIGNED faux-bold offset parameters
@@ -57,7 +59,8 @@ correct. Parity with swash's own bottom-left-origin bitmap is verified by
 
 use super::glyph_contour::{ContourAffine, GlyphContour, PlacedContour};
 use super::raster::{RgbaCanvasView, blend_pixel_over};
-use super::types::{AntiAliasingMode, VectorMeshWarp};
+use super::outline_warp::OutlineWarp;
+use super::types::AntiAliasingMode;
 use std::collections::HashMap;
 use std::sync::Arc;
 use zeno::{Command, Fill, Format, Mask, Vector};
@@ -66,7 +69,7 @@ use zeno::{Command, Fill, Format, Mask, Vector};
 ///
 /// Sub-pixel (0.2 px) so flattened polylines are visually indistinguishable
 /// from the true curve at the extracted em size, keeping zeno-vs-swash AA close.
-const DEFAULT_FLATTEN_TOLERANCE_PX: f32 = 0.2;
+pub(crate) const DEFAULT_FLATTEN_TOLERANCE_PX: f32 = 0.2;
 
 /// Hard cap on adaptive bezier subdivision depth.
 ///
@@ -415,6 +418,10 @@ pub(crate) struct OutlineKey {
     em_bits: u32,
     /// Packed faux-bold variant bits (`FauxOutlineParams::key_bits`), `0` = plain.
     faux_bits: u32,
+    /// Bezier flattening tolerance bits; `0` = [`DEFAULT_FLATTEN_TOLERANCE_PX`]
+    /// (every measurement and every ordinary draw), otherwise the `f32` bits of a
+    /// finer DRAW tolerance (a page pass, see [`OutlineCache::draw_flatten_tolerance`]).
+    tol_bits: u32,
 }
 
 impl OutlineKey {
@@ -426,6 +433,31 @@ impl OutlineKey {
             glyph_id,
             em_bits: em_px.to_bits(),
             faux_bits: 0,
+            tol_bits: 0,
+        }
+    }
+
+    /// This key flattened at `tolerance_px` glyph-local px. The default tolerance
+    /// (or a non-finite / non-positive one) keeps the default key, so it shares
+    /// the cached default outline bit for bit.
+    #[must_use]
+    pub(crate) fn with_flatten_tolerance(self, tolerance_px: f32) -> Self {
+        let default = !tolerance_px.is_finite()
+            || tolerance_px <= 0.0
+            || tolerance_px.to_bits() == DEFAULT_FLATTEN_TOLERANCE_PX.to_bits();
+        Self {
+            tol_bits: if default { 0 } else { tolerance_px.to_bits() },
+            ..self
+        }
+    }
+
+    /// The flattening tolerance, glyph-local px, this key's outline is built at.
+    #[must_use]
+    fn flatten_tolerance(self) -> f32 {
+        if self.tol_bits == 0 {
+            DEFAULT_FLATTEN_TOLERANCE_PX
+        } else {
+            f32::from_bits(self.tol_bits)
         }
     }
 
@@ -457,6 +489,10 @@ pub(crate) struct OutlineCache {
     /// Reused swash scaler context; passed by `&mut` into `extract_glyph_outline`
     /// on every cache miss so extraction does not allocate a new context.
     context: swash::scale::ScaleContext,
+    /// Flattening tolerance, glyph-local px, of the outlines a layout path DRAWS
+    /// (`glyph_blit::resolve_draw_outline_for_glyph`); measurements always use
+    /// the default. Finer than the default only in a page pass.
+    draw_flatten_tolerance_px: f32,
 }
 
 impl std::fmt::Debug for OutlineCache {
@@ -482,7 +518,20 @@ impl OutlineCache {
             map: HashMap::new(),
             counters: HashMap::new(),
             context: swash::scale::ScaleContext::new(),
+            draw_flatten_tolerance_px: DEFAULT_FLATTEN_TOLERANCE_PX,
         }
+    }
+
+    /// Set the flattening tolerance of drawn outlines (see
+    /// `outline_warp::draw_flatten_tolerance`). Measurement lookups are unaffected.
+    pub(crate) fn set_draw_flatten_tolerance(&mut self, tolerance_px: f32) {
+        self.draw_flatten_tolerance_px = tolerance_px;
+    }
+
+    /// Flattening tolerance, glyph-local px, of drawn outlines.
+    #[must_use]
+    pub(crate) fn draw_flatten_tolerance(&self) -> f32 {
+        self.draw_flatten_tolerance_px
     }
 
     /// Return the cached outline for `key`, extracting it once on a miss.
@@ -500,7 +549,9 @@ impl OutlineCache {
         if let Some(cached) = self.map.get(&key) {
             return cached.clone();
         }
-        let extracted = extract_glyph_outline(&mut self.context, font, glyph_id, em_px).map(Arc::new);
+        let extracted =
+            extract_glyph_outline(&mut self.context, font, glyph_id, em_px, key.flatten_tolerance())
+                .map(Arc::new);
         self.map.insert(key, extracted.clone());
         extracted
     }
@@ -604,6 +655,8 @@ pub(crate) struct RasterScratch {
     commands: Vec<Command>,
     /// 8-bit coverage mask sized to the current glyph's raster window.
     coverage: Vec<u8>,
+    /// Own-stage points of one subpath, reused by a subdividing (page) warp.
+    warp_inner: Vec<[f32; 2]>,
 }
 
 impl RasterScratch {
@@ -638,7 +691,8 @@ impl RasterScratch {
 /// Uses `swash::scale::Scaler::scale_outline`; swash reports points y-up, and
 /// this function negates y so the result is y-down glyph-local pixels
 /// consistent with `raster.rs`/`glyph_contour.rs`. Quadratics and cubics are
-/// flattened to `DEFAULT_FLATTEN_TOLERANCE_PX`. `context` is a reusable swash
+/// flattened to `tolerance_px` (glyph-local px; every caller but a page pass's
+/// draw passes `DEFAULT_FLATTEN_TOLERANCE_PX`). `context` is a reusable swash
 /// scaler context (owned by `OutlineCache`) so callers do not build a fresh
 /// `ScaleContext` per extraction.
 ///
@@ -651,6 +705,7 @@ pub(crate) fn extract_glyph_outline(
     font: &swash::FontRef,
     glyph_id: u16,
     em_px: f32,
+    tolerance_px: f32,
 ) -> Option<Outline> {
     if !em_px.is_finite() || em_px <= 0.0 {
         return None;
@@ -664,7 +719,7 @@ pub(crate) fn extract_glyph_outline(
 
     let points = outline.points();
     let verbs = outline.verbs();
-    let tol = DEFAULT_FLATTEN_TOLERANCE_PX;
+    let tol = tolerance_px;
 
     let mut subpaths: Vec<Vec<[f32; 2]>> = Vec::new();
     let mut current: Vec<[f32; 2]> = Vec::new();
@@ -1428,293 +1483,18 @@ pub(crate) fn build_aa_lut(mode: AntiAliasingMode) -> [u8; 256] {
     lut
 }
 
-/// Absolute epsilon under which a mesh node is considered coincident with its
-/// identity position. A mesh whose every node is within this of identity is
-/// treated as a no-op so it renders byte-identically to `None`.
-const MESH_IDENTITY_EPS: f32 = 1e-6;
-
-/// Prepared per-render context for applying a [`VectorMeshWarp`] at the
-/// rasterizer vertex seam.
-///
-/// Owns a copy of the mesh nodes plus the normalization box (pre-warp,
-/// pre-global-rotation layout AABB) and the global rotation to peel/reapply.
-/// Build it ONCE per render via [`MeshWarpContext::new`]; it is `None` (so the
-/// caller uses the byte-identical fast path) for an invalid mesh, a degenerate
-/// box, or an identity mesh.
-///
-/// Order at the seam: the incoming `world` point already carries per-glyph
-/// placement AND the global rotation. `warp_world` PEELS the global rotation
-/// (`R^-1` about the centroid) to reach pre-global-rotation layout space, warps
-/// there over `box`, then RE-APPLIES the rotation (`R` about the centroid). When
-/// there is no global rotation the peel/reapply are skipped entirely.
-#[derive(Debug, Clone)]
-pub(crate) struct MeshWarpContext {
-    cols: usize,
-    rows: usize,
-    /// Warped normalized node positions, row-major, `len == cols * rows`.
-    points_norm: Vec<[f32; 2]>,
-    /// Minimum corner of the normalization box in layout space.
-    box_min: [f32; 2],
-    /// Size of the normalization box `[w, h]`; both strictly positive.
-    box_size: [f32; 2],
-    /// Global-rotation pivot (centroid) in layout space.
-    centroid: [f32; 2],
-    /// `cos`/`sin` of the POSITIVE global rotation angle (peel negates `sin`).
-    cos: f32,
-    sin: f32,
-    /// Whether a non-zero global rotation must be peeled/reapplied.
-    has_rotation: bool,
-}
-
-impl MeshWarpContext {
-    /// Build a warp context, or `None` when the warp must be a no-op.
-    ///
-    /// `box_min`/`box_size` are the pre-warp, pre-global-rotation layout AABB
-    /// (`box_size` components must be finite and `> 0`). When the mesh carries
-    /// valid `src_width_px`/`src_height_px`, the normalization box takes that size
-    /// and is CENTRED on the passed box (see the Design B comment in the body), so
-    /// the passed box contributes only its centre. `global_rotation_rad`
-    /// and `centroid` describe the global rotation `R` that the placement pass
-    /// has already baked into each glyph's world transform, so the seam can peel
-    /// it, warp in layout space, and reapply it. Returns `None` for an invalid
-    /// mesh (`cols < 2`, `rows < 2`, or `points_norm.len() != cols*rows`), a
-    /// degenerate/non-finite box, a mesh with any non-finite node, or a mesh that
-    /// equals identity within [`MESH_IDENTITY_EPS`] (all render byte-identically
-    /// to `None`).
-    #[must_use]
-    pub(crate) fn new(
-        warp: &VectorMeshWarp,
-        box_min: [f32; 2],
-        box_size: [f32; 2],
-        global_rotation_rad: f32,
-        centroid: [f32; 2],
-    ) -> Option<Self> {
-        let (cols, rows) = (warp.cols, warp.rows);
-        if cols < 2 || rows < 2 || warp.points_norm.len() != cols.checked_mul(rows)? {
-            return None;
-        }
-        // Design B: honor stored source dims as the normalization-box SIZE when both are valid
-        // (finite and > 0), CENTRED on the passed pre-warp content box. The authoring UI normalizes
-        // handle positions over a footprint of the stored src dims centred on the overlay centre,
-        // and the src dims are the UN-WARPED output image size: the content box grown by the effect
-        // pads and the trim margin (or the vector-lines canvas grown by the effect pads), which the
-        // un-warped image is centred on (within the trim rounding and the asymmetry of a one-sided
-        // effect such as a shadow). Centring the src-dims box on the content-box centre therefore
-        // makes the renderer's box coincide with the box the user edits; keeping the content-box
-        // ORIGIN instead would shift it by the effect pad + trim margin. Absent/0 -> keep the live
-        // pre-warp `box_min`/`box_size` unchanged.
-        let (box_min, box_size) = if warp.src_width_px.is_finite()
-            && warp.src_height_px.is_finite()
-            && warp.src_width_px > 0.0
-            && warp.src_height_px > 0.0
-        {
-            let center = [box_min[0] + box_size[0] * 0.5, box_min[1] + box_size[1] * 0.5];
-            (
-                [center[0] - warp.src_width_px * 0.5, center[1] - warp.src_height_px * 0.5],
-                [warp.src_width_px, warp.src_height_px],
-            )
-        } else {
-            (box_min, box_size)
-        };
-        if !box_size[0].is_finite()
-            || !box_size[1].is_finite()
-            || box_size[0] <= 0.0
-            || box_size[1] <= 0.0
-            || !box_min[0].is_finite()
-            || !box_min[1].is_finite()
-        {
-            return None;
-        }
-        // A non-finite (NaN/inf) node would denormalize into a garbage coverage sample for its cell at
-        // the rasterizer seam, so reject the whole warp and fall back to the byte-identical no-warp path.
-        if warp
-            .points_norm
-            .iter()
-            .any(|p| !p[0].is_finite() || !p[1].is_finite())
-        {
-            return None;
-        }
-        if mesh_is_identity(warp) {
-            return None;
-        }
-        let (sin, cos) = global_rotation_rad.sin_cos();
-        Some(Self {
-            cols,
-            rows,
-            points_norm: warp.points_norm.clone(),
-            box_min,
-            box_size,
-            centroid,
-            cos,
-            sin,
-            has_rotation: global_rotation_rad != 0.0,
-        })
-    }
-
-    /// Warp one layout-space `world` point: peel global rotation, warp over the
-    /// box, reapply global rotation. Never panics (indices are clamped).
-    ///
-    /// `pub(crate)` so the extra-info sampler (`extra_info.rs` via `pipeline/`)
-    /// can warp its per-glyph sample points through the SAME context the
-    /// rasterizer uses, keeping the reported centers aligned with the warped ink.
-    #[must_use]
-    pub(crate) fn warp_world(&self, world: [f32; 2]) -> [f32; 2] {
-        // Peel R^-1 (rotate by -angle about the centroid) to pre-rotation space.
-        let pre = if self.has_rotation {
-            rotate_about(world, self.centroid, self.cos, -self.sin)
-        } else {
-            world
-        };
-        let warped = self.warp_in_box(pre);
-        // Reapply R (rotate by +angle about the centroid).
-        if self.has_rotation {
-            rotate_about(warped, self.centroid, self.cos, self.sin)
-        } else {
-            warped
-        }
-    }
-
-    /// Bilinearly warp a point already in pre-global-rotation layout space.
-    ///
-    /// Normalizes over the box, clamps lattice coordinates into the grid (points
-    /// outside `[0, 1]` clamp to the edge cell), and denormalizes the
-    /// interpolated normalized node value back to layout space.
-    #[must_use]
-    fn warp_in_box(&self, p: [f32; 2]) -> [f32; 2] {
-        let nx = (p[0] - self.box_min[0]) / self.box_size[0];
-        let ny = (p[1] - self.box_min[1]) / self.box_size[1];
-        // Lattice coords, clamped so a point outside the box maps to the edge cell.
-        let gx = (nx * (self.cols - 1) as f32).clamp(0.0, (self.cols - 1) as f32);
-        let gy = (ny * (self.rows - 1) as f32).clamp(0.0, (self.rows - 1) as f32);
-        // Cell base index clamped to the last full cell so the +1 neighbor exists.
-        let j0 = (gx.floor() as usize).min(self.cols - 2);
-        let i0 = (gy.floor() as usize).min(self.rows - 2);
-        let fx = (gx - j0 as f32).clamp(0.0, 1.0);
-        let fy = (gy - i0 as f32).clamp(0.0, 1.0);
-        let p00 = self.points_norm[i0 * self.cols + j0];
-        let p10 = self.points_norm[i0 * self.cols + j0 + 1];
-        let p01 = self.points_norm[(i0 + 1) * self.cols + j0];
-        let p11 = self.points_norm[(i0 + 1) * self.cols + j0 + 1];
-        let wu = lerp(lerp(p00[0], p10[0], fx), lerp(p01[0], p11[0], fx), fy);
-        let wv = lerp(lerp(p00[1], p10[1], fx), lerp(p01[1], p11[1], fx), fy);
-        [
-            self.box_min[0] + wu * self.box_size[0],
-            self.box_min[1] + wv * self.box_size[1],
-        ]
-    }
-
-    /// Placement anchor of the warped render: the CENTRE of the normalization box in
-    /// world (layout) space, carried through the global rotation (rotated about the
-    /// centroid like every other world point), so it is where the un-warped image's
-    /// centre sits.
-    ///
-    /// The caller adds its content->canvas offset and stores the result in
-    /// `RenderedTextImage::warp_anchor`; `render_text_to_image` then pads the finished
-    /// image so this point is the image centre (`raster::center_on_warp_anchor`).
-    #[must_use]
-    pub(crate) fn anchor_world(&self) -> [f32; 2] {
-        let center = [
-            self.box_min[0] + self.box_size[0] * 0.5,
-            self.box_min[1] + self.box_size[1] * 0.5,
-        ];
-        if self.has_rotation {
-            rotate_about(center, self.centroid, self.cos, self.sin)
-        } else {
-            center
-        }
-    }
-
-    /// [`Self::anchor_world`] mapped to canvas pixels by the path's integer
-    /// content->canvas `offset` (the same `[x_offset, y_offset]` its draw pass and
-    /// extra-info `finish` use). The single seam every warp-capable path calls to
-    /// fill `RenderedTextImage::warp_anchor`.
-    #[must_use]
-    pub(crate) fn anchor_in_canvas(&self, offset: [i32; 2]) -> [f32; 2] {
-        let anchor = self.anchor_world();
-        // Canvas offsets are image-pixel magnitudes, far below f32's 2^24
-        // integer-exact range, so the i32->f32 conversion is lossless.
-        [anchor[0] + offset[0] as f32, anchor[1] + offset[1] as f32]
-    }
-
-    /// Invoke `f(x, y)` for the warped+rotated world position of every lattice
-    /// node. Because bilinear interpolation of a cell stays within the AABB of
-    /// its four warped node values (each output coordinate is a convex
-    /// combination of the corner values), the AABB of all these points bounds
-    /// the warped image of the whole box — hence of all glyph ink inside it. The
-    /// caller unions them to grow the canvas so a strong outward warp never
-    /// clips.
-    pub(crate) fn for_each_warped_bound_point(&self, mut f: impl FnMut(f32, f32)) {
-        for node in &self.points_norm {
-            let pre = [
-                self.box_min[0] + node[0] * self.box_size[0],
-                self.box_min[1] + node[1] * self.box_size[1],
-            ];
-            let world = if self.has_rotation {
-                rotate_about(pre, self.centroid, self.cos, self.sin)
-            } else {
-                pre
-            };
-            f(world[0], world[1]);
-        }
-    }
-}
-
-/// Linear interpolation `a + (b - a) * t`.
-#[must_use]
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-/// Rotate `pt` about `center` by the angle whose cosine/sine are `cos`/`sin`.
-///
-/// Standard screen (y-down) matrix `[cos -sin; sin cos]`. Pass a negated `sin`
-/// to rotate by the opposite angle (used to peel the global rotation).
-#[must_use]
-fn rotate_about(pt: [f32; 2], center: [f32; 2], cos: f32, sin: f32) -> [f32; 2] {
-    let dx = pt[0] - center[0];
-    let dy = pt[1] - center[1];
-    [
-        center[0] + dx * cos - dy * sin,
-        center[1] + dx * sin + dy * cos,
-    ]
-}
-
-/// Whether every mesh node coincides with its identity normalized position
-/// within [`MESH_IDENTITY_EPS`], making the warp a no-op.
-///
-/// Node `(i, j)` has identity position `(j/(cols-1), i/(rows-1))`. Assumes
-/// `cols >= 2`, `rows >= 2`, and `points_norm.len() == cols*rows` (checked by
-/// [`MeshWarpContext::new`] before this is called).
-#[must_use]
-fn mesh_is_identity(warp: &VectorMeshWarp) -> bool {
-    let inv_cols = 1.0 / (warp.cols - 1) as f32;
-    let inv_rows = 1.0 / (warp.rows - 1) as f32;
-    for i in 0..warp.rows {
-        for j in 0..warp.cols {
-            let node = warp.points_norm[i * warp.cols + j];
-            let id_x = j as f32 * inv_cols;
-            let id_y = i as f32 * inv_rows;
-            if (node[0] - id_x).abs() > MESH_IDENTITY_EPS
-                || (node[1] - id_y).abs() > MESH_IDENTITY_EPS
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 /// How [`rasterize_outline_into`] tints one glyph: the monochrome colour, the
 /// coverage->alpha transfer table (`build_aa_lut`) and the optional per-render
-/// mesh warp. The table and the warp are built once per render and borrowed.
+/// outline warp. The table and the warp are built once per render and borrowed.
 #[derive(Clone, Copy)]
 pub(crate) struct OutlinePaint<'a> {
     /// Straight-alpha tint; RGB replaces the output colour, A scales coverage.
     pub(crate) color: [u8; 4],
     /// Coverage->alpha transfer table (identity for `AntiAliasingMode::Smooth`).
     pub(crate) aa_lut: &'a [u8; 256],
-    /// Optional layout-space mesh warp; `None` is the byte-identical fast path.
-    pub(crate) warp: Option<&'a MeshWarpContext>,
+    /// Optional per-render outline warp (`outline_warp`); `None` is the
+    /// byte-identical fast path.
+    pub(crate) warp: Option<&'a OutlineWarp<'a>>,
 }
 
 /// Rasterize a transformed glyph outline into a straight-alpha RGBA8 canvas.
@@ -1749,9 +1529,11 @@ pub(crate) struct OutlinePaint<'a> {
 /// `paint.warp` optionally deforms each vertex AFTER `transform` (which already
 /// carries per-glyph placement and any global rotation) but BEFORE the mapping
 /// to canvas pixels: `world` is peeled of the global rotation, warped in
-/// pre-global-rotation layout space, and re-rotated (see [`MeshWarpContext`]).
-/// `None` keeps the vertex path byte-for-byte identical to the un-warped
-/// renderer (no extra float work runs).
+/// pre-global-rotation layout space, and re-rotated (see [`OutlineWarp`]).
+/// A chain with a page stage (`OutlineWarp::subdivides`) instead walks each
+/// closed subpath through `OutlineWarp::warp_polygon`, which subdivides every
+/// edge so it bends with the page warp. `None` keeps the vertex path
+/// byte-for-byte identical to the un-warped renderer (no extra float work runs).
 pub(crate) fn rasterize_outline_into(
     scratch: &mut RasterScratch,
     canvas: &mut RgbaCanvasView<'_>,
@@ -1793,13 +1575,40 @@ pub(crate) fn rasterize_outline_into(
     let mut max = [f32::NEG_INFINITY, f32::NEG_INFINITY];
     for subpath in &outline.subpaths {
         let mut world_pts = scratch.take_subpath();
+        if let Some(ctx) = warp.filter(|ctx| ctx.subdivides()) {
+            // Page pass: every edge (closing one included) is subdivided so a long
+            // straight segment bends with the outer warp; see
+            // `OutlineWarp::warp_polygon`.
+            let mut inner = std::mem::take(&mut scratch.warp_inner);
+            ctx.warp_polygon(
+                subpath.iter().map(|&local| transform.apply(local, cos, sin)),
+                &mut inner,
+                |world| {
+                    let cx = world[0] - origin_x;
+                    let cy = world[1] - origin_y;
+                    min[0] = min[0].min(cx);
+                    min[1] = min[1].min(cy);
+                    max[0] = max[0].max(cx);
+                    max[1] = max[1].max(cy);
+                    world_pts.push([cx, cy]);
+                },
+            );
+            scratch.warp_inner = inner;
+            if world_pts.is_empty() {
+                scratch.subpath_pool.push(world_pts);
+            } else {
+                scratch.canvas_subpaths.push(world_pts);
+            }
+            continue;
+        }
         for &local in subpath {
             let placed = transform.apply(local, cos, sin);
-            // Optional mesh warp deforms the placed vertex in layout space
+            // Optional outline warp deforms the placed vertex in layout space
             // (peel global rotation -> warp -> reapply); `None` is a no-op that
-            // keeps this the byte-identical fast path.
+            // keeps this the byte-identical fast path. Only vertices move: the
+            // flattened segments are not subdivided (see `outline_warp`).
             let world = match warp {
-                Some(ctx) => ctx.warp_world(placed),
+                Some(ctx) => ctx.warp_point(placed),
                 None => placed,
             };
             let cx = world[0] - origin_x;
@@ -2020,7 +1829,7 @@ mod tests {
     /// to reuse the context across calls, unlike `OutlineCache`.
     fn extract_outline(font: &swash::FontRef, glyph_id: u16, em_px: f32) -> Option<Outline> {
         let mut ctx = swash::scale::ScaleContext::new();
-        extract_glyph_outline(&mut ctx, font, glyph_id, em_px)
+        extract_glyph_outline(&mut ctx, font, glyph_id, em_px, DEFAULT_FLATTEN_TOLERANCE_PX)
     }
 
     /// Load the shared Latin+Cyrillic test face bytes.
@@ -2740,162 +2549,6 @@ mod tests {
         }
     }
 
-    /// Build a `cols x rows` identity mesh (every node at its identity position).
-    ///
-    /// `src_*` are left at `0.0` so these helpers exercise the LIVE pre-warp-bounds
-    /// normalization path (the passed `box_size`); the explicit-src-dims Design B
-    /// path is covered separately by `mesh_context_honors_explicit_src_dims`.
-    fn identity_mesh(cols: usize, rows: usize) -> VectorMeshWarp {
-        let mut points_norm = Vec::with_capacity(cols * rows);
-        for i in 0..rows {
-            for j in 0..cols {
-                points_norm.push([j as f32 / (cols - 1) as f32, i as f32 / (rows - 1) as f32]);
-            }
-        }
-        VectorMeshWarp {
-            cols,
-            rows,
-            src_width_px: 0.0,
-            src_height_px: 0.0,
-            points_norm,
-        }
-    }
-
-    /// Build a mesh whose every node is shifted from identity by a constant
-    /// normalized offset `dn` (a pure translation-equivalent mesh).
-    fn translation_mesh(cols: usize, rows: usize, dn: [f32; 2]) -> VectorMeshWarp {
-        let mut warp = identity_mesh(cols, rows);
-        for node in &mut warp.points_norm {
-            node[0] += dn[0];
-            node[1] += dn[1];
-        }
-        warp
-    }
-
-    #[test]
-    fn mesh_context_is_none_for_identity_and_invalid() {
-        // Identity mesh -> no-op (None) so it renders byte-identically to no warp.
-        let identity = identity_mesh(13, 13);
-        assert!(
-            MeshWarpContext::new(&identity, [0.0, 0.0], [100.0, 80.0], 0.0, [0.0, 0.0]).is_none(),
-            "identity mesh must produce a None (no-op) context"
-        );
-        // Degenerate box -> None.
-        let shifted = translation_mesh(13, 13, [0.1, 0.0]);
-        assert!(
-            MeshWarpContext::new(&shifted, [0.0, 0.0], [0.0, 80.0], 0.0, [0.0, 0.0]).is_none(),
-            "zero-width box must produce None"
-        );
-        // Wrong point count / too few columns -> None.
-        let bad_len = VectorMeshWarp {
-            cols: 3,
-            rows: 3,
-            src_width_px: 10.0,
-            src_height_px: 10.0,
-            points_norm: vec![[0.0, 0.0]; 8],
-        };
-        assert!(MeshWarpContext::new(&bad_len, [0.0, 0.0], [10.0, 10.0], 0.0, [0.0, 0.0]).is_none());
-    }
-
-    #[test]
-    fn mesh_context_is_none_for_non_finite_node() {
-        // A NaN node would inject garbage coverage into its cell -> reject the whole warp.
-        let mut nan_node = translation_mesh(13, 13, [0.1, 0.0]);
-        nan_node.points_norm[42][0] = f32::NAN;
-        assert!(
-            MeshWarpContext::new(&nan_node, [0.0, 0.0], [100.0, 80.0], 0.0, [0.0, 0.0]).is_none(),
-            "a NaN node must produce a None (no-op) context"
-        );
-        // An infinite node in the other axis is rejected the same way.
-        let mut inf_node = translation_mesh(13, 13, [0.0, 0.1]);
-        inf_node.points_norm[7][1] = f32::INFINITY;
-        assert!(
-            MeshWarpContext::new(&inf_node, [0.0, 0.0], [100.0, 80.0], 0.0, [0.0, 0.0]).is_none(),
-            "an infinite node must produce a None (no-op) context"
-        );
-    }
-
-    #[test]
-    fn warp_translation_mesh_shifts_points_uniformly() {
-        // A pure translation mesh must map every interior point by a constant
-        // world offset `dn * box_size` (bilinear reproduces the linear coordinate
-        // plus the constant node offset), leaving relative geometry unchanged.
-        let dn = [0.1, -0.2];
-        let warp = translation_mesh(5, 5, dn);
-        let box_min = [5.0, 7.0];
-        let box_size = [40.0, 20.0];
-        let ctx = MeshWarpContext::new(&warp, box_min, box_size, 0.0, [0.0, 0.0])
-            .expect("translation mesh is active (non-identity)");
-        let expected = [dn[0] * box_size[0], dn[1] * box_size[1]];
-        for p in [[15.0, 12.0], [40.0, 20.0], [6.0, 26.0]] {
-            let w = ctx.warp_world(p);
-            assert!(
-                (w[0] - (p[0] + expected[0])).abs() < 1e-3,
-                "x shift mismatch at {p:?}: got {w:?}"
-            );
-            assert!(
-                (w[1] - (p[1] + expected[1])).abs() < 1e-3,
-                "y shift mismatch at {p:?}: got {w:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn warp_clamps_points_outside_the_box_to_the_edge() {
-        // Points far outside the box clamp to the edge cell (no extrapolation), so
-        // two different far-left points map to the same warped x.
-        let warp = translation_mesh(4, 4, [0.15, 0.05]);
-        let box_min = [0.0, 0.0];
-        let box_size = [100.0, 100.0];
-        let ctx = MeshWarpContext::new(&warp, box_min, box_size, 0.0, [0.0, 0.0]).expect("active");
-        let a = ctx.warp_world([-500.0, 50.0]);
-        let b = ctx.warp_world([-50.0, 50.0]);
-        assert!(
-            (a[0] - b[0]).abs() < 1e-3,
-            "far-left points must clamp to the same edge x: {a:?} vs {b:?}"
-        );
-    }
-
-    #[test]
-    fn mesh_context_honors_explicit_src_dims() {
-        // Design B: a mesh carrying valid src_width/height_px normalizes over THOSE dims (as the box
-        // SIZE), centred on the passed content box — regardless of the live `box_size` passed by the
-        // caller. A pure translation mesh then shifts every point by `dn * src_dims`.
-        let dn = [0.1, -0.2];
-        let mut warp = translation_mesh(5, 5, dn);
-        warp.src_width_px = 100.0;
-        warp.src_height_px = 80.0;
-        let box_min = [5.0, 7.0];
-        // Deliberately different from the src dims: the override must win.
-        let live_box = [40.0, 20.0];
-        let ctx = MeshWarpContext::new(&warp, box_min, live_box, 0.0, [0.0, 0.0])
-            .expect("translation mesh is active (non-identity)");
-        assert_eq!(
-            ctx.box_size,
-            [100.0, 80.0],
-            "explicit src dims must override the live box size"
-        );
-        // Content box centre (25, 17) -> src-dims box min (25 - 50, 17 - 40).
-        assert_eq!(
-            ctx.box_min,
-            [-25.0, -23.0],
-            "the src-dims box must be centred on the passed content box"
-        );
-        assert_eq!(ctx.anchor_world(), [25.0, 17.0], "anchor is the content-box centre");
-        assert_eq!(ctx.anchor_in_canvas([3, -2]), [28.0, 15.0], "canvas anchor adds the offset");
-        let expected = [dn[0] * 100.0, dn[1] * 80.0];
-        let p = [20.0, 15.0];
-        let w = ctx.warp_world(p);
-        assert!(
-            (w[0] - (p[0] + expected[0])).abs() < 1e-3,
-            "x shift must use src dims: got {w:?}"
-        );
-        assert!(
-            (w[1] - (p[1] + expected[1])).abs() < 1e-3,
-            "y shift must use src dims: got {w:?}"
-        );
-    }
-
     /// Build an outline directly from rings (test-only; NonZero fill).
     fn outline_from_rings(rings: Vec<Vec<[f32; 2]>>) -> Outline {
         Outline::from_subpaths(rings, FillRule::NonZero).expect("non-empty outline")
@@ -3433,24 +3086,52 @@ mod tests {
         assert!((ring[1][0] - 15.0).abs() < 1e-5);
     }
 
+    /// Largest distance, px, from a densely flattened reference curve of glyph
+    /// `ch` (em 36) to the same glyph flattened at `tolerance_px`, through an
+    /// `OutlineCache` keyed at that tolerance.
+    fn max_chord_deviation(ch: char, tolerance_px: f32) -> f32 {
+        let bytes = load_test_font_bytes();
+        let font = swash::FontRef::from_index(&bytes, 0).expect("test font parses");
+        let gid = glyph_for_char(&font, ch);
+        let mut cache = OutlineCache::new();
+        let key = OutlineKey::new(1, gid, 36.0);
+        let reference = cache
+            .get_or_extract(key.with_flatten_tolerance(0.001), &font, gid, 36.0)
+            .expect("reference outline");
+        let coarse = cache
+            .get_or_extract(key.with_flatten_tolerance(tolerance_px), &font, gid, 36.0)
+            .expect("outline");
+        assert_eq!(reference.subpaths.len(), coarse.subpaths.len(), "same contours");
+        let mut worst = 0.0f32;
+        for (dense, poly) in reference.subpaths.iter().zip(&coarse.subpaths) {
+            let mut closed = poly.clone();
+            closed.push(poly[0]);
+            for &p in dense {
+                worst = worst.max(dist_to_polyline(p, &closed));
+            }
+        }
+        worst
+    }
+
     #[test]
-    fn warp_bound_points_grow_with_outward_corner() {
-        // Pushing the bottom-right node outward must move at least one warped
-        // bound point beyond the box's far corner, so the canvas-growth pass sees
-        // a larger extent than the identity box.
-        let mut warp = identity_mesh(3, 3);
-        let last = warp.points_norm.len() - 1;
-        warp.points_norm[last] = [1.4, 1.4];
-        let box_min = [0.0, 0.0];
-        let box_size = [50.0, 50.0];
-        let ctx = MeshWarpContext::new(&warp, box_min, box_size, 0.0, [0.0, 0.0]).expect("active");
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        ctx.for_each_warped_bound_point(|x, y| {
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-        });
-        assert!(max_x > 50.0, "warped extent must exceed the box width, got {max_x}");
-        assert!(max_y > 50.0, "warped extent must exceed the box height, got {max_y}");
+    fn page_draw_tolerance_keeps_page_chord_error_small_at_4x() {
+        // A 4x page magnification multiplies the chord error of the flattened
+        // curves by 4. At the default tolerance that is visible facetting; at the
+        // page pass's draw tolerance (default / 4) it stays <= ~0.25 page px.
+        let default = max_chord_deviation('O', DEFAULT_FLATTEN_TOLERANCE_PX);
+        assert!(default * 4.0 > 0.25, "the default chord error ({default}) x4 should exceed 0.25");
+        let fine = max_chord_deviation('O', DEFAULT_FLATTEN_TOLERANCE_PX / 4.0);
+        assert!(fine * 4.0 <= 0.25, "page chord error {} px at 4x", fine * 4.0);
+    }
+
+    #[test]
+    fn default_tolerance_key_is_the_plain_key() {
+        // Ordinary renders and measurements share one cached outline: the
+        // default tolerance (and an invalid one) must not change the key.
+        let key = OutlineKey::new(7, 42, 36.0);
+        assert_eq!(key.with_flatten_tolerance(DEFAULT_FLATTEN_TOLERANCE_PX), key);
+        assert_eq!(key.with_flatten_tolerance(f32::NAN), key);
+        assert_eq!(key.with_flatten_tolerance(0.0), key);
+        assert_ne!(key.with_flatten_tolerance(0.05), key);
     }
 }

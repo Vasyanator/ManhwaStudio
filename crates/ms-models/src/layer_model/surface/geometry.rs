@@ -11,7 +11,8 @@ Key functions: `validate_outline`, `point_in_polygon`, `segments_intersect`, `po
 
 Notes:
 Pure and allocation-free except where noted. The validity check is O(n²) in the vertex count; an
-outline has a handful to a few dozen vertices.
+outline has a handful to a few hundred vertices (a smooth source's flattened curve: its control
+points × `source::SMOOTH_SAMPLES_PER_SEGMENT`).
 */
 
 /// An outline area (px²) at or below this is degenerate (all points on a line or coincident).

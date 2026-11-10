@@ -196,7 +196,7 @@ impl TypingTextOverlayLayer {
         let outline = self
             .transform_layers
             .surface(page_idx, &binding.surface_uid)
-            .filter(|surface| surface.homography.is_some())
+            .filter(|surface| surface.active_mapping.is_some())
             .map(|surface| surface.outline_px.clone())?;
         let page_size = self.page_size_px(page_idx);
         self.transform_layers.coverage.get_or_compute(page_idx, &binding.surface_uid, &outline, page_size)
@@ -209,7 +209,7 @@ impl TypingTextOverlayLayer {
         self.transform_layers
             .page_surfaces(page_idx)
             .iter()
-            .filter(|surface| surface.homography.is_some())
+            .filter(|surface| surface.active_mapping.is_some())
             .map(|surface| (surface.uid.clone(), Arc::new(ExportSurfaceClip::new(surface.outline_px.clone()))))
             .collect()
     }

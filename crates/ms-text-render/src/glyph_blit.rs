@@ -19,6 +19,8 @@ Key functions:
   public numeric accessor) to key the `OutlineCache`.
 - resolve_outline_for_glyph: per-render cached outline lookup for a laid-out
   glyph at its shaped em size, per faux-bold variant (`FauxOutlineParams`).
+- resolve_draw_outline_for_glyph: the same lookup for an outline a path DRAWS,
+  at the cache's draw flatten tolerance (finer only in a page pass).
 - glyph_outline_has_counter: whether the glyph's PLAIN outline bounds a hole
   (drives the faux-bold counter compensation of advance and bounds padding).
 - glyph_needs_bitmap_fallback: distinguishes "no outline at all" (blit the
@@ -39,7 +41,9 @@ per-glyph scale is applied later as a transform, never baked into the outline.
 */
 
 use super::pipeline::GlyphScaleSettings;
-use super::vector::{FauxOutlineParams, GlyphTransform, Outline, OutlineCache, OutlineKey};
+use super::vector::{
+    DEFAULT_FLATTEN_TOLERANCE_PX, FauxOutlineParams, GlyphTransform, Outline, OutlineCache, OutlineKey,
+};
 use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, LayoutGlyph, PhysicalGlyph};
 use std::sync::Arc;
 
@@ -112,11 +116,40 @@ pub(crate) fn resolve_outline_for_glyph(
     glyph: &LayoutGlyph,
     faux: Option<FauxOutlineParams>,
 ) -> Option<Arc<Outline>> {
+    resolve_outline_at(font_system, outline_cache, glyph, faux, DEFAULT_FLATTEN_TOLERANCE_PX)
+}
+
+/// [`resolve_outline_for_glyph`] for an outline a layout path DRAWS: flattened at
+/// the cache's draw tolerance (`OutlineCache::draw_flatten_tolerance`), which is
+/// the default — the very same cached outline — except in a page pass, where the
+/// outer warp magnifies curves and they are flattened finer. Never use it for a
+/// measurement (advances, ink profiles, clearances): those must stay identical
+/// between the plain and the page pass.
+#[must_use]
+pub(crate) fn resolve_draw_outline_for_glyph(
+    font_system: &mut FontSystem,
+    outline_cache: &mut OutlineCache,
+    glyph: &LayoutGlyph,
+    faux: Option<FauxOutlineParams>,
+) -> Option<Arc<Outline>> {
+    let tolerance_px = outline_cache.draw_flatten_tolerance();
+    resolve_outline_at(font_system, outline_cache, glyph, faux, tolerance_px)
+}
+
+/// The one cached-outline lookup behind both resolvers, flattened at
+/// `tolerance_px` (the default tolerance maps to the default cache key).
+fn resolve_outline_at(
+    font_system: &mut FontSystem,
+    outline_cache: &mut OutlineCache,
+    glyph: &LayoutGlyph,
+    faux: Option<FauxOutlineParams>,
+    tolerance_px: f32,
+) -> Option<Arc<Outline>> {
     let font_id = glyph.font_id;
     let glyph_id = glyph.glyph_id;
     let em_px = glyph.font_size;
     let font = font_system.get_font(font_id, glyph.font_weight)?;
-    let key = OutlineKey::new(hash_font_id(font_id), glyph_id, em_px);
+    let key = OutlineKey::new(hash_font_id(font_id), glyph_id, em_px).with_flatten_tolerance(tolerance_px);
     outline_cache.get_or_extract_with_faux(key, &font.as_swash(), glyph_id, em_px, faux)
 }
 

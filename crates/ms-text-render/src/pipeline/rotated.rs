@@ -20,16 +20,15 @@ use crate::extra_info::ExtraInfoAccumulator;
 use crate::inline_styles::InlineGlyphOffset;
 use crate::glyph_blit::{
     GlyphBox, glyph_needs_bitmap_fallback, glyph_outline_transform, glyph_subpixel_offset,
-    raster_physical, resolve_outline_for_glyph,
+    raster_physical, resolve_draw_outline_for_glyph,
 };
 use crate::raster::{
     PixelBounds, RgbaCanvasView, RgbaView, RigidPlacement, RotatedGlyphPose, RotatedRect,
     build_glyph_rgba_buffer, draw_rotated_scaled_glyph_rgba, include_rotated_rect_bounds,
     is_cancelled, rotate_placements_about_centroid,
 };
-use crate::vector::{
-    MeshWarpContext, OutlinePaint, RasterScratch, build_aa_lut, rasterize_outline_into,
-};
+use crate::outline_warp::{OutlineWarp, WarpFrame, draw_flatten_tolerance};
+use crate::vector::{OutlinePaint, RasterScratch, build_aa_lut, rasterize_outline_into};
 use crate::types::{FontFallbackReport, RenderedTextImage};
 use cosmic_text::{Buffer, FontSystem, LayoutGlyph};
 use std::sync::Arc;
@@ -114,7 +113,7 @@ fn build_rotated_placement(
     let src_left = (physical.x + image.placement.left) as f32;
     let src_top = (physical.y - image.placement.top) as f32;
     let subpixel = glyph_subpixel_offset(physical.cache_key);
-    let outline = resolve_outline_for_glyph(font_system, &mut caches.outlines, glyph, faux.bold);
+    let outline = resolve_draw_outline_for_glyph(font_system, &mut caches.outlines, glyph, faux.bold);
     // Build the bitmap RGBA for any outline-less glyph fallback: real color glyphs
     // and monochrome embedded-bitmap / sbix / CBDT-mono glyphs alike (the zero-size
     // skip above already filtered spaces). A glyph whose outline was CONSUMED by a
@@ -251,11 +250,15 @@ pub(super) fn render_horizontal_rotated(
         font_size_px,
         ..
     } = shaping.pen;
+    let page_stage = shaping.page_stage;
     let width_px = params.width_px.max(1);
     let global_rotation_deg = params.global_rotation_deg;
     // Per-render swash / outline / optical ink-contour caches: each glyph is
     // extracted at most once per cache.
     let mut caches = GlyphCaches::new();
+    // Drawn outlines are flattened finer when a page stage magnifies them;
+    // measurements keep the default (`outline_warp::draw_flatten_tolerance`).
+    caches.outlines.set_draw_flatten_tolerance(draw_flatten_tolerance(page_stage));
     // Reused per-glyph rasterizer buffers for the draw pass (see `RasterScratch`).
     let mut raster_scratch = RasterScratch::new();
     // Coverage->alpha transfer table for the selected AA mode, built once per render.
@@ -451,7 +454,7 @@ pub(super) fn render_horizontal_rotated(
     } else {
         0.0
     };
-    let warp_ctx = params.raster_transform.as_ref().and_then(|warp| {
+    let warp_ctx = if OutlineWarp::is_requested(params, page_stage) {
         let mut pre_box = PixelBounds::empty();
         let mut sum_x = 0.0f32;
         let mut sum_y = 0.0f32;
@@ -470,18 +473,17 @@ pub(super) fn render_horizontal_rotated(
             sum_x += placement.center_x;
             sum_y += placement.center_y;
         }
-        if !pre_box.initialized || placements.is_empty() {
-            return None;
-        }
-        let count = placements.len() as f32;
-        let centroid = [sum_x / count, sum_y / count];
-        let box_min = [pre_box.min_x as f32, pre_box.min_y as f32];
-        let box_size = [
-            (pre_box.max_x - pre_box.min_x) as f32,
-            (pre_box.max_y - pre_box.min_y) as f32,
-        ];
-        MeshWarpContext::new(warp, box_min, box_size, global_rotation_rad, centroid)
-    });
+        // An empty placement list has no centroid (and an uninitialized box).
+        let frame = (!placements.is_empty())
+            .then(|| {
+                let count = placements.len() as f32;
+                [sum_x / count, sum_y / count]
+            })
+            .and_then(|centroid| WarpFrame::from_bounds(&pre_box, global_rotation_rad, centroid));
+        OutlineWarp::for_params(params, page_stage, frame)
+    } else {
+        None
+    };
 
     // Глобальный поворот: жёстко вращаем ВСЕ размещения вокруг центроида всей
     // раскладки. Делается после групповых поворотов и ДО расчёта bbox/размера
@@ -508,7 +510,7 @@ pub(super) fn render_horizontal_rotated(
     // Grow the canvas to the warped extent (peel->warp->reapply of the lattice
     // nodes) so a strong outward warp never clips. No-op for `None`/identity.
     if let Some(ctx) = warp_ctx.as_ref() {
-        ctx.for_each_warped_bound_point(|x, y| bounds.include_point(x, y));
+        ctx.grow_bounds(&mut bounds);
     }
     if !bounds.initialized {
         return Ok(RenderedTextImage::transparent(
@@ -548,7 +550,7 @@ pub(super) fn render_horizontal_rotated(
             );
         }
         if let Some(ctx) = warp_ctx.as_ref() {
-            extra_acc.map_points(|point| ctx.warp_world(point));
+            extra_acc.map_points(|point| ctx.warp_point(point));
         }
     }
     let extra = extra_acc.finish(x_offset as f32, y_offset as f32);
@@ -601,6 +603,10 @@ pub(super) fn render_horizontal_rotated(
         if !placement.draws_ink() {
             continue;
         }
+        // A page pass cannot warp a bitmap: report it (the page render refuses).
+        if let Some(warp) = warp_ctx.as_ref() {
+            warp.note_unwarped_bitmap(placement.glyph_rgba.as_slice());
+        }
         // No fillable outline: blit the fallback bitmap for any outline-less glyph
         // (real color glyph or a monochrome embedded-bitmap glyph).
         let mut canvas = RgbaCanvasView {
@@ -638,7 +644,10 @@ pub(super) fn render_horizontal_rotated(
         font_fallbacks: FontFallbackReport::default(),
         // Centre of the warp box in canvas px (`None` without an active warp);
         // `render_text_to_image` pads the finished image around it.
-        warp_anchor: warp_ctx.as_ref().map(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
+        warp_anchor: warp_ctx.as_ref().and_then(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
+        // Where layout point (0, 0) lands on this canvas; trim, effects and the
+        // exit pad move it (`render_text_to_page` reads the plain render's value).
+        layout_origin: Some([x_offset, y_offset]),
     })
 }
 

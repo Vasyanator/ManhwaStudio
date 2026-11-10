@@ -9,8 +9,9 @@ Key functions:
 - `draw_effects_editor()`, `apply_effects_to_raster()`: start a render (latest-wins via
   `pending_raster_effects`).
 - `PsRasterEffectsJob::run()`: the worker-thread render.
-- `poll_ps_raster_effects_jobs()`, `apply_ps_raster_effects_result()`: recenter, doc routing,
-  reversible persist.
+- `poll_ps_raster_effects_jobs()`, `apply_ps_raster_effects_result()`: recenter (unbound rasters;
+  a raster bound to a transformation layer goes through `LayerDoc::set_effects` instead), doc
+  routing, reversible persist.
 - `effects_recenter_offset()`, `bake_raster()`, `apply_text_layer_op()`.
 
 Notes:
@@ -216,9 +217,12 @@ impl PsEditorTabState {
     }
 
     /// GUI-side apply step for a completed raster-effects render (mirrors the typing tab's
-    /// `poll_raster_effects_jobs` body). Performs the recenter anchoring, routes the swap to the
-    /// shared doc, persists the chain reversibly (base PNG untouched), and drops the layer's GPU
-    /// cache so the new display re-uploads. No long work, no decode, no held lock across a worker.
+    /// `poll_raster_effects_jobs` body). Performs the recenter anchoring (an UNBOUND raster only; a
+    /// raster bound to a transformation layer keeps its binding and is re-materialized for its new
+    /// size by `LayerDoc::set_effects`), routes the swap to the shared doc, persists the chain
+    /// reversibly (base PNG untouched; a bound raster's geometry rides along, see
+    /// `LayerDoc::enqueue_raster_effects`), and drops the layer's GPU cache so the new display
+    /// re-uploads. No long work, no decode, no held lock across a worker.
     pub(crate) fn apply_ps_raster_effects_result(
         &mut self,
         result: PsRasterEffectsResult,
@@ -268,6 +272,29 @@ impl PsEditorTabState {
         // The RAW→effects base snapshot is keyed on the doc node's own effects state (`e.is_empty()`)
         // below, the authoritative trigger — the same rule the original synchronous path used.
         self.edit_doc_node(page_idx, |doc| {
+            // A raster bound to a transformation layer is placed by its binding: no affine re-centre
+            // (its `transform` is the binding's cache), and `set_effects` re-materializes it for the
+            // new drawn size with the binding kept. The base snapshot rule is the one below.
+            let bound = doc.page(page_idx).and_then(|page| page.nodes.iter().find(|n| n.uid == uid)).is_some_and(|n| n.surface_binding.is_some());
+            if bound {
+                let mut next_display = None;
+                if let Some(node) = doc.node_mut(page_idx, &uid)
+                    && let ms_models::layer_model::layer_doc::NodeBody::Raster { base_image, display_image, effects: e, .. } = &mut node.body
+                {
+                    next_display = Some(if effects_for_doc.is_empty() {
+                        base_image.clone()
+                    } else {
+                        if e.is_empty() {
+                            *base_image = display_image.clone();
+                        }
+                        display.clone().unwrap_or_else(|| display_image.clone())
+                    });
+                }
+                if let Some(next_display) = next_display {
+                    doc.set_effects(page_idx, &uid, effects_for_doc.clone(), next_display);
+                }
+                return;
+            }
             if let Some(node) = doc.node_mut(page_idx, &uid)
                 && let ms_models::layer_model::layer_doc::NodeBody::Raster {
                     base_image,

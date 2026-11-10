@@ -345,7 +345,9 @@ impl TypingTextOverlayLayer {
                 o.page_idx
             );
         }
-        self.overlays.remove(overlay_idx);
+        let removed = self.overlays.remove(overlay_idx);
+        // Its «Векторный» product, texture and running job go with it.
+        self.transform_layers.vector.forget(&removed.uid);
         self.shape_variant_preview = None;
 
         self.pending_upload_indices = self

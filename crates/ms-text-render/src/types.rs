@@ -28,6 +28,8 @@ Source compatibility:
 - `AntiAliasingMode`
 - `FauxBoldParams` (+ `FAUX_THICKEN_PERCENT_MIN` / `FAUX_THICKEN_PERCENT_MAX`)
 - `RenderExtraInfoRequest`
+- page render contract re-exported from `page_warp.rs`: `PageWarp`,
+  `PageWarpError`, `PageRenderOutcome`, `PageRenderedText`, `PageRenderRefusal`
 - `RenderedTextExtraInfo`
 - `TEXT_FORMULA_USER_VAR_COUNT`
 */
@@ -684,6 +686,11 @@ pub struct TextRenderShapeCompareParams {
     pub cancel_render_if_layout_text_unchanged: bool,
 }
 
+pub use crate::page_warp::{
+    PAGE_WARP_MAX_NODES_PER_AXIS, PageRenderOutcome, PageRenderRefusal, PageRenderedText, PageWarp,
+    PageWarpError,
+};
+
 #[derive(Debug, Clone)]
 pub struct RenderedTextImage {
     pub width: u32,
@@ -713,12 +720,39 @@ pub struct RenderedTextImage {
     /// (`TextRenderParams::raster_transform`): the centre of the warp
     /// normalization box in this image's pixels (same convention as `extra`).
     /// `None` for every render without an active warp. Set by the warp-capable
-    /// layout paths (`vector::MeshWarpContext::anchor_in_canvas`), shifted by the
+    /// layout paths (`outline_warp::OutlineWarp::anchor_in_canvas`), shifted by the
     /// trim and every canvas-moving effect like `extra`, and CONSUMED (reset to
     /// `None`) by `render_text_to_image`, which pads the image so the anchor is its
     /// centre (`raster::center_on_warp_anchor`). A returned image therefore always
     /// carries `None`, and its centre is the un-warped image's centre.
     pub(crate) warp_anchor: Option<[f32; 2]>,
+    /// Renderer-internal: the pixel of THIS image where layout point `(0, 0)` of
+    /// the layout path that drew it lands, i.e. the layout->image map is
+    /// `image = layout + layout_origin`. Set by every drawing layout path, moved
+    /// by the trim, every canvas-growing effect and the warp-anchor pad exactly
+    /// like `extra`, and CLEARED (`None`) by the mirror effect, after which the
+    /// map is no longer a translation. `None` also for images no layout path drew
+    /// (empty text, effects on an arbitrary image). Read by
+    /// `pipeline::render_text_to_page` to place the page warp's domain.
+    pub(crate) layout_origin: Option<[i32; 2]>,
+}
+
+impl RenderedTextImage {
+    /// Move [`Self::layout_origin`] with the content by `(dx, dy)` image px; an
+    /// origin that would leave `i32` becomes `None` (no longer trackable).
+    pub(crate) fn shift_layout_origin(&mut self, dx: i64, dy: i64) {
+        self.layout_origin = shifted_layout_origin(self.layout_origin, dx, dy);
+    }
+}
+
+/// `origin + (dx, dy)`, or `None` when `origin` is `None` or the result leaves
+/// `i32` (see [`RenderedTextImage::layout_origin`]).
+#[must_use]
+pub(crate) fn shifted_layout_origin(origin: Option<[i32; 2]>, dx: i64, dy: i64) -> Option<[i32; 2]> {
+    let [x, y] = origin?;
+    let x = i32::try_from(i64::from(x).checked_add(dx)?).ok()?;
+    let y = i32::try_from(i64::from(y).checked_add(dy)?).ok()?;
+    Some([x, y])
 }
 
 impl RenderedTextImage {
@@ -742,6 +776,7 @@ impl RenderedTextImage {
             extra: RenderedTextExtraInfo::default(),
             font_fallbacks: FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         }
     }
 }

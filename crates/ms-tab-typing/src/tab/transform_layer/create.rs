@@ -4,20 +4,27 @@ File: tab/transform_layer/create.rs
 Purpose:
 Creation of transformation layers and their geometry writes: a new layer at a page point (the page
 menu's «Создать слой трансформации»: a square grid with a rectangle source of its pixel size), the
-one funnel of grid / source / source-display writes (`write_surface_edit`, one undo step each), the
-source shape presets of the dock tab (rectangle, triangle, ellipse at the current source size),
+one funnel of grid (quad, mesh lattice or contour grid) / mapping mode / lattice size / interior
+handles / contour counts / source / source-display writes (`write_surface_edit`, one undo step each), the
+source shape presets of the dock tab (rectangle, triangle, the smooth ellipse with the panel's handle
+count and rotation, at the current source size) and the regeneration of a smooth ellipse when those
+two parameters change,
 removal, the per-frame mode / request sync with the Actions panel, and the page menu's «Создать
 текст» (a create editor centred on the click).
 
 Main items:
 - `default_quad_side`, `default_quad`, `quad_uv_size`, `free_default_name`, `SourcePreset` +
-  `preset_source` (pure, unit-tested); `SurfaceWrite`;
+  `preset_source`, the ellipse parameter rules (`ELLIPSE_HANDLES_*`, `ellipse_rotation_max_deg`,
+  `clamp_ellipse_rotation`) (pure, unit-tested); `SurfaceWrite`;
 - `TypingTextOverlayLayer::{create_transform_layer_at, write_surface_edit, apply_source_preset,
-  remove_transform_layer, sync_transform_layer_mode, transform_layer_tab_wanted}`.
+  regenerate_smooth_ellipse, remove_transform_layer, sync_transform_layer_mode,
+  transform_layer_tab_wanted}`.
 */
 
 use super::*;
-use ms_models::layer_model::surface::{SurfaceEditError, SurfaceSpec, source};
+use ms_models::layer_model::surface::source::SourceShape;
+use ms_models::layer_model::surface::mapping::MappingError;
+use ms_models::layer_model::surface::{SurfaceEditError, SurfaceGrid, SurfaceMode, SurfaceSpec, source};
 
 /// Side of a new transformation layer's square quad, as a fraction of the visible canvas area's
 /// shorter side (page px at the current zoom), so the layer is square and fits the view on any page
@@ -73,37 +80,87 @@ pub(super) fn free_default_name(taken: &[&str], name_of: impl Fn(usize) -> Strin
     (1..=taken.len() + 1).map(&name_of).find(|name| !taken.contains(&name.as_str())).unwrap_or_else(|| name_of(taken.len() + 1))
 }
 
+/// Default handle (control point) count of the ellipse preset.
+pub(super) const ELLIPSE_HANDLES_DEFAULT: usize = 4;
+/// Fewest handles of the ellipse preset (a smooth source needs three control points).
+pub(super) const ELLIPSE_HANDLES_MIN: usize = source::MIN_SOURCE_POINTS;
+/// Most handles of the ellipse preset.
+pub(super) const ELLIPSE_HANDLES_MAX: usize = 32;
+/// Resolution of the ellipse rotation, degrees: the rotation parameter is `[0, 360° / n)`, so its
+/// largest value is one resolution step below a full handle step.
+pub(super) const ELLIPSE_ROTATION_RESOLUTION_DEG: f32 = 0.1;
+
+/// The largest ellipse rotation (degrees) for `handles` handles: one resolution step below
+/// `360° / handles` (a full step only renumbers the same points).
+#[must_use]
+pub(super) fn ellipse_rotation_max_deg(handles: usize) -> f32 {
+    (source::ellipse_phase_step_deg(handles) - ELLIPSE_ROTATION_RESOLUTION_DEG).max(0.0)
+}
+
+/// `rotation_deg` clamped into the rotation range of `handles` handles (a non-finite value is 0).
+#[must_use]
+pub(super) fn clamp_ellipse_rotation(rotation_deg: f32, handles: usize) -> f32 {
+    if rotation_deg.is_finite() { rotation_deg.clamp(0.0, ellipse_rotation_max_deg(handles)) } else { 0.0 }
+}
+
 /// The source shape presets of the dock tab, each at the current source box size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum SourcePreset {
     Rectangle,
     /// Apex at the middle of the top edge, base on the bottom edge.
     Triangle,
-    /// An ellipse inscribed in the box (`source::ELLIPSE_SEGMENTS` vertices).
-    Ellipse,
+    /// A smooth ellipse inscribed in the box through `handles` control points, rotated by
+    /// `rotation_deg` along the ellipse (`source::smooth_ellipse`).
+    Ellipse { handles: usize, rotation_deg: f32 },
 }
 
-/// The source polygon of `preset` filling a box of `size` (flat units, normalized).
+/// The source shape of `preset` filling a box of `size` (flat units, normalized): rectangle and
+/// triangle are polygons, the ellipse is smooth.
 #[must_use]
-pub(super) fn preset_source(preset: SourcePreset, size: [f32; 2]) -> Vec<[f32; 2]> {
+pub(super) fn preset_source(preset: SourcePreset, size: [f32; 2]) -> SourceShape {
     let [w, h] = size;
     match preset {
-        SourcePreset::Rectangle => source::rectangle(w, h),
-        SourcePreset::Triangle => source::triangle(w, h),
-        SourcePreset::Ellipse => source::ellipse(w, h),
+        SourcePreset::Rectangle => SourceShape::polygon(source::rectangle(w, h)),
+        SourcePreset::Triangle => SourceShape::polygon(source::triangle(w, h)),
+        SourcePreset::Ellipse { handles, rotation_deg } => SourceShape::smooth(source::smooth_ellipse(w, h, handles, rotation_deg)),
     }
 }
 
 /// One transformation-layer geometry write (`write_surface_edit`); each is ONE undo step.
 #[derive(Debug, Clone)]
 pub(super) enum SurfaceWrite {
-    /// The grid quad (perspective / move): `set_surface_quad`.
-    Quad([[f32; 2]; 4]),
+    /// The grid (a quad, a mesh lattice or a contour grid: perspective, handle drag, move,
+    /// rotation): `set_surface_grid`.
+    Grid(SurfaceGrid),
     /// The source shape / size (flat units, any position: the doc re-normalizes and keeps the drawn
-    /// polygon in place): `set_surface_source`.
-    Source(Vec<[f32; 2]>),
+    /// shape in place; polygon or smooth): `set_surface_source`.
+    Source(SourceShape),
     /// Where the source is drawn (cosmetic): `set_surface_source_display`.
     Display([f32; 2]),
+    /// The panel's «Режим» («Перспектива» / «Сетка по прямоугольнику» / «Сетка по контуру»):
+    /// `set_surface_mode` (to perspective keeps only the four corners, the undo step restores the
+    /// grid; a source that is not star-shaped cannot enter the contour mode).
+    Mode(SurfaceMode),
+    /// The panel's «Ручек по горизонтали» / «Ручек по вертикали» (`cols`, `rows`): `set_surface_mesh_size`.
+    MeshSize { cols: usize, rows: usize },
+    /// The panel's «Внутренние ручки»: `set_surface_mesh_interior`.
+    MeshInterior(bool),
+    /// The panel's contour counts: `density` («Ручек на сторону» of a polygon source, «Ручек по
+    /// контуру» of a smooth one; the doc picks which by the source kind) and «Внутренние кольца»
+    /// (`rings`): `set_surface_contour_counts`.
+    ContourCounts { density: usize, rings: usize },
+}
+
+/// Whether `write` can meet the contour grid's handle budget (`Mapping(LatticeSize)` then means
+/// "too many contour handles"): the contour counts, a switch into the contour mode, a source edit
+/// (a contour grid is re-laid out on it) and a contour grid write.
+#[must_use]
+pub(super) fn contour_write(write: &SurfaceWrite) -> bool {
+    match write {
+        SurfaceWrite::ContourCounts { .. } | SurfaceWrite::Mode(SurfaceMode::Contour) | SurfaceWrite::Source(_) => true,
+        SurfaceWrite::Grid(grid) => matches!(grid, SurfaceGrid::Contour(_)),
+        SurfaceWrite::Mode(SurfaceMode::Perspective | SurfaceMode::Mesh) | SurfaceWrite::Display(_) | SurfaceWrite::MeshSize { .. } | SurfaceWrite::MeshInterior(_) => false,
+    }
 }
 
 impl TypingTextOverlayLayer {
@@ -122,9 +179,9 @@ impl TypingTextOverlayLayer {
             name,
             quad_px: quad,
             // A rectangle of the grid's own pixel size, so text keeps its size on a fresh layer.
-            source_points: {
+            source: {
                 let [w, h] = quad_uv_size(&quad);
-                source::rectangle(w, h)
+                SourceShape::polygon(source::rectangle(w, h))
             },
             display_px: None,
             transform_kind: SurfaceTransformKind::Raster,
@@ -161,15 +218,23 @@ impl TypingTextOverlayLayer {
     /// invalid shape) changes nothing and is shown.
     pub(super) fn write_surface_edit(&mut self, page_idx: usize, uid: &str, write: SurfaceWrite) -> bool {
         ms_log::trace_log!(cat::TYPING, "transform_layer write page={} uid={} kind={}", page_idx, uid, match &write {
-            SurfaceWrite::Quad(_) => "quad",
+            SurfaceWrite::Grid(_) => "grid",
             SurfaceWrite::Source(_) => "source",
             SurfaceWrite::Display(_) => "display",
+            SurfaceWrite::Mode(_) => "mode",
+            SurfaceWrite::MeshSize { .. } => "mesh_size",
+            SurfaceWrite::MeshInterior(_) => "mesh_interior",
+            SurfaceWrite::ContourCounts { .. } => "contour_counts",
         });
         let written = self.with_surface_doc(page_idx, |doc| {
             let op = match &write {
-                SurfaceWrite::Quad(quad) => doc.set_surface_quad(page_idx, uid, *quad)?,
-                SurfaceWrite::Source(points) => doc.set_surface_source(page_idx, uid, points)?,
+                SurfaceWrite::Grid(grid) => doc.set_surface_grid(page_idx, uid, grid.clone())?,
+                SurfaceWrite::Source(shape) => doc.set_surface_source(page_idx, uid, shape)?,
                 SurfaceWrite::Display(display) => doc.set_surface_source_display(page_idx, uid, *display)?,
+                SurfaceWrite::Mode(mode) => doc.set_surface_mode(page_idx, uid, *mode)?,
+                SurfaceWrite::MeshSize { cols, rows } => doc.set_surface_mesh_size(page_idx, uid, *cols, *rows)?,
+                SurfaceWrite::MeshInterior(interior) => doc.set_surface_mesh_interior(page_idx, uid, *interior)?,
+                SurfaceWrite::ContourCounts { density, rings } => doc.set_surface_contour_counts(page_idx, uid, *density, *rings)?,
             };
             doc.record_edit(op);
             Ok::<(), SurfaceEditError>(())
@@ -183,13 +248,20 @@ impl TypingTextOverlayLayer {
                 ms_log::runtime_log::log_warn(format!("[typing] transformation layer {uid} on page {page_idx}: edit refused: {err}"));
                 let message = match err {
                     SurfaceEditError::BoundLayerBeyondHorizon { .. } => t!("typing.transform_layer.beyond_horizon_error"),
+                    // The contour mode (a switch to it, or a source edit inside it) needs a source
+                    // every ray from its centre crosses once: name the cause, it is the user's shape.
+                    SurfaceEditError::Mapping(MappingError::NotStarShaped) => t!("typing.transform_layer.not_star_shaped_error"),
+                    // A contour-grid write over the model's handle budget (the panel's fields stop
+                    // below it; a dense source or a mode switch can still reach it).
+                    SurfaceEditError::Mapping(MappingError::LatticeSize) if contour_write(&write) => t!("typing.transform_layer.contour_budget_error"),
                     SurfaceEditError::NotResident { .. }
                     | SurfaceEditError::TargetGone { .. }
                     | SurfaceEditError::NotASurface { .. }
                     | SurfaceEditError::Conflict { .. }
                     | SurfaceEditError::Inert { .. }
                     | SurfaceEditError::Outline(_)
-                    | SurfaceEditError::Mapping(_) => t!("typing.transform_layer.shape_refused_error"),
+                    | SurfaceEditError::Mapping(_)
+                    | SurfaceEditError::WrongMode { .. } => t!("typing.transform_layer.shape_refused_error"),
                 };
                 self.pending_status_error = Some(message.to_string());
                 // The live preview of bound layers was runtime-only: show the doc's state again.
@@ -200,13 +272,27 @@ impl TypingTextOverlayLayer {
         }
     }
 
-    /// The dock tab's source presets: rectangle / triangle / ellipse at the current source box size.
-    pub(super) fn apply_source_preset(&mut self, page_idx: usize, uid: &str, preset: SourcePreset) {
-        let Some(size) = self.transform_layers.surface(page_idx, uid).and_then(|surface| surface.editable()).map(|(_, source)| source::source_size(&source.points)) else {
-            return;
+    /// The dock tab's source presets: rectangle / triangle / smooth ellipse at the current source box
+    /// size (one undo step). Returns whether it was written.
+    pub(super) fn apply_source_preset(&mut self, page_idx: usize, uid: &str, preset: SourcePreset) -> bool {
+        let Some(size) = self.transform_layers.surface(page_idx, uid).and_then(|surface| surface.editable()).map(|(_, src)| source::source_size(&src.points, src.smooth)) else {
+            return false;
         };
         ms_log::trace_log!(cat::TYPING, "transform_layer preset page={} uid={} preset={:?}", page_idx, uid, preset);
-        self.write_surface_edit(page_idx, uid, SurfaceWrite::Source(preset_source(preset, size)));
+        self.write_surface_edit(page_idx, uid, SurfaceWrite::Source(preset_source(preset, size)))
+    }
+
+    /// The panel's ellipse parameters changed (committed): when the source of transformation layer
+    /// `uid` is smooth, regenerates it as the smooth ellipse with the remembered handle count and
+    /// rotation at its current box size (ONE undo step). A polygon source is left alone (the
+    /// parameters only shape the next «Эллипс» press). Returns whether a source was written.
+    pub(super) fn regenerate_smooth_ellipse(&mut self, page_idx: usize, uid: &str) -> bool {
+        let smooth = self.transform_layers.surface(page_idx, uid).and_then(|surface| surface.editable()).is_some_and(|(_, src)| src.smooth);
+        if !smooth {
+            return false;
+        }
+        let preset = SourcePreset::Ellipse { handles: self.transform_layers.ellipse_handles(), rotation_deg: self.transform_layers.ellipse_rotation_deg() };
+        self.apply_source_preset(page_idx, uid, preset)
     }
 
     /// Deletes transformation layer `uid` of `page_idx` (its bound layers stay where they show,

@@ -667,6 +667,7 @@ mod tests {
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         }
     }
 
@@ -1105,6 +1106,7 @@ mod tests {
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         }
     }
 
@@ -1543,6 +1545,7 @@ mod tests {
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         };
         (img, bx0, bx1, by0, by1)
     }
@@ -1693,6 +1696,7 @@ mod tests {
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         };
         (image, bx0, bx1, by0, by1)
     }

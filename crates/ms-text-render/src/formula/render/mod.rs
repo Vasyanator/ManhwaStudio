@@ -79,8 +79,9 @@ Glyph rasterization (formula + custom-line composite pass):
 Mesh warp (`TextRenderParams.raster_transform`):
 Both render functions honor it at the outline seam. Each captures `warp_pre`
 (pre-global-rotation content box + centroid = mean of the drawable placement
-centers, gated on `raster_transform.is_some()`) BEFORE
-`rotate_placements_about_centroid`, then builds `MeshWarpContext` and grows bounds.
+centers, gated on `OutlineWarp::is_requested`) BEFORE
+`rotate_placements_about_centroid`, then builds its `OutlineWarp` (`outline_warp.rs`)
+and grows bounds through it.
 Custom VECTOR lines drop their FIXED canvas on a non-identity warp (like a global
 rotation) and grow to the warped bounds. `None`/identity is byte-identical; the
 color-glyph bitmap fallback is not warped.
@@ -175,7 +176,7 @@ mod tests;
 use ms_log::trace::cat;
 use crate::drawn_lines::{build_vector_line_paths, load_raster_line_paths};
 use crate::font_registry::{CustomKerningMap, InlineFontRegistry};
-use crate::glyph_blit::resolve_outline_for_glyph;
+use crate::glyph_blit::{resolve_draw_outline_for_glyph, resolve_outline_for_glyph};
 use crate::glyph_contour::{GlyphContour, PlacedContour};
 use crate::vector::{Outline, OutlineCache};
 use crate::inline_styles::{FauxFaceBaseline, InlineGlyphOffset, InlineStyleSpan};
@@ -186,6 +187,7 @@ use crate::pipeline::{
     line_baseline_advance_table,
 };
 use crate::raster::{RigidPlacement, trim_rendered_image_to_alpha_bounds};
+use crate::outline_warp::PageStage;
 use crate::types::{
     HorizontalAlign, LinePlacementReference, RenderedTextImage, TextLayoutMode, TextRenderParams,
 };
@@ -423,6 +425,9 @@ pub(crate) struct FormulaRenderRequest<'a, 'font> {
     /// gated by mode in the pipeline router (0.0 for HIDE modes `Shape` /
     /// `CustomRasterLines`, the panel value for `Formula` / `CustomVectorLines`).
     pub(crate) line_placement_frac: f32,
+    /// Outer page-space warp stage of a `render_text_to_page` pass (`None` for
+    /// every ordinary render).
+    pub(crate) page_stage: Option<&'a PageStage>,
 }
 
 /// Line stacking of one formula / shape / custom-line render: the base line
@@ -681,6 +686,18 @@ fn resolve_glyph_outline(
     resolve_outline_for_glyph(font_system, outline_cache, &seed.glyph, seed.faux.bold)
 }
 
+/// [`resolve_glyph_outline`] for the composite pass that DRAWS the seed: flattened
+/// at the cache's draw tolerance (the same cached outline except in a page pass;
+/// see `glyph_blit::resolve_draw_outline_for_glyph`). Measurements keep
+/// [`resolve_glyph_outline`].
+fn resolve_glyph_draw_outline(
+    seed: &FormulaGlyphSeed,
+    font_system: &mut FontSystem,
+    outline_cache: &mut OutlineCache,
+) -> Option<std::sync::Arc<Outline>> {
+    resolve_draw_outline_for_glyph(font_system, outline_cache, &seed.glyph, seed.faux.bold)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct GlyphInkProfile {
     left_px: f32,
@@ -719,6 +736,7 @@ pub(crate) fn render_text_with_formula_layout(
         font_size_px,
         base_line_height_px,
         line_placement_frac,
+        page_stage,
     } = request;
     let layout_line_offsets = compute_layout_line_offsets(layout_text);
     let line_spacing_percent =
@@ -756,6 +774,7 @@ pub(crate) fn render_text_with_formula_layout(
         faux_face_baseline,
         inline_font_registry,
         hyphen_line_height_px: base_line_height_px,
+        page_stage,
     };
     let lines = FormulaLines {
         base_line_height_px,

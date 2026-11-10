@@ -30,6 +30,9 @@ FILE HEADER (tabs/typing/psd_export.rs)
 Случай B (overlay.deform_mesh.is_some(), не-аффинная деформация): два слоя —
   СКРЫТЫЙ текстовый слой (аффинное превью + редактируемый текст) и ВИДИМЫЙ растровый
   слой с полностью деформированным по мешу видом (без текстовых данных).
+A text on a «Векторный» transformation layer is case B too (`psd_text_case`, the decision does
+not hang on the mesh alone): its visible raster layer is the page-vector product
+(`resolve_surface_vector`), its hidden text layer stays the stored geometry.
 */
 
 use ag_psd::psd::{
@@ -46,8 +49,9 @@ use super::panel::text_params_schema;
 use super::tab::{
     composite_overlay_at_page_position_over, composite_overlay_mesh_over_page,
     direct_overlay_blit_top_left_px, export_overlay_clipped_rgba,
-    export_overlay_deform_mesh_for_page, flatten_typing_export_page_rgba,
-    TypingExportOverlaySnapshot, TypingExportPageJob, TypingOverlayDeformMesh,
+    export_overlay_deform_mesh_for_page, export_vector_clipped_rgba, flatten_typing_export_page_rgba,
+    psd_text_case, resolve_surface_vector, PsdTextCase, TypingExportOverlaySnapshot, TypingExportPageJob,
+    TypingOverlayDeformMesh,
 };
 
 /// Snapshot of `font identity -> PostScript name per face` for the typing panel's
@@ -373,7 +377,9 @@ pub(super) fn build_typing_page_psd(
             ambiguous_fonts.push(ambiguous);
         }
 
-        if overlay.deform_mesh.is_none() {
+        // A «Векторный» text's page-px product (rendered here when the canvas had none current).
+        let vector = overlay.surface_vector.as_ref().and_then(|export| resolve_surface_vector(export, &overlay.uid));
+        if psd_text_case(overlay.deform_mesh.is_some(), vector.is_some()) == PsdTextCase::VisibleText {
             // CASE A: один видимый текстовый слой с запечённым аффинным превью.
             let baked = bake_affine_overlay(overlay, &clipped_rgba, page_w, page_h, &deform_mesh);
             let layer = make_baked_layer(
@@ -401,15 +407,21 @@ pub(super) fn build_typing_page_psd(
             );
             current_group.push(hidden_text_layer);
 
-            // Видимый растровый слой с полной деформацией по мешу.
+            // Видимый растровый слой с полной деформацией по мешу — или векторный рендер
+            // слоя трансформации «Векторный», как его показывает холст.
             let mut mesh_buf = vec![0u8; page_w * page_h * 4];
-            composite_overlay_mesh_over_page(
-                &mut mesh_buf,
-                [page_w, page_h],
-                clipped_rgba.as_slice(),
-                overlay.size_px,
-                &deform_mesh,
-            );
+            if let Some(pixels) = vector.as_ref() {
+                let vector_rgba = export_vector_clipped_rgba(job.mask.as_ref(), overlay, pixels, [page_w, page_h]);
+                composite_overlay_at_page_position_over(&mut mesh_buf, [page_w, page_h], vector_rgba.as_slice(), pixels.size_px, pixels.origin_page_px);
+            } else {
+                composite_overlay_mesh_over_page(
+                    &mut mesh_buf,
+                    [page_w, page_h],
+                    clipped_rgba.as_slice(),
+                    overlay.size_px,
+                    &deform_mesh,
+                );
+            }
             let raster_layer = make_baked_layer(
                 // i18n §A5: exported PSD layer name is data, not a UI label — keep literal.
                 &format!("Текст {text_index} (растр)"),
@@ -824,6 +836,7 @@ mod tests {
         // Оверлей A: чистый аффин с текстом.
         let ov_a = TypingExportOverlaySnapshot {
             surface_clip: None,
+            surface_vector: None,
             page_idx: 0,
             center_page_px: [10.0, 8.0],
             mask_clip_enabled: false,
@@ -861,6 +874,7 @@ mod tests {
         .expect("mesh");
         let ov_b = TypingExportOverlaySnapshot {
             surface_clip: None,
+            surface_vector: None,
             page_idx: 0,
             center_page_px: [23.0, 18.0],
             mask_clip_enabled: false,
@@ -1005,6 +1019,7 @@ mod tests {
     ) -> (LayerTextData, Option<AmbiguousExportFont>) {
         let overlay = TypingExportOverlaySnapshot {
             surface_clip: None,
+            surface_vector: None,
             page_idx: 0,
             center_page_px: [0.0, 0.0],
             mask_clip_enabled: false,
@@ -1108,6 +1123,7 @@ mod tests {
         let page_h = 8usize;
         let overlay = |uid: &str, identity: &str| TypingExportOverlaySnapshot {
             surface_clip: None,
+            surface_vector: None,
             page_idx: 0,
             center_page_px: [4.0, 4.0],
             mask_clip_enabled: false,

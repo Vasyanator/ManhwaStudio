@@ -180,10 +180,11 @@ the line paths.
   here (`render_text_with_formula_layout_once` for Formula/Shape,
   `render_text_with_drawn_lines_layout_once` for custom raster/vector lines). Each
   captures a `warp_pre` (pre-global-rotation content box + centroid = mean of the
-  drawable placement centers, gated on `raster_transform.is_some()`) BEFORE
-  `rotate_placements_about_centroid` mutates the transforms, builds `MeshWarpContext`
-  with that box/centroid + `global_rotation_rad`, passes `Some(&ctx)` at the outline
-  seam, and grows bounds via `for_each_warped_bound_point`. For custom VECTOR lines a
+  drawable placement centers, gated on `OutlineWarp::is_requested`) BEFORE
+  `rotate_placements_about_centroid` mutates the transforms, builds its
+  `OutlineWarp` (owner `outline_warp.rs`) over a `WarpFrame` of that box/centroid +
+  `global_rotation_rad`, passes `Some(&warp)` at the outline seam, and grows bounds
+  via `OutlineWarp::grow_bounds`. For custom VECTOR lines a
   non-identity warp DROPS the fixed output canvas (like a global rotation) and grows to
   the warped bounds so nothing clips; its normalization box is the fixed canvas dims
   when honored, else the content bounds. `None`/identity is byte-identical; the

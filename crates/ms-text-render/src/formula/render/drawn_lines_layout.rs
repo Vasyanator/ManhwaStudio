@@ -22,9 +22,8 @@ use crate::glyph_blit::{
     GlyphBox, glyph_needs_bitmap_fallback, glyph_outline_transform, glyph_subpixel_offset,
     raster_physical,
 };
-use crate::vector::{
-    MeshWarpContext, OutlinePaint, RasterScratch, build_aa_lut, rasterize_outline_into,
-};
+use crate::outline_warp::{OutlineWarp, WarpFrame, draw_flatten_tolerance};
+use crate::vector::{OutlinePaint, RasterScratch, build_aa_lut, rasterize_outline_into};
 use crate::pair_advance::effective_spacing_percent;
 use crate::pipeline::{
     InlineHeightRoom, RunPen, RunShaping, compute_layout_line_offsets, line_baseline_advance_table,
@@ -39,7 +38,7 @@ use crate::types::{HorizontalAlign, LinePlacementReference, RenderedTextImage, T
 use std::collections::HashMap;
 use super::{
     FormulaGlyphSeed, FormulaLines, FormulaRenderRequest, LineArcCursor, OnPathInkCaches,
-    OnPathStepSpacing, drawn_line_glyph_destination_center_raw, resolve_glyph_outline,
+    OnPathStepSpacing, drawn_line_glyph_destination_center_raw, resolve_glyph_draw_outline,
 };
 use super::line_transforms::build_drawn_line_transforms;
 use super::path_geometry::{custom_line_layout_settings, is_last_seed_in_offset_span_on_line};
@@ -63,6 +62,7 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
         font_size_px,
         base_line_height_px,
         line_placement_frac,
+        page_stage,
     } = request;
     let layout_line_offsets = compute_layout_line_offsets(layout_text);
     let line_spacing_percent =
@@ -99,6 +99,7 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
         faux_face_baseline,
         inline_font_registry,
         hyphen_line_height_px: base_line_height_px,
+        page_stage,
     };
     let lines = FormulaLines {
         base_line_height_px,
@@ -113,6 +114,9 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
     // below) and the composite pass, so each glyph is extracted at most once per
     // render.
     let mut caches = OnPathInkCaches::new();
+    // Drawn outlines are flattened finer when a page stage magnifies them;
+    // measurements keep the default (`outline_warp::draw_flatten_tolerance`).
+    caches.outlines.set_draw_flatten_tolerance(draw_flatten_tolerance(page_stage));
     let mut seeds = collect_formula_glyph_seeds(
         shaping,
         font_system,
@@ -178,7 +182,7 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
     // place. The centroid is the mean of the drawable (Some) placement centers —
     // exactly the pivot the rotation pass computes — so the warp peels/reapplies the
     // same global rotation. Gated on `raster_transform` so the fast path is untouched.
-    let warp_pre = if params.raster_transform.is_some() {
+    let warp_pre = if OutlineWarp::is_requested(params, page_stage) {
         let mut pre_box = PixelBounds::empty();
         let mut sum_x = 0.0f32;
         let mut sum_y = 0.0f32;
@@ -330,6 +334,7 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
                 extra: crate::types::RenderedTextExtraInfo::default(),
                 font_fallbacks: crate::types::FontFallbackReport::default(),
                 warp_anchor: None,
+                layout_origin: None,
             });
         }
         return Ok(RenderedTextImage {
@@ -346,6 +351,7 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
             extra: crate::types::RenderedTextExtraInfo::default(),
             font_fallbacks: crate::types::FontFallbackReport::default(),
             warp_anchor: None,
+            layout_origin: None,
         });
     }
 
@@ -354,27 +360,23 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
     // canvas when it is in play (no global rotation) — matching the authoring UI,
     // which normalizes handles against that canvas — otherwise the pre-rotation
     // content bounds. Design B may still override the box SIZE with the mesh's
-    // stored source dims inside `MeshWarpContext::new`. Peel/reapply use the SAME
+    // stored source dims inside `OutlineWarp::for_params`. Peel/reapply use the SAME
     // centroid + angle the rotation pass used. `None`/identity/invalid => fast path.
-    let warp_ctx = params.raster_transform.as_ref().and_then(|warp| {
-        let (pre_box, centroid) = warp_pre.as_ref()?;
-        let (box_min, box_size) = if let Some((width, height)) =
+    let warp_frame = warp_pre.as_ref().and_then(|(pre_box, centroid)| {
+        if let Some((width, height)) =
             fixed_output_size.filter(|_| params.global_rotation_deg.abs() <= f32::EPSILON)
         {
-            ([0.0, 0.0], [width as f32, height as f32])
-        } else if pre_box.initialized {
-            (
-                [pre_box.min_x as f32, pre_box.min_y as f32],
-                [
-                    (pre_box.max_x - pre_box.min_x) as f32,
-                    (pre_box.max_y - pre_box.min_y) as f32,
-                ],
-            )
+            Some(WarpFrame {
+                box_min: [0.0, 0.0],
+                box_size: [width as f32, height as f32],
+                global_rotation_rad,
+                centroid: *centroid,
+            })
         } else {
-            return None;
-        };
-        MeshWarpContext::new(warp, box_min, box_size, global_rotation_rad, *centroid)
+            WarpFrame::from_bounds(pre_box, global_rotation_rad, *centroid)
+        }
     });
+    let warp_ctx = OutlineWarp::for_params(params, page_stage, warp_frame);
     // A fixed canvas (vector-lines) is honored only when there is no global
     // rotation AND no active warp; once the block is rotated OR warped the canvas
     // must grow to the transformed bounds (like the Ctrl+wheel overlay) so no corner
@@ -385,7 +387,7 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
     // outward warp never clips (no-op for `None`/identity; only reached when the
     // fixed canvas is not honored, i.e. exactly when the warp is active).
     if let Some(ctx) = warp_ctx.as_ref() {
-        ctx.for_each_warped_bound_point(|x, y| bounds.include_point(x, y));
+        ctx.grow_bounds(&mut bounds);
     }
     let (out_width, out_height, x_offset, y_offset) =
         if let Some((width, height)) = honor_fixed_size {
@@ -443,7 +445,7 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
 
         // Resolve the outline up front so the extra-info sample knows whether this
         // glyph draws warped (outline) or as an UNWARPED color-glyph bitmap fallback.
-        let glyph_outline = resolve_glyph_outline(&seed, font_system, &mut caches.outlines);
+        let glyph_outline = resolve_glyph_draw_outline(&seed, font_system, &mut caches.outlines);
         // Whether this glyph puts ink on the canvas at all: it either has an
         // outline, or it is an outline-less glyph whose bitmap still gets blitted.
         // `false` only for a glyph a faux THINNING offset consumed entirely, which
@@ -516,6 +518,10 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
         if !draws_ink {
             continue;
         }
+        // A page pass cannot warp a bitmap: report it (the page render refuses).
+        if let Some(warp) = warp_ctx.as_ref() {
+            warp.note_unwarped_bitmap(image.data.as_slice());
+        }
 
         // Fallback: the original rotated bitmap blit for any outline-less glyph
         // (real color glyph or a monochrome embedded-bitmap glyph). This path draws
@@ -570,7 +576,7 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
     // context the composite pass used, then map to canvas pixels via the pass
     // offset. Runs BEFORE the caller's trim/effects; both seams self-correct.
     if let Some(ctx) = warp_ctx.as_ref() {
-        extra_acc.map_points(|point| ctx.warp_world(point));
+        extra_acc.map_points(|point| ctx.warp_point(point));
     }
     let extra = extra_acc.finish(x_offset as f32, y_offset as f32);
 
@@ -587,7 +593,10 @@ pub(super) fn render_text_with_drawn_lines_layout_once(
         font_fallbacks: crate::types::FontFallbackReport::default(),
         // Centre of the warp box in canvas px (`None` without an active warp);
         // `render_text_to_image` pads the finished image around it.
-        warp_anchor: warp_ctx.as_ref().map(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
+        warp_anchor: warp_ctx.as_ref().and_then(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
+        // Where layout point (0, 0) lands on this canvas; trim, effects and the
+        // exit pad move it (`render_text_to_page` reads the plain render's value).
+        layout_origin: Some([x_offset, y_offset]),
     })
 }
 

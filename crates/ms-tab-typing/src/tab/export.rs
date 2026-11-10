@@ -13,6 +13,10 @@ Page flatten = `resolve_flatten_input` (worker I/O: page decode, the on-screen s
 visibility and PS group fold come from `ms_models::layer_model::ordering::composite_plan`.
 `flatten_typing_export_page_rgba` chains the two for the PNG / PDF / PSD exports. Jobs are built per
 page by `TypingTextOverlayLayer::build_page_job` (residency, raster + overlay snapshots, bands, groups).
+A text on a «Векторный» transformation layer carries its page-vector product in the snapshot
+(`surface_vector`, `transform_layer/vector.rs`): the flatten blits it at its page origin (rendering
+it here, on the worker, when the canvas had none current) and uses the raster mesh only when the
+render refuses.
 
 Two pipelines, chosen by `resolve_export_route` from the request's format + destination:
 - ONE-TO-ONE (`Png`/`Psd`, no re-pagination): the historical streaming worker pool. Each
@@ -1492,7 +1496,7 @@ impl TypingTextOverlayLayer {
         clips: &HashMap<String, std::sync::Arc<transform_layer::clip::ExportSurfaceClip>>,
     ) -> Vec<TypingExportOverlaySnapshot> {
         let mut snapshots: Vec<TypingExportOverlaySnapshot> = Vec::new();
-        for overlay in &self.overlays {
+        for (overlay_idx, overlay) in self.overlays.iter().enumerate() {
             if overlay.page_idx != page_idx {
                 continue;
             }
@@ -1517,6 +1521,7 @@ impl TypingTextOverlayLayer {
                 group_uid: overlay.group_uid.clone(),
                 visible: overlay.visible,
                 surface_clip: transform_layer::clip::export_surface_clip_for(overlay.surface_binding.as_ref(), clips),
+                surface_vector: self.export_surface_vector(overlay_idx),
             });
         }
         // Bottom-to-top by the UNIFIED manual band-Z (same as the on-screen draw order), so the export
@@ -1958,6 +1963,14 @@ pub(crate) fn flatten_page_rgba(input: FlattenPageInput<'_>) -> image::RgbaImage
         match slots[step.item] {
             FlattenItem::Overlay(i) => {
                 let overlay = &overlays[i];
+                // A «Векторный» text: its page-px product, blitted at its origin (the raster mesh
+                // below stays the fallback of a refused render).
+                if let Some(pixels) = overlay.surface_vector.as_ref().and_then(|export| resolve_surface_vector(export, &overlay.uid)) {
+                    let mut clipped_rgba = export_vector_clipped_rgba(mask, overlay, &pixels, [base_w, base_h]);
+                    scale_alpha_in_place(&mut clipped_rgba, step.opacity);
+                    composite_overlay_at_page_position_over(base_rgba, [base_w, base_h], clipped_rgba.as_slice(), pixels.size_px, pixels.origin_page_px);
+                    continue;
+                }
                 let deform_mesh = export_overlay_deform_mesh_for_page(overlay, [base_w, base_h]);
                 let mut clipped_rgba = export_overlay_clipped_rgba(mask, overlay, &deform_mesh, [base_w, base_h]);
                 scale_alpha_in_place(&mut clipped_rgba, step.opacity);
@@ -2296,6 +2309,7 @@ mod custom_font_export_tests {
     fn overlay(text_params: Value) -> TypingExportOverlaySnapshot {
         TypingExportOverlaySnapshot {
             surface_clip: None,
+            surface_vector: None,
             page_idx: 0,
             center_page_px: [0.0, 0.0],
             mask_clip_enabled: false,

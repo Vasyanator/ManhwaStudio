@@ -7,7 +7,8 @@ tab. Covers the create rectangle, the inline text editor, dispatching the
 create-overlay/create-raster render workers, transient status hints, runtime
 overlay insertion into the doc, raster clip preparation (page mask and transformation-layer
 outline), and the per-overlay texture upload/dirty-tracking helpers on `TypingTextOverlayLayer`
-(the upload applies the same two clips; a layer with nothing left inside them shows empty).
+(the upload applies the same two clips; a layer with nothing left inside them shows empty; the
+«Векторный» page-vector products are re-clipped with it, `upload_surface_vector_textures`).
 
 Input: the create rectangle is the canvas-wide gesture `typing.create_rect` (default LMB drag
 under the `typing.create_mode` modifier, Shift; or a finger long-press drag). The router claims
@@ -1072,12 +1073,17 @@ impl TypingTextOverlayLayer {
                 overlay.texture = Some(texture);
             }
             overlay.display_texture_stale = false;
+            // Its «Векторный» product shows the same clips: re-clip it too.
+            self.transform_layers.vector.mark_texture_stale(&overlay.uid);
 
             uploaded_any = true;
             uploaded_textures += 1;
             uploaded_bytes += display_rgba.len();
         }
 
+        // The «Векторный» products share the frame's byte budget (their clip runs on this thread).
+        let vector_bytes = self.upload_surface_vector_textures(ctx, mask_layer, TEXT_OVERLAY_UPLOAD_BYTES_BUDGET_PER_FRAME.saturating_sub(uploaded_bytes));
+        uploaded_any |= vector_bytes > 0;
         if uploaded_any {
             ms_log::trace_log!(
                 cat::RENDER,

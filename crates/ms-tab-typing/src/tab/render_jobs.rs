@@ -44,6 +44,8 @@ impl TypingTextOverlayLayer {
         }
 
         self.overlays.clear();
+        // Every «Векторный» product, texture and job belonged to the old chapter's texts.
+        self.transform_layers.vector.clear();
         self.pending_upload_indices.clear();
         self.pending_upload_set.clear();
         self.last_load_error = None;

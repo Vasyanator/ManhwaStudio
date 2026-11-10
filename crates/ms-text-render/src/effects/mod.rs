@@ -14,7 +14,10 @@ Notes:
 - preprocess-эффекты работают до inline-style parsing и генерируют inline-теги;
 - общий image/math helper-слой лежит в `image_ops.rs`;
 - конкретные эффекты разнесены по модулям `stroke_shadow`, `blur`, `glow`,
-  `gradients`, `reflect_shake`, `dry_media`, `interference`.
+  `gradients`, `reflect_shake`, `dry_media`, `interference`;
+- `apply_effects_pipeline` = parse + `apply_parsed_effects`; the page render
+  (`pipeline/page_render.rs`) parses once, refuses the mirror and applies the
+  rest scaled to page px (`EffectSpec::scaled`).
 */
 
 use super::types::RenderedTextImage;
@@ -38,10 +41,8 @@ use dry_media::apply_dry_media_effect;
 use interference::apply_interference_effect;
 use glow::{apply_glow_effect_v1, apply_glow_effect_v2, apply_soft_glow_effect};
 use gradients::{apply_gradient2_effect, apply_gradient4_effect};
-use parse::{
-    EffectSpec, PreprocessEffectSpec, TextShakePreprocessParams, parse_effects_json,
-    parse_preprocess_effects_json,
-};
+pub(crate) use parse::{EffectSpec, parse_effects_json};
+use parse::{PreprocessEffectSpec, TextShakePreprocessParams, parse_preprocess_effects_json};
 use reflect_shake::{apply_reflect_effect, apply_shake_effect};
 use stroke_shadow::{apply_shadow_effect, apply_stroke_effect};
 
@@ -51,7 +52,8 @@ use stroke_shadow::{apply_shadow_effect, apply_stroke_effect};
 /// `content_origin_x/y`. This wrapper snapshots the origin at entry and, at the
 /// SINGLE exit, shifts the image's extra-info centers by the accumulated origin
 /// delta so they stay fixed relative to the glyphs no matter which effect (or
-/// mid-chain cancellation) ended the pass, and moves `warp_anchor` the same way.
+/// mid-chain cancellation) ended the pass, and moves `warp_anchor` and
+/// `layout_origin` the same way.
 /// Individual effect modules never touch `extra`; the one effect that moves content
 /// WITHOUT advancing the origin, the mirror (`apply_reflect_effect`), mirrors
 /// `warp_anchor` itself.
@@ -60,9 +62,22 @@ pub(crate) fn apply_effects_pipeline(
     effects_json: &str,
     cancel: Option<(&Arc<AtomicU64>, u64)>,
 ) -> Result<(), String> {
+    let effects = parse_effects_json(effects_json)?;
+    apply_parsed_effects(image, effects, cancel);
+    Ok(())
+}
+
+/// [`apply_effects_pipeline`] over already parsed effects (the page render parses
+/// once, refuses the mirror and scales the rest to page px, `EffectSpec::scaled`).
+/// Never fails: parsing is the only error source.
+pub(crate) fn apply_parsed_effects(
+    image: &mut RenderedTextImage,
+    effects: Vec<EffectSpec>,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) {
     let origin_before_x = image.content_origin_x;
     let origin_before_y = image.content_origin_y;
-    let result = apply_effects_pipeline_inner(image, effects_json, cancel);
+    apply_effects_pipeline_inner(image, effects, cancel);
     // Shift the extra centers by however far the content origin moved during this
     // pass (0 for empty effects / immediate cancellation -> a no-op). Origins only
     // ever GROW, so compute the delta in integer space first: above 2^24 two adjacent
@@ -77,20 +92,23 @@ pub(crate) fn apply_effects_pipeline(
         anchor[0] += dx;
         anchor[1] += dy;
     }
-    result
+    // So does the layout origin (integer deltas: origins are u32 pads).
+    image.shift_layout_origin(
+        i64::from(image.content_origin_x.saturating_sub(origin_before_x)),
+        i64::from(image.content_origin_y.saturating_sub(origin_before_y)),
+    );
 }
 
 /// Run the parsed post-effects in order. Returns early (leaving the origin at its
 /// last value) on empty effects or cooperative cancellation; the wrapper
-/// [`apply_effects_pipeline`] performs the extra-center shift for every exit.
+/// [`apply_parsed_effects`] performs the extra-center shift for every exit.
 fn apply_effects_pipeline_inner(
     image: &mut RenderedTextImage,
-    effects_json: &str,
+    effects: Vec<EffectSpec>,
     cancel: Option<(&Arc<AtomicU64>, u64)>,
-) -> Result<(), String> {
-    let effects = parse_effects_json(effects_json)?;
+) {
     if effects.is_empty() {
-        return Ok(());
+        return;
     }
     let _effects_span = ms_log::trace_scope!(
         cat::RENDER,
@@ -101,7 +119,7 @@ fn apply_effects_pipeline_inner(
     );
     for effect in effects {
         if is_cancelled(cancel) {
-            return Ok(());
+            return;
         }
 
         if ms_log::trace::trace_enabled() {
@@ -139,8 +157,6 @@ fn apply_effects_pipeline_inner(
             EffectSpec::Interference(params) => apply_interference_effect(image, &params),
         }
     }
-
-    Ok(())
 }
 
 pub(crate) fn apply_text_preprocess_effects(

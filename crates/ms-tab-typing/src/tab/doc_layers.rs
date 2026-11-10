@@ -1331,6 +1331,21 @@ impl TypingTextOverlayLayer {
                 visible: pinned_pages.contains(&overlay.page_idx),
                 reconstructable: !overlay.source_rgba.is_empty(),
             })
+            .chain(self.surface_vector_textures().into_iter().map(|(idx, uid, bytes)| {
+                // A «Векторный» product's canvas texture: rebuilt from its kept pixels after eviction.
+                let overlay = &self.overlays[idx];
+                CacheResourceInfo {
+                    id: format!("{SURFACE_VECTOR_GPU_ID_PREFIX}{uid}"),
+                    kind: CacheResourceKind::TextOverlayGpu,
+                    page_idx: Some(overlay.page_idx),
+                    estimated_bytes: bytes,
+                    last_used_frame: overlay.last_texture_used_frame,
+                    reload_cost: CacheReloadCost::RebuildFromModel,
+                    dirty: false,
+                    visible: pinned_pages.contains(&overlay.page_idx),
+                    reconstructable: true,
+                }
+            }))
             .collect()
     }
 
@@ -1343,6 +1358,13 @@ impl TypingTextOverlayLayer {
         let mut evicted = Vec::new();
         let mut freed = 0_u64;
         for resource in candidates.resources {
+            if let Some(uid) = resource.id.strip_prefix(SURFACE_VECTOR_GPU_ID_PREFIX) {
+                if self.transform_layers.vector.evict_texture(uid) {
+                    freed = freed.saturating_add(resource.estimated_bytes);
+                    evicted.push(resource);
+                }
+                continue;
+            }
             let Some(idx) = resource
                 .id
                 .strip_prefix("typing-text-overlay-gpu:")
@@ -1367,6 +1389,9 @@ impl TypingTextOverlayLayer {
         }
     }
 }
+
+/// Id prefix of a «Векторный» product texture in the GPU accounting (followed by the text uid).
+const SURFACE_VECTOR_GPU_ID_PREFIX: &str = "typing-surface-vector-gpu:";
 
 /// Max pages applied per frame by [`TypingTextOverlayLayer::drive_page_preload`]. Applying a decoded
 /// page projects it (`sync_from_doc`: RGBA clones + texture-upload queueing), which is bounded work,

@@ -2,7 +2,9 @@
 
 ## Purpose
 The render pipeline of the crate: `render_text_to_image` (the production entry,
-re-exported from the crate root), `apply_effects_to_image`, the smoke helper, and the
+re-exported from the crate root), `render_text_to_page` (the same text as vectors
+through an outer page-space warp, `page_render.rs`), `apply_effects_to_image`, the
+smoke helper, and the
 whole horizontal text path (pen, glyph passes, line stacking). It routes formula / shape /
 custom-line layouts to `formula::render` and vertical text to `layout::vertical`. The
 crate-level contracts it implements (CUSTOM KERNING, HANGING PUNCTUATION, GLYPH HEIGHT
@@ -52,6 +54,10 @@ implementing `wrap::RunWidthMeasure`), so a line breaks where it is drawn.
   advance tables.
 - `hyphen.rs`: the ONE owner of the synthesized hard / wrap hyphen and its attrs.
 - `hanging.rs`: hanging-punctuation classification, edge-run widths and bounds.
+- `page_render.rs`: `render_text_to_page` — plain pass, page pass through
+  `render_text_pass` with a `crate::outline_warp::PageStage`, the pre-effect pad, the
+  effects scaled to page px, the page origin and every typed refusal (PAGE RENDER
+  contract in `../MODULE_README.md`).
 - `tests.rs`: unit tests of the whole directory, including the pen characterization
   matrix `pen_layout_matches_the_recorded_characterization` (fixture
   `../../tests/fixtures/pair_advance_pen_matrix.json`, helpers in `crate::characterization`).
@@ -78,3 +84,5 @@ implementing `wrap::RunWidthMeasure`), so a line breaks where it is drawn.
 - Line spacing and `<stretching>` height room: `line_metrics.rs`.
 - Wrap hyphen glyph: `hyphen.rs`; hanging punctuation: `hanging.rs`.
 - Routing, the wrap prepass, cancellation, effects: `mod.rs`.
+- The page render's passes, pad, budget or refusals: `page_render.rs`; the outer warp
+  math and subdivision: `crate::outline_warp`.

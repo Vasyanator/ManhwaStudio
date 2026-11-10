@@ -5822,12 +5822,7 @@ fn a_failed_raster_write_is_queued_and_retried_at_the_next_flush_point() {
 fn the_default_dock_layout_groups_the_typing_tabs_into_two_columns() {
     let layout = typing_default_dock_layout();
     assert_eq!(layout.validate(), Ok(()));
-    assert_eq!(layout.panels().len(), 9);
-    // «Слой трансформации» closes the left column, under the layout editor (never shown together).
-    let transform_layer = layout.panel(PanelId::new(8)).expect("the transformation-layer panel exists");
-    assert_eq!(transform_layer.tabs, vec![TYPING_TRANSFORM_LAYER_TAB]);
-    assert_eq!(transform_layer.anchor, PanelAnchor::Panel { target: PanelId::new(6), edge: DockEdge::Bottom, align: 0.0 });
-    assert_eq!(transform_layer.size_override, None);
+    assert_eq!(layout.panels().len(), 8);
 
     // The canvas' own «Лента» tab heads the left column, where the canvas controls
     // panel used to float. It is content-sized: four rows need no pinned height.
@@ -5867,7 +5862,7 @@ fn the_default_dock_layout_groups_the_typing_tabs_into_two_columns() {
     let params = layout
         .panel(PanelId::new(2))
         .expect("the parameters panel exists");
-    assert_eq!(params.tabs, vec![TYPING_PARAMS_TAB, TYPING_EFFECTS_TAB]);
+    assert_eq!(params.tabs, vec![TYPING_PARAMS_TAB, TYPING_EFFECTS_TAB, TYPING_TRANSFORM_LAYER_TAB]);
     assert_eq!(params.active_tab, TYPING_PARAMS_TAB);
     assert_eq!(
         params.anchor,
@@ -5961,7 +5956,7 @@ fn the_default_dock_layout_groups_the_typing_tabs_into_two_columns() {
 
     // The conditional panels follow their content instead of a pinned size: they
     // are the ones that give way when the column does not fit the dock area.
-    for id in [PanelId::new(4), PanelId::new(5), PanelId::new(6), PanelId::new(7), PanelId::new(8)] {
+    for id in [PanelId::new(4), PanelId::new(5), PanelId::new(6), PanelId::new(7)] {
         let panel = layout.panel(id).expect("a conditional panel exists");
         assert_eq!(panel.size_override, None, "{id} must stay content-sized");
     }
@@ -6004,6 +5999,7 @@ fn the_default_dock_layout_groups_the_typing_tabs_into_two_columns() {
         TYPING_DEFORM_TAB,
         TYPING_LAYOUT_EDITOR_TAB,
         TYPING_HYBRID_FONT_TAB,
+        TYPING_TRANSFORM_LAYER_TAB,
     ] {
         assert!(layout.panel_of_tab(tab).is_some(), "{tab} has no panel");
     }
@@ -6036,7 +6032,6 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
         (PanelId::new(5), TYPING_DEFORM_TAB_INITIAL_SIZE_PX),
         (PanelId::new(6), TYPING_LAYOUT_EDITOR_TAB_INITIAL_SIZE_PX),
         (PanelId::new(7), TYPING_HYBRID_FONT_TAB_INITIAL_SIZE_PX),
-        (PanelId::new(8), TYPING_TRANSFORM_LAYER_TAB_INITIAL_SIZE_PX),
     ]
     .into_iter()
     .collect();
@@ -6049,7 +6044,6 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
         (PanelId::new(5), TYPING_DEFORM_TAB_MIN_SIZE_PX),
         (PanelId::new(6), TYPING_LAYOUT_EDITOR_TAB_MIN_SIZE_PX),
         (PanelId::new(7), TYPING_HYBRID_FONT_TAB_MIN_SIZE_PX),
-        (PanelId::new(8), TYPING_TRANSFORM_LAYER_TAB_MIN_SIZE_PX),
     ]
     .into_iter()
     .collect();
@@ -6077,7 +6071,7 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
 
     let layout = typing_default_dock_layout();
     let solved = solve_default(&layout);
-    assert_eq!(solved.len(), 9, "every panel of the layout is placed");
+    assert_eq!(solved.len(), 8, "every panel of the layout is placed");
     assert_pairwise_disjoint(&solved, "every tab visible");
     // On a dock area of a typical maximized window the whole arrangement — pinned
     // sizes included — still fits, so nothing is pushed off screen or shrunk on the
@@ -6144,7 +6138,7 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
         .remove_panel(PanelId::new(5))
         .expect("the deformation panel is part of the default layout");
     let solved = solve_default(&without_deform);
-    assert_eq!(solved.len(), 8);
+    assert_eq!(solved.len(), 7);
     assert_pairwise_disjoint(&solved, "deformation hidden");
     let actions = solved
         .get(PanelId::new(3))
@@ -6172,7 +6166,7 @@ fn the_default_dock_layout_places_every_panel_clear_of_the_others() {
         &mins,
         PanelChrome::default(),
     );
-    assert_eq!(solved.len(), 9);
+    assert_eq!(solved.len(), 8);
     assert_pairwise_disjoint(&solved, "cramped dock area");
 }
 

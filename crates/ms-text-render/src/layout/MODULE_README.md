@@ -87,9 +87,10 @@ trimming, and the color-glyph bitmap blit remain in `raster.rs`.
 - Output RGBA must remain unmultiplied and sized as `width * height * 4`.
 - `TextRenderParams.raster_transform` (vector mesh warp) IS honored on this path: the
   bounds pass captures the un-rotated scaled-glyph `pre_box` (gated on
-  `raster_transform.is_some()`), `MeshWarpContext::new` normalizes over it with the SAME
-  `global_rotation_rad` + `vertical_layout_centroid` the draw pass rotates about, the
-  outline seam passes `Some(&ctx)`, and `for_each_warped_bound_point` grows the canvas.
+  `OutlineWarp::is_requested`), `OutlineWarp::for_params` (owner `outline_warp.rs`)
+  normalizes over it with the SAME `global_rotation_rad` + `vertical_layout_centroid`
+  the draw pass rotates about, the outline seam passes `Some(&warp)`, and
+  `OutlineWarp::grow_bounds` grows the canvas.
   `None`/identity stays byte-identical; the color-glyph bitmap fallback does not warp.
 - `TextRenderParams.extra_info` (optional mean/median centers) IS wired on this path:
   the draw pass feeds one `ExtraInfoAccumulator` a per-glyph placement box (the shared

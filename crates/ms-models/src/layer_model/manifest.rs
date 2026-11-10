@@ -19,7 +19,8 @@ Versioning:
 `schema_version` is explicit (unlike `text_info.json`, which infers format from field presence) so
 groups / effects / typing-sync can evolve the shape with a real migration step. Schema v5 adds the
 transformation-layer side table (`SurfaceRec`) and `LayerRec.surface_binding`; their tagged values
-(`SurfaceMappingRec`, `SurfaceTransformKind`) keep an unknown kind verbatim through a rewrite.
+(`SurfaceMappingRec`: `homography` / `mesh` / `contour`, `SurfaceTransformKind`) keep an unknown kind verbatim
+through a rewrite.
 */
 
 use serde::{Deserialize, Serialize};
@@ -346,8 +347,9 @@ pub struct SurfaceBindingRec {
 
 /// One transformation layer of a page (schema v5, `PageLayers.surfaces`). Renders nothing itself.
 ///
-/// The layer is defined by its grid (`mapping.quad_px`, page px) and its SOURCE (`source.points`,
-/// a flat polygon whose bounding box maps onto the grid; `mapping.uv_size` is that box's size).
+/// The layer is defined by its grid (`mapping`: the perspective quad, the mesh lattice or the contour handles, page px) and its SOURCE (`source`, a flat
+/// polygon or smooth closed curve whose bounding box maps onto the grid; `mapping.uv_size` is that
+/// box's size).
 /// `outline_px` is DERIVED and written for readers that know no source (page ops, older builds): the
 /// page image of the source polygon, bounding where bound content shows. `transform_kind` says how
 /// bound layers are warped (`raster` warps the finished layer image; `vector` is stored but inert in
@@ -366,13 +368,20 @@ pub struct SurfaceRec {
     pub source: Option<SurfaceSourceRec>,
 }
 
-/// The SOURCE («исходник») of a transformation layer: a flat polygon in real (un-perspective)
-/// units, normalized so its bounding box starts at `(0, 0)` (at least three points), and the page-px
-/// position where its box's top-left is drawn (`display_px`, cosmetic: it never affects the warp).
+/// The SOURCE («исходник») of a transformation layer: a flat shape in real (un-perspective) units,
+/// normalized so the bounding box of its shape polygon starts at `(0, 0)` (at least three points),
+/// and the page-px position where that box's top-left is drawn (`display_px`, cosmetic: it never
+/// affects the warp). `smooth == false`: `points` ARE the polygon's vertices. `smooth == true`:
+/// `points` are the CONTROL points of a closed smooth curve whose flattened polygon is the shape
+/// (`surface::source::shape_polygon`, the one owner of that rule). `smooth` is omitted when false, so
+/// a polygon source serializes as before (an older build reads a smooth source as its control
+/// polygon).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceSourceRec {
     pub points: Vec<[f32; 2]>,
     pub display_px: [f32; 2],
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub smooth: bool,
 }
 
 /// The exact 4-point homography of a transformation layer (`mapping.kind == "homography"`).
@@ -386,20 +395,70 @@ pub struct HomographyRec {
     pub uv_size: [f32; 2],
 }
 
+/// The grid (mesh) warp of a transformation layer (`mapping.kind == "mesh"`).
+///
+/// A lattice of `cols × rows` page-px handles (`points_px`, ROW-major: `points_px[row * cols + col]`;
+/// `[0]` is the image of flat `(0, 0)`, `u` runs along a row, `v` down a column) through which the
+/// flat rectangle `[0, uv_size[0]] x [0, uv_size[1]]` is interpolated smoothly
+/// (`surface::mesh`, tensor-product Catmull-Rom). `cols` / `rows` are the handles per horizontal /
+/// vertical side, each in `2..=surface::mesh::MESH_MAX_SIDE`. `interior == false`: the interior
+/// handles are DERIVED from the boundary ones (discrete Coons patch, recomputed by the model on
+/// every write), so the stored lattice is always complete and consistent; `true`: they are free.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeshRec {
+    pub cols: usize,
+    pub rows: usize,
+    pub points_px: Vec<[f32; 2]>,
+    pub uv_size: [f32; 2],
+    #[serde(default)]
+    pub interior: bool,
+}
+
+/// The contour-grid warp of a transformation layer (`mapping.kind == "contour"`, «Сетка по
+/// контуру»): handles ON the source contour (and optionally on inner rings) through which the flat
+/// plane is interpolated smoothly (`surface::contour`).
+///
+/// Self-contained (the mapping is built from this record alone): `flat_uv` are the BOUNDARY handles'
+/// flat positions, normalized to the source box (`[0, 1]²`, `u / uv_size[0]`, `v / uv_size[1]`), in
+/// contour order; `centre_uv` the normalized flat centre the inner rings shrink toward. Exactly one of
+/// `per_side` (a polygon source: every `per_side + 1`-th boundary handle is a vertex that starts a
+/// side, `0..=8` extra handles per side) and `count` (a smooth source: one closed periodic side of
+/// `count` handles) is present. `rings` (`0..=3`) inner rings, ring `r` the boundary handles scaled
+/// toward the centre by `1 - r / (rings + 1)`, plus one centre handle when `rings >= 1`.
+/// `points_px` (page px) lists ring 0 (the boundary, `flat_uv.len()` handles), then each inner ring
+/// in the same order, then the centre. The flat positions never change under page operations; only
+/// `points_px` (and `uv_size` under a scaling placement) do.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContourRec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_side: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    pub rings: usize,
+    pub flat_uv: Vec<[f32; 2]>,
+    pub centre_uv: [f32; 2],
+    pub points_px: Vec<[f32; 2]>,
+    pub uv_size: [f32; 2],
+}
+
 /// The mapping of a transformation layer, tagged by `kind` on disk.
 ///
-/// A kind this build does not know (a later phase's cylinder / mesh), or a `homography` record that
-/// does not parse, is kept VERBATIM as `Unknown` and written back unchanged, so a newer build's data
-/// survives an older build's rewrite. The surface is then inert: it binds nothing and every binding
-/// to it reads as unbound.
+/// A kind this build does not know (a later phase's cylinder), or a known-kind record that does not
+/// parse, is kept VERBATIM as `Unknown` and written back unchanged, so a newer build's data survives
+/// an older build's rewrite. The surface is then inert: it binds nothing and every binding to it
+/// reads as unbound.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SurfaceMappingRec {
     Homography(HomographyRec),
+    Mesh(MeshRec),
+    Contour(ContourRec),
     Unknown(serde_json::Value),
 }
 
-/// Wire tag of the known mapping kinds (`mapping.kind`).
+/// Wire tags of the known mapping kinds (`mapping.kind`).
 const MAPPING_KIND_HOMOGRAPHY: &str = "homography";
+const MAPPING_KIND_MESH: &str = "mesh";
+const MAPPING_KIND_CONTOUR: &str = "contour";
 
 impl Serialize for SurfaceMappingRec {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -412,6 +471,8 @@ impl Serialize for SurfaceMappingRec {
         }
         match self {
             SurfaceMappingRec::Homography(record) => Tagged { kind: MAPPING_KIND_HOMOGRAPHY, record }.serialize(serializer),
+            SurfaceMappingRec::Mesh(record) => Tagged { kind: MAPPING_KIND_MESH, record }.serialize(serializer),
+            SurfaceMappingRec::Contour(record) => Tagged { kind: MAPPING_KIND_CONTOUR, record }.serialize(serializer),
             SurfaceMappingRec::Unknown(value) => value.serialize(serializer),
         }
     }
@@ -420,13 +481,13 @@ impl Serialize for SurfaceMappingRec {
 impl<'de> Deserialize<'de> for SurfaceMappingRec {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
-        let homography = (value.get("kind").and_then(serde_json::Value::as_str) == Some(MAPPING_KIND_HOMOGRAPHY))
-            .then(|| HomographyRec::deserialize(&value).ok())
-            .flatten();
-        Ok(match homography {
-            Some(record) => SurfaceMappingRec::Homography(record),
-            None => SurfaceMappingRec::Unknown(value),
-        })
+        let known = match value.get("kind").and_then(serde_json::Value::as_str) {
+            Some(MAPPING_KIND_HOMOGRAPHY) => HomographyRec::deserialize(&value).ok().map(SurfaceMappingRec::Homography),
+            Some(MAPPING_KIND_MESH) => MeshRec::deserialize(&value).ok().map(SurfaceMappingRec::Mesh),
+            Some(MAPPING_KIND_CONTOUR) => ContourRec::deserialize(&value).ok().map(SurfaceMappingRec::Contour),
+            Some(_) | None => None,
+        };
+        Ok(known.unwrap_or(SurfaceMappingRec::Unknown(value)))
     }
 }
 

@@ -331,8 +331,9 @@ pub(super) fn apply_structural_page_edit(
 /// (`None` = unbound). Applied as one structural edit (`StructuralEdit::Surfaces`): `surfaces`
 /// REPLACES the page's side table, each listed binding replaces its node's; a node the edit does not
 /// list keeps its record's binding. Forward compatibility: a listed `None` does NOT clear a record
-/// binding to an INERT surface the edit keeps (an unknown mapping kind of a newer build; the doc
-/// reads such bindings as unbound), so a newer build's bindings survive with its surfaces. Edits are
+/// binding to an INERT surface the edit keeps (`surface::record_is_inert`, the doc's one inert rule:
+/// e.g. an unknown mapping kind of a newer build; the doc reads such bindings as unbound), so a
+/// newer build's bindings survive with its surfaces. Edits are
 /// full-page states, so applying several in order equals applying the last.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SurfacesEdit {
@@ -352,16 +353,10 @@ impl SurfacesEdit {
 /// Applies a [`SurfacesEdit`] to one page record in place (see its contract). Pure.
 pub(super) fn apply_surfaces_edit(page: &mut PageLayers, edit: &SurfacesEdit) {
     page.surfaces.clone_from(&edit.surfaces);
-    // Surfaces this build cannot use (kept verbatim): a record bound to one keeps that binding.
-    let inert: std::collections::HashSet<&str> = edit
-        .surfaces
-        .iter()
-        .filter(|s| {
-            crate::layer_model::surface::geometry::validate_outline(&s.outline_px).is_err()
-                || crate::layer_model::surface::mapping::Homography::from_rec(&s.mapping).is_err()
-        })
-        .map(|s| s.uid.as_str())
-        .collect();
+    // Surfaces this build cannot use (kept verbatim), by the doc's own inert rule
+    // (`surface::record_is_inert`): a record bound to one keeps that binding.
+    let inert: std::collections::HashSet<&str> =
+        edit.surfaces.iter().filter(|s| crate::layer_model::surface::record_is_inert(s)).map(|s| s.uid.as_str()).collect();
     for (uid, binding) in &edit.bindings {
         if let Some(node) = page
             .tree

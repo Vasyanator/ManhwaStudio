@@ -157,6 +157,18 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   never write a second copy of that formula). The contours themselves are produced by
   `vector::glyph_contour_from_outline`. It does NOT own the pair-gap metric — see
   `pair_gap.rs` and the MEASUREMENT CONTRACT below.
+- `outline_warp.rs`: the ONE owner of the vector outline warp of a render
+  (`OutlineWarp`): whether a path must capture its pre-rotation frame
+  (`is_requested`), building the per-render warp chain over the path-supplied
+  `WarpFrame` (`for_params`; `None` = byte-identical fast path), the per-vertex /
+  per-sample warp (`warp_point`), the canvas growth for the warped ink
+  (`grow_bounds`) and the placement anchor (`anchor_in_canvas`). The chain is the
+  text's own mesh (`raster_transform`, private `MeshWarpContext`), then, in a page
+  pass, the outer `PageStage` (subdivided edges, `warp_polygon`; bitmap-fallback
+  report). Layout paths keep only their own frame capture.
+- `page_warp.rs`: public contract of the page render (`PageWarp`, `PageWarpError`,
+  `PageRenderOutcome`, `PageRenderedText`, `PageRenderRefusal`), re-exported from
+  `types`. The render itself is `pipeline/page_render.rs`.
 - `vector.rs`: vector-glyph layer for the `VECTOR_ENGINE_REFACTOR.md` move — swash
   outline extraction/flattening + cache, the single zeno coverage-mask rasterizer
   (monochrome tint contract + `blend_pixel_over`), the anti-aliasing coverage->alpha
@@ -616,15 +628,15 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   the edge cell). Order at the seam is peel->warp->reapply:
   `world0 = R^-1(world about centroid C)` (peel global rotation), warp `world0`
   over `box`, `world = R(warped about C)` (reapply) — all via
-  `vector::MeshWarpContext` (built once per render). `None`, an identity mesh,
+  `outline_warp::OutlineWarp` (built once per render). `None`, an identity mesh,
   an invalid mesh, or a degenerate box take the BYTE-IDENTICAL fast path (`None`
   at the seam, no extra float work). Canvas bounds grow to the warped+rotated
-  lattice-node extent (`MeshWarpContext::for_each_warped_bound_point` ->
-  `PixelBounds::include_point`) so a strong outward warp never clips.
+  lattice-node extent (`OutlineWarp::grow_bounds` -> `PixelBounds::include_point`)
+  so a strong outward warp never clips.
   PLACEMENT CONTRACT: callers place a text image by its CENTRE, and the centre of
   an un-warped image is the warp-box centre. A warped render is therefore NOT
   framed on its warped ink: each warp path stores the box centre in canvas px
-  (`MeshWarpContext::anchor_in_canvas` -> `RenderedTextImage::warp_anchor`,
+  (`OutlineWarp::anchor_in_canvas` -> `RenderedTextImage::warp_anchor`,
   crate-private), the trim and the effects move it like the `extra` centres (the
   mirror effect mirrors it), and `render_text_to_image`'s single exit pads the
   image with transparent pixels so the anchor is the image centre within 0.25 px
@@ -636,10 +648,10 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   horizontal (Normal + `render_horizontal_rotated` in `pipeline/`), vertical
   (`layout/vertical.rs`), formula/on-path + `Shape` and custom raster/vector lines
   (`formula/render/`). Each path captures its OWN pre-global-rotation content
-  box + rotation centroid BEFORE it applies the global rotation, then passes
-  `Some(&ctx)` at its `rasterize_outline_into` seam and grows its bounds via
-  `for_each_warped_bound_point`; the centroid/angle passed to
-  `MeshWarpContext::new` are exactly the pivot/angle that path's
+  box + rotation centroid BEFORE it applies the global rotation (as a
+  `WarpFrame`), then passes `Some(&warp)` at its `rasterize_outline_into` seam and
+  grows its bounds via `OutlineWarp::grow_bounds`; the centroid/angle in the
+  frame are exactly the pivot/angle that path's
   `apply_global_rotation`/`rotate_placements_about_centroid`/vertical block
   rotation uses, so the peel/reapply is exact. Custom VECTOR lines normally emit a
   FIXED output canvas; a non-identity warp drops that fixed canvas (like a global
@@ -647,9 +659,42 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   color-glyph BITMAP fallback on every path does NOT warp (only the monochrome
   outline seam does), matching the horizontal template. `raster_transform: None`
   or an identity mesh stays byte-identical on all paths (the pre-box capture is
-  gated on `raster_transform.is_some()`, `MeshWarpContext::new` returns `None`
+  gated on `OutlineWarp::is_requested`, `OutlineWarp::for_params` returns `None`
   for identity/invalid/degenerate, and no anchor means no padding). Production overlays wire it through the on-canvas
   VECTOR transform mode (`crates/ms-tab-typing/src/tab/vector_transform.rs`).
+- PAGE RENDER contract (`pipeline::render_text_to_page(params, &PageWarp, fonts,
+  cancel)`, a transformation layer's «Векторный» mode). The outer warp arrives as
+  data: a `PageWarp` mesh whose node `(i, j)` is the PAGE position of the plain
+  render's image point `(j/(cols-1)*W, i/(rows-1)*H)`, `[W, H] = domain_size` (the
+  size `render_text_to_image` returns for the same params), interpolated
+  bilinearly, plus `effect_scale` (page px per text px). Order: own warp -> global
+  rotation -> page mesh (outline edges subdivided to <= 1 page px and <= half a
+  cell; the DRAWN outlines' bezier flattening tolerance is divided by the mesh's
+  largest stretch, `outline_warp::draw_flatten_tolerance`, through a tolerance-keyed
+  `OutlineKey` and `glyph_blit::resolve_draw_outline_for_glyph`, so curves keep a
+  ~0.2 px chord error in PAGE px; every MEASUREMENT keeps the default tolerance, so
+  the page pass lays out exactly like the plain pass; faux-bold round joins keep
+  their default chord) -> EFFECTS AFTER THE WARP, in page px, every length scaled by
+  `effect_scale` (`EffectSpec::scaled`; a stroke keeps a uniform page width,
+  shadow offsets / gradient and motion directions are PAGE directions; the image
+  is padded by `ceil(effect_scale * (font_size + 2))` first, because the paths
+  trim before effects and the stroke does not grow its canvas). Output: a
+  trimmed straight-alpha image in page px and its top-left page pixel
+  (`PageRenderedText::origin_page_px`); no rotation, no scale, not centred. Two
+  layout passes run per call: the plain pass fixes the domain size and the
+  layout->image translation (`RenderedTextImage::layout_origin`, crate-private,
+  moved by trim / effects / exit pad and cleared by the mirror), the page pass
+  (`render_text_pass` with a `PageStage`) draws into the pseudo frame
+  `page - shift` with every effects call site off. Every layout route supports
+  it (Normal, rotated, vertical, formula, shape, vector lines, raster lines).
+  REFUSALS (`PageRenderRefusal`, never silent; the caller draws the plain render
+  through its raster mesh instead): `ColorGlyphs` (a glyph drawn from a bitmap
+  with ink: colour / emoji / embedded-bitmap), `DomainMismatch` (stale mesh),
+  `OutputTooLarge` (hull or padded canvas over 16384 px a side or 64 Mpx),
+  `UnsupportedEffect { "reflect" }` (the mirror is not placement-preserving),
+  `LayoutNotTrackable` (defensive). A malformed mesh is rejected earlier by
+  `PageWarp::new` (`PageWarpError`). With no page render requested nothing in the
+  ordinary render changes (bit-identical).
 - `TextRenderParams.line_placement_percent` (`[-100, 100]`, default 0) places
   each glyph PERPENDICULAR to the line/path at the vector level: `0` centers the
   glyph ink on the line, `+100` rests it ABOVE (сверху, ink bottom on the line),
@@ -864,7 +909,7 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   compute request and is NOT persisted in project JSON (codec/panel construction
   sites pass `default()`). Samples are taken at the VECTOR stage from the same
   placement box the draw pass uses (scaled/rotated, then mesh-warped through the
-  same `MeshWarpContext::warp_world`); glyphs in a line's leading/trailing
+  same `OutlineWarp::warp_point`); glyphs in a line's leading/trailing
   hanging-punctuation runs are excluded when the hanging STRENGTH reaches
   `HANGING_EXTRA_INFO_THRESHOLD` (same edge-run semantics as
   `hanging_metrics_for_layout`). That consumer is thresholded, not weighted, and it
@@ -881,7 +926,7 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   `ExtraInfoAccumulator::new(params.extra_info)` per render, gate work on
   `is_active()`, call `add_glyph(corners, center, warpable, line_idx)` per drawn glyph AFTER all
   placement transforms (post block/group/global rotation), apply the mesh warp once
-  via `map_points(|p| ctx.warp_world(p))` when a warp is active, then
+  via `map_points(|p| ctx.warp_point(p))` when a warp is active, then
   `finish(x_offset, y_offset)` with that path's content->canvas offset and store the
   result into the image's `extra` before trim/effects. The `warpable` flag mirrors
   the draw branch: outline glyphs pass `true`, but color-glyph BITMAP-fallback glyphs
@@ -970,6 +1015,19 @@ renderer contract. Internal modules may be reorganized as long as `types.rs` and
   a JSON string through `TextRenderParams.effects_json`.
 
 ## Editing map
+- To change the vector outline warp (how a mesh is normalized, peeled / reapplied
+  around the global rotation, how the canvas grows, where the warped image is
+  anchored), edit `outline_warp.rs` only; the five layout paths (`pipeline/mod.rs`
+  Normal, `pipeline/rotated.rs`, `layout/vertical.rs`,
+  `formula/render/formula_layout.rs`, `formula/render/drawn_lines_layout.rs`) only
+  capture their `WarpFrame` and pass the pass's `page_stage` (carried by
+  `RunShaping`, `VerticalRasterRequest`, `FormulaRenderRequest`). A new stage is a
+  field of `OutlineWarp` built in `OutlineWarp::build`, composed in `warp_point` /
+  `warp_polygon` / `grow_bounds` / `anchor_in_canvas`. The page stage's math and
+  subdivision live in `PageStage`; its passes, pad, budget and refusals in
+  `pipeline/page_render.rs`; the page contract types in `page_warp.rs`. A new
+  bitmap-fallback draw site must call `OutlineWarp::note_unwarped_bitmap`, or the
+  page render would silently draw that glyph unwarped.
 - To change which fonts back a render, the script -> font chains, or the forbidden
   list, edit `font_base.rs` only. Adding a font to the bundle is a `fonts/ui`
   change, not a code change; naming its family in `SCRIPT_FAMILIES` is the optional

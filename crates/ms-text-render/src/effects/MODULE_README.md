@@ -20,7 +20,14 @@ The data flow is:
 1. `parse.rs` validates persisted JSON and converts aliases into typed effect params.
 2. `apply_text_preprocess_effects` mutates source text before inline tag parsing.
 3. The main renderer builds the base image.
-4. `apply_effects_pipeline` routes typed post-effects to concrete image modules.
+4. `apply_effects_pipeline` (= parse + `apply_parsed_effects`) routes typed post-effects
+   to concrete image modules. The page render (`pipeline/page_render.rs`) calls
+   `apply_parsed_effects` itself with every effect passed through `EffectSpec::scaled`
+   (lengths x page px per text px; angles, percents and colours unchanged). A NEW
+   length parameter of an effect must be added to `EffectSpec::scaled`, or it stays
+   in text px on page renders. An effect that moves content without advancing
+   `content_origin_x/y` must move `warp_anchor` itself and keep or clear
+   `layout_origin` (the mirror clears it).
 5. Image modules mutate the `RenderedTextImage` RGBA buffer in place, growing the
    canvas only when the effect needs extra margin.
 

@@ -182,6 +182,8 @@ mod move_layer;
 mod undo;
 // Transformation layers: projection, edit mode, editor, dock panel, outline clip.
 mod transform_layer;
+// The export side of the «Векторный» transformation-layer render, for the PSD export (`crate::psd_export`).
+pub(super) use transform_layer::vector::{PsdTextCase, SurfaceVectorExport, export_vector_clipped_rgba, psd_text_case, resolve_surface_vector};
 mod touch_layers;
 use touch_layers::{TypingTouchFrame, TypingTouchGates, TypingTouchLayerMenu, TypingTouchLayerMove, canvas_page_view, canvas_page_view_at};
 mod vector_transform;
@@ -1170,6 +1172,8 @@ impl TypingTabState {
         needs_repaint |= self.text_overlays.poll_create_raster_jobs(ctx);
         needs_repaint |= self.text_overlays.poll_raster_effects_jobs(ctx);
         needs_repaint |= self.text_overlays.poll_edit_overlay_jobs(ctx);
+        // «Векторный» transformation-layer renders of bound texts (`transform_layer/vector.rs`).
+        needs_repaint |= self.text_overlays.poll_surface_vector_renders();
         needs_repaint |= self.text_overlays.poll_vector_transform_base_render(ctx);
         needs_repaint |= self.text_overlays.poll_save_jobs(ctx);
         needs_repaint |= self.text_overlays.poll_export_jobs(ctx);
@@ -1339,7 +1343,9 @@ pub(crate) struct TypingPageInteractionPolicy {
 ///   canvas controls panel before that panel became a dock tab — offset along that
 ///   side by [`TYPING_DEFAULT_PREVIEW_ALIGN`] and pinned to
 ///   [`TYPING_DEFAULT_PREVIEW_PANEL_SIZE_PX`];
-/// * `#2` — «Параметры» + «Эффекты», on the right edge of the dock area,
+/// * `#2` — «Параметры» + «Эффекты» + «Слой трансформации» (the last shown only in the
+///   transformation-layer mode, brought to the front on every selection of such a layer), on
+///   the right edge of the dock area,
 ///   [`TYPING_DEFAULT_PARAMS_ALONG`] down from its top, pinned to
 ///   [`TYPING_DEFAULT_PARAMS_PANEL_SIZE_PX`];
 /// * `#3` — «Действия» + «Слои», under `#1`, pinned to
@@ -1409,7 +1415,7 @@ pub fn typing_default_dock_layout() -> DockLayout {
         ),
         (
             params,
-            vec![TYPING_PARAMS_TAB, TYPING_EFFECTS_TAB],
+            vec![TYPING_PARAMS_TAB, TYPING_EFFECTS_TAB, TYPING_TRANSFORM_LAYER_TAB],
             PanelAnchor::ViewportEdge {
                 edge: DockEdge::Right,
                 along: TYPING_DEFAULT_PARAMS_ALONG,
@@ -1461,18 +1467,6 @@ pub fn typing_default_dock_layout() -> DockLayout {
             vec![TYPING_HYBRID_FONT_TAB],
             PanelAnchor::Panel {
                 target: mask,
-                edge: DockEdge::Bottom,
-                align: 0.0,
-            },
-            None,
-        ),
-        // Under the layout editor, the last of the left column: never visible together with it
-        // (the edit mode publishes nothing while the layout editor owns the canvas).
-        (
-            PanelId::new(8),
-            vec![TYPING_TRANSFORM_LAYER_TAB],
-            PanelAnchor::Panel {
-                target: PanelId::new(6),
                 edge: DockEdge::Bottom,
                 align: 0.0,
             },
@@ -1660,6 +1654,8 @@ impl CanvasHooks for TypingHooks<'_> {
         // layer widgets, the outlines and handles OVER them (`tab/transform_layer/editor.rs`).
         let transform_layers_live = !policy.mask_panel_open && !self.text_overlays.layout_editor_active();
         self.text_overlays.refresh_bound_layer_previews(page_idx);
+        // After the previews, so a text moved by them this frame is keyed on its live geometry.
+        self.text_overlays.drive_surface_vector_renders(page_idx);
         let page_click = if transform_layers_live { self.text_overlays.transform_layer_page_input(ui, view, self.input) } else { None };
         let occluders = self.text_overlays.draw_page_overlays(ui, view, &policy, self.input);
         if transform_layers_live {
@@ -1854,6 +1850,14 @@ impl CanvasHooks for TypingHooks<'_> {
         let hybrid_font_visible = self.top_panel.hybrid_font_tab_visible();
         {
             panel_dock.ensure_default_layout(AppTab::Typing.key(), typing_default_dock_layout);
+            // A selected transformation layer brings its panel to the front (before `begin`, which
+            // holds the state borrow). The request stays queued while the tab is not seeded into a
+            // panel yet (its first frame), so the next frame retries it.
+            if self.text_overlays.transform_layers.panel_focus_requested()
+                && panel_dock.focus_tab(AppTab::Typing.key(), TYPING_TRANSFORM_LAYER_TAB)
+            {
+                self.text_overlays.transform_layers.clear_panel_focus_request();
+            }
             let mut cx = TypingDockCx {
                 top_panel: &mut *self.top_panel,
                 text_overlays: &mut *self.text_overlays,
@@ -2776,6 +2780,10 @@ pub(super) struct TypingExportOverlaySnapshot {
     /// The outline of the transformation layer this text is bound to with its warp on, shared by
     /// every layer of the page bound to it; the export clips the text by it (`None`: no outline clip).
     pub(super) surface_clip: Option<std::sync::Arc<transform_layer::clip::ExportSurfaceClip>>,
+    /// The text's «Векторный» transformation-layer render (`transform_layer::vector`): `Some` only
+    /// for a vector-routed text, ready or to be rendered on the export worker. The fields above stay
+    /// the stored raster geometry (the PSD's hidden text and the fallback when the render refuses).
+    pub(super) surface_vector: Option<SurfaceVectorExport>,
 }
 
 /// A snapshot of one on-screen PS raster layer for export, taken from the doc-projected

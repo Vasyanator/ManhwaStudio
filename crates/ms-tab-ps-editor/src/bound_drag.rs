@@ -23,7 +23,7 @@ horizon) is rejected and the last accepted one stays, so the layer stops at the 
 use ms_models::layer_model::layer_doc::LayerDoc;
 use ms_models::layer_model::manifest::{DeformRec, SurfaceBindingRec, TransformRec};
 use ms_models::layer_model::surface::PlacementIntent;
-use ms_models::layer_model::surface::mapping::Homography;
+use ms_models::layer_model::surface::mapping::SurfaceMapping;
 use ms_models::layer_model::surface::materialize::placement_of;
 
 /// One drag of a bound layer, from press to release.
@@ -31,8 +31,8 @@ use ms_models::layer_model::surface::materialize::placement_of;
 pub(crate) struct BoundDrag {
     /// The dragged node.
     uid: String,
-    /// The mapping of the surface the layer is bound to, as of the press.
-    homography: Homography,
+    /// The mapping of the surface the layer is bound to (either mode), as of the press.
+    mapping: SurfaceMapping,
     /// The layer's drawn image size (the materialization's footprint).
     size_px: [usize; 2],
     /// The binding at the press.
@@ -55,17 +55,17 @@ impl BoundDrag {
         let node = page.nodes.iter().find(|n| n.uid == uid)?;
         let binding = node.surface_binding.clone()?;
         let size_px = node.drawn_size()?;
-        let homography = page
+        let mapping = page
             .nodes
             .iter()
             .find(|n| n.uid == binding.surface_uid)?
             .surface_body()?
-            .active_homography()?;
+            .active_mapping()?;
         Some(Self {
             uid: uid.to_owned(),
-            homography,
+            press_pointer_uv: mapping.inverse(press_pointer),
+            mapping,
             size_px,
-            press_pointer_uv: homography.inverse(press_pointer),
             current: binding.clone(),
             start: binding,
             preview_center: None,
@@ -88,7 +88,7 @@ impl BoundDrag {
         let [u, v] = match pointer {
             None => [self.start.u, self.start.v],
             Some(pointer) => {
-                let now = self.homography.inverse(pointer)?;
+                let now = self.mapping.inverse(pointer)?;
                 let press = self.press_pointer_uv?;
                 [self.start.u + (now[0] - press[0]), self.start.v + (now[1] - press[1])]
             }
@@ -102,7 +102,7 @@ impl BoundDrag {
         };
         // The doc's own rule for a bound layer's page placement (flat when its warp is disabled, else
         // warped), so the preview is exactly what the release will write.
-        let preview = placement_of(&candidate, &self.homography, self.size_px).ok()?;
+        let preview = placement_of(&candidate, &self.mapping, self.size_px).ok()?;
         self.current = candidate;
         self.preview_center = Some([preview.0.cx, preview.0.cy]);
         Some(preview)

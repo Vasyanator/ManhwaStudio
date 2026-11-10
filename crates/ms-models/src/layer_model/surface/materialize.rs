@@ -4,8 +4,8 @@ File: crates/ms-models/src/layer_model/surface/materialize.rs
 Purpose:
 Turns a layer's surface binding into the page geometry every renderer already understands: the
 `TransformRec` (centre = the surface image of the binding's `(u, v)`, rotation and scale copied) and
-a deform mesh sampled through the exact mapping on an adaptive odd grid. The result is the cache a
-bound layer stores in its `transform` / `deform`.
+a deform mesh sampled through the exact mapping (any kind, `SurfaceMapping`) on an adaptive odd grid.
+The result is the cache a bound layer stores in its `transform` / `deform`.
 
 Key items:
 - `footprint_uv` — the layer's footprint in flat surface space (a rotated rectangle).
@@ -22,7 +22,7 @@ is row-major, `points[row * cols + col]` at image parameter `(col / (cols - 1), 
 the `geometry::MeshGrid` convention.
 */
 
-use super::mapping::Homography;
+use super::mapping::SurfaceMapping;
 use crate::layer_model::manifest::{DeformRec, SurfaceBindingRec, TransformRec};
 
 /// Smallest materialized grid density (control points per side).
@@ -69,7 +69,7 @@ fn quad_point(quad: &[[f32; 2]; 4], tu: f32, tv: f32) -> [f32; 2] {
 }
 
 /// The page image of every node of an `n × n` grid over `footprint` (row-major).
-fn grid_points(mapping: &Homography, footprint: &[[f32; 2]; 4], n: usize) -> Result<Vec<[f32; 2]>, MaterializeError> {
+fn grid_points(mapping: &SurfaceMapping, footprint: &[[f32; 2]; 4], n: usize) -> Result<Vec<[f32; 2]>, MaterializeError> {
     // Grid sides are at most `MAX_GRID`; the conversion is exact.
     let step = 1.0 / (n - 1) as f32;
     let mut points = Vec::with_capacity(n * n);
@@ -84,7 +84,7 @@ fn grid_points(mapping: &Homography, footprint: &[[f32; 2]; 4], n: usize) -> Res
 
 /// The largest distance between the bilinear interpolation of an `n × n` grid's cells (`points`)
 /// and the exact mapping, over every cell centre and every edge midpoint.
-fn max_chord_error(mapping: &Homography, footprint: &[[f32; 2]; 4], n: usize, points: &[[f32; 2]]) -> Result<f32, MaterializeError> {
+fn max_chord_error(mapping: &SurfaceMapping, footprint: &[[f32; 2]; 4], n: usize, points: &[[f32; 2]]) -> Result<f32, MaterializeError> {
     let step = 1.0 / (n - 1) as f32;
     let at = |col: usize, row: usize| points[row * n + col];
     let mid = |a: [f32; 2], b: [f32; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
@@ -123,12 +123,12 @@ fn max_chord_error(mapping: &Homography, footprint: &[[f32; 2]; 4], n: usize, po
 ///
 /// # Errors
 /// [`MaterializeError::BeyondHorizon`] when part of the footprint has no page image.
-pub fn grid_for(mapping: &Homography, footprint: &[[f32; 2]; 4]) -> Result<[usize; 2], MaterializeError> {
+pub fn grid_for(mapping: &SurfaceMapping, footprint: &[[f32; 2]; 4]) -> Result<[usize; 2], MaterializeError> {
     Ok(grid_and_points(mapping, footprint)?.0)
 }
 
 /// [`grid_for`] plus the chosen grid's points (so `materialize` samples once).
-fn grid_and_points(mapping: &Homography, footprint: &[[f32; 2]; 4]) -> Result<([usize; 2], Vec<[f32; 2]>), MaterializeError> {
+fn grid_and_points(mapping: &SurfaceMapping, footprint: &[[f32; 2]; 4]) -> Result<([usize; 2], Vec<[f32; 2]>), MaterializeError> {
     let mut n = MIN_GRID;
     loop {
         let points = grid_points(mapping, footprint, n)?;
@@ -146,7 +146,7 @@ fn grid_and_points(mapping: &Homography, footprint: &[[f32; 2]; 4]) -> Result<([
 /// # Errors
 /// [`MaterializeError::NonFinite`] for a non-finite binding; [`MaterializeError::BeyondHorizon`]
 /// when `(u, v)` has no page image.
-pub fn flat_transform(binding: &SurfaceBindingRec, mapping: &Homography) -> Result<TransformRec, MaterializeError> {
+pub fn flat_transform(binding: &SurfaceBindingRec, mapping: &SurfaceMapping) -> Result<TransformRec, MaterializeError> {
     if ![binding.u, binding.v, binding.rotation, binding.scale].iter().all(|v| v.is_finite()) {
         return Err(MaterializeError::NonFinite);
     }
@@ -161,7 +161,7 @@ pub fn flat_transform(binding: &SurfaceBindingRec, mapping: &Homography) -> Resu
 ///
 /// # Errors
 /// As [`flat_transform`] / [`materialize`].
-pub fn placement_of(binding: &SurfaceBindingRec, mapping: &Homography, size_px: [usize; 2]) -> Result<(TransformRec, Option<DeformRec>), MaterializeError> {
+pub fn placement_of(binding: &SurfaceBindingRec, mapping: &SurfaceMapping, size_px: [usize; 2]) -> Result<(TransformRec, Option<DeformRec>), MaterializeError> {
     if binding.warp_disabled {
         Ok((flat_transform(binding, mapping)?, None))
     } else {
@@ -177,7 +177,7 @@ pub fn placement_of(binding: &SurfaceBindingRec, mapping: &Homography, size_px: 
 /// # Errors
 /// As [`flat_transform`]; [`MaterializeError::BeyondHorizon`] when any part of the footprint has no
 /// page image.
-pub fn materialize(binding: &SurfaceBindingRec, mapping: &Homography, size_px: [usize; 2]) -> Result<(TransformRec, DeformRec), MaterializeError> {
+pub fn materialize(binding: &SurfaceBindingRec, mapping: &SurfaceMapping, size_px: [usize; 2]) -> Result<(TransformRec, DeformRec), MaterializeError> {
     let transform = flat_transform(binding, mapping)?;
     let footprint = footprint_uv(binding, size_px);
     let ([cols, rows], points_px) = grid_and_points(mapping, &footprint)?;

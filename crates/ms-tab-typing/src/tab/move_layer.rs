@@ -226,7 +226,7 @@ impl TypingTextOverlayLayer {
     ) -> Option<TypingLayerMoveBase> {
         let surface_base = |binding: Option<&ms_models::layer_model::manifest::SurfaceBindingRec>, centre: [f32; 2]| {
             binding
-                .filter(|binding| self.transform_layers.homography(page_idx, &binding.surface_uid).is_some())
+                .filter(|binding| self.transform_layers.mapping(page_idx, &binding.surface_uid).is_some())
                 .map(|binding| TypingLayerMoveBase::Surface { binding: binding.clone(), anchor_page_px: anchor_page_px.unwrap_or(centre) })
         };
         match target {

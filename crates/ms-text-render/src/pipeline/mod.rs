@@ -80,6 +80,10 @@ Notes:
   returned `warnings`); see the UNSERVICEABLE-ATTRS GUARD contract in
   `MODULE_README.md`;
 - `smoke_render_text_to_image` оставлен как бездисковая заглушка для runtime smoke-anchor;
+- `render_text_pass` is the body behind `render_text_to_image` with an optional
+  outer page stage; `page_render.rs` (`render_text_to_page`) runs it twice (plain
+  pass, page pass) and draws the effects after the warp, in page px. In a page
+  pass every effects call site (`apply_post_effects`) is a no-op;
 - основной источник поведения: `render_text_to_image`, `reshape_text_for_shape`,
   `build_vertical_layout_text`, `render_vertical_text`, `render_text_with_formula_layout`,
   `soft_hyphenate_overlong`
@@ -96,6 +100,7 @@ mod faux;
 mod line_metrics;
 mod hyphen;
 mod hanging;
+mod page_render;
 #[cfg(test)]
 mod tests;
 
@@ -126,9 +131,8 @@ use super::raster::{
     PixelBounds, RgbaCanvasView, center_on_warp_anchor, include_scaled_rect_bounds, is_cancelled,
     trim_rendered_image_to_alpha_bounds,
 };
-use super::vector::{
-    FauxOutlineParams, MeshWarpContext, Outline, OutlineCache, RasterScratch, build_aa_lut,
-};
+use super::outline_warp::{OutlineWarp, PageStage, WarpFrame, draw_flatten_tolerance};
+use super::vector::{FauxOutlineParams, Outline, OutlineCache, RasterScratch, build_aa_lut};
 use super::types::{
     FontFallbackReport, RenderedTextExtraInfo, RenderedTextImage, TextLayoutMode, TextLineMode,
     TextRenderParams, TextRenderShapeCompareParams, TextWrapMode,
@@ -180,6 +184,7 @@ pub(crate) use hyphen::{
     trailing_hyphen_x,
 };
 pub(crate) use hanging::{hanging_edge_run_bounds, is_edge_run_hanging};
+pub use page_render::render_text_to_page;
 
 const SOFT_HYPHEN: char = '\u{00AD}';
 
@@ -364,6 +369,9 @@ pub(crate) struct RunShaping<'a> {
     pub(crate) faux_face_baseline: FauxFaceBaseline,
     pub(crate) inline_font_registry: &'a InlineFontRegistry,
     pub(crate) hyphen_line_height_px: f32,
+    /// Outer page-space warp stage of a `render_text_to_page` pass; `None` for
+    /// every ordinary render. Read only when a path builds its `OutlineWarp`.
+    pub(crate) page_stage: Option<&'a PageStage>,
 }
 
 /// One laid-out horizontal run: pen positions plus the metrics alignment needs.
@@ -600,6 +608,7 @@ pub fn apply_effects_to_image(
         // No text was shaped here, so there is nothing to diagnose.
         font_fallbacks: FontFallbackReport::default(),
         warp_anchor: None,
+        layout_origin: None,
     };
 
     if !effects_json.trim().is_empty() {
@@ -661,6 +670,26 @@ pub fn render_text_to_image(
     params: &TextRenderParams,
     fonts: &dyn FontProvider,
     cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<RenderedTextImage, String> {
+    render_text_pass(params, fonts, cancel, None)
+}
+
+/// [`render_text_to_image`] with an optional outer page-space stage.
+///
+/// `page_stage: None` is exactly `render_text_to_image`. With a stage (the second
+/// pass of [`render_text_to_page`]) every layout path draws its outlines through
+/// the stage into the page pass's pseudo frame and the post-effects are NOT
+/// applied (the page render applies them afterwards, scaled, in page px); the
+/// own-warp centring is skipped too (no anchor). The image's `layout_origin`
+/// still tells where pseudo-frame `(0, 0)` lands.
+///
+/// # Errors
+/// As [`render_text_to_image`].
+pub(crate) fn render_text_pass(
+    params: &TextRenderParams,
+    fonts: &dyn FontProvider,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+    page_stage: Option<&PageStage>,
 ) -> Result<RenderedTextImage, String> {
     let _render_span = ms_log::trace_scope!(
         cat::RENDER,
@@ -880,6 +909,7 @@ pub fn render_text_to_image(
                     // Cancelled before shaping: no glyphs, nothing to diagnose.
                     font_fallbacks: FontFallbackReport::default(),
                     warp_anchor: None,
+                    layout_origin: None,
                 });
             }
         }
@@ -1054,6 +1084,7 @@ pub fn render_text_to_image(
             // Gated: only CustomVectorLines carries a non-zero value here;
             // CustomRasterLines (same render path) resolves to 0.0.
             line_placement_frac: effective_line_placement_frac(params),
+            page_stage,
         };
         ms_log::trace_log!(cat::RENDER, "render_text path=custom_lines mode={:?}", params.text_layout_mode);
         let custom_lines_result = match params.text_layout_mode {
@@ -1067,7 +1098,7 @@ pub fn render_text_to_image(
             FormulaRenderOutcome::Rendered(mut rendered) => {
                 rendered.warnings.extend(warnings);
                 rendered.font_fallbacks = font_fallbacks;
-                apply_effects_pipeline(&mut rendered, params.effects_json.as_str(), cancel)?;
+                apply_post_effects(&mut rendered, params, page_stage, cancel)?;
                 return Ok(rendered);
             }
             FormulaRenderOutcome::FallbackToStandard(warning) => warnings.push(warning),
@@ -1100,11 +1131,12 @@ pub fn render_text_to_image(
             // Gated: only Formula carries a non-zero value here; Shape (same
             // render path) resolves to 0.0.
             line_placement_frac: effective_line_placement_frac(params),
+            page_stage,
         })? {
             FormulaRenderOutcome::Rendered(mut rendered) => {
                 rendered.warnings.extend(warnings);
                 rendered.font_fallbacks = font_fallbacks;
-                apply_effects_pipeline(&mut rendered, params.effects_json.as_str(), cancel)?;
+                apply_post_effects(&mut rendered, params, page_stage, cancel)?;
                 return Ok(rendered);
             }
             FormulaRenderOutcome::FallbackToStandard(warning) => warnings.push(warning),
@@ -1140,10 +1172,11 @@ pub fn render_text_to_image(
             base_line_height_px,
             line_extra_spacing_table: line_extra_spacing_table.as_slice(),
             direction: params.vertical_line_direction,
+            page_stage,
         })?;
         rendered.warnings.extend(warnings);
         rendered.font_fallbacks = font_fallbacks;
-        apply_effects_pipeline(&mut rendered, params.effects_json.as_str(), cancel)?;
+        apply_post_effects(&mut rendered, params, page_stage, cancel)?;
         return Ok(rendered);
     }
 
@@ -1189,6 +1222,7 @@ pub fn render_text_to_image(
         faux_face_baseline,
         inline_font_registry: &inline_font_registry_build.registry,
         hyphen_line_height_px: font_size_px,
+        page_stage,
     };
     let has_global_rotation = params.global_rotation_deg.abs() > f32::EPSILON;
     if has_global_rotation
@@ -1207,7 +1241,7 @@ pub fn render_text_to_image(
         )?;
         rendered.warnings.extend(warnings);
         rendered.font_fallbacks = font_fallbacks;
-        apply_effects_pipeline(&mut rendered, params.effects_json.as_str(), cancel)?;
+        apply_post_effects(&mut rendered, params, page_stage, cancel)?;
         rendered = trim_rendered_image_to_alpha_bounds(rendered, 1);
         return Ok(rendered);
     }
@@ -1219,6 +1253,9 @@ pub fn render_text_to_image(
     // non-Optical kerning mode) and one AA LUT serve the whole path —
     // `horizontal_run_layout` and `get_image` run exactly once per glyph.
     let mut caches = GlyphCaches::new();
+    // Drawn outlines are flattened finer when a page stage magnifies them;
+    // measurements keep the default (`outline_warp::draw_flatten_tolerance`).
+    caches.outlines.set_draw_flatten_tolerance(draw_flatten_tolerance(page_stage));
     // Reused per-glyph rasterizer buffers for the draw pass (see `RasterScratch`).
     let mut raster_scratch = RasterScratch::new();
     let aa_lut = build_aa_lut(params.anti_aliasing);
@@ -1435,18 +1472,12 @@ pub fn render_text_to_image(
     // never carries a global rotation (that routes to `render_horizontal_rotated`),
     // so the peel/reapply angle is 0 and the centroid is unused. The warp context
     // is `None` (byte-identical fast path) for `None`/identity/invalid meshes.
-    let warp_ctx = params.raster_transform.as_ref().and_then(|warp| {
-        let box_min = [bounds.min_x as f32, bounds.min_y as f32];
-        let box_size = [
-            (bounds.max_x - bounds.min_x) as f32,
-            (bounds.max_y - bounds.min_y) as f32,
-        ];
-        MeshWarpContext::new(warp, box_min, box_size, 0.0, [0.0, 0.0])
-    });
+    let warp_ctx =
+        OutlineWarp::for_params(params, page_stage, WarpFrame::from_bounds(&bounds, 0.0, [0.0, 0.0]));
     // Grow the canvas bounds to the warped extent so a strong outward warp never
     // clips (identity/None leaves `bounds` untouched).
     if let Some(ctx) = warp_ctx.as_ref() {
-        ctx.for_each_warped_bound_point(|x, y| bounds.include_point(x, y));
+        ctx.grow_bounds(&mut bounds);
     }
 
     let left_overhang = u32::try_from((-bounds.min_x).max(0)).unwrap_or(0);
@@ -1495,7 +1526,7 @@ pub fn render_text_to_image(
     // context the draw pass used, then map to canvas pixels with the same offset.
     // This runs BEFORE effects/trim; those stages self-correct the centers.
     if let Some(ctx) = warp_ctx.as_ref() {
-        extra_acc.map_points(|point| ctx.warp_world(point));
+        extra_acc.map_points(|point| ctx.warp_point(point));
     }
     let extra = extra_acc.finish(x_offset as f32, y_offset as f32);
 
@@ -1510,9 +1541,12 @@ pub fn render_text_to_image(
         font_fallbacks,
         // Centre of the warp box in canvas px (`None` without an active warp);
         // `render_text_to_image` pads the finished image around it.
-        warp_anchor: warp_ctx.as_ref().map(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
+        warp_anchor: warp_ctx.as_ref().and_then(|ctx| ctx.anchor_in_canvas([x_offset, y_offset])),
+        // Where layout point (0, 0) lands on this canvas; trim, effects and the
+        // exit pad move it (`render_text_to_page` reads the plain render's value).
+        layout_origin: Some([x_offset, y_offset]),
     };
-    apply_effects_pipeline(&mut rendered, params.effects_json.as_str(), cancel)?;
+    apply_post_effects(&mut rendered, params, page_stage, cancel)?;
     rendered = trim_rendered_image_to_alpha_bounds(rendered, 1);
     Ok(rendered)
     })
@@ -1520,6 +1554,24 @@ pub fn render_text_to_image(
     // box centre is its centre (callers place it by its centre, and that centre is
     // the un-warped image's); every other image passes through untouched.
     .map(center_on_warp_anchor)
+}
+
+/// The post-effects step of every layout path: the JSON effects on `image`, or
+/// nothing in a page pass (`page_stage` set), whose effects run after the page
+/// warp in page px (`page_render`).
+///
+/// # Errors
+/// An invalid effects JSON.
+fn apply_post_effects(
+    image: &mut RenderedTextImage,
+    params: &TextRenderParams,
+    page_stage: Option<&PageStage>,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<(), String> {
+    if page_stage.is_some() {
+        return Ok(());
+    }
+    apply_effects_pipeline(image, params.effects_json.as_str(), cancel)
 }
 
 /// One collected glyph placement for the normal (unrotated) horizontal path.

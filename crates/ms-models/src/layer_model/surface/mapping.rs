@@ -2,24 +2,33 @@
 File: crates/ms-models/src/layer_model/surface/mapping.rs
 
 Purpose:
-The mapping of a transformation layer between its flat surface space `(u, v)` and page pixels.
-Phase 1 has one kind, the exact 4-point homography (`Homography`); the on-disk mapping is a tagged
-type (`manifest::SurfaceMappingRec`), so later kinds (cylinder, mesh) join without a data change.
+The mapping of a transformation layer between its flat surface space `(u, v)` and page pixels, and
+the ONE generic value every consumer uses (`SurfaceMapping`): the exact 4-point homography
+(«Перспектива», `Homography`), the smooth grid warp («Сетка по прямоугольнику», `mesh::MeshMapping`)
+or the contour-grid warp («Сетка по контуру», `contour::ContourMapping`). The on-disk
+mapping is a tagged type (`manifest::SurfaceMappingRec`), so later kinds join without a data change.
 
 Key items:
+- `SurfaceMapping` — the usable mapping of a record: forward, inverse, Jacobian, `uv_size`,
+  `lattice` (sampling at a lattice), `densify_flat` (outline densification of the curved kinds).
 - `Homography` — forward `(u, v) -> px`, inverse `px -> (u, v)`, Jacobian; built on
   `geometry::QuadHomography` (the crate's one homography), scaled by the surface's `uv_size`.
 - `MappingError` — why a mapping record does not give a usable mapping.
 
 Notes:
-Forward and inverse are defined only on the quad's own side of the horizon: a point whose
-projective denominator is not positive (`<= HORIZON_EPS`) has no image, and `None` is returned.
-The inverse is evaluated in f64 from the forward coefficients, so `forward(inverse(p))` reproduces
-`p` to f32 rounding inside the quad. Pure: no I/O, no logging.
+Homography: forward and inverse are defined only on the quad's own side of the horizon: a point
+whose projective denominator is not positive (`<= HORIZON_EPS`) has no image, and `None` is
+returned. The inverse is evaluated in f64 from the forward coefficients, so `forward(inverse(p))`
+reproduces `p` to f32 rounding inside the quad. The mesh's horizon and inverse: `mesh.rs`; the
+contour grid's: `contour.rs`. Pure: no I/O, no logging.
 */
 
+use std::sync::Arc;
+
 use crate::layer_model::geometry::QuadHomography;
-use crate::layer_model::manifest::{HomographyRec, SurfaceMappingRec};
+use super::contour::{ContourGrid, ContourMapping};
+use super::mesh::MeshMapping;
+use crate::layer_model::manifest::{HomographyRec, MeshRec, SurfaceMappingRec};
 
 /// A projective denominator at or below this is on (or beyond) the horizon: no image.
 const HORIZON_EPS: f32 = 1e-6;
@@ -44,6 +53,123 @@ pub enum MappingError {
     /// corner), so the homography would fold or reach its horizon inside the quad.
     #[error("mapping quad is not strictly convex")]
     NotConvex,
+    /// A mesh lattice side is outside `mesh::MESH_MIN_SIDE..=mesh::MESH_MAX_SIDE`, or the point
+    /// count is not `cols * rows`; or a contour grid's density / ring count is out of range, of the
+    /// other source kind, or does not match its handle count (`contour.rs`).
+    #[error("grid has an invalid handle count")]
+    LatticeSize,
+    /// The mesh or contour grid folds over itself (the Jacobian changes sign or collapses somewhere,
+    /// or its boundary crosses itself: the fold rule of `mesh.rs` / `contour.rs`).
+    #[error("grid folds over itself")]
+    Folded,
+    /// The contour grid's source (or its flat boundary curve) is not star-shaped with respect to a
+    /// centre, so its inner rings cannot shrink toward one (`contour.rs`).
+    #[error("source is not star-shaped")]
+    NotStarShaped,
+}
+
+/// The usable mapping of a transformation layer, whatever its kind. Cheap to clone (the mesh lattice
+/// is shared). Every consumer (binding, materialization, outline, the tabs' previews and drags) goes
+/// through it, never through a concrete kind.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SurfaceMapping {
+    /// «Перспектива»: the exact 4-point homography.
+    Homography(Homography),
+    /// «Сетка по прямоугольнику»: the smooth lattice warp.
+    Mesh(Arc<MeshMapping>),
+    /// «Сетка по контуру»: the smooth warp through handles on the source contour.
+    Contour(Arc<ContourMapping>),
+}
+
+impl SurfaceMapping {
+    /// The usable mapping of an on-disk mapping record (as stored: a mesh with `interior == false`
+    /// is NOT re-derived here; the body builders store it canonical).
+    ///
+    /// # Errors
+    /// [`MappingError::UnknownKind`] for a kind this build does not know;
+    /// [`MappingError::LatticeSize`] for a contour record naming both or neither of `per_side` /
+    /// `count`; otherwise as [`Homography::from_quad`] / [`MeshMapping::new`] /
+    /// [`ContourMapping::new`].
+    pub fn from_rec(rec: &SurfaceMappingRec) -> Result<Self, MappingError> {
+        match rec {
+            SurfaceMappingRec::Homography(HomographyRec { quad_px, uv_size }) => Homography::from_quad(*quad_px, *uv_size).map(Self::Homography),
+            SurfaceMappingRec::Mesh(MeshRec { cols, rows, points_px, uv_size, interior: _ }) => MeshMapping::new(*cols, *rows, points_px, *uv_size).map(|mesh| Self::Mesh(Arc::new(mesh))),
+            SurfaceMappingRec::Contour(rec) => {
+                let grid = ContourGrid::of_rec(rec).ok_or(MappingError::LatticeSize)?;
+                ContourMapping::new(&grid, rec.uv_size).map(|contour| Self::Contour(Arc::new(contour)))
+            }
+            SurfaceMappingRec::Unknown(_) => Err(MappingError::UnknownKind),
+        }
+    }
+
+    /// The page-px image of flat point `uv`; `None` beyond the horizon (per kind).
+    #[must_use]
+    pub fn forward(&self, uv: [f32; 2]) -> Option<[f32; 2]> {
+        match self {
+            Self::Homography(h) => h.forward(uv),
+            Self::Mesh(m) => m.forward(uv),
+            Self::Contour(c) => c.forward(uv),
+        }
+    }
+
+    /// The flat point whose image is page point `px`; `None` when it has none within the horizon.
+    #[must_use]
+    pub fn inverse(&self, px: [f32; 2]) -> Option<[f32; 2]> {
+        match self {
+            Self::Homography(h) => h.inverse(px),
+            Self::Mesh(m) => m.inverse(px),
+            Self::Contour(c) => c.inverse(px),
+        }
+    }
+
+    /// The Jacobian of [`Self::forward`] at `uv` (`[[dx/du, dx/dv], [dy/du, dy/dv]]`, page px per
+    /// flat unit); `None` where `forward` has no image.
+    #[must_use]
+    pub fn jacobian(&self, uv: [f32; 2]) -> Option<[[f32; 2]; 2]> {
+        match self {
+            Self::Homography(h) => h.jacobian(uv),
+            Self::Mesh(m) => m.jacobian(uv),
+            Self::Contour(c) => c.jacobian(uv),
+        }
+    }
+
+    /// The flat size `[width, height]` of the surface rectangle.
+    #[must_use]
+    pub fn uv_size(&self) -> [f32; 2] {
+        match self {
+            Self::Homography(h) => h.uv_size(),
+            Self::Mesh(m) => m.uv_size(),
+            Self::Contour(c) => c.uv_size(),
+        }
+    }
+
+    /// Whether the mapping keeps straight flat segments straight (a homography): then an outline is
+    /// the image of its vertices alone; otherwise (mesh, contour grid) flat edges must be densified
+    /// first ([`Self::densify_flat`]).
+    #[must_use]
+    pub fn keeps_lines_straight(&self) -> bool {
+        matches!(self, Self::Homography(_))
+    }
+
+    /// A flat closed polygon prepared for mapping: unchanged for a homography (exact: lines stay
+    /// lines), every edge subdivided for a mesh (`MeshMapping::densify_flat`) or a contour grid
+    /// (`ContourMapping::densify_flat`).
+    #[must_use]
+    pub fn densify_flat<'a>(&self, polygon: &'a [[f32; 2]]) -> std::borrow::Cow<'a, [[f32; 2]]> {
+        match self {
+            Self::Homography(_) => std::borrow::Cow::Borrowed(polygon),
+            Self::Mesh(m) => std::borrow::Cow::Owned(m.densify_flat(polygon)),
+            Self::Contour(c) => std::borrow::Cow::Owned(c.densify_flat(polygon)),
+        }
+    }
+
+    /// This mapping sampled at a `cols × rows` lattice (row-major, page px) at uniform flat
+    /// parameters (`mesh::sample_lattice`): the lattice a switch to the grid mode or a count change
+    /// starts from. `None` when a sample has no image.
+    #[must_use]
+    pub fn lattice(&self, cols: usize, rows: usize) -> Option<Vec<[f32; 2]>> {
+        super::mesh::sample_lattice(cols, rows, self.uv_size(), |uv| self.forward(uv))
+    }
 }
 
 /// The exact homography of a transformation layer: flat `(u, v)` in `[0, uv_size[0]] x [0, uv_size[1]]`
@@ -59,18 +185,6 @@ pub struct Homography {
 }
 
 impl Homography {
-    /// The usable homography of an on-disk mapping.
-    ///
-    /// # Errors
-    /// [`MappingError::UnknownKind`] for a kind this build does not know; otherwise as
-    /// [`Self::from_quad`].
-    pub fn from_rec(rec: &SurfaceMappingRec) -> Result<Self, MappingError> {
-        match rec {
-            SurfaceMappingRec::Homography(HomographyRec { quad_px, uv_size }) => Self::from_quad(*quad_px, *uv_size),
-            SurfaceMappingRec::Unknown(_) => Err(MappingError::UnknownKind),
-        }
-    }
-
     /// The homography taking the flat rectangle of `uv_size` onto `quad_px` (CLOCKWISE TL, TR, BR,
     /// BL; a mirrored, counter-clockwise quad is accepted too).
     ///

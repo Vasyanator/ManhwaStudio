@@ -2177,8 +2177,8 @@ fn property_surface_body(half: f32) -> crate::layer_model::surface::SurfaceBody 
     use crate::layer_model::manifest::{SurfaceSourceRec, SurfaceTransformKind};
     use crate::layer_model::surface::source;
     let quad = [[-half, -half], [half, -half], [half, half], [-half, half]];
-    let source = SurfaceSourceRec { points: source::rectangle(2.0 * half, 2.0 * half), display_px: [200.0, 0.0] };
-    source::active_body(quad, source, SurfaceTransformKind::Raster).expect("a valid fixture surface").0
+    let source = SurfaceSourceRec { points: source::rectangle(2.0 * half, 2.0 * half), display_px: [200.0, 0.0], smooth: false };
+    source::active_body(crate::layer_model::surface::SurfaceGrid::Quad(quad), source, SurfaceTransformKind::Raster).expect("a valid fixture surface").0
 }
 
 /// Number of operations in the property test's table (`apply_property_op`).
@@ -2272,7 +2272,7 @@ fn apply_property_op(doc: &mut LayerDoc, op: usize, page: usize, pick: &mut impl
             let half = if flag { 60.0 } else { 50.0 };
             let _refused_when_absent = match pick(3) {
                 0 => doc.set_surface_quad(page, "s0", [[-half, -half], [half, -half], [half, half], [-half, half]]).is_err(),
-                1 => doc.set_surface_source(page, "s0", &crate::layer_model::surface::source::rectangle(2.0 * half, 100.0)).is_err(),
+                1 => doc.set_surface_source(page, "s0", &crate::layer_model::surface::source::SourceShape::polygon(crate::layer_model::surface::source::rectangle(2.0 * half, 100.0))).is_err(),
                 _ => doc.set_surface_source_display(page, "s0", [half, 0.0]).is_err(),
             };
         }
@@ -2294,7 +2294,7 @@ fn apply_property_op(doc: &mut LayerDoc, op: usize, page: usize, pick: &mut impl
                     uid: "s0".into(),
                     name: "S".into(),
                     quad_px: [[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]],
-                    source_points: crate::layer_model::surface::source::rectangle(100.0, 100.0),
+                    source: crate::layer_model::surface::source::SourceShape::polygon(crate::layer_model::surface::source::rectangle(100.0, 100.0)),
                     display_px: None,
                     transform_kind: crate::layer_model::manifest::SurfaceTransformKind::Raster,
                 };
@@ -3313,4 +3313,69 @@ fn each_funnel_call_reports_one_autosave_action() {
     assert!(written, "the due window must write the held job without a barrier");
     doc.shutdown_saver();
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// An effects-only save of one raster must not settle another raster's unsaved paint: its
+/// acknowledgement leaves every `pixels_dirty` as it was, so the next page save still carries the
+/// painted pixels to disk (the acknowledgement once cleared the whole page's raster flags and the
+/// paint was lost).
+#[test]
+fn an_effects_only_save_does_not_settle_another_rasters_paint() {
+    let dir = temp_dir("effects_ack");
+    let mut doc = LayerDoc::new();
+    let mut r1 = raster_node("r1", [4, 4], Color32::RED);
+    let mut r2 = raster_node("r2", [4, 4], Color32::RED);
+    r2.z = 1;
+    for node in [&mut r1, &mut r2] {
+        node.pixels_dirty = true;
+    }
+    doc.pages.insert(0, DocPage { nodes: vec![r1, r2], groups: Vec::new() });
+    doc.flush_page(0, &dir, None).expect("seed the page on disk");
+    doc.enable_background_saver(None);
+
+    let green = img([4, 4], Color32::GREEN);
+    doc.set_raster_pixels(0, "r1", green.clone(), green, Vec::new(), true);
+    let effects = vec![serde_json::json!({"kind": "stroke"})];
+    let display = img([4, 4], Color32::BLUE);
+    doc.set_effects(0, "r2", effects.clone(), display.clone());
+    doc.enqueue_raster_effects(0, &dir, None, "r2", &effects, Some(&display)).expect("enqueue effects");
+    assert!(doc.saver_handle().expect("saver").barrier_blocking().is_empty(), "no failed write");
+    doc.poll_save_acks();
+    assert!(doc.node(0, "r1").expect("r1").pixels_dirty, "r1's paint was not written by the effects save");
+    assert!(doc.page_has_pending_save(0), "so the page still has an unsaved change");
+
+    doc.enqueue_page_save(0, &dir, None).expect("enqueue page");
+    assert!(doc.saver_handle().expect("saver").barrier_blocking().is_empty(), "no failed write");
+    doc.poll_save_acks();
+    assert!(!doc.node(0, "r1").expect("r1").pixels_dirty, "the page save settles it");
+    doc.shutdown_saver();
+    let payload = LayerDoc::decode_page_payload(0, &dir, None, None, &psz([400, 400])).expect("decode");
+    let disk = payload.nodes.iter().find(|n| n.uid == "r1").map(|n| match &n.body {
+        NodeBody::Raster { base_image, .. } => base_image.pixels[0],
+        NodeBody::Text { .. } | NodeBody::Surface(_) => Color32::TRANSPARENT,
+    });
+    assert_eq!(disk, Some(Color32::GREEN), "the paint reached disk");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A FAILED effects-only (or merged effects-only) raster epoch still re-dirties the page's rasters,
+/// so the retry carries their pixels; only its success is held back from settling them.
+#[test]
+fn a_failed_effects_only_save_still_redirties_the_rasters() {
+    let mut doc = LayerDoc::new();
+    doc.pages.insert(0, DocPage { nodes: vec![raster_node("r", [2, 2], Color32::RED)], groups: Vec::new() });
+    let acks = Arc::new(Mutex::new(SaveAckMap::default()));
+    doc.save_acks = Some(Arc::clone(&acks));
+
+    let epoch = doc.next_save_epoch(0, SaveKind::Raster);
+    doc.effects_only_epochs.insert(epoch);
+    acks.lock().expect("acks").record(0, SaveKind::Raster, epoch, false);
+    doc.poll_save_acks();
+    assert!(doc.node(0, "r").expect("raster").pixels_dirty, "the failure re-dirties");
+    assert!(doc.page_has_pending_save(0), "and stays pending");
+
+    acks.lock().expect("acks").record(0, SaveKind::Raster, epoch, true);
+    doc.poll_save_acks();
+    assert!(doc.node(0, "r").expect("raster").pixels_dirty, "its success settles no raster");
+    assert!(!doc.latest_epoch.contains_key(&(0, SaveKind::Raster)), "but retires the epoch");
 }

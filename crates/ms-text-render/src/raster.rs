@@ -33,7 +33,7 @@ Notes:
 
 use super::pipeline::GlyphScaleSettings;
 use ms_log::runtime_log;
-use super::types::RenderedTextImage;
+use super::types::{RenderedTextImage, shifted_layout_origin};
 use cosmic_text::SwashContent;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,7 +86,7 @@ impl PixelBounds {
     /// The point is enclosed in its `floor()..ceil()` integer cell so the pixel
     /// under it is fully inside the bounds. Non-finite coordinates are ignored.
     /// Used to grow the canvas to a mesh-warped extent (see
-    /// `vector::MeshWarpContext::for_each_warped_bound_point`).
+    /// `outline_warp::OutlineWarp::grow_bounds`).
     pub(crate) fn include_point(&mut self, x: f32, y: f32) {
         if !x.is_finite() || !y.is_finite() {
             return;
@@ -614,6 +614,12 @@ pub(crate) fn trim_rendered_image_to_alpha_bounds(
     let warp_anchor = image
         .warp_anchor
         .map(|[x, y]| [x - crop_min_x as f32, y - crop_min_y as f32]);
+    // So does the layout origin. A crop origin beyond i64 cannot occur for a buffer
+    // that fits in memory; were it to, the origin is dropped (untrackable).
+    let layout_origin = i64::try_from(crop_min_x)
+        .ok()
+        .zip(i64::try_from(crop_min_y).ok())
+        .and_then(|(dx, dy)| shifted_layout_origin(image.layout_origin, -dx, -dy));
 
     RenderedTextImage {
         width: crop_width as u32,
@@ -626,6 +632,7 @@ pub(crate) fn trim_rendered_image_to_alpha_bounds(
         // Cropping changes pixels, not which font drew which character.
         font_fallbacks: image.font_fallbacks,
         warp_anchor,
+        layout_origin,
     }
 }
 
@@ -717,6 +724,7 @@ pub(crate) fn center_on_warp_anchor(mut image: RenderedTextImage) -> RenderedTex
     }
     // Pads are <= MAX_WARP_ANCHOR_SIDE_PX, far below f32's 2^24 integer-exact range.
     image.extra.shift(left as f32, top as f32);
+    image.shift_layout_origin(i64::from(left), i64::from(top));
     image.content_origin_x = image.content_origin_x.saturating_add(left);
     image.content_origin_y = image.content_origin_y.saturating_add(top);
     image.width = out_width;
@@ -858,6 +866,7 @@ mod tests {
             ],
             warnings: vec!["kept".to_string()],
             warp_anchor: None,
+            layout_origin: None,
         };
 
         let trimmed = trim_rendered_image_to_alpha_bounds(image, 0);

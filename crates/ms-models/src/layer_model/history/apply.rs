@@ -291,7 +291,8 @@ fn surface_edit_error(page: usize, err: SurfaceEditError) -> LayerEditError {
         err @ (SurfaceEditError::Inert { .. }
         | SurfaceEditError::Outline(_)
         | SurfaceEditError::Mapping(_)
-        | SurfaceEditError::BoundLayerBeyondHorizon { .. }) => {
+        | SurfaceEditError::BoundLayerBeyondHorizon { .. }
+        | SurfaceEditError::WrongMode { .. }) => {
             LayerEditError::Surface { page, source: err }
         }
     }
@@ -335,24 +336,20 @@ fn apply_lifecycle(
             let mut fresh = LayerNode::clone(node);
             fresh.pixels_dirty = true;
             fresh.bump_generation();
-            // A binding to a surface that is no longer on the page (or is inert) reads as unbound,
-            // the decoder's dangling-binding rule: the layer comes back flat at its placement (a
-            // materialization keeps the flat centre / rotation / scale in `transform`).
-            if let Some(binding) = &fresh.surface_binding {
-                let surface_active = doc
-                    .page(page)
-                    .and_then(|p| p.nodes.iter().find(|n| n.uid == binding.surface_uid))
-                    .and_then(LayerNode::surface_body)
-                    .and_then(crate::layer_model::surface::SurfaceBody::active_homography)
-                    .is_some();
-                if !surface_active {
-                    ms_log::runtime_log::log_warn(format!(
-                        "[layer_model] re-adding layer '{}' on page {page}: its transformation layer '{}' is gone; restored unbound",
-                        fresh.uid, binding.surface_uid
-                    ));
-                    fresh.surface_binding = None;
-                    fresh.deform = None;
-                }
+            // A binding to a surface that is no longer on the page (or is inert) follows the
+            // dangling-binding rule (`surface::settle_binding`, shared with the decoder and the
+            // surface removal): gone -> flat at its placement, inert -> unbound in memory.
+            let target = fresh
+                .surface_binding
+                .as_ref()
+                .map(|binding| doc.page(page).map_or(crate::layer_model::surface::BindingTarget::Gone, |p| crate::layer_model::surface::binding_target(&p.nodes, &binding.surface_uid)));
+            if let Some(target) = target
+                && let Some(binding) = crate::layer_model::surface::settle_binding(&mut fresh, target)
+            {
+                ms_log::runtime_log::log_warn(format!(
+                    "[layer_model] re-adding layer '{}' on page {page}: its transformation layer '{}' is gone or unusable; restored unbound",
+                    fresh.uid, binding.surface_uid
+                ));
             }
             if !doc.add_node_at_z(page, fresh, z) {
                 return Err(LayerEditError::NotResident { page });
