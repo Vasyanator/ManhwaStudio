@@ -236,7 +236,10 @@ use serde_json::{Map, Value, json};
 /// forwarding: the client `hello` may carry [`HEADER_LOG_FORWARD`] (`launch_id`, `min_level`); the
 /// reply always carries `log_forward` (`on` / `own` / `off`); with `on`, `log` event frames reach
 /// that connection only (`PROTOCOL.md` §2, §3.1, §7).
-pub const PROTOCOL_VERSION: u32 = 31;
+/// 32: new `user_config` section `Telemetry` (`enabled` boolean, default true; `install_sent`
+/// boolean, `last_daily` "YYYY-MM-DD", `last_monthly` "YYYY-MM", written only by the Rust launch
+/// counter, `ms_config::telemetry`). Rust-only; the backend keeps the section as it is.
+pub const PROTOCOL_VERSION: u32 = 32;
 
 // ============================================================================
 // FRAME SIZE GUARDS

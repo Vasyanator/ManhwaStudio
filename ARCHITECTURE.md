@@ -49,7 +49,7 @@ root package (src/: lib.rs + thin main.rs, startup/, shell/, studio.rs, tabs/set
   <- ms-models / ms-tabs-simple / ms-installer / ms-ai-api
   <- ms-studio-tab / ms-region-postprocess / ms-model-store
   <- ms-project / ms-widgets / ms-native-runtime / ms-local-ai
-  <- ms-page-ops / ms-sysprobe / ms-onnx-runtime / ms-sdcpp / ms-window-geometry / ms-os-integration / ms-input
+  <- ms-page-ops / ms-sysprobe / ms-onnx-runtime / ms-sdcpp / ms-window-geometry / ms-os-integration / ms-input / ms-telemetry
   <- ms-config / ms-text-render / ms-native-package
   <- ms-backend-ipc / ms-docstore / ms-download / ms-fonts / ms-memory / ms-onnx / ms-platform / ms-browser-bridge
   <- ms-log / ms-text-detect
@@ -139,6 +139,8 @@ shared wiki view). The studio never references
   PCI display-device walk and AMD PCI device id -> gfx table (`amd_adapters`), the OS / CPU /
   GPU fact sheet behind the launcher's system-information view (`system_facts`);
   `python_manager` is the only way to find or spawn Python.
+- `ms-telemetry` — the anonymous launch counter (native only): gates, the pure due-event
+  schedule and the background sender; setting and sent marks live in `ms_config::telemetry`.
 - `ms-onnx-runtime` — locates, downloads and loads the native onnxruntime library per build.
 - `ms-sdcpp` — the stable-diffusion.cpp runtime: the pinned release, install / removal through
   `ms-native-package`, host requirement probes, the readiness snapshot and the generation request
@@ -651,6 +653,7 @@ logged error); the GUI thread only polls and applies results.
 | Image-set save (flatten, file dialog, commit, JPEG quality persistence) | `src/studio/session/image_set/` |
 | Studio teardown behind the Closing screen (`StudioApp::shutdown_blocking`, scratch release) | `src/shell/closing.rs` |
 | Startup update check (once per process) | `src/update_check.rs`, started by `src/shell/` |
+| Launch-counter telemetry (first check ~90 s after start, then hourly) | `ms-telemetry`, started by `src/startup/` |
 | Bubble and layer persistence (coalescing savers) | `ms-models` (`bubbles_model.rs`, `layer_model/saver.rs`) |
 | Clean overlay autosave, canvas settings saver, overlay tile prepare | `ms-canvas/src/workers.rs` |
 | Config sections `Window` / `PanelLayout` | `ms-config::config_saver` |

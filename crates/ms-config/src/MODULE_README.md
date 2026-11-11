@@ -69,7 +69,10 @@ that defines the type.
   repository-build rule, re-exported at the crate root; `ms-os-integration`'s `copy_identity`
   uses it for the working directory of every OS record it writes — never copy the rule there).
   `lib.rs::resolve_runtime_root` does the I/O (cwd, `current_exe`, `dir_has_program_markers`)
-  and handles the macOS `.app` bundle data root before it.
+  and handles the macOS `.app` bundle data root before it. Also the source-checkout rule
+  `is_source_checkout_with` (`Cargo.toml` AND `.git` in a directory; a release package has
+  neither), probed for real by `lib.rs::is_source_checkout`; the launch counter's gate asks it
+  about `program_dir()` (a run-dev copy published into the checkout root is no `target/` build).
 - `version_format.rs`: pure, std-only parsing (`parse_commit_count`: the strict
   `git rev-list --count HEAD` parse behind `MS_APP_VERSION`), stripping (`version_core`, for
   OTHER copies' `--version` output of the pre-commit-count form `3.6.0+<hash>-<n>`) and ordering
@@ -186,6 +189,15 @@ that defines the type.
   at startup by `src/startup/services.rs`, edited by the shared General pane) and `effective(available, setting)` /
   `enabled_with(available)`. The platform capability stays `ms_platform::PlatformFeature::
   CanvasTouchGestures` (this crate does not depend on `ms-platform`): the caller passes it in.
+- `telemetry.rs`: the persisted side of the anonymous launch counter, section `Telemetry`
+  (frozen keys): the user's switch `enabled` (default on, the only key in the defaults tree;
+  pure reader, process-global live value seeded at startup by `src/startup/services.rs` and
+  flipped by the shared General pane) and the counted-event record `install_sent` /
+  `last_daily` ("YYYY-MM-DD", UTC) / `last_monthly` ("YYYY-MM", UTC), absent until the first
+  count: `TelemetryState` (`state_from_user_settings`, `read_state(path)`) and `SentMark`
+  (`apply_sent_mark`, `persist_sent_mark(path)`: one `update_user_config_file` per counted event).
+  Date grammar, schedule and HTTP belong to `ms-telemetry`; readers never fail (a wrong type reads
+  as "not counted" with a warning).
 - `mt_transport.rs`: the per-service machine-translation transport — `MtTransport` (`Builtin` /
   `Browser`, frozen tokens `"builtin"` / `"browser"`), stored at
   `TranslarionTab.MachineTranslation.transport.<service key>` (the section's misspelling is the

@@ -55,7 +55,8 @@ Key items:
 - `draw_general_settings_panel`: renders the projects-dir editor + Dev/Prod storage row
   (`storage_mode_setting`) + memory-profile combo + interface-scale slider + autosave policy +
   primary-monitor selector + secondary-window setting (not on the web) + touchscreen-gestures
-  switch (only where `CanvasTouchGestures` is available) + UI-language
+  switch (only where `CanvasTouchGestures` is available) + anonymous launch-statistics switch
+  (`Telemetry.enabled`, only where `PlatformFeature::Telemetry` is available) + UI-language
   selector + typesetting-language selector. With a `WarningSet` (launcher) the
   projects-dir and UI-language labels carry their inline warning badges; `None` (studio)
   draws no badge and keeps the layout unchanged.
@@ -152,6 +153,10 @@ pub struct GeneralSettingsPanelState {
     /// `ms_config::touch_gestures` value; the row is drawn only where
     /// `PlatformFeature::CanvasTouchGestures` is available.
     pub touch_gestures: bool,
+    /// Whether the anonymous launch statistics are sent (`Telemetry.enabled`). Mirrors the live
+    /// `ms_config::telemetry` switch; the row is drawn only where `PlatformFeature::Telemetry`
+    /// is available.
+    pub telemetry_enabled: bool,
     /// Status line under the projects-dir editor.
     pub status: GeneralSettingsStatus,
     /// The Dev/Prod storage row (conversion job bookkeeping of this surface).
@@ -272,6 +277,8 @@ impl GeneralSettingsPanelState {
             // The live value, seeded from disk at startup: what the main window's router obeys
             // right now, even if a persist failed earlier in the session.
             touch_gestures: ms_config::touch_gestures::current(),
+            // The live switch, seeded from disk at startup: what the telemetry worker obeys.
+            telemetry_enabled: ms_config::telemetry::current(),
             // Filesystem scan happens once here, at construction — never per frame.
             locale_options: scan_locale_options(),
             status: GeneralSettingsStatus::Idle,
@@ -434,6 +441,12 @@ pub fn draw_general_settings_panel(
     // a pen arrives as touch, nor on the web); elsewhere the switch would do nothing.
     if PlatformFeature::CanvasTouchGestures.is_available() {
         draw_touch_gestures_setting(ui, state, &mut outcome);
+        ui.separator();
+    }
+
+    // The web build has no launch counter, so the switch would do nothing there.
+    if PlatformFeature::Telemetry.is_available() {
+        draw_telemetry_setting(ui, state, &mut outcome);
         ui.separator();
     }
 
@@ -699,6 +712,37 @@ fn draw_touch_gestures_setting(ui: &mut egui::Ui, state: &mut GeneralSettingsPan
     state.touch_gestures = enabled;
     ms_config::touch_gestures::set(enabled);
     persist_general_key(ui.ctx(), state, ms_config::GENERAL_TOUCH_GESTURES_KEY, serde_json::Value::Bool(enabled), PersistOrigin::TouchGestures(enabled), outcome);
+}
+
+/// Renders the anonymous launch-statistics switch (`Telemetry.enabled`) with its two
+/// explanation lines (why it is sent, then exactly what is sent).
+///
+/// A change is applied live to `ms_config::telemetry` first (the telemetry worker reads it
+/// before every check and between events), then queued on the panel's writer; a failed write
+/// keeps the live value for this session and reports the error on the status line.
+fn draw_telemetry_setting(ui: &mut egui::Ui, state: &mut GeneralSettingsPanelState, outcome: &mut GeneralSettingsOutcome) {
+    let mut enabled = state.telemetry_enabled;
+    // A checkbox keeps no state of its own; the scope pins the row's ids against the
+    // localized label all the same (`egui-docs/05-ids-and-i18n.md`).
+    ui.push_id("settings.general.telemetry_label", |ui| {
+        ui.checkbox(&mut enabled, t!("settings.general.telemetry_label"));
+    });
+    ui.label(t!("settings.general.telemetry_purpose_hint"));
+    ui.small(t!("settings.general.telemetry_details_hint"));
+    if enabled == state.telemetry_enabled {
+        return;
+    }
+    state.telemetry_enabled = enabled;
+    ms_config::telemetry::set(enabled);
+    persist_section_key(
+        ui.ctx(),
+        state,
+        ms_config::telemetry::TELEMETRY_SECTION,
+        ms_config::telemetry::ENABLED_KEY,
+        serde_json::Value::Bool(enabled),
+        PersistOrigin::Telemetry(enabled),
+        outcome,
+    );
 }
 
 /// Localized combo entry for one secondary-window setting.
@@ -1213,19 +1257,25 @@ fn config_write_error_message(path: &std::path::Path, err: &anyhow::Error) -> St
     }
 }
 
-/// Queues one `General.<key> = value` write on the panel's background writer, spawning the
+/// Queues one `General.<key> = value` write on the panel's background writer
+/// ([`persist_section_key`] with the `General` section).
+fn persist_general_key(ctx: &egui::Context, state: &mut GeneralSettingsPanelState, key: &'static str, value: serde_json::Value, origin: PersistOrigin, outcome: &mut GeneralSettingsOutcome) {
+    persist_section_key(ctx, state, "General", key, value, origin, outcome);
+}
+
+/// Queues one `<section>.<key> = value` write on the panel's background writer, spawning the
 /// writer on first use. `origin` says what the result is applied to
 /// ([`apply_finished_writes`]). A writer that cannot be started or is gone reports the write
 /// as failed at once (applied to `state` / `outcome` like any failure); the value is never
 /// written on the GUI thread instead.
-fn persist_general_key(ctx: &egui::Context, state: &mut GeneralSettingsPanelState, key: &'static str, value: serde_json::Value, origin: PersistOrigin, outcome: &mut GeneralSettingsOutcome) {
-    let job = PersistJob { entries: vec![("General", key, value)], origin, repaint: Some(ctx.clone()), pending: PendingConfigWrite::begin() };
+fn persist_section_key(ctx: &egui::Context, state: &mut GeneralSettingsPanelState, section: &'static str, key: &'static str, value: serde_json::Value, origin: PersistOrigin, outcome: &mut GeneralSettingsOutcome) {
+    let job = PersistJob { entries: vec![(section, key, value)], origin, repaint: Some(ctx.clone()), pending: PendingConfigWrite::begin() };
     if state.config_writer.is_none() {
         match ConfigKeyWriter::spawn(ms_config::user_config_path()) {
             Ok(writer) => state.config_writer = Some(writer),
             Err(err) => {
                 let message = format!("the settings save thread could not be started: {err}");
-                runtime_log::log_error(format!("[general-settings] {message}; the change of General.{key} is not saved. Possible cause: the OS thread limit or low memory"));
+                runtime_log::log_error(format!("[general-settings] {message}; the change of {section}.{key} is not saved. Possible cause: the OS thread limit or low memory"));
                 apply_persist_result(state, outcome, PersistResult { origin: job.origin, result: Err(message) });
                 return;
             }
@@ -1239,7 +1289,7 @@ fn persist_general_key(ctx: &egui::Context, state: &mut GeneralSettingsPanelStat
         // drop it so the next write starts a fresh one, and report this write as failed.
         state.config_writer = None;
         let message = "the settings save thread stopped unexpectedly".to_string();
-        runtime_log::log_error(format!("[general-settings] {message}; the change of General.{key} is not saved"));
+        runtime_log::log_error(format!("[general-settings] {message}; the change of {section}.{key} is not saved"));
         apply_persist_result(state, outcome, PersistResult { origin: unsent.origin, result: Err(message) });
     }
 }
@@ -1260,6 +1310,8 @@ enum PersistOrigin {
     SecondaryWindows(&'static str),
     /// `General.touch_gestures`.
     TouchGestures(bool),
+    /// `Telemetry.enabled`.
+    Telemetry(bool),
     /// `General.ui_language` (the tag).
     UiLanguage(String),
 }
@@ -1418,6 +1470,12 @@ fn apply_persist_result(state: &mut GeneralSettingsPanelState, outcome: &mut Gen
             if let Err(err) = result {
                 runtime_log::log_error(format!("[general-settings] failed to persist the touchscreen-gestures setting '{enabled}'; error={err}"));
                 state.status = GeneralSettingsStatus::Error(t!("settings.general.touch_gestures_save_error").to_string());
+            }
+        }
+        PersistOrigin::Telemetry(enabled) => {
+            if let Err(err) = result {
+                runtime_log::log_error(format!("[general-settings] failed to persist the launch-statistics setting '{enabled}'; error={err}"));
+                state.status = GeneralSettingsStatus::Error(t!("settings.general.telemetry_save_error").to_string());
             }
         }
         PersistOrigin::UiLanguage(tag) => {

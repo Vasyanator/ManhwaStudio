@@ -21,6 +21,7 @@ Android backends talk to the JVM through `jni` + `ndk-context`. Level 2 of the c
   `SdCppRuntime` (the Stable-Diffusion.cpp worker runtime) is x86_64 Linux and Windows only (the
   app pins only the official x86_64 Linux / Windows Vulkan and CPU packages).
   `ShellOpen` and `BrowserExtension` are desktop only.
+  `Telemetry` (the anonymous launch counter of `ms-telemetry`) is desktop and Android; off on wasm.
 - **Shell open** (`shell_open.rs`): `open_url(url)` (default browser) and `reveal_dir(path)`
   (file manager) spawn the platform handler and never wait for it, so they are GUI-thread safe;
   on unix a detached `shell-open-reap` thread waits for the handler (no zombie) and logs a

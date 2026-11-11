@@ -283,6 +283,8 @@ Reformatting is acceptable only once proven inert this way.
 - Root `.gitignore` is a publication allowlist (`*`, then `!path`): a new tracked file or asset
   needs a `!` entry.
 - `old_or_test/` is archived 2.x code: never an architecture reference.
+- `ms-telemetry-backend/` (gitignored, its own private repository, not a workspace member):
+  the launch-counter server; everything about it lives in its own `README.md`.
 - Update `ARCHITECTURE.md` only when a layer, a crate dependency edge, a shared model, a
   cross-layer data flow, the `CanvasView` / `CanvasHooks` contract, the Rust <-> Python contract,
   app-managed AI model gating or worker coordination changes.

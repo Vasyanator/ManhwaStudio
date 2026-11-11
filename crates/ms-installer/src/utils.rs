@@ -177,11 +177,17 @@ const TORCH_DEPENDENCIES: &[&str] = &[
     "omegaconf",
     "packaging",
     "pandas",
+    // PaddleOCR-VL's tokenizer config sets `add_prefix_space`, which makes transformers 4.57
+    // rebuild the fast tokenizer from `tokenizer.model`; that conversion needs both packages
+    // (`ocr/paddle_vl.py`), and no other dependency installs them unconditionally.
+    "protobuf",
     "pytorch-lightning",
     "PyYAML",
     "reline",
     // `skimage.feature.canny`: the edge prior of ZITS inpainting (`inpaint/zits/`).
     "scikit-image",
+    // Paired with `protobuf` above: PaddleOCR-VL tokenizer conversion.
+    "sentencepiece",
     "shapely",
     "surya-ocr==0.17.1",
     "tqdm",

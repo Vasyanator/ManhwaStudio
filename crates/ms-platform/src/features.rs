@@ -90,11 +90,14 @@ pub enum PlatformFeature {
     /// The `ManhwaStudio` browser extension and its loopback bridge: needs a desktop Chromium
     /// browser that loads an unpacked extension and a local WebSocket listener.
     BrowserExtension,
+    /// The anonymous launch counter (`ms-telemetry`): a native HTTPS POST from a worker
+    /// thread. Desktop and Android; the web build has no such worker and no process to count.
+    Telemetry,
 }
 
 impl PlatformFeature {
     /// Every feature, in declaration order (tests and diagnostics iterate it).
-    pub const ALL: [PlatformFeature; 19] = [
+    pub const ALL: [PlatformFeature; 20] = [
         PlatformFeature::PythonBackend,
         PlatformFeature::InstalledCopyManagement,
         PlatformFeature::NativeOnnxRuntime,
@@ -114,6 +117,7 @@ impl PlatformFeature {
         PlatformFeature::CanvasTouchGestures,
         PlatformFeature::ShellOpen,
         PlatformFeature::BrowserExtension,
+        PlatformFeature::Telemetry,
     ];
 
     /// Whether the current build target offers this feature. Decided at compile time from
@@ -128,7 +132,8 @@ impl PlatformFeature {
             PlatformFeature::FilePicker
             | PlatformFeature::ClipboardText
             | PlatformFeature::CredentialStore
-            | PlatformFeature::NativeOnnxRuntime => DESKTOP || ANDROID,
+            | PlatformFeature::NativeOnnxRuntime
+            | PlatformFeature::Telemetry => DESKTOP || ANDROID,
             // Android-only storage model (app-specific external dirs, MANAGE_EXTERNAL_STORAGE).
             PlatformFeature::AppStorageVolumes | PlatformFeature::AllFilesAccess => ANDROID,
             // Linux, macOS and Android. Windows delivers a pen as touch events (winit has no
@@ -189,7 +194,8 @@ impl PlatformFeature {
             | PlatformFeature::AllFilesAccess
             | PlatformFeature::CanvasTouchGestures
             | PlatformFeature::ShellOpen
-            | PlatformFeature::BrowserExtension => UnavailableReason::NotOnThisPlatform,
+            | PlatformFeature::BrowserExtension
+            | PlatformFeature::Telemetry => UnavailableReason::NotOnThisPlatform,
         }
     }
 
@@ -215,6 +221,7 @@ impl PlatformFeature {
             PlatformFeature::CanvasTouchGestures => "platform.unavailable.canvas_touch_gestures_error",
             PlatformFeature::ShellOpen => "platform.unavailable.shell_open_error",
             PlatformFeature::BrowserExtension => "platform.unavailable.browser_extension_error",
+            PlatformFeature::Telemetry => "platform.unavailable.telemetry_error",
         }
     }
 }
@@ -312,6 +319,14 @@ mod tests {
         let expected = cfg!(not(target_arch = "wasm32"));
         assert_eq!(PlatformFeature::NativeOnnxRuntime.is_available(), expected);
         assert_eq!(PlatformFeature::NativeOnnxRuntime.require().is_ok(), expected);
+    }
+
+    #[test]
+    fn telemetry_table() {
+        // Desktop and Android send the launch counter; wasm has no worker for it.
+        let expected = cfg!(not(target_arch = "wasm32"));
+        assert_eq!(PlatformFeature::Telemetry.is_available(), expected);
+        assert_eq!(PlatformFeature::Telemetry.require().is_ok(), expected);
     }
 
     #[test]

@@ -16,6 +16,8 @@ Main items:
 - `Cli.no_ai`: switches off the LOCAL AI runtimes (Python backend and native ONNX) for the
   process; cloud AI API and machine translation stay available
   (`ms_local_ai::local_ai::LocalAiAvailability`).
+- `Cli.no_telemetry`: no anonymous launch statistics from this process (`ms_telemetry`); the
+  persisted setting is left unchanged.
 - `Cli.update`: opens the Rust update window directly.
 - `Cli.test_launcher`: starts the new Rust launcher test mode instead of the main app.
 - `Cli.test_ver_check`: forces update checks to report an available update in launcher/update UI.
@@ -89,6 +91,12 @@ pub struct Cli {
     /// `LocalAiAvailability::for_process`.
     #[arg(long, default_value_t = false)]
     pub no_ai: bool,
+
+    /// Do not send the anonymous launch statistics in this process (the same as unticking
+    /// Settings › General › "Send anonymous launch statistics", without changing that setting).
+    /// Read once in `startup::run_main_window` into `ms_telemetry::start`.
+    #[arg(long, default_value_t = false)]
+    pub no_telemetry: bool,
 
     #[arg(long, default_value_t = false)]
     pub update: bool,
@@ -372,6 +380,13 @@ mod tests {
         let mut argv = vec!["manhwastudio_rs"];
         argv.extend_from_slice(args);
         Cli::try_parse_from(argv).expect("test command line must parse")
+    }
+
+    #[test]
+    fn no_telemetry_is_an_opt_in_flag() {
+        assert!(!parse(&[]).no_telemetry);
+        assert!(parse(&["--no-telemetry"]).no_telemetry);
+        assert!(parse(&["--no-telemetry", "--project", "/tmp/chapter"]).no_telemetry);
     }
 
     #[test]

@@ -11,6 +11,8 @@ Key items:
   `<repo>`). The ONE owner of that rule: `ms-os-integration`'s `copy_identity` calls it.
 - `resolve_runtime_root_with()`: the precedence (working directory, executable directory,
   repository root, fallback) over a `has_markers` oracle.
+- `is_source_checkout_with()`: the source-checkout rule (a directory holding both `Cargo.toml`
+  and `.git`) over an `exists` oracle; `lib.rs::is_source_checkout` is its file-system form.
 
 Notes:
 No I/O here. `lib.rs::resolve_runtime_root` gathers the working directory and executable path,
@@ -42,6 +44,17 @@ fn repo_build_root_with(exe: &Path, case_insensitive: bool) -> Option<PathBuf> {
         return None;
     }
     target_dir.parent().filter(|root| !root.as_os_str().is_empty()).map(Path::to_path_buf)
+}
+
+/// Whether `dir` is a source checkout of the program: it holds BOTH a `Cargo.toml` and a `.git`
+/// entry (a directory, or the file a `git worktree` leaves). A release package holds neither
+/// (`build_zip.py` ships no manifest and excludes `.git`), so this tells a copy run from sources
+/// (the run-dev launchers publish `./manhwastudio_rs` into the checkout root, which
+/// [`repo_build_root`] does not match) from an installed or unpacked copy. Pure over `exists`
+/// (`Path::exists` in production).
+#[must_use]
+pub fn is_source_checkout_with(dir: &Path, exists: &dyn Fn(&Path) -> bool) -> bool {
+    exists(&dir.join("Cargo.toml")) && exists(&dir.join(".git"))
 }
 
 /// The portable runtime root (everything after the macOS `.app` bundle rule) for the working
@@ -115,6 +128,21 @@ mod tests {
         assert_eq!(root("C:/src/ms/Target/Release/manhwastudio_rs.exe", true), Some(PathBuf::from("C:/src/ms")));
         assert_eq!(root("/home/u/src/ms/Target/release/manhwastudio_rs", false), None);
         assert_eq!(root("/home/u/src/ms/targets/release/manhwastudio_rs", true), None);
+    }
+
+    /// The source-checkout rule needs both entries; either alone is no checkout.
+    #[test]
+    fn source_checkout_needs_manifest_and_git() {
+        let probe = |present: &[&str]| {
+            let present: Vec<PathBuf> = present.iter().map(PathBuf::from).collect();
+            is_source_checkout_with(Path::new("/home/u/src/ms"), &|path: &Path| present.iter().any(|p| p == path))
+        };
+        assert!(probe(&["/home/u/src/ms/Cargo.toml", "/home/u/src/ms/.git"]));
+        assert!(!probe(&["/home/u/src/ms/Cargo.toml"]));
+        assert!(!probe(&["/home/u/src/ms/.git"]));
+        assert!(!probe(&[]));
+        // Entries of another directory do not count.
+        assert!(!probe(&["/home/u/src/Cargo.toml", "/home/u/src/.git"]));
     }
 
     /// The precedence table of the runtime root: every documented row, over a marker oracle.

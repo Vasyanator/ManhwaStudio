@@ -17,6 +17,7 @@ main.rs / android_entry.rs -> lib.rs::native_main (logs how the process ended)
             -> seed.rs       config-driven process-global seeds
        -> routing.rs         resolve_start (CLI target | delivered images | prompts | launcher)
             -> prompts.rs    missing-environment prompt, installer window, startup error box
+       -> ms_telemetry::start (launch counter worker; main run only, after resolve_start)
        -> shell::run (the main window until it closes) -> routing::run_launcher_requested_update
 ```
 `run_native` is the only entry point; every other item is `pub(super)` or private. The module
@@ -132,7 +133,9 @@ the prefix their mode needs, see "Run modes"):
    window in test mode).
 9. AI backend supervisor (`ProcessServices::start_ai_backend_supervisor`: the process's
    `LocalAiAvailability`; autostart waits for storage conversions) -> cold-start delivered images (`shell::incoming::cold_start_target`) ->
-   `resolve_start` -> `shell::run` -> bounded wait for queued background `user_config` writes
+   `resolve_start` -> `ms_telemetry::start` (the launch counter: activates its session and, once per
+   process, spawns its detached worker, `--no-telemetry` passed in; only a start that reaches the
+   main window counts) -> `shell::run` -> the telemetry session guard is dropped -> bounded wait for queued background `user_config` writes
    (`ms_settings_ui::pending_config_writes`; no window is open any more) -> the
    launcher-requested update window, if any.
 

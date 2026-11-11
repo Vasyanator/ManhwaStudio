@@ -142,17 +142,19 @@ enum SettingsStep {
     AutosavePolicy,
     SecondaryWindows,
     TouchGestures,
+    Telemetry,
     MtTransport,
 }
 
 /// The settings-driven steps in their order; all run before [`init_full`] returns, so before
 /// any window (`shell::run`) exists.
-const SETTINGS_STEPS: [SettingsStep; 6] = [
+const SETTINGS_STEPS: [SettingsStep; 7] = [
     SettingsStep::UiLocale,
     SettingsStep::UiScale,
     SettingsStep::AutosavePolicy,
     SettingsStep::SecondaryWindows,
     SettingsStep::TouchGestures,
+    SettingsStep::Telemetry,
     SettingsStep::MtTransport,
 ];
 
@@ -176,6 +178,9 @@ impl SettingsStep {
             // Seed the process-global touchscreen-gestures switch the main window's router reads
             // every frame; the General settings pane changes it live afterwards.
             Self::TouchGestures => ms_config::touch_gestures::seed_from_user_settings(user_settings),
+            // Seed the live launch-statistics switch the telemetry worker reads before every
+            // check; the General settings pane changes it live afterwards.
+            Self::Telemetry => ms_config::telemetry::seed_from_user_settings(user_settings),
             // Seed the live per-service machine-translation transport (built-in requests or the
             // browser extension) every MT run and the Cleaning prompt translator read; the MT
             // panel changes it live afterwards.
@@ -279,7 +284,8 @@ mod tests {
             SettingsStep::AutosavePolicy => 2,
             SettingsStep::SecondaryWindows => 3,
             SettingsStep::TouchGestures => 4,
-            SettingsStep::MtTransport => 5,
+            SettingsStep::Telemetry => 5,
+            SettingsStep::MtTransport => 6,
         }
     }
 

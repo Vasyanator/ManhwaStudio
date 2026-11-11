@@ -74,7 +74,10 @@ not the dependency list.
   autosave policy (interval + action threshold, live in `ms_config::autosave_policy`), typesetting
   language, startup monitor, secondary windows, the touchscreen-gestures switch
   (`General.touch_gestures`, applied live to `ms_config::touch_gestures`; the row is drawn only
-  where `PlatformFeature::CanvasTouchGestures` is available). Its UI-scale slider writes the
+  where `PlatformFeature::CanvasTouchGestures` is available), the anonymous launch-statistics
+  switch (`Telemetry.enabled`, applied live to `ms_config::telemetry`, written through the same
+  writer as a `Telemetry`-section key; drawn only where `PlatformFeature::Telemetry` is
+  available). Its UI-scale slider writes the
   process-wide slot owned by `ms_widgets::ui_scale` (re-exported here as `ui_scale_percent` /
   `apply_ui_scale` / `apply_ui_scale_to_context` / `seed_ui_scale_from_user_settings`; launcher
   and studio share the main window's `Context`, so a change rescales both). It also owns

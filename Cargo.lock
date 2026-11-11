@@ -3444,6 +3444,7 @@ dependencies = [
  "ms-tab-translation",
  "ms-tab-typing",
  "ms-tabs-simple",
+ "ms-telemetry",
  "ms-text-util",
  "ms-theme",
  "ms-thread",
@@ -4440,6 +4441,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "web-time",
+]
+
+[[package]]
+name = "ms-telemetry"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ms-config",
+ "ms-log",
+ "ms-platform",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

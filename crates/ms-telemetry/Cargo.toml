@@ -1,0 +1,32 @@
+[package]
+name = "ms-telemetry"
+version = "0.1.0"
+edition = "2024"
+
+# The anonymous launch counter: the gates, the pure schedule of due events (install / monthly /
+# daily, UTC), the ping payload and its HTTPS sender, and the one background worker per process
+# that checks 90 s after start and then hourly. GUI-free, no i18n (log lines only). The user's
+# switch and the record of counted events live in `ms_config::telemetry`; the root starts the
+# worker from `startup::run_main_window`.
+# Native-only: `lib.rs` is `#![cfg(not(target_arch = "wasm32"))]`, so on wasm the crate is empty
+# and pulls nothing in.
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The `Telemetry` section (live switch, counted-event record and its write), the program
+# directory and the repository-build / source-checkout rules of the gate.
+ms-config = { path = "../ms-config" }
+# Start-up gate decision and per-check failure lines (`ms_log::runtime_log`).
+ms-log = { path = "../ms-log" }
+# `PlatformFeature::Telemetry`, the one owner of the per-platform answer.
+ms-platform = { path = "../ms-platform" }
+# The UTC calendar day and month the schedule compares.
+chrono.workspace = true
+# The ping body is a serde struct (`payload::Ping`).
+serde.workspace = true
+serde_json.workspace = true
+# The HTTPS POST (rustls with bundled roots, as the workspace pins it).
+ureq.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Scratch `user_config` documents for the check tests (never the real one).
+tempfile.workspace = true

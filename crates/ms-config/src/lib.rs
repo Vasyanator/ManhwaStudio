@@ -63,6 +63,9 @@ Main items:
   its per-platform resolution and the process-global live value.
 - `touch_gestures` (module): the touchscreen-gestures switch `General.touch_gestures` (boolean,
   per-host default), its process-global live value and its combination with the capability.
+- `telemetry` (module): the launch counter's `Telemetry` section (switch `enabled`, live value,
+  counted-event record `install_sent` / `last_daily` / `last_monthly` and its one write).
+- `is_source_checkout`: whether a directory is a source checkout (`Cargo.toml` + `.git`).
 - `ui_scale_percent_from_user_settings` / `clamp_ui_scale_percent` / `ui_scale_factor_from_percent`:
   global interface scale (`General.ui_scale_percent`) and its conversion to the egui zoom factor.
 - `autosave_policy_from_user_settings`: the clamped autosave interval / action threshold
@@ -131,6 +134,12 @@ pub use secondary_windows::{GENERAL_SECONDARY_WINDOWS_KEY, SecondaryWindows, Win
 // on this crate, and its default follows `secondary_windows::WindowHost`.
 pub mod touch_gestures;
 pub use touch_gestures::{GENERAL_TOUCH_GESTURES_KEY, touch_gestures_from_user_settings};
+
+// The anonymous launch counter's persisted side (`Telemetry` section: the user's switch and the
+// record of counted events). It lives here because its switch is part of the defaults tree, its
+// seeder (the binary), editor (the shared general-settings pane) and worker (`ms-telemetry`)
+// all depend on this crate, and its writes are `update_user_config_file` transactions.
+pub mod telemetry;
 
 // The torch-build vocabulary (`TorchFlavour`, `GfxArch`) and the installer's persisted choice
 // (`TorchChoiceRecord` under `General.torch_flavour` / `General.torch_rocm_gfx`). It lives here,
@@ -697,6 +706,15 @@ pub fn dir_has_program_markers(dir: &Path) -> bool {
     dir.join("ai_backend.py").exists()
         || dir.join("installer_files").exists()
         || dir.join("modules").exists()
+}
+
+/// True when `dir` is a source checkout of the program (`Cargo.toml` and `.git` both present;
+/// rule: [`runtime_root::is_source_checkout_with`]). Blocking filesystem probe (two `exists`
+/// checks); a missing or unreadable `dir` is `false`. The telemetry gate asks it about
+/// [`program_dir`] so a copy run from sources never counts as a launch.
+#[must_use]
+pub fn is_source_checkout(dir: &Path) -> bool {
+    runtime_root::is_source_checkout_with(dir, &|path: &Path| path.exists())
 }
 
 /// macOS-only: resolve the writable runtime root when the executable runs from
@@ -1644,7 +1662,7 @@ pub fn user_config_defaults() -> Value {
     .map(|tab| (tab.key().to_owned(), Value::Bool(true)))
     .collect::<Map<String, Value>>()
     .into();
-    json!({
+    let mut defaults = json!({
         "General": {
             "theme": "dark",
             "style": "default",
@@ -1855,7 +1873,14 @@ pub fn user_config_defaults() -> Value {
                 }
             }
         }
-    })
+    });
+    // Added outside the literal: the tree above sits at `json!`'s macro recursion limit. Only
+    // the switch: the counted-event keys (`install_sent`, `last_daily`, `last_monthly`) stay
+    // absent until the first count (`telemetry` module).
+    if let Value::Object(root) = &mut defaults {
+        root.insert(telemetry::TELEMETRY_SECTION.to_owned(), json!({ telemetry::ENABLED_KEY: telemetry::DEFAULT_ENABLED }));
+    }
+    defaults
 }
 
 pub fn project_config_defaults() -> Value {
@@ -2684,6 +2709,20 @@ fn migrate_missing_memory_profile_from_legacy_cache_pages(data: &mut Value) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file-system form of the source-checkout rule, on a scratch directory: a manifest
+    /// alone is no checkout; a `.git` FILE (a `git worktree`) counts like a directory.
+    #[test]
+    fn is_source_checkout_probes_the_real_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        assert!(!is_source_checkout(temp.path()));
+        fs::write(temp.path().join("Cargo.toml"), "[package]\n")?;
+        assert!(!is_source_checkout(temp.path()));
+        fs::write(temp.path().join(".git"), "gitdir: /home/u/src/ms/.git/worktrees/x\n")?;
+        assert!(is_source_checkout(temp.path()));
+        assert!(!is_source_checkout(&temp.path().join("missing")));
+        Ok(())
+    }
 
     #[test]
     fn json_config_new_keeps_complete_config_bytes() -> Result<()> {

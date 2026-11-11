@@ -26,7 +26,8 @@ table-tested) -> match on the `RunMode`:
   default: the AI backend supervisor with the process's `LocalAiAvailability` (`--no-ai`
   switches off the Python backend and native ONNX), the images another app delivered at startup
   (Android Share / "Open with", `shell::incoming::cold_start_target`, pre-window),
-  `resolve_start` (`routing.rs`), then `shell::run` — the ONE main window (`src/shell/`) on the
+  `resolve_start` (`routing.rs`), the anonymous launch counter's worker (`ms_telemetry::start`,
+  `--no-telemetry` passed in), then `shell::run` — the ONE main window (`src/shell/`) on the
   launcher or the studio. Once `shell::run` returns (the window is closed) the background
   settings writes are waited for, bounded (`wait_for_settings_writes_after_window`). A launcher
   "Update" request runs the update window after the main window has closed.
@@ -310,6 +311,14 @@ fn run_main_window(cli: &Cli, services: ProcessServices) -> anyhow::Result<()> {
     let Some(start) = resolve_start(cli, incoming_target)? else {
         return Ok(());
     };
+    // The anonymous launch counter: only a run that reaches the main window counts, never the
+    // service modes, `--check-venv` or a start the prompts ended. Its worker decides the static
+    // gates and waits before its first check, so this returns at once. The guard keeps the
+    // session active while the main window lives and is dropped right after it closed (an error
+    // from `shell::run` included), so a process that outlives its window (the update window
+    // after it, a cached Android process) counts nothing more. A re-created Android Activity
+    // comes back through here and re-activates the same worker.
+    let telemetry_session = ms_telemetry::start(ms_telemetry::TelemetryConfig { app_version: env!("MS_APP_VERSION"), no_telemetry_flag: cli.no_telemetry });
     // The ONE main window: launcher and studio are its screens, switched in place. The launcher
     // shows the storage reconciliation's progress; a direct `--project` or image start defers it
     // to the studio screen, after the load.
@@ -322,6 +331,7 @@ fn run_main_window(cli: &Cli, services: ProcessServices) -> anyhow::Result<()> {
         update_check: start.update_check.then_some(cli.test_ver_check),
         incoming_error,
     });
+    drop(telemetry_session);
     wait_for_settings_writes_after_window();
     let exit = exit?;
     match exit {
