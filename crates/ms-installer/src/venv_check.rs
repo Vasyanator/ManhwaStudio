@@ -23,16 +23,16 @@ Key functions:
 Notes:
 A failed probe (for example `pip freeze` not starting) is reported as NOT ready. This check
 must never claim readiness it could not verify.
-The package requirements come from this crate's `utils`, and the two decisions that could drift
+The package requirements come from this crate's `python_deps`, and the two decisions that could drift
 from the repair worker are shared with it as single predicates: `torch::torch_readiness` /
-`installed_torch_is_current` (PyTorch against the recorded choice, `torch/readiness.rs`) and `utils::missing_specs_for_readiness` (which softens the strict install
+`installed_torch_is_current` (PyTorch against the recorded choice, `torch/readiness.rs`) and `python_deps::missing_specs_for_readiness` (which softens the strict install
 rule only for interchangeable distributions of the same module).
 */
 
 use std::path::Path;
 
 use crate::torch::{TorchReadiness, required_torch_version, torch_readiness};
-use crate::utils;
+use crate::python_deps;
 use ms_config as config;
 use ms_config::torch_choice::TorchChoiceRecord;
 use ms_log::runtime_log;
@@ -151,7 +151,7 @@ pub fn check_environment(root_dir: &Path) -> EnvironmentReadiness {
             return EnvironmentReadiness::NotReady(NotReadyReason::PythonEnvMissing(err));
         }
     };
-    let pip_runner = utils::resolve_runtime_pip_runner(root_dir, &python_exe);
+    let pip_runner = python_deps::resolve_runtime_pip_runner(root_dir, &python_exe);
     runtime_log::log_info(format!(
         "[check-venv] install type {}, python '{}'",
         install_type.as_str(),
@@ -159,7 +159,7 @@ pub fn check_environment(root_dir: &Path) -> EnvironmentReadiness {
     ));
 
     // No worker channel here: this flow is console-only, so the probe stays silent.
-    let installed = match utils::freeze_installed_packages(&pip_runner, &python_exe, root_dir, None)
+    let installed = match python_deps::freeze_installed_packages(&pip_runner, &python_exe, root_dir, None)
     {
         Ok(installed) => installed,
         Err(err) => {
@@ -167,11 +167,11 @@ pub fn check_environment(root_dir: &Path) -> EnvironmentReadiness {
         }
     };
 
-    let required = utils::required_dependency_specs(install_type);
+    let required = python_deps::required_dependency_specs(install_type);
     // Readiness view of "missing": a spec is also satisfied by an interchangeable
     // distribution of the same module (e.g. any onnxruntime build). Installation keeps
     // the strict rule; only the question "must we bother the user?" is softened.
-    let missing = utils::missing_specs_for_readiness(&required, &installed);
+    let missing = python_deps::missing_specs_for_readiness(&required, &installed);
     if !missing.is_empty() {
         return EnvironmentReadiness::NotReady(NotReadyReason::MissingPackages(
             missing.into_iter().map(str::to_string).collect(),

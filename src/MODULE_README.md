@@ -213,7 +213,7 @@ itself a defect):
 - Version reporting (commit count, fallback): `crates/ms-config/src/version_format.rs` (pure
   rules) + `build.rs` (git probing, rerun watches); then the version contract above.
 - `--check-venv` readiness: `crates/ms-installer/src/venv_check.rs` (decision) +
-  `startup/service_flags.rs` (window, exit code) + `crates/ms-installer/src/utils.rs`
+  `startup/service_flags.rs` (window, exit code) + `crates/ms-installer/src/python_deps/`
   (`required_dependency_specs`).
 - Config defaults, runtime roots, model paths: `crates/ms-config/src/lib.rs`. Window placement
   and geometry: crate `ms-window-geometry` (runtime owner: the shell's `AppShell`). UI locale on

@@ -30,6 +30,11 @@ Main types:
 - `check_backend_spawnable` / `BackendSpawnBlocker` (native-only): the spawn preconditions
   (platform has a Python backend first, then the disk checks),
   silent, shared by the spawn and by inspection callers (settings checks).
+- Maintenance lease (types and pure state in `ai_backend_maintenance.rs`):
+  `AiBackendHandle::acquire_maintenance` stops the own backend and holds every Start / Restart /
+  autostart until the lease drops; the worker enforces it (`maintenance_refuses`,
+  `apply_acquire_maintenance`, `apply_release_maintenance`) and mirrors the holder into the
+  snapshot, which `AiBackendHandle::start_refusal` reads for the UI.
 
 Notes:
 - The backend speaks the framed multiplexed IPC protocol over a per-platform
@@ -74,6 +79,9 @@ use ms_local_ai::backend_health::{
     AiBackendHealthSnapshot, AiBackendProbeCommand, spawn_ai_backend_probe,
 };
 use ms_local_ai::local_ai::{AiRouteKind, LocalAiAvailability, LocalAiOff, LocalAiOffReason, LocalRuntime};
+use crate::ai_backend_maintenance::{self as maintenance, BackendStartRefusal, LeaseToken, MaintenanceHolder, MaintenanceLease, MaintenanceRefusal, MaintenanceRequest};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ai_backend_maintenance::{AcquireDecision, MaintenanceState, ReleaseDecision};
 use serde_json::Value;
 use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
@@ -108,6 +116,9 @@ pub struct AiBackendProcessSnapshot {
     auto_start: bool,
     updated_at: Option<Instant>,
     logs: VecDeque<String>,
+    /// The holder of the active maintenance lease, mirrored by the process worker (`None`: no
+    /// lease). Read by [`AiBackendHandle::start_refusal`].
+    maintenance: Option<MaintenanceHolder>,
 }
 
 impl AiBackendProcessSnapshot {
@@ -118,6 +129,7 @@ impl AiBackendProcessSnapshot {
             auto_start,
             updated_at: None,
             logs: VecDeque::new(),
+            maintenance: None,
         }
     }
 
@@ -130,6 +142,7 @@ impl AiBackendProcessSnapshot {
             auto_start,
             updated_at: None,
             logs: VecDeque::new(),
+            maintenance: None,
         }
     }
 
@@ -152,6 +165,12 @@ impl AiBackendProcessSnapshot {
     pub fn logs(&self) -> &VecDeque<String> {
         &self.logs
     }
+
+    /// The job holding the backend maintenance lease right now (`None`: no lease).
+    #[must_use]
+    pub fn maintenance(&self) -> Option<MaintenanceHolder> {
+        self.maintenance
+    }
 }
 
 #[derive(Debug)]
@@ -160,6 +179,10 @@ struct AiBackendProcessRuntime {
     thread: JoinHandle<()>,
 }
 
+/// Control messages for the process worker. `Start` / `Restart` are refused while a maintenance
+/// lease is held. The two maintenance variants carry opaque payloads that only
+/// `ai_backend_maintenance` can build: a lease is acquired through
+/// [`AiBackendHandle::acquire_maintenance`] and released by dropping it.
 #[derive(Debug, Clone)]
 pub enum AiBackendProcessCommand {
     Start,
@@ -167,6 +190,10 @@ pub enum AiBackendProcessCommand {
     Restart,
     SetAutoStart(bool),
     Shutdown,
+    /// Stop the own backend and hold every start until the matching release.
+    AcquireMaintenance(MaintenanceRequest),
+    /// End the lease of this token (ignored unless it is the active one).
+    ReleaseMaintenance(LeaseToken),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -295,6 +322,30 @@ impl AiBackendHandle {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// Acquires the backend maintenance lease for `holder`: the process worker stops the backend
+    /// it spawned (waiting for the exit) and refuses every Start / Restart / autostart until the
+    /// returned lease drops; then it restarts the backend if it ran before and the user did not
+    /// press Stop meanwhile. After the grant, a backend this app did NOT spawn is probed for on
+    /// the backend socket (unix only; undetectable on Windows, see `ai_backend_maintenance`).
+    /// Without a process worker (`--no-ai`, a platform without the backend) the lease is inert
+    /// and only the probe runs. BLOCKING (up to [`maintenance::MAINTENANCE_ACQUIRE_TIMEOUT`] plus
+    /// the probe): worker threads only, never the GUI thread.
+    ///
+    /// # Errors
+    /// A [`MaintenanceRefusal`]: another job holds the lease, the worker is gone, it did not
+    /// answer in time, or a foreign backend is reachable. Nothing stays held on error.
+    pub fn acquire_maintenance(&self, holder: MaintenanceHolder) -> Result<MaintenanceLease, MaintenanceRefusal> {
+        maintenance::acquire_with(self.process_tx.as_ref(), holder, maintenance::MAINTENANCE_ACQUIRE_TIMEOUT, maintenance::external_backend_reachable)
+    }
+
+    /// Why a backend Start / Restart would be refused right now (`None`: it would not be).
+    /// One short lock on the process snapshot: GUI-safe.
+    #[must_use]
+    pub fn start_refusal(&self) -> Option<BackendStartRefusal> {
+        let guard = self.process_snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.maintenance.map(BackendStartRefusal::Maintenance)
     }
 }
 
@@ -535,8 +586,31 @@ fn command_cancels_autostart(command: &AiBackendProcessCommand) -> bool {
     match command {
         AiBackendProcessCommand::Start | AiBackendProcessCommand::Stop | AiBackendProcessCommand::Restart => true,
         AiBackendProcessCommand::SetAutoStart(enabled) => !enabled,
-        AiBackendProcessCommand::Shutdown => false,
+        // A lease holds the autostart without revoking it: it runs after the release.
+        AiBackendProcessCommand::Shutdown | AiBackendProcessCommand::AcquireMaintenance(_) | AiBackendProcessCommand::ReleaseMaintenance(_) => false,
     }
+}
+
+/// Whether the active maintenance lease refuses `command`: `Start` and `Restart` while a lease is
+/// held (the worker then neither launches nor cancels a deferred autostart). Every other command
+/// passes. Pure.
+#[cfg(not(target_arch = "wasm32"))]
+fn maintenance_refuses(command: &AiBackendProcessCommand, maintenance: &MaintenanceState) -> Option<BackendStartRefusal> {
+    match command {
+        AiBackendProcessCommand::Start | AiBackendProcessCommand::Restart => maintenance.on_start_like(),
+        AiBackendProcessCommand::Stop
+        | AiBackendProcessCommand::SetAutoStart(_)
+        | AiBackendProcessCommand::Shutdown
+        | AiBackendProcessCommand::AcquireMaintenance(_)
+        | AiBackendProcessCommand::ReleaseMaintenance(_) => None,
+    }
+}
+
+/// Whether the worker may poll the autostart this tick: not while a maintenance lease holds the
+/// backend. The autostart stays armed and fires on the first poll after the release. Pure.
+#[cfg(not(target_arch = "wasm32"))]
+fn autostart_poll_allowed(maintenance: &MaintenanceState) -> bool {
+    maintenance.holder().is_none()
 }
 
 /// Runs one autostart poll on the worker: starts the backend when the gate opened, and
@@ -640,6 +714,7 @@ fn spawn_ai_backend_process_worker(
         let mut child: Option<ManagedPythonChild> = None;
         let mut deferral_reported = false;
         let mut start_since: Option<Instant> = None;
+        let mut maintenance = MaintenanceState::default();
 
         let launch_at = Instant::now();
         if run_autostart_poll(&mut autostart, &mut deferral_reported, &mut child, &snapshot, &output_tx) {
@@ -650,26 +725,33 @@ fn spawn_ai_backend_process_worker(
         while !should_exit {
             match rx.recv_timeout(AI_BACKEND_WORKER_TICK) {
                 Ok(command) => {
-                    // User intent wins over a still-deferred autostart (KG-016 keeps the
-                    // residual window of a manual start during a conversion).
-                    if command_cancels_autostart(&command) && autostart.cancel() && deferral_reported {
-                        runtime_log::log_info("[ai-backend] deferred autostart cancelled by a user command");
-                        append_process_log(&snapshot, t!("ai_backend.supervisor.autostart_cancelled_log").to_string());
+                    if let Some(refusal) = maintenance_refuses(&command, &maintenance) {
+                        // Refused before the autostart check: a start the lease refused is no
+                        // user decision about the process, so an armed autostart stays armed.
+                        report_start_refused(&snapshot, &command, refusal);
+                    } else {
+                        // User intent wins over a still-deferred autostart (KG-016 keeps the
+                        // residual window of a manual start during a conversion).
+                        if command_cancels_autostart(&command) && autostart.cancel() && deferral_reported {
+                            runtime_log::log_info("[ai-backend] deferred autostart cancelled by a user command");
+                            append_process_log(&snapshot, t!("ai_backend.supervisor.autostart_cancelled_log").to_string());
+                        }
+                        should_exit = handle_process_command(
+                            command,
+                            &mut child,
+                            &snapshot,
+                            &output_tx,
+                            &user_settings_file,
+                            &mut start_since,
+                            &mut maintenance,
+                        );
                     }
-                    should_exit = handle_process_command(
-                        command,
-                        &mut child,
-                        &snapshot,
-                        &output_tx,
-                        &user_settings_file,
-                        &mut start_since,
-                    );
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => should_exit = true,
             }
 
-            if !should_exit {
+            if !should_exit && autostart_poll_allowed(&maintenance) {
                 let launch_at = Instant::now();
                 if run_autostart_poll(&mut autostart, &mut deferral_reported, &mut child, &snapshot, &output_tx) {
                     start_since = Some(launch_at);
@@ -679,7 +761,10 @@ fn spawn_ai_backend_process_worker(
             drain_remote_log_output(&snapshot, &remote_log);
             poll_backend_exit(&snapshot, &mut child);
             start_since = settle_start_watch(start_since, child.is_some(), connected_at(&health), Instant::now());
-            ms_sysprobe::ai_backend_capabilities::set_backend_starting(!should_exit && (autostart.is_armed() || start_since.is_some()));
+            // An autostart held by a maintenance lease is no start underway: the backend is
+            // deliberately kept down, so nothing should wait for it (e.g. the sd.cpp fallback).
+            let autostart_pending = autostart.is_armed() && autostart_poll_allowed(&maintenance);
+            ms_sysprobe::ai_backend_capabilities::set_backend_starting(!should_exit && (autostart_pending || start_since.is_some()));
         }
 
         stop_ai_backend_process(&mut child, &snapshot, t!("ai_backend.supervisor.app_closing"));
@@ -688,9 +773,105 @@ fn spawn_ai_backend_process_worker(
     AiBackendProcessRuntime { tx, thread }
 }
 
+/// Reports a Start / Restart the maintenance lease refused: process status, panel log line and a
+/// warning in `last.log`. Nothing is launched or stopped.
+#[cfg(not(target_arch = "wasm32"))]
+fn report_start_refused(snapshot: &Arc<Mutex<AiBackendProcessSnapshot>>, command: &AiBackendProcessCommand, refusal: BackendStartRefusal) {
+    runtime_log::log_warn(format!("[ai-backend] {command:?} refused: {refusal:?}"));
+    let message = refusal.user_message();
+    update_process_status(snapshot, false, message.clone());
+    append_process_log(snapshot, message);
+}
+
+/// Mirrors the active lease's holder into the process snapshot (one short lock).
+#[cfg(not(target_arch = "wasm32"))]
+fn set_maintenance_holder(snapshot: &Arc<Mutex<AiBackendProcessSnapshot>>, holder: Option<MaintenanceHolder>) {
+    let mut guard = snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.maintenance = holder;
+    guard.updated_at = Some(Instant::now());
+}
+
+/// Handles `AcquireMaintenance` on the worker: on a grant, stops the own backend (when one runs),
+/// ends the start watch, publishes the holder and only then answers `Ok`, so the acquirer resumes
+/// with the process gone; a refusal is answered as is.
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_acquire_maintenance(
+    request: &MaintenanceRequest,
+    child: &mut Option<ManagedPythonChild>,
+    snapshot: &Arc<Mutex<AiBackendProcessSnapshot>>,
+    start_watch: &mut Option<Instant>,
+    maintenance: &mut MaintenanceState,
+) {
+    // Reap a child that exited since the last tick, so "was running" is current.
+    poll_backend_exit(snapshot, child);
+    let holder = request.holder();
+    match maintenance.on_acquire(request.token(), holder, child.is_some()) {
+        AcquireDecision::Grant { stop_first } => {
+            if stop_first {
+                stop_ai_backend_process(child, snapshot, &tf!("ai_backend.supervisor.maintenance_stop_reason", holder = holder.label()));
+            }
+            *start_watch = None;
+            set_maintenance_holder(snapshot, Some(holder));
+            let status = tf!("ai_backend.supervisor.maintenance_started_status", holder = holder.label());
+            update_process_status(snapshot, false, status.clone());
+            append_process_log(snapshot, status);
+            runtime_log::log_info(format!("[ai-backend] maintenance started by {holder:?}; own backend was running: {stop_first}"));
+            request.answer(Ok(()));
+        }
+        AcquireDecision::Refuse(refusal) => {
+            runtime_log::log_info(format!("[ai-backend] maintenance request of {holder:?} refused: {refusal:?}"));
+            request.answer(Err(refusal));
+        }
+    }
+}
+
+/// Handles `ReleaseMaintenance` on the worker: the active lease's own token ends it and, when the
+/// backend ran at acquisition and the user did not press Stop since, starts it again (stamping
+/// the start watch). Any other token is ignored.
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_release_maintenance(
+    token: &LeaseToken,
+    child: &mut Option<ManagedPythonChild>,
+    snapshot: &Arc<Mutex<AiBackendProcessSnapshot>>,
+    output_tx: &Sender<AiBackendOutputEvent>,
+    start_watch: &mut Option<Instant>,
+    maintenance: &mut MaintenanceState,
+) {
+    match maintenance.on_release(token) {
+        ReleaseDecision::Restore { holder, start } => {
+            set_maintenance_holder(snapshot, None);
+            let status = tf!("ai_backend.supervisor.maintenance_finished_status", holder = holder.label());
+            update_process_status(snapshot, child.is_some(), status.clone());
+            append_process_log(snapshot, status);
+            runtime_log::log_info(format!("[ai-backend] maintenance by {holder:?} finished; restarting the backend: {start}"));
+            if start {
+                let launches = child.is_none();
+                let launch_at = Instant::now();
+                match start_ai_backend_process(child, snapshot, output_tx) {
+                    Ok(()) => {
+                        if launches {
+                            *start_watch = Some(launch_at);
+                        }
+                    }
+                    Err(err) => {
+                        let message = tf!("ai_backend.supervisor.maintenance_restore_failed_status", err = err);
+                        update_process_status(snapshot, false, message.clone());
+                        append_process_log(snapshot, message);
+                    }
+                }
+            }
+        }
+        ReleaseDecision::StaleIgnored => {
+            runtime_log::log_info(format!("[ai-backend] maintenance release ignored: {token:?} is not the active lease"));
+        }
+    }
+}
+
 /// Executes one user command on the process worker; returns whether the worker must exit.
 /// Keeps the start watch (`start_watch`, see [`settle_start_watch`]): a launching Start or a
 /// Restart stamps it (a Restart only after the old process was stopped), a Stop clears it.
+/// Start / Restart reach here only when [`maintenance_refuses`] let them through; a Stop also
+/// cancels the restore of an active maintenance lease (user intent wins).
 #[cfg(not(target_arch = "wasm32"))]
 fn handle_process_command(
     command: AiBackendProcessCommand,
@@ -699,6 +880,7 @@ fn handle_process_command(
     output_tx: &Sender<AiBackendOutputEvent>,
     user_settings_file: &Path,
     start_watch: &mut Option<Instant>,
+    maintenance: &mut MaintenanceState,
 ) -> bool {
     match command {
         AiBackendProcessCommand::Start => {
@@ -721,6 +903,7 @@ fn handle_process_command(
         AiBackendProcessCommand::Stop => {
             stop_ai_backend_process(child, snapshot, t!("ai_backend.supervisor.stopped_by_user"));
             *start_watch = None;
+            maintenance.on_user_stop();
             false
         }
         AiBackendProcessCommand::Restart => {
@@ -769,6 +952,14 @@ fn handle_process_command(
             false
         }
         AiBackendProcessCommand::Shutdown => true,
+        AiBackendProcessCommand::AcquireMaintenance(request) => {
+            apply_acquire_maintenance(&request, child, snapshot, start_watch, maintenance);
+            false
+        }
+        AiBackendProcessCommand::ReleaseMaintenance(token) => {
+            apply_release_maintenance(&token, child, snapshot, output_tx, start_watch, maintenance);
+            false
+        }
     }
 }
 
@@ -1358,8 +1549,9 @@ mod tests {
     use super::{
         AiBackendProcessCommand, AiBackendProcessSnapshot, AutostartDeferral, AutostartPoll, BackendSpawnBlocker, WsPortLine, backend_payload_is_current,
         check_backend_spawnable, check_backend_spawnable_on, command_cancels_autostart, drain_remote_log_output, load_ai_backend_autostart, parse_ws_port_line, remote_log_lines,
-        save_ai_backend_autostart, BACKEND_START_WATCH_DEADLINE, settle_start_watch,
+        save_ai_backend_autostart, BACKEND_START_WATCH_DEADLINE, settle_start_watch, autostart_poll_allowed, maintenance_refuses,
     };
+    use crate::ai_backend_maintenance::{AcquireDecision, BackendStartRefusal, LeaseToken, MaintenanceHolder, MaintenanceState, ReleaseDecision};
     use web_time::{Duration, Instant};
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1445,6 +1637,47 @@ mod tests {
         }
         assert!(!command_cancels_autostart(&AiBackendProcessCommand::SetAutoStart(true)));
         assert!(!command_cancels_autostart(&AiBackendProcessCommand::Shutdown));
+    }
+
+    /// A maintenance lease refuses Start and Restart (and only those) while held, and a
+    /// refused start leaves a deferred autostart armed: it is not polled during the lease and
+    /// fires on the first poll after the release.
+    #[test]
+    fn maintenance_holds_starts_and_defers_the_autostart() {
+        let mut state = MaintenanceState::default();
+        let token = acquire_token(&mut state);
+        for command in [AiBackendProcessCommand::Start, AiBackendProcessCommand::Restart] {
+            assert_eq!(maintenance_refuses(&command, &state), Some(BackendStartRefusal::Maintenance(MaintenanceHolder::PythonDependencies)), "{command:?}");
+        }
+        for command in [AiBackendProcessCommand::Stop, AiBackendProcessCommand::SetAutoStart(true), AiBackendProcessCommand::Shutdown] {
+            assert_eq!(maintenance_refuses(&command, &state), None, "{command:?}");
+        }
+
+        let mut deferral = AutostartDeferral::new(true, None);
+        assert!(!autostart_poll_allowed(&state), "no autostart poll while the lease is held");
+        assert!(deferral.is_armed(), "the held autostart stays armed");
+        assert!(matches!(state.on_release(&token), ReleaseDecision::Restore { start: false, .. }));
+        assert!(autostart_poll_allowed(&state));
+        assert_eq!(deferral.poll(), AutostartPoll::Fire, "the autostart runs after the release");
+        assert_eq!(maintenance_refuses(&AiBackendProcessCommand::Start, &state), None);
+    }
+
+    /// Grants a lease on `state` for the tests above through the real request path and returns
+    /// its token.
+    fn acquire_token(state: &mut MaintenanceState) -> LeaseToken {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let answered = std::thread::spawn(move || {
+            let lease = crate::ai_backend_maintenance::acquire_with(Some(&tx), MaintenanceHolder::PythonDependencies, Duration::from_secs(5), || false);
+            // Keep the lease alive until the thread ends; its release is not read here.
+            lease.is_ok()
+        });
+        let Ok(AiBackendProcessCommand::AcquireMaintenance(request)) = rx.recv_timeout(Duration::from_secs(5)) else {
+            panic!("no acquisition request");
+        };
+        assert!(matches!(state.on_acquire(request.token(), request.holder(), false), AcquireDecision::Grant { stop_first: false }));
+        request.answer(Ok(()));
+        assert!(answered.join().unwrap_or(false), "the acquisition was granted");
+        request.token().clone()
     }
 
     /// A payload without `docstore.py` next to `ai_backend.py` is refused.

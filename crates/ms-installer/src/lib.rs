@@ -57,14 +57,24 @@ pub mod prompt_window;
 // The one window-context preparation (theme choice + bundled UI fonts) of every window above.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod window;
-// `utils` is the installer's backend half (layout probing, archive handling, pip and
-// release queries). It is `pub` rather than crate-private because the startup
-// `--check-venv` path (`src/venv_check.rs`) reads the same package requirements, and a
-// second copy of those rules would be free to drift from the installer's.
+// `utils` is the installer's backend half (layout probing, archive handling, the install,
+// repair and update workers, release queries).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod utils;
+// The app's Python dependency set: the embedded package list, the status of an environment
+// against it (freeze, the per-spec verdict and its strict / readiness "missing" filters, `cv2`
+// collisions), the pip / uv runner, the dependency-group install steps, and the launcher's
+// per-package report, repair worker and environment-job slot. `pub` because its readers outside
+// the installer workers (the `--check-venv` check, the launcher) must share these rules, never
+// copy them.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod python_deps;
+// Child-process execution of the installer's commands (uv, pip, `--version` probes): output
+// streaming to the console sink and the cancellable retry loop; crate-private.
+#[cfg(not(target_arch = "wasm32"))]
+mod command_runner;
 // The PEP 440 / PEP 508 subset that reads the embedded dependency specs and decides whether an
-// installed version satisfies a pin; crate-private, used by `utils`' missing-package check.
+// installed version satisfies a pin; crate-private, used by `python_deps`' missing-package check.
 #[cfg(not(target_arch = "wasm32"))]
 mod pip_spec;
 // The PyTorch seam: pins, wheel options, preflight, install stage and the "installed PyTorch
@@ -79,7 +89,7 @@ mod download;
 // The non-interactive, GUI-free readiness check behind the `--check-venv` startup flag.
 // It lives here rather than next to the other host probes (`ms-sysprobe`) because it reads
 // the installer's OWN package requirements and its two drift-prone predicates
-// (`torch::readiness`'s `installed_torch_is_current`, `utils::missing_specs_for_readiness`) —
+// (`torch::readiness`'s `installed_torch_is_current`, `python_deps::missing_specs_for_readiness`) —
 // and `ms-sysprobe` sits BELOW this crate, so hosting it there would make the two circular.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod venv_check;

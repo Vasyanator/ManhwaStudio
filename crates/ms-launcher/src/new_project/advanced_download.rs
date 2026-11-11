@@ -8,6 +8,8 @@ Main responsibilities:
 - keep all browser-profile work outside the GUI thread via a Python helper daemon;
 - open a selected Selenium browser or the CloakBrowser persistent profile;
 - compare the helper startup version with the Rust Studio version;
+- start the AI backend on demand, failing at once when the supervisor refuses starts
+  (a Python environment job holds its maintenance lease);
 - fetch image URLs from the active Selenium page, download them, convert them into ribbon pages,
   and run canvas snapshot/capture flows via the same helper protocol.
 
@@ -23,6 +25,7 @@ ribbon conversion.
 */
 
 use ms_backend_ipc::{self as backend_ipc, CallError};
+use ms_settings_ui::ai_backend_maintenance::BackendStartRefusal;
 use crate::new_project::ribbon::{ImportedImage, RibbonPage, build_ribbon_pages};
 use egui::ColorImage;
 use image::{DynamicImage, GenericImageView};
@@ -1690,7 +1693,10 @@ fn ensure_python_daemon(
 
 /// Connects to the app-global AI backend (the browser session now lives there).
 /// If the backend is not running, asks the supervisor to start it and waits for
-/// the socket to come up before returning a usable client.
+/// the socket to come up before returning a usable client. A start the supervisor
+/// refuses (a Python environment job holds the maintenance lease, before the Start is
+/// sent or while waiting for the connect) fails at once with that reason instead of
+/// waiting out `BACKEND_START_WAIT`.
 fn ensure_backend_client() -> Result<backend_ipc::BackendClient, AdvancedDownloadError> {
     if let Ok(client) = backend_ipc::shared_client()
         && backend_is_ready(&client)
@@ -1698,7 +1704,11 @@ fn ensure_backend_client() -> Result<backend_ipc::BackendClient, AdvancedDownloa
         return Ok(client);
     }
 
-    if let Some(handle) = ms_settings_ui::ai_backend_supervisor::global_handle() {
+    let handle = ms_settings_ui::ai_backend_supervisor::global_handle();
+    if let Some(handle) = &handle {
+        if let Some(refusal) = handle.start_refusal() {
+            return Err(backend_start_refused_error(refusal));
+        }
         handle.send_process(ms_settings_ui::ai_backend_supervisor::AiBackendProcessCommand::Start);
     }
 
@@ -1709,6 +1719,11 @@ fn ensure_backend_client() -> Result<backend_ipc::BackendClient, AdvancedDownloa
         {
             return Ok(client);
         }
+        // A maintenance lease taken between the check above and the worker handling the
+        // Start makes the worker refuse it; no backend is coming, so fail now.
+        if let Some(refusal) = handle.as_ref().and_then(|handle| handle.start_refusal()) {
+            return Err(backend_start_refused_error(refusal));
+        }
         if web_time::Instant::now() >= deadline {
             return Err(AdvancedDownloadError {
                 user_message: t!("launcher.adv_dl.backend_not_running_error")
@@ -1718,6 +1733,15 @@ fn ensure_backend_client() -> Result<backend_ipc::BackendClient, AdvancedDownloa
             });
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The error for a backend start the supervisor refuses now: the refusal's localized
+/// reason for the user, the typed refusal in the log message.
+fn backend_start_refused_error(refusal: BackendStartRefusal) -> AdvancedDownloadError {
+    AdvancedDownloadError {
+        user_message: refusal.user_message(),
+        log_message: format!("browser command refused: the AI backend cannot be started now ({refusal:?})"),
     }
 }
 
@@ -2564,8 +2588,17 @@ fn looks_like_domain(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdvancedBrowserBackend, AdvancedDownloadController, auto_url_group_signature,
+        AdvancedBrowserBackend, AdvancedDownloadController, auto_url_group_signature, backend_start_refused_error,
     };
+    use ms_settings_ui::ai_backend_maintenance::{BackendStartRefusal, MaintenanceHolder};
+
+    #[test]
+    fn a_refused_backend_start_carries_the_refusal_reason() {
+        let refusal = BackendStartRefusal::Maintenance(MaintenanceHolder::PythonDependencies);
+        let error = backend_start_refused_error(refusal);
+        assert_eq!(error.user_message, refusal.user_message());
+        assert!(error.log_message.contains("PythonDependencies"), "{}", error.log_message);
+    }
 
     #[test]
     fn new_controller_defaults_to_cloak_backend() {

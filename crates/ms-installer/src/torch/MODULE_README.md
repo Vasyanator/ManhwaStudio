@@ -17,15 +17,15 @@ preflight::detect_torch_preflight   (nvidia probes + ms_sysprobe::amd_adapters)
     -> screen keeps TorchChoiceState::new(prompt); choice_ui::draw_torch_choice each frame
        -> TorchInstallSelection::{SkipCpu, InstallGpu(cuda), InstallRocm{option, gfx}}
     -> stage::install_torch_stage:
-         freeze -> command::amd_packages_to_remove -> utils uninstall
-         -> command::torch_install_pip_args -> utils install (retry)
+         freeze -> command::amd_packages_to_remove -> python_deps uninstall
+         -> command::torch_install_pip_args -> python_deps install (retry)
          -> freeze -> choice_store::persist_torch_choice_record -> returns snapshot
     -> caller: constraints::write_torch_constraints(snapshot) -> `-c` on every later PyPI install
 readiness::torch_readiness(freeze, choice_store::read_torch_choice_record) -> TorchReadiness
 ```
-The runner (`uv pip` / `python -m pip`, install and uninstall), the retry loop, the progress
-helpers and the torch-dependent extras list stay in `utils.rs`; this directory calls them
-(`pub(crate)`). The flavour / gfx vocabulary and the record codec are `ms_config::torch_choice`;
+The runner (`uv pip` / `python -m pip`, install and uninstall) and the torch-dependent extras
+install are `python_deps/`, the retry loop `command_runner.rs`, the progress helpers `utils.rs`;
+this directory calls them (`pub(crate)`). The flavour / gfx vocabulary and the record codec are `ms_config::torch_choice`;
 AMD adapter and gfx detection is `ms_sysprobe::amd_adapters`.
 
 ## Files and submodules
@@ -45,7 +45,9 @@ AMD adapter and gfx detection is `ms_sysprobe::amd_adapters`.
   worker thread only).
 - `command.rs`: selection -> exact `pip install` arguments (validated, `TorchCommandError`) and
   the AMD uninstall set.
-- `stage.rs`: `install_torch_stage` (crate-internal) and `run_torch_upgrade_worker` (launcher).
+- `stage.rs`: `install_torch_stage` (crate-internal) and `run_torch_upgrade_worker` (launcher;
+  takes `&python_deps::PythonEnvJob`, so its caller must hold the environment-job slot — the
+  launcher composes it with the backend maintenance lease in `pages/env_maintenance.rs`).
 - `readiness.rs`: `TorchReadiness`, `torch_readiness`, `installed_torch_is_current`,
   `required_torch_version`, `installed_torch_version`.
 - `choice_store.rs`: `read_torch_choice_record` (read-only, failures read as `Unrecorded`) and

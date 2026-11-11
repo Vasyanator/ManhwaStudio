@@ -48,7 +48,8 @@ not the dependency list.
   Settings tab shows seven sections: the shared General, AiBackend, Models and Tutorials (the last only
   with the `tutorial` feature) plus its own CanvasRibbon, Typesetting and Hotkeys; the launcher
   adds its own SystemInfo, AiComputations, TorchUpgrade, PythonEnvironment and (Windows and
-  Linux only, a `cfg`-gated `SECTIONS` row) SystemRegistration. `SettingsDeepLink`
+  Linux only, a `cfg`-gated `SECTIONS` row) SystemRegistration, and (native only)
+  PythonDependencies. `SettingsDeepLink`
   is declared in `ms_config::settings_deep_link` (the typing tab requests deep links and may not
   depend on this crate) and only re-exported here.
 - `storage_mode_job.rs`: the ONE process-wide Dev/Prod conversion job (slot Idle / Pending /
@@ -178,6 +179,23 @@ not the dependency list.
   the sink's own capacity keep a logging storm from delaying the worker's commands or growing the
   app's memory. The code is platform-neutral, but on Windows an external backend is unreachable
   (its endpoint is published only by our own child), so the feature is effectively unix/macOS.
+- `ai_backend_maintenance.rs`: the backend **maintenance lease** for jobs that change the Python
+  environment (`MaintenanceHolder`: Python-dependencies repair, PyTorch upgrade).
+  `AiBackendHandle::acquire_maintenance(holder)` (blocking, worker threads only, bounded by
+  `MAINTENANCE_ACQUIRE_TIMEOUT`) sends `AcquireMaintenance` to the process worker, which stops its
+  own backend (kill + reap) and answers; the returned `MaintenanceLease` is RAII and its `Drop`
+  (panic unwinding included) sends `ReleaseMaintenance`. While held, the worker refuses Start /
+  Restart with a `BackendStartRefusal` (status + log line, autostart NOT cancelled), skips the
+  autostart poll (it stays armed and fires after the release; meanwhile it does not count as
+  "backend starting"), and a user Stop cancels the restore. On release the backend is started
+  again iff it ran at acquisition and no Stop came since. Errors are `MaintenanceRefusal`
+  (`AlreadyHeld`, `SupervisorGone`, `Timeout` — the own token is released so a late grant cannot
+  leak — and `ExternalBackendRunning`). After the grant, a raw AF_UNIX connect to the fixed
+  backend socket (not `BackendClient::connect`, whose `hello` read has no timeout) detects a
+  backend this app did not spawn; on Windows that backend is undetectable and the probe reports
+  none. Without a process worker (`--no-ai`, Android) the lease is inert. `LeaseToken` /
+  `MaintenanceRequest` have no public constructor, so a release cannot be forged.
+  `AiBackendHandle::start_refusal` (one snapshot lock, GUI-safe) is what the UI reads.
 - `settings_warnings/`: per-setting warnings ("!" badges) of the shared panes — the
   GUI-free model (`SettingKey`, `WarningReason` owning the level, `WarningSet`
   aggregation), the native-only checks, the `SettingsWarnings` worker runtime
@@ -210,7 +228,8 @@ not the dependency list.
   `t!`. The `tutorial_test` demo (`../examples/tutorial_test/`) imports it as
   `ms_settings_ui::tutorial::engine` under the `tutorial` feature, like every other consumer.
 - **Backend spawn guard.** `start_ai_backend_process` is the single spawn point (autostart,
-  Start, Restart). Its preconditions have one owner, `check_backend_spawnable(app_dir)`
+  Start, Restart, the restore after a maintenance lease); all of them run on the process worker,
+  which refuses each while a maintenance lease is held (`ai_backend_maintenance.rs`). Its preconditions have one owner, `check_backend_spawnable(app_dir)`
   (`BackendSpawnBlocker`: `ai_backend.py` missing; a Python payload without `docstore.py`,
   since a pre-docstore `config.py` would recreate `user_config.json` beside the `.db`, KG-017;
   no resolvable interpreter). It is silent and stats the disk; the spawn adds the error texts
@@ -257,7 +276,9 @@ not the dependency list.
   an EP offers or what the capability probe gathers, `onnx_caps.rs`; how the backend process
   is started, watched or stopped (and what blocks a spawn), how a forwarded backend log record
   is formatted or drained into the process log, `ai_backend_supervisor.rs` (the wire itself is
-  `ms_backend_ipc::remote_log`).
+  `ms_backend_ipc::remote_log`); what holds the backend while the Python environment is changed
+  (lease, refusals, restore), `ai_backend_maintenance.rs` plus the worker's
+  `apply_acquire_maintenance` / `apply_release_maintenance`.
 - To change a persisted settings key, add the writer in `ms-config` first, then call it here.
 - To change the tours, see `tutorial/` (`id.rs` for the stable keys, the per-surface step
   scripts live with their surfaces in the launcher).

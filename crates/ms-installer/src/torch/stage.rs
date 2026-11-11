@@ -9,12 +9,13 @@ Key functions:
   selection -> install the selected wheels (with retries) -> freeze -> record the choice.
   Returns the post-install snapshot so the caller can write the constraints file.
 - `run_torch_upgrade_worker()`: the launcher settings page's worker (replace the installed
-  PyTorch, optionally followed by the torch-dependent extras under the constraints file).
+  PyTorch, optionally followed by the torch-dependent extras under the constraints file); it
+  takes the environment-job slot proof (`python_deps::PythonEnvJob`), so a caller must hold it.
 
 Notes:
 Worker-thread only (spawns uv / pip). The pip arguments and the uninstall set come from
-`command.rs`; the runner, the retry loop, progress helpers and the extras list stay in
-`utils.rs`. The record is written only after a successful install; a failed write is a
+`command.rs`; the runner and the extras install come from `python_deps/`, the retry loop from
+`command_runner.rs`, the progress helpers from `utils.rs`. The record is written only after a successful install; a failed write is a
 warning (readiness then offers a repair), never a failed stage.
 */
 
@@ -30,18 +31,23 @@ use super::choice_store::persist_torch_choice_record;
 use super::command::{amd_packages_to_remove, torch_install_pip_args};
 use super::constraints::write_torch_constraints;
 use super::readiness::{required_torch_version, torch_readiness};
+use crate::command_runner::RetryRun;
 use crate::install::InstallEvent;
-use crate::utils::{
-    ENABLE_PADDLE_CUDA_EXTRA_PACKAGES_INSTALL, PipInstallRunner, PostTorchInstallTarget, RetryRun, freeze_installed_packages,
+use crate::python_deps::{
+    ENABLE_PADDLE_CUDA_EXTRA_PACKAGES_INSTALL, PipInstallRunner, PostTorchInstallTarget, PythonEnvJob, freeze_installed_packages,
     install_torch_python_dependencies, resolve_runtime_pip_runner, run_pip_install_with_retry,
-    run_pip_uninstall_with_retry, send_console_line, send_progress,
+    run_pip_uninstall_with_retry,
 };
+use crate::utils::{send_console_line, send_progress};
 
 /// Replaces the PyTorch of the environment in `root_dir` with `torch_selection`, then, when
 /// `install_full_dependencies`, installs the torch-dependent extras constrained to the
 /// installed torch.
 ///
 /// Used by the launcher settings page; it offers no cancel, so retries run to their budget.
+/// `_job` proves the caller holds the process-wide environment-job slot for the whole call
+/// (the launcher takes it, then the backend maintenance lease, in
+/// `ms-launcher/src/pages/env_maintenance.rs`).
 ///
 /// # Errors
 /// The localized message of a Python lookup failure or of the failed step.
@@ -49,6 +55,7 @@ pub fn run_torch_upgrade_worker(
     root_dir: PathBuf,
     torch_selection: TorchInstallSelection,
     install_full_dependencies: bool,
+    _job: &PythonEnvJob,
     tx: &mpsc::Sender<InstallEvent>,
 ) -> Result<(), String> {
     // The launcher's settings page offers no cancel for this worker (it runs to completion

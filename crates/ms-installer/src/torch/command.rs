@@ -15,7 +15,7 @@ The arguments come only from the selected option's fields (`index_url`, `torch_s
 `torchvision_spec`), from `catalog::cpu_torch_specs`, or for ROCm from
 `catalog::rocm_torch_specs` of the validated architecture; nothing is derived from a label here.
 The runner (`uv pip install --python <py>` or `python -m pip install`) prepends its own words in
-`utils.rs`.
+`python_deps/runner.rs`.
 */
 
 use std::collections::{BTreeSet, HashMap};

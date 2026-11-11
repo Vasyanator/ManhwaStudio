@@ -4,7 +4,8 @@ The «Основной PyTorch» tab of the AI pane: everything about the Python
 
 Key functions:
 - `draw_pytorch_tab`: the backend's address and health, process control (start / stop /
-  restart, autostart with its warning badge), the process log, the PyTorch device, the
+  restart, autostart with its warning badge; Start / Restart disabled with the reason while a
+  maintenance lease holds the backend, `AiBackendHandle::start_refusal`), the process log, the PyTorch device, the
   large-model section (`model_manager.rs`), the CUDA / ROCm diagnostics and the threads hint.
 - `draw_torch_build_lines`: the backend's PyTorch build line and the missing-ROCm-kernel
   warning (texts owned by `crate::torch_build_text`).
@@ -29,7 +30,8 @@ use ms_local_ai::backend_health::{AiBackendHealthSnapshot, AiBackendProbeCommand
 use ms_widgets::WheelComboBox;
 
 /// The «Основной PyTorch» tab: the Python backend's address and health, process control
-/// (start / stop / restart, autostart), its log, the PyTorch device, the large-model pool,
+/// (start / stop / restart, autostart; Start / Restart disabled with a hover reason while a
+/// maintenance lease is held), its log, the PyTorch device, the large-model pool,
 /// the CUDA / ROCm diagnostics and the threads hint. Drawn only where the platform has the
 /// Python backend; under `--no-ai` everything stays visible but disabled. The autostart
 /// toggle is reported in `outcome` (the supervisor persists it on its own worker).
@@ -79,14 +81,20 @@ pub(super) fn draw_pytorch_tab(
     if !ai_enabled {
         ui.small(t!("ai_backend.process_launch_disabled_no_ai"));
     }
+    // A maintenance lease (a job changing the Python environment) refuses every start; the
+    // buttons say why on hover and the line below repeats it.
+    let start_refusal = handle.start_refusal().map(|refusal| refusal.user_message());
+    let may_start = can_spawn && start_refusal.is_none();
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                can_spawn && !process.running(),
-                egui::Button::new(t!("ai_backend.start_button")),
-            )
-            .clicked()
-        {
+        let start = ui.add_enabled(
+            may_start && !process.running(),
+            egui::Button::new(t!("ai_backend.start_button")),
+        );
+        let start = match start_refusal.as_deref() {
+            Some(reason) => start.on_disabled_hover_text(reason),
+            None => start,
+        };
+        if start.clicked() {
             handle.send_process(AiBackendProcessCommand::Start);
             handle.send_probe(AiBackendProbeCommand::CheckNow);
         }
@@ -100,14 +108,19 @@ pub(super) fn draw_pytorch_tab(
             handle.send_process(AiBackendProcessCommand::Stop);
             handle.send_probe(AiBackendProbeCommand::CheckNow);
         }
-        if ui
-            .add_enabled(can_spawn, egui::Button::new(t!("ai_backend.restart_button")))
-            .clicked()
-        {
+        let restart = ui.add_enabled(may_start, egui::Button::new(t!("ai_backend.restart_button")));
+        let restart = match start_refusal.as_deref() {
+            Some(reason) => restart.on_disabled_hover_text(reason),
+            None => restart,
+        };
+        if restart.clicked() {
             handle.send_process(AiBackendProcessCommand::Restart);
             handle.send_probe(AiBackendProbeCommand::CheckNow);
         }
     });
+    if let Some(reason) = start_refusal.as_deref() {
+        ui.colored_label(ms_theme::status::WARNING, reason);
+    }
 
     let mut auto_start = process.auto_start();
     let autostart_response = with_item_badge(ui, warnings, SettingKey::BackendAutostart, |ui| {

@@ -117,6 +117,8 @@ the file-size calibration of global §2.5 (recalibrated counts).
     never re-derive one from `cfg`.
   - Atomic replacement is `ms_atomic_file::write_atomic` / `write_atomic_with`; no private
     temp+rename copy.
+  - Code that modifies the program's Python environment runs through
+    `ms-launcher` `pages/env_maintenance.rs` (env-job slot first, then the backend maintenance lease).
   - Canvas layouts take every built-in through `CanvasLayoutPresets::effective_builtin`.
   - Opening a URL or folder goes through `ms_platform::shell_open`.
   - The line-guided inpainters' working-size fit and inside-mask composite are owned by
@@ -327,10 +329,9 @@ user-visible changes, the architectural decisions and anything left open.
 repository's). Measured 2026-11-08 over `src/` and `crates/` (excluding `target/`, the external
 `egui-large-image`, `egui-shader-layers` and `ag-psd` checkouts, and the gitignored `egui` / `winit`
 forks): 28 Rust files exceed 3000 lines and 3 exceed 5000; without the exempt test modules, 23 and
-1. The largest non-test files are `crates/ms-page-ops/src/json_remap.rs` (~5008),
-`crates/ms-tab-cleaning/src/tools/region_edit_v2/host.rs` (~4694) and
-`crates/ms-installer/src/utils.rs` (~4683) — the next feature that adds a responsibility to one of
-them should split it first. `src/studio.rs` (the editor root, ~1500 lines) is a hotspot: sequence
+1. The largest non-test files are `crates/ms-page-ops/src/json_remap.rs` (~5008)
+and `crates/ms-tab-cleaning/src/tools/region_edit_v2/host.rs` (~4694) — the next feature that adds
+a responsibility to one of them should split it first. `src/studio.rs` (the editor root, ~1500 lines) is a hotspot: sequence
 parallel tasks that touch it.
 ## One decision, many owners: the pair-advance rule (global §2.5)
 

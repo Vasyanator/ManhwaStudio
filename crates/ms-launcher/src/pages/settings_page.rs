@@ -13,12 +13,15 @@ Main responsibilities:
 - reconcile `General.ai_install_type` to `Full` when PyTorch is actually importable;
 - run the launcher-side PyTorch/full-dependency upgrade flow through installer backend helpers
   (the choice itself is the shared `ms_installer::torch::draw_torch_choice` widget; this page
-  keeps the Idle/Preparing/Choice/Running state machine around it);
+  keeps the Idle/Preparing/Choice/Running state machine around it). The install runs as an
+  environment job (`env_maintenance.rs`: slot + backend lease), its progress in `install_console.rs`;
 - host a background-driven shell console for the detected Python environment;
 - keep `pip` console commands usable via the active env or `uv pip` fallback;
 - notify the launcher runtime when the projects root changes so dependent pages refresh;
 - host the System registration tab (`system_registration.rs`, Windows / Linux) and recheck
-  its warnings after every possible change of the OS records.
+  its warnings after every possible change of the OS records;
+- host the Python dependencies tab (`python_deps/`, native) and reset the AI computations probe
+  after a repair that may have changed the environment.
 
 Notes:
 Config edits stay synchronous because they are tiny, but the Python environment console runs in
@@ -29,8 +32,9 @@ shared section registry (`ms_settings_ui::settings_shared`): `active_tab` is a `
 sidebar iterates `sections_for(SettingsSurface::Launcher)`, and the shared panels are owned as one
 `SharedSettingsPanels`. The launcher-exclusive sections (AiComputations/TorchUpgrade/
 PythonEnvironment) keep their local renderers here; SystemInfo is drawn by `system_info/`
-(`SystemInfoState`, owned here); the dynamic TorchUpgrade hide/relabel logic is applied inline
-in the sidebar.
+(`SystemInfoState`, owned here) and PythonDependencies by `python_deps/` (`PythonDepsState`, owned
+here); the dynamic TorchUpgrade hide/relabel logic is applied in the sidebar, its label by
+`torch_upgrade_tab_label` (also named by the dependencies tab's notes).
 
 Layout: under the title the card is split into two explicit child rects — the vertical tab
 sidebar on the left (`show_sidebar`, width `sidebar_width`: a clamped sixth of the card) and the
@@ -62,12 +66,18 @@ use ms_installer::torch::{
     TorchChoicePrompt, TorchChoiceState, TorchInstallSelection, TorchPreflightResult, detect_torch_preflight,
     draw_torch_choice, run_torch_upgrade_worker,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use ms_installer::python_deps::{EnvJobBusy, EnvJobKind, running_env_job};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pages::{env_maintenance::{self, EnvJobHandle, EnvJobPoll}, install_console::InstallProgressView};
 use crate::pages::base::{self, PageNavAction};
 use crate::state::LauncherHost;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use crate::pages::system_registration::SystemRegistrationState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pages::system_info::SystemInfoState;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pages::python_deps::{PythonDepsOutcome, PythonDepsState};
 use crate::theme;
 use ms_settings_ui::settings_shared::{
     SettingsSectionId, SettingsSurface, SharedSettingsPanels, sections_for, title_key,
@@ -155,6 +165,9 @@ const CONSOLE_BOTTOM_BLOCK_RESERVE: f32 = 120.0;
 const CONSOLE_INPUT_ROW_HEIGHT: f32 = 56.0;
 #[cfg(not(target_arch = "wasm32"))]
 const CONSOLE_INPUT_ROWS: usize = 2;
+/// Scroll-state salt of the Torch upgrade's install console.
+#[cfg(not(target_arch = "wasm32"))]
+const TORCH_CONSOLE_ID: &str = "launcher.settings.torch_upgrade.console";
 // The Python-environment console spawns a native OS shell; it has no web
 // equivalent, so its state types are compiled out on wasm.
 #[cfg(not(target_arch = "wasm32"))]
@@ -227,6 +240,9 @@ pub struct SettingsPageState {
     /// The System registration tab (Windows / Linux only, where its section is listed).
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     system_registration: SystemRegistrationState,
+    /// The Python dependencies tab (native only, where its section is listed).
+    #[cfg(not(target_arch = "wasm32"))]
+    python_deps: PythonDepsState,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -266,13 +282,12 @@ struct AiComputationsProbeState {
 #[derive(Debug, Default)]
 struct TorchUpgradeState {
     status: TorchUpgradeStatus,
+    /// Preflight answer, then the install's progress events (closed when the worker ends).
     rx: Option<Receiver<InstallEvent>>,
+    /// The install as an environment job (slot + backend lease); its result ends `Running`.
+    job: Option<EnvJobHandle<Result<(), String>>>,
     pending_ai_install_type_action: Option<config::AiInstallType>,
-    stage_progress: f32,
-    stage_label: String,
-    overall_progress: f32,
-    overall_label: String,
-    console_lines: Vec<String>,
+    console: InstallProgressView,
 }
 
 #[derive(Debug, Default)]
@@ -341,6 +356,8 @@ impl SettingsPageState {
             ignore_installed: host.ignore_installed,
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             system_registration: SystemRegistrationState::new(host.version_core, host.ignore_installed),
+            #[cfg(not(target_arch = "wasm32"))]
+            python_deps: PythonDepsState::new(ai_install_type),
         }
     }
 
@@ -556,6 +573,17 @@ impl SettingsPageState {
                                     self.recheck_warnings(&[SettingChange::SystemRegistration]);
                                 }
                             }
+                            // Listed on native builds only. A repair that may have changed the
+                            // environment makes the AI computations package probe stale: it
+                            // re-runs on that tab's next show.
+                            SettingsSectionId::PythonDependencies => {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(PythonDepsOutcome::EnvironmentChanged) =
+                                    self.python_deps.show(ui, &self.ai_backend, self.ai_install_type)
+                                {
+                                    self.ai_probe = AiComputationsProbeState::default();
+                                }
+                            }
                             // Studio-only sections are never listed for the launcher
                             // surface, so `active_tab` can never hold one; render nothing.
                             SettingsSectionId::CanvasRibbon
@@ -619,18 +647,12 @@ impl SettingsPageState {
                     if id == SettingsSectionId::TorchUpgrade {
                         // The Torch-upgrade tab is dynamic: hidden when no AI is
                         // installed, and relabeled + highlighted by install type.
-                        match self.ai_install_type {
-                            config::AiInstallType::Base => self.show_tab_button_highlighted(
-                                ui,
-                                id,
-                                t!("launcher.settings.upgrade_to_full_button"),
-                            ),
-                            config::AiInstallType::Full => self.show_tab_button(
-                                ui,
-                                id,
-                                t!("launcher.settings.install_other_pytorch_button"),
-                            ),
-                            config::AiInstallType::None => {}
+                        if let Some(label) = torch_upgrade_tab_label(self.ai_install_type) {
+                            if self.ai_install_type == config::AiInstallType::Base {
+                                self.show_tab_button_highlighted(ui, id, label);
+                            } else {
+                                self.show_tab_button(ui, id, label);
+                            }
                         }
                     } else {
                         // All other sections use their static per-surface title key,
@@ -1118,23 +1140,34 @@ impl SettingsPageState {
                 });
             }
             TorchUpgradeStatus::Choice(_) => {
+                // Another environment job (a dependencies repair) holds the slot: the choice stays
+                // visible but cannot be confirmed until it ends; re-checked once a second.
+                let busy = running_env_job();
+                if let Some(running) = busy {
+                    ui.label(theme::status(&env_maintenance::busy_message(EnvJobBusy { running }), STATUS_ERROR));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                }
                 // The surrounding match reads a per-frame clone of the status; draw the live
                 // state so the user's pick persists across frames.
-                let confirmed = if let TorchUpgradeStatus::Choice(choice) = &mut self.torch_upgrade.status {
-                    draw_torch_choice(ui, choice, t!("launcher.settings.install_pytorch_button"))
-                } else {
-                    None
-                };
+                let confirmed = ui
+                    .add_enabled_ui(busy.is_none(), |ui| {
+                        if let TorchUpgradeStatus::Choice(choice) = &mut self.torch_upgrade.status {
+                            draw_torch_choice(ui, choice, t!("launcher.settings.install_pytorch_button"))
+                        } else {
+                            None
+                        }
+                    })
+                    .inner;
                 if let Some(selection) = confirmed {
                     self.start_torch_upgrade_install(ui, selection, installing_full_dependencies);
                 }
             }
             TorchUpgradeStatus::Running => {
-                self.show_torch_upgrade_progress(ui);
+                self.torch_upgrade.console.draw(ui, TORCH_CONSOLE_ID);
             }
             TorchUpgradeStatus::Completed => {
                 ui.label(theme::status(t!("launcher.settings.install_complete"), theme::TEXT_MAIN));
-                self.show_torch_upgrade_progress(ui);
+                self.torch_upgrade.console.draw(ui, TORCH_CONSOLE_ID);
                 ui.add_space(8.0);
                 if theme::launcher_button(ui, t!("launcher.settings.choose_other_version_button"), Vec2::new(230.0, 34.0), true)
                     .clicked()
@@ -1144,7 +1177,7 @@ impl SettingsPageState {
             }
             TorchUpgradeStatus::Error(message) => {
                 ui.label(theme::status(&message, STATUS_ERROR));
-                self.show_torch_upgrade_progress(ui);
+                self.torch_upgrade.console.draw(ui, TORCH_CONSOLE_ID);
                 ui.add_space(8.0);
                 if theme::launcher_button(ui, t!("launcher.settings.retry_button"), Vec2::new(140.0, 34.0), true).clicked()
                 {
@@ -1167,59 +1200,32 @@ impl SettingsPageState {
         None
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn show_torch_upgrade_progress(&self, ui: &mut Ui) {
-        ui.label(theme::status(
-            &tf!("launcher.settings.torch_stage_status", arg = self.torch_upgrade.stage_label),
-            theme::TEXT_MUTED,
-        ));
-        ui.add(egui::ProgressBar::new(self.torch_upgrade.stage_progress).show_percentage());
-        ui.label(theme::status(
-            &self.torch_upgrade.overall_label,
-            theme::TEXT_MUTED,
-        ));
-        ui.add(egui::ProgressBar::new(self.torch_upgrade.overall_progress).show_percentage());
-        ui.add_space(10.0);
-        Frame::new()
-            .fill(Color32::from_rgba_premultiplied(8, 8, 10, 190))
-            .stroke(Stroke::new(1.0, theme::BUTTON_STROKE))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_height(220.0);
-                ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        for line in &self.torch_upgrade.console_lines {
-                            ui.monospace(line);
-                        }
-                    });
-            });
-    }
-
+    /// Starts the `launcher-torch-upgrade-preflight` worker (GPU / driver probes). A refused
+    /// thread is logged and shown as the tab's error.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_torch_upgrade_preflight(&mut self, ui: &Ui) {
         let (tx, rx) = mpsc::channel();
-        self.torch_upgrade = TorchUpgradeState {
-            status: TorchUpgradeStatus::Preparing,
-            rx: Some(rx),
-            pending_ai_install_type_action: None,
-            stage_progress: 0.0,
-            stage_label: t!("launcher.settings.stage_check_gpu").to_string(),
-            overall_progress: 0.0,
-            overall_label: t!("launcher.settings.stage_prepare_pytorch_choice").to_string(),
-            console_lines: Vec::new(),
-        };
-        let _ = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("launcher-torch-upgrade-preflight".to_string())
             .spawn(move || {
-                let result = detect_torch_preflight();
-                let _ = tx.send(InstallEvent::TorchPreflightReady(result));
+                if tx.send(InstallEvent::TorchPreflightReady(detect_torch_preflight())).is_err() {
+                    runtime_log::log_info("[launcher-torch] preflight result dropped: the tab no longer waits for it");
+                }
             });
+        let console = InstallProgressView::new(t!("launcher.settings.stage_check_gpu"), t!("launcher.settings.stage_prepare_pytorch_choice"));
+        let (status, rx) = match spawned {
+            Ok(_detached) => (TorchUpgradeStatus::Preparing, Some(rx)),
+            Err(err) => {
+                runtime_log::log_error(format!("[launcher-torch] could not start the preflight worker: {err}"));
+                (TorchUpgradeStatus::Error(tf!("launcher.settings.torch_preflight_start_error", err = err)), None)
+            }
+        };
+        self.torch_upgrade = TorchUpgradeState { status, rx, job: None, pending_ai_install_type_action: None, console };
         ui.ctx().request_repaint();
     }
 
+    /// Starts the install as an environment job (`env_maintenance`: slot here, backend lease on
+    /// the job thread). A busy slot or a refused thread becomes the tab's error; nothing runs.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_torch_upgrade_install(
         &mut self,
@@ -1229,106 +1235,121 @@ impl SettingsPageState {
     ) {
         let (tx, rx) = mpsc::channel();
         let root_dir = config::program_dir();
-        self.torch_upgrade.status = TorchUpgradeStatus::Running;
-        self.torch_upgrade.rx = Some(rx);
-        self.torch_upgrade.pending_ai_install_type_action = None;
-        self.torch_upgrade.stage_progress = 0.0;
-        self.torch_upgrade.stage_label = t!("launcher.settings.stage_start_pytorch_install").to_string();
-        self.torch_upgrade.overall_progress = 0.0;
-        self.torch_upgrade.overall_label = t!("launcher.settings.stage_install_started").to_string();
-        self.torch_upgrade.console_lines.clear();
-
-        let _ = thread::Builder::new()
-            .name("launcher-torch-upgrade-install".to_string())
-            .spawn(move || {
-                let result = run_torch_upgrade_worker(
-                    root_dir,
-                    selection,
-                    install_full_dependencies,
-                    &tx,
-                );
-                let _ = tx.send(InstallEvent::Finished(result));
-            });
+        let started = env_maintenance::start_env_job(
+            EnvJobKind::TorchUpgrade,
+            &self.ai_backend,
+            "launcher-torch-upgrade-install",
+            ui.ctx().clone(),
+            move |job| run_torch_upgrade_worker(root_dir, selection, install_full_dependencies, job, &tx),
+        );
+        let upgrade = &mut self.torch_upgrade;
+        upgrade.pending_ai_install_type_action = None;
+        upgrade.console = InstallProgressView::new(t!("launcher.settings.stage_start_pytorch_install"), t!("launcher.settings.stage_install_started"));
+        match started {
+            Ok(job) => {
+                upgrade.status = TorchUpgradeStatus::Running;
+                upgrade.rx = Some(rx);
+                upgrade.job = Some(job);
+            }
+            // Logged where it arose (the slot's busy warning, the spawn error).
+            Err(err) => {
+                upgrade.status = TorchUpgradeStatus::Error(err.user_message());
+                upgrade.rx = None;
+                upgrade.job = None;
+            }
+        }
         ui.ctx().request_repaint();
     }
 
+    /// Applies the preflight answer, the install's progress and the install job's end. A worker
+    /// that ended without answering (preflight or install) becomes an error, never a tab stuck
+    /// in Preparing / Running.
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_torch_upgrade(&mut self, ui: &Ui) {
+        if self.torch_upgrade.rx.is_none() && self.torch_upgrade.job.is_none() {
+            return;
+        }
+        // The job's answer is read BEFORE the events are drained: the worker sent every event
+        // before it answered, so the drain below sees all of them.
+        let finished = match self.torch_upgrade.job.as_ref().map(EnvJobHandle::poll) {
+            Some(EnvJobPoll::Finished(result)) => Some(result),
+            Some(EnvJobPoll::Running) | None => None,
+        };
+        self.drain_torch_upgrade_events();
+        if let Some(result) = finished {
+            self.torch_upgrade.job = None;
+            self.torch_upgrade.rx = None;
+            match result {
+                Ok(Ok(())) => self.finish_torch_upgrade(),
+                Ok(Err(message)) => self.torch_upgrade.status = TorchUpgradeStatus::Error(message),
+                Err(err) => self.torch_upgrade.status = TorchUpgradeStatus::Error(err.user_message()),
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+
+    /// Drains the preflight / progress channel into the console and the preflight choice. The
+    /// channel closes when its worker ends; only in `Preparing` is that a lost preflight.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drain_torch_upgrade_events(&mut self) {
         let Some(rx) = self.torch_upgrade.rx.take() else {
             return;
         };
-
-        let mut keep_rx = true;
-        while let Ok(event) = rx.try_recv() {
-            match event {
-                InstallEvent::Step(text) => {
-                    self.torch_upgrade.stage_label = text;
+        loop {
+            let event = match rx.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.torch_upgrade.rx = Some(rx);
+                    break;
                 }
-                InstallEvent::ConsoleLine(line) => {
-                    self.torch_upgrade.console_lines.push(line);
-                    if self.torch_upgrade.console_lines.len() > 2000 {
-                        self.torch_upgrade.console_lines.drain(0..200);
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if matches!(self.torch_upgrade.status, TorchUpgradeStatus::Preparing) {
+                        runtime_log::log_error("[launcher-torch] the preflight worker ended without a result");
+                        self.torch_upgrade.status = TorchUpgradeStatus::Error(t!("launcher.settings.torch_preflight_lost_error").to_string());
                     }
+                    break;
                 }
-                InstallEvent::Progress {
-                    stage_value,
-                    stage_label,
-                    overall_value,
-                    overall_label,
-                } => {
-                    self.torch_upgrade.stage_progress = stage_value.clamp(0.0, 1.0);
-                    self.torch_upgrade.stage_label = stage_label;
-                    self.torch_upgrade.overall_progress = overall_value.clamp(0.0, 1.0);
-                    self.torch_upgrade.overall_label = overall_label;
+            };
+            match self.torch_upgrade.console.apply(event) {
+                None => {}
+                Some(InstallEvent::TorchPreflightReady(TorchPreflightResult::Skip { reason })) => {
+                    self.torch_upgrade.console.push_line(format!("[PyTorch] {reason}"));
+                    self.torch_upgrade.status = TorchUpgradeStatus::Choice(TorchChoiceState::new(TorchChoicePrompt {
+                        options: Vec::new(),
+                        recommended_index: 0,
+                        summary: reason,
+                    }));
+                    break;
                 }
-                InstallEvent::TorchPreflightReady(result) => match result {
-                    TorchPreflightResult::Skip { reason } => {
-                        self.torch_upgrade
-                            .console_lines
-                            .push(format!("[PyTorch] {reason}"));
-                        self.torch_upgrade.status = TorchUpgradeStatus::Choice(TorchChoiceState::new(TorchChoicePrompt {
-                            options: Vec::new(),
-                            recommended_index: 0,
-                            summary: reason,
-                        }));
-                        keep_rx = false;
-                    }
-                    TorchPreflightResult::Choose(prompt) => {
-                        self.torch_upgrade.overall_label = prompt.summary.clone();
-                        self.torch_upgrade.status = TorchUpgradeStatus::Choice(TorchChoiceState::new(prompt));
-                        keep_rx = false;
-                    }
-                },
-                InstallEvent::Finished(Ok(())) => {
-                    keep_rx = false;
-                    if self.ai_install_type == config::AiInstallType::Base {
-                        match persist_ai_install_type(config::AiInstallType::Full) {
-                            Ok(()) => {
-                                self.ai_install_type = config::AiInstallType::Full;
-                                self.torch_upgrade.pending_ai_install_type_action =
-                                    Some(config::AiInstallType::Full);
-                            }
-                            Err(err) => {
-                                self.torch_upgrade.status = TorchUpgradeStatus::Error(tf!("launcher.settings.install_saved_full_error", err = err));
-                                continue;
-                            }
-                        }
-                    }
-                    self.torch_upgrade.status = TorchUpgradeStatus::Completed;
-                    self.torch_upgrade.stage_progress = 1.0;
-                    self.torch_upgrade.overall_progress = 1.0;
+                Some(InstallEvent::TorchPreflightReady(TorchPreflightResult::Choose(prompt))) => {
+                    self.torch_upgrade.console.set_overall_label(prompt.summary.clone());
+                    self.torch_upgrade.status = TorchUpgradeStatus::Choice(TorchChoiceState::new(prompt));
+                    break;
                 }
-                InstallEvent::Finished(Err(err)) => {
-                    keep_rx = false;
-                    self.torch_upgrade.status = TorchUpgradeStatus::Error(err);
+                // The install answers through its environment job, never on this channel.
+                Some(InstallEvent::Finished(result)) => {
+                    runtime_log::log_warn(format!("[launcher-torch] unexpected Finished event ignored: {result:?}"));
                 }
+                // `apply` keeps every progress event.
+                Some(InstallEvent::Step(_) | InstallEvent::ConsoleLine(_) | InstallEvent::Progress { .. }) => {}
             }
         }
+    }
 
-        if keep_rx {
-            self.torch_upgrade.rx = Some(rx);
+    /// A successful install: a `Base` install becomes `Full` (persisted, then reported to the
+    /// launcher), the tab shows Completed. A failed persist is the tab's error.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_torch_upgrade(&mut self) {
+        if self.ai_install_type == config::AiInstallType::Base {
+            if let Err(err) = persist_ai_install_type(config::AiInstallType::Full) {
+                self.torch_upgrade.status = TorchUpgradeStatus::Error(tf!("launcher.settings.install_saved_full_error", err = err));
+                return;
+            }
+            self.ai_install_type = config::AiInstallType::Full;
+            self.torch_upgrade.pending_ai_install_type_action = Some(config::AiInstallType::Full);
         }
-        ui.ctx().request_repaint();
+        self.torch_upgrade.status = TorchUpgradeStatus::Completed;
+        self.torch_upgrade.console.complete();
     }
 
     /// Decides whether the Python console is laid out pinned to the content column of height
@@ -1981,6 +2002,16 @@ fn sh_escape(path: &Path) -> String {
 fn queue_shared_outcome(queue: &mut VecDeque<PageNavAction>, projects_dir_saved: Option<PathBuf>, storage_mode_changed: Option<config::StorageMode>) {
     queue.extend(projects_dir_saved.map(PageNavAction::ProjectsRootChanged));
     queue.extend(storage_mode_changed.map(PageNavAction::StorageModeChanged));
+}
+
+/// The Torch-upgrade tab's sidebar label for `install_type`; `None` when the tab is hidden (no
+/// AI installed). The one owner of that relabel: the Python dependencies tab names the tab by it.
+pub(crate) fn torch_upgrade_tab_label(install_type: config::AiInstallType) -> Option<&'static str> {
+    match install_type {
+        config::AiInstallType::Base => Some(t!("launcher.settings.upgrade_to_full_button")),
+        config::AiInstallType::Full => Some(t!("launcher.settings.install_other_pytorch_button")),
+        config::AiInstallType::None => None,
+    }
 }
 
 /// The one action `show` returns this frame: the oldest pending one. `frame_action` (this

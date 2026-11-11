@@ -36,7 +36,9 @@ channel (`report_landed`); `draw_ai_backend_panel` drains it into the frame's ou
   (`PendingChanges`, `report_landed`) and the option types the sections share
   (`OnnxProviderOption`, `OnnxDeviceOptionUi`); lays the sections out.
 - `backend_process.rs`: the «Основной PyTorch» tab — backend status, process control, log,
-  PyTorch device selector, large-model section call, PyTorch build line + diagnostics.
+  PyTorch device selector, large-model section call, PyTorch build line + diagnostics. Start /
+  Restart are disabled, with the reason on hover and as a warning line, while
+  `AiBackendHandle::start_refusal` reports a maintenance lease (the worker refuses them anyway).
 - `onnx_selection.rs`: the ONNX section of the «ONNXruntime» tab (desktop and web variants), the Backend-runtime
   unified provider/device combos, the Native-runtime build -> EP -> device selection and the
   pure option / reconcile logic.

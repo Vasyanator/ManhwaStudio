@@ -75,7 +75,9 @@ pub fn launcher_style(base: Style) -> Style {
     style.spacing.item_spacing = egui::vec2(12.0, 12.0);
     style.spacing.button_padding = egui::vec2(18.0, 12.0);
     style.visuals.extreme_bg_color = COMBO_FILL;
-    style.visuals.faint_bg_color = Color32::from_rgba_premultiplied(255, 255, 255, 10);
+    // A barely visible white over the wallpaper (striped grids, placeholders). Must stay a valid
+    // premultiplied colour: RGB above alpha (premultiplied 255,255,255,10) paints near-opaque white.
+    style.visuals.faint_bg_color = Color32::from_white_alpha(10);
     style.visuals.code_bg_color = Color32::from_rgba_premultiplied(20, 20, 24, 230);
     style.visuals.selection.bg_fill = Color32::from_rgba_premultiplied(120, 120, 140, 96);
     style.visuals.selection.stroke =
@@ -321,7 +323,7 @@ mod tests {
         style.spacing.button_padding = egui::vec2(18.0, 12.0);
         style.visuals = egui::Visuals::dark();
         style.visuals.extreme_bg_color = COMBO_FILL;
-        style.visuals.faint_bg_color = Color32::from_rgba_premultiplied(255, 255, 255, 10);
+        style.visuals.faint_bg_color = Color32::from_white_alpha(10);
         style.visuals.code_bg_color = Color32::from_rgba_premultiplied(20, 20, 24, 230);
         style.visuals.selection.bg_fill = Color32::from_rgba_premultiplied(120, 120, 140, 96);
         style.visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgba_premultiplied(255, 255, 255, 72));

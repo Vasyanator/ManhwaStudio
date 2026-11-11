@@ -617,7 +617,8 @@ impl SettingsTabState {
             | SettingsSectionId::AiComputations
             | SettingsSectionId::TorchUpgrade
             | SettingsSectionId::PythonEnvironment
-            | SettingsSectionId::SystemRegistration => {
+            | SettingsSectionId::SystemRegistration
+            | SettingsSectionId::PythonDependencies => {
                 debug_assert!(
                     false,
                     "studio settings active_pane is a launcher-only section: {:?}",

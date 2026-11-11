@@ -2,8 +2,8 @@
 File: pip_spec.rs
 
 Purpose:
-The installer's own reading of the dependency specs it embeds (`utils::BASE_DEPENDENCIES` /
-`utils::TORCH_DEPENDENCIES`): the distribution name, the version specifier and the
+The installer's own reading of the dependency specs it embeds (`python_deps::BASE_DEPENDENCIES` /
+`python_deps::TORCH_DEPENDENCIES`): the distribution name, the version specifier and the
 environment marker of a spec, and whether an installed version (from `pip freeze`)
 satisfies that specifier. This is what lets an existing environment be brought to the
 pinned versions: a package installed at a version outside its pin counts as missing.
@@ -24,9 +24,9 @@ pre (`a` / `b` / `rc`, plus the `alpha` / `beta` / `c` / `pre` / `preview` spell
 and dev segments; the local segment (`+cu126`, `+rocm10.1.0`) is ignored for every
 comparison, as PEP 440 prescribes for a specifier without a local part. Wildcards
 (`==1.2.*`), arbitrary equality (`===`), extras and URL requirements are rejected with a typed
-error rather than misread; a unit test in `utils.rs` proves every embedded spec parses. The
+error rather than misread; a unit test in `python_deps/catalog.rs` proves every embedded spec parses. The
 marker is returned verbatim: evaluating it stays with
-`utils::dependency_marker_matches_current_platform`.
+`python_deps`' `dependency_marker_matches_current_platform`.
 */
 
 use std::cmp::Ordering;

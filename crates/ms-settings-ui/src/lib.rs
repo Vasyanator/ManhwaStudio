@@ -26,6 +26,9 @@ Main modules:
 - `ai_backend_supervisor`: the app-global handle both shells drive the Python AI backend
   through (`AiBackendHandle`), including its health probe, and the backend spawn
   preconditions (`check_backend_spawnable`).
+- `ai_backend_maintenance`: the backend maintenance lease (`MaintenanceLease`, acquired through
+  `AiBackendHandle::acquire_maintenance`) that keeps the backend stopped while a job changes the
+  Python environment, its refusal types and the worker-side state machine.
 - `onnx_caps` (native-only): the probed ONNX capabilities (`OnnxCaps`, `probe_onnx_caps`) and
   the EP device-id rule (`ep_device_ids`) the AI pane and inspection callers share.
 - `native_builds` (native-only): every native ONNX build's verdict on this machine
@@ -50,6 +53,9 @@ the local-AI availability) and depend on no tab crate — the tabs never depend 
 #[macro_use]
 extern crate ms_i18n;
 
+// The backend maintenance lease: stops the backend and holds its starts while the Python
+// environment is changed; enforced by the supervisor's process worker.
+pub mod ai_backend_maintenance;
 pub mod ai_backend_panel;
 pub mod ai_backend_supervisor;
 // «Большие модели» of the AI-backend pane: the large-model pool, its caps and actions.

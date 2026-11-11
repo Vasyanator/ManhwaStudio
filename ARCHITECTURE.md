@@ -522,7 +522,8 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
 - **Process ownership.** One app-global supervisor (`ms_settings_ui::ai_backend_supervisor`)
   starts and stops the backend for studio and launcher; autostart waits for storage-mode
   conversions. `ms_local_ai::backend_health` keeps the pushed health snapshot that AI
-  actions (`AiButton`) gate on.
+  actions (`AiButton`) gate on. Its maintenance lease (`ms_settings_ui::ai_backend_maintenance`)
+  stops the backend and refuses every start while a job modifies the Python environment.
 - **Backend package.** `server.py` is the composition root; handlers reach services only through
   `AppState` fields (their names are contract). Dependency direction: domains (`ocr`,
   `detection`, `inpaint`, `reline`, `translate`, `watermark`, `browser`) -> `engines/` ->
@@ -662,6 +663,7 @@ logged error); the GUI thread only polls and applies results.
 | Text detection plan / tiles / stitch / postprocess (one plan for worker and panel notice) | `ms-text-detect`, driven by `ms-tab-translation/src/text_detector/` |
 | Native ONNX load and inference | `ms-native-runtime` (called from those workers) |
 | AI backend process supervisor | `ms-settings-ui/src/ai_backend_supervisor.rs` |
+| Python environment jobs: dependency scan / repair, Torch upgrade (env-job slot, then maintenance lease) | `ms_installer::python_deps` (+ `torch/`), driven by `ms-launcher/src/pages/{env_maintenance.rs, python_deps/}` |
 | sd.cpp package install / removal / status refresh; device probe (short-lived worker); generation in the warm `--sdcpp-worker` child | `ms-sdcpp` (`install`, `status`, `client`, `worker`), driven by `ms-settings-ui` `ai_backend_panel/sdcpp_tab.rs` and the cleaning engines' `shared/sdcpp_run.rs` |
 | Large-model run (admission, per-phase loads and block moves with prefetch, degrade retries) | `modules/ai_backend/runtime/large_models/` (`Session`), driven by the FLUX klein, Fibo and Qwen Image services |
 | Two-handle region-edit run (admissions, encode or cache hit, reference encode, denoise, decode, progress, answer) | `modules/ai_backend/inpaint/edit_engine/` (`service_core`, `vl_service`), one service per model |
@@ -695,7 +697,7 @@ logged error); the GUI thread only polls and applies results.
 - One owner per rule: the page <-> clean binding (`clean_binding` + `clean_assign`), Python
   lookup and spawn (`ms_sysprobe::python_manager`), semantic colours (`ms-theme`), `winit`
   (`ms-window-geometry`), OS integration records (`ms-os-integration`), glyph rendering fonts
-  (`ms-fonts` + `ms-text-render`), atomic file replacement (`ms_atomic_file`), a layer's effective geometry — footprint quad,
+  (`ms-fonts` + `ms-text-render`), atomic file replacement (`ms_atomic_file`), the app's Python package set and whether a spec is satisfied (`ms_installer::python_deps`), a layer's effective geometry — footprint quad,
   quad homography, mesh sampler, edit-grid density (`ms_models::layer_model::geometry`),
   transformation layers — mapping, binding rule, placement, materialized warp, outline coverage
   (`ms_models::layer_model::surface`), layer composite order / visibility / group fold

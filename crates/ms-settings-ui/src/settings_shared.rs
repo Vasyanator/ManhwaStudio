@@ -94,6 +94,10 @@ pub enum SettingsSectionId {
     /// with"), probed and repaired from the launcher. Always declared; its `SECTIONS` row
     /// exists only on Windows and Linux, the platforms with such records.
     SystemRegistration,
+    /// The program's Python packages against the app's dependency lists, with install /
+    /// repair actions (launcher only). Always declared; its `SECTIONS` row exists only on
+    /// native builds, where the installer exists.
+    PythonDependencies,
     // Studio-only sections (rendered by the studio settings tab).
     /// Canvas/ribbon settings, comic type, and bubble-status rules (studio only).
     CanvasRibbon,
@@ -187,6 +191,12 @@ const SECTIONS: &[SettingsSectionDescriptor] = &[
         surfaces: &[SettingsSurface::Launcher],
         order: 55,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingsSectionDescriptor {
+        id: SettingsSectionId::PythonDependencies,
+        surfaces: &[SettingsSurface::Launcher],
+        order: 58,
+    },
     SettingsSectionDescriptor {
         id: SettingsSectionId::PythonEnvironment,
         surfaces: &[SettingsSurface::Launcher],
@@ -246,6 +256,7 @@ pub fn title_key(id: SettingsSectionId, surface: SettingsSurface) -> &'static st
         SettingsSectionId::TorchUpgrade => "launcher.settings.upgrade_to_full_button",
         SettingsSectionId::PythonEnvironment => "launcher.settings.tab_python_env",
         SettingsSectionId::SystemRegistration => "launcher.settings.tab_system_registration",
+        SettingsSectionId::PythonDependencies => "launcher.settings.tab_python_deps",
         SettingsSectionId::CanvasRibbon => "settings.nav.canvas_ribbon",
         SettingsSectionId::Typesetting => "settings.nav.typesetting",
         SettingsSectionId::Hotkeys => "settings.nav.hotkeys",
@@ -436,6 +447,7 @@ impl SharedSettingsPanels {
             | SettingsSectionId::TorchUpgrade
             | SettingsSectionId::PythonEnvironment
             | SettingsSectionId::SystemRegistration
+            | SettingsSectionId::PythonDependencies
             | SettingsSectionId::CanvasRibbon
             | SettingsSectionId::Typesetting
             | SettingsSectionId::Hotkeys => {
@@ -536,6 +548,8 @@ mod tests {
             SettingsSectionId::TorchUpgrade,
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             SettingsSectionId::SystemRegistration,
+            #[cfg(not(target_arch = "wasm32"))]
+            SettingsSectionId::PythonDependencies,
             SettingsSectionId::PythonEnvironment,
             SettingsSectionId::Tutorials,
         ];
@@ -549,6 +563,8 @@ mod tests {
             SettingsSectionId::TorchUpgrade,
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             SettingsSectionId::SystemRegistration,
+            #[cfg(not(target_arch = "wasm32"))]
+            SettingsSectionId::PythonDependencies,
             SettingsSectionId::PythonEnvironment,
         ];
         assert_eq!(ids, expected);
@@ -642,6 +658,7 @@ mod tests {
                 "launcher.settings.tab_python_env",
             ),
             (Id::SystemRegistration, Launcher, "launcher.settings.tab_system_registration"),
+            (Id::PythonDependencies, Launcher, "launcher.settings.tab_python_deps"),
             (Id::CanvasRibbon, Studio, "settings.nav.canvas_ribbon"),
             (Id::Typesetting, Studio, "settings.nav.typesetting"),
             (Id::Hotkeys, Studio, "settings.nav.hotkeys"),

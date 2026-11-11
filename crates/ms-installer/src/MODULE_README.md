@@ -19,13 +19,18 @@ and screens but fixes the target to the given root, starts on the dependency-pro
 `utils::run_environment_repair_worker`, and finishes with a plain "environment is ready" screen.
 
 `utils.rs` owns the non-UI installer/update backend: release lookup, the sequencing of
-downloads (the network layer itself is `download.rs`), executable replacement handoff, archive extraction, managed Python/venv setup, static dependency
-installation, the sequencing of the optional full PyTorch stage, the install-continuation elevation wrappers, the
+downloads (the network layer itself is `download.rs`), executable replacement handoff, archive extraction, managed Python/venv setup, the
+sequencing of the dependency installs, the sequencing of the optional full PyTorch stage, the install-continuation elevation wrappers, the
 sequencing of the Windows integration inside install and uninstall, and uninstall cleanup. The
 Windows records themselves (registry keys, `.lnk` shortcuts, elevation probe and UAC relaunch,
 their names and values) are owned by `ms-os-integration` (`crates/ms-os-integration/src/`);
 `utils.rs` and `install.rs` only call them and turn `IntegrationError::user_message()` into
 their messages.
+`python_deps/` owns the app's Python dependency set and every rule over it: the embedded
+package list, the status of an environment against it, the pip / uv runner, the
+dependency-group install steps, and the launcher's per-package report, repair worker and
+process-wide environment-job slot (see `python_deps/MODULE_README.md`). `command_runner.rs` runs
+every external command of the crate (streaming, cancellable retry).
 `torch/` owns everything PyTorch-specific: the pin set and wheel options, the preflight, the
 install command and stage, and the readiness predicate (see `torch/MODULE_README.md`).
 Launcher settings reuse the same `torch::detect_torch_preflight` / `torch::run_torch_upgrade_worker`
@@ -41,11 +46,9 @@ resolved lazily by runtime code through `ms_sysprobe::ai_models`.
 Installer dependencies are embedded in code as two groups: base dependencies installed for every
 mode, and torch-dependent extras installed only after the full-mode PyTorch stage. PyTorch itself
 is installed by the explicit Torch stage and appears in neither group. These two lists in
-`utils.rs` are the ONE owner of the app's Python package set; the gitignored dev files
-`requirements/base.txt` / `requirements/torch.txt` are hand-kept mirrors (same specs, same order;
-comments allowed) that `utils::tests::requirements_files_mirror_installer_lists` compares when they
-exist. `requirements/torch.txt` names no torch / torchvision, so a dev install from it never
-replaces the PyTorch build the Torch stage chose.
+`python_deps/catalog.rs` are the ONE owner of the app's Python package set; the gitignored dev
+files `requirements/base.txt` / `requirements/torch.txt` are hand-kept mirrors (rules in
+`python_deps/MODULE_README.md`).
 
 ## Files and submodules
 - `lib.rs`: crate boundary, public installer entry point export, and `HostVersion` — the
@@ -56,8 +59,15 @@ replaces the PyTorch build the Torch stage chose.
   polled each frame); the finish screen's invite links open through `ms_platform::shell_open`.
 - `update.rs`: update window shell, background release re-check, test-version override,
   executable-update progress, PyTorch choice continuation, completion state, and no-update exit.
-- `utils.rs`: worker pipeline and platform helpers used by installer and updater UI: dependency
-  lists, the pip / uv runner and its retry loop (`pub(crate)` for `torch/`).
+- `utils.rs`: worker pipeline and platform helpers used by installer and updater UI, and the
+  progress / console helpers (`send_progress`, `send_console_line`, `lerp`; `pub(crate)`).
+- `python_deps/`: the Python dependency set — package list and install-type rule
+  (`catalog.rs`), freeze and the strict / readiness "missing" views plus the `cv2` collision
+  decision (`status.rs`), the pip / uv runner (`runner.rs`), the group install steps
+  (`install_steps.rs`), the launcher's report (`report.rs`), repair worker (`repair.rs`) and
+  environment-job slot (`env_job.rs`). `pub` for the launcher; see its `MODULE_README.md`.
+- `command_runner.rs`: `run_command_streaming` and `run_command_with_retry` (`RetryRun`), the
+  one way this crate runs uv, pip and the `--version` probe (crate-private).
 - `torch/`: the PyTorch seam — pins (`catalog.rs`), choice types and the one choice widget
   (`choice_ui.rs`, drawn by the installer, the update window and the launcher), preflight, install command and
   stage, `run_torch_upgrade_worker`, the recorded choice store, the constraints file and the
@@ -83,8 +93,8 @@ replaces the PyTorch build the Torch stage chose.
   `Pep440Version`) that reads the embedded specs and decides whether an installed version
   satisfies a pin; unsupported forms (extras, URLs, `===`, wildcards) are typed errors.
 - `venv_check.rs`: the non-interactive, GUI-free readiness check behind `--check-venv`. It
-  lives here rather than in `ms-sysprobe` because it reads `utils.rs`' own package
-  requirements and shares `torch::installed_torch_is_current` / `utils::missing_specs_for_readiness`
+  lives here rather than in `ms-sysprobe` because it reads `python_deps`' own package
+  requirements and shares `torch::installed_torch_is_current` / `python_deps::missing_specs_for_readiness`
   with the repair worker; `ms-sysprobe` sits BELOW this crate, so hosting it there would make
   the two circular.
 
@@ -102,9 +112,10 @@ replaces the PyTorch build the Torch stage chose.
   and probes must run on background threads.
 - Python discovery and command paths must go through `ms_sysprobe::python_manager`.
 - GPU capability probes must go through `ms_sysprobe::gpu_utils`.
-- Release asset lookup, uv download, app archive extraction, dependency installation, the calls
-  that create shortcuts and registry entries, and uninstall cleanup belong in `utils.rs`, not in
-  egui window code. Registry / shortcut / elevation primitives and record names belong in
+- Release asset lookup, uv download, app archive extraction, the sequencing of dependency
+  installation, the calls that create shortcuts and registry entries, and uninstall cleanup
+  belong in `utils.rs` (the dependency rules and install steps in `python_deps/`), not in egui
+  window code. Registry / shortcut / elevation primitives and record names belong in
   `ms_os_integration::windows`, never here; this crate must not depend on `windows-sys` for them.
 - Direct HTTP file downloads must go through `download.rs::download_asset`, which runs
   `ms_download::fetch_verified` (`RetryPolicy::standard`, `Range` resume into `<file>.part`,
@@ -146,7 +157,7 @@ replaces the PyTorch build the Torch stage chose.
 - Cancel: `InstallerApp` and `UpdateApp` own an `Arc<AtomicBool>` handed to every worker they
   start and set it in `Drop`, i.e. when the window closes (no window blocks a close during the
   install, so no separate Cancel button exists). Downloads, metadata requests and the retry
-  backoff of `utils.rs::run_command_with_retry` stop on it; a running pip / uv child process is
+  backoff of `command_runner.rs::run_command_with_retry` stop on it; a running pip / uv child process is
   not interrupted. `run_torch_upgrade_worker` (launcher settings) has no cancel and passes a flag
   that never sets.
 - `run_command_with_retry` retries every failed command (pip / uv exit codes cannot tell a
@@ -172,13 +183,10 @@ replaces the PyTorch build the Torch stage chose.
   working environment either: an interpreter found by `python_manager` (including a user `venv/`
   in the root) is reused verbatim, and only a broken installer-owned `installer_files/venv` may be
   removed before a fresh uv-managed venv is created.
-- A version specifier in the embedded lists binds EXISTING environments too: `missing_dependency_specs`
-  reports a spec whose package `pip freeze` does not list OR lists at a version the specifier
-  rejects (PEP 440 order, local `+…` tags ignored), and installing that spec brings the package to
-  the pin (upgrade or downgrade). An unparsable spec or installed version counts as missing
-  (logged), never as satisfied. Every embedded spec must parse with `pip_spec::Requirement`
-  (test `every_embedded_spec_parses`).
-- Repair installs only the specs `missing_dependency_specs` reports,
+- A version specifier in the embedded lists binds EXISTING environments too, and readiness may
+  only ever be softer than installation: the strict / readiness "missing" rules, the `cv2`
+  cleanup and the marker rule are `python_deps/MODULE_README.md` contracts.
+- Repair installs only the specs `python_deps::missing_dependency_specs` reports,
   and skips the Torch stage exactly when `torch::installed_torch_is_current` (against the recorded
   torch choice, `torch::read_torch_choice_record`) says so.
 - Every PyPI install that runs while a torch is installed — the torch extras after the Torch
@@ -187,29 +195,15 @@ replaces the PyTorch build the Torch stage chose.
   (`torch::write_torch_constraints`, exact installed torch / torchvision, every flavour), so no
   later install can swap the chosen torch for the PyPI build. A fresh install's base step runs
   before any torch and has no constraints.
-- The required dependency set per install type is `utils::required_dependency_specs` (used by
+- The required dependency set per install type is `python_deps::required_dependency_specs` (used by
   readiness, repair and the update continuation alike): base group
   for `Base`/`None`, plus the torch extras for `Full`. PyTorch is NOT in that list: its requirement
   is a VERSION and FLAVOUR rule against the recorded choice (`torch::torch_readiness`), expressed
   by the single predicate `installed_torch_is_current`, which the readiness check
   (`src/venv_check.rs`), the repair worker and the update flow all share — a "ready" verdict must
   imply the worker has nothing left to do.
-- Two views of "missing" exist on purpose. Installation uses the strict
-  `missing_dependency_specs` (one concrete distribution per spec). Readiness uses
-  `missing_specs_for_readiness`, which additionally accepts any interchangeable distribution of the
-  same Python module (`ONNXRUNTIME_DISTRIBUTIONS`, mirroring `ms_sysprobe::ai_install_probe` plus the
-  WebGPU build; `OPENCV_DISTRIBUTIONS` for `cv2`) — only for a spec without a version
-  specifier — because a working environment built on `onnxruntime-gpu`/`-webgpu`/`-migraphx`
-  must not be offered a repair on every launch. Readiness may only ever be SOFTER than installation.
 - Before repair and the update continuation install into an existing environment, the colliding
-  `cv2` distributions are uninstalled (`utils::conflicting_module_distributions`): when the
-  required `opencv-python-headless` meets another `OPENCV_DISTRIBUTIONS` member, EVERY installed
-  member is removed (shared files were overwritten) and the install pass reinstalls the required
-  one. The onnxruntime family is never cleaned (a GPU build is a user choice).
-- `dependency_marker_matches_current_platform` understands exactly the two
-  `platform_system == / != "Windows"` markers used by the embedded lists and treats anything else
-  as "applies here" (fail-open: an unnecessary install, never a false readiness). A dependency
-  with a different marker requires extending that function.
+  `cv2` distributions are uninstalled (`python_deps::uninstall_conflicting_module_distributions`).
 - Environment repair must leave a READY environment behind: if it cannot record
   `General.ai_install_type`, the outcome is `Failed`, not `Completed` (a silent failure there would
   make the next `--check-venv` reopen the installer forever). A full install keeps the older
@@ -318,6 +312,9 @@ replaces the PyTorch build the Torch stage chose.
   edit `utils.rs`.
 - To change PyTorch pins, preflight, wheel options, the install command or the readiness rule,
   edit `torch/`; to change dependency groups or a package pin, edit `BASE_DEPENDENCIES` /
-  `TORCH_DEPENDENCIES` in `utils.rs`, then mirror it into `requirements/*.txt`.
+  `TORCH_DEPENDENCIES` in `python_deps/catalog.rs`, then mirror it into `requirements/*.txt`.
+- To change what counts as missing or installed, the pip / uv runner or how a dependency group
+  is installed, edit `python_deps/` (its editing map); to change how commands run or retry,
+  edit `command_runner.rs`.
 - To support another specifier or version form, edit `pip_spec.rs`.
 - To change app-managed AI model download behavior, edit `ms_sysprobe::ai_models`, not this module.

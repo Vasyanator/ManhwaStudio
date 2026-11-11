@@ -40,14 +40,15 @@ state arrives.
 - `export_page.rs`: title/chapter selection, project refresh, compression preset selection, and
   `tar + zstd` archive creation for `.mschapter` export.
 - `settings_page.rs`: launcher settings tabs, AI package probes, `General.ai_install_type` reconciliation, PyTorch/full-dependency upgrade
-  flow (its choice step draws the installer's shared `ms_installer::torch::draw_torch_choice`), and a background-driven Python environment console. The tab set, ordering, tab labels, and
+  flow (an environment job `EnvJobKind::TorchUpgrade` through `env_maintenance`; the choice is disabled while another
+  environment job runs; its choice step draws the installer's shared `ms_installer::torch::draw_torch_choice`), and a background-driven Python environment console. The tab set, ordering, tab labels, and
   the shared General/AiBackend/Tutorials sections come from the shared section registry
   (`crate::settings_shared`): `active_tab` is a `SettingsSectionId`, the vertical tab sidebar (`show_sidebar`, left of the
   section content, below the title; tabs in their own `ScrollArea`, "Save log" pinned under it)
   iterates `sections_for(SettingsSurface::Launcher)`, and the three shared "double-interface"
   panels are owned as one `SharedSettingsPanels`. The dynamic TorchUpgrade hide/relabel logic is
   applied inline in the sidebar. Overlong tab labels scroll as `ms_widgets` marquees. The launcher-exclusive sections (AiComputations/TorchUpgrade/PythonEnvironment)
-  keep their local renderers here; SystemInfo is `system_info/` (state owned by the page). Section content scrolls in one content-column `ScrollArea`,
+  keep their local renderers here; SystemInfo is `system_info/` and PythonDependencies `python_deps/` (states owned by the page). Section content scrolls in one content-column `ScrollArea`,
   except the PythonEnvironment console: it fills the column itself (command row + hint pinned
   bottom-up, output frame with its own stick-to-bottom scroll taking the rest) and drops back
   into the column scroll as a fixed-height block only when the column is shorter than
@@ -58,6 +59,22 @@ state arrives.
   panes (item badges), paints each tab's worst level as a corner badge in
   `show_tab_button_impl` (`highlighted` there is the unrelated amber upgrade-tab look), and
   rechecks the units named by every `SettingChange` the panes report.
+- `env_maintenance.rs` (native only): the ONE place a launcher job that modifies the program's
+  Python environment starts. `start_env_job(kind, backend, thread_name, ctx, work)` takes the
+  process-wide env-job slot on the GUI thread (busy -> `EnvJobStartError::Busy`, nothing runs),
+  spawns the job thread, takes the backend maintenance lease there (holder from `holder_for(kind)`),
+  runs `work(&PythonEnvJob)`, releases lease then slot, sends the result and wakes the GUI.
+  `EnvJobHandle::poll` answers `Running` / `Finished(Result<T, EnvJobError>)`; a refused lease is
+  `EnvJobError::Maintenance`, a thread that died without a result `EnvJobError::WorkerLost`.
+- `install_console.rs` (native only): `InstallProgressView`, the shared stage / overall progress
+  bars and installer console fed by `InstallEvent`s (`apply` hands non-progress events back);
+  drawn by the Torch upgrade and by every other tab that runs an installer worker.
+- `python_deps/` (native only): the Python dependencies tab (`PythonDepsState`, owned by the
+  settings page) — per-package status of the program's Python environment from
+  `ms_installer::python_deps::scan_python_dependencies` (worker `launcher-python-deps-scan`) and
+  per-row / "all" install-repair as an `EnvJobKind::DependencyRepair` environment job; see
+  `python_deps/MODULE_README.md`. A repair that may have changed the environment is reported as
+  `PythonDepsOutcome::EnvironmentChanged`, on which the page resets its AI computations probe.
 - `system_info/` (native only): the System info tab — hardware facts, graphics adapters and
   the AI acceleration this machine gets, plus a "Copy report" plain-text export. One
   `launcher-system-info-probe` worker per (re)fresh; see `system_info/MODULE_README.md`.
@@ -105,6 +122,11 @@ state arrives.
 - Settings sidebar: the section content keeps exactly one vertical `ScrollArea` of its own
   (sections nest theirs inside it as before); the sidebar's scroll clip carries a content margin
   (`SIDEBAR_CLIP_INSET`) so tab hover expansion and corner warning badges are never cut off.
+- Environment jobs: any launcher code that changes the program's Python environment runs through
+  `env_maintenance::start_env_job` — slot first (non-blocking, GUI thread), lease second (job
+  thread), the lease released before the slot; never take either by hand. Installer workers that
+  modify the environment take `&PythonEnvJob` as proof. Every end of a job (result, refused lease,
+  lost thread, failed spawn) reaches the tab as an error or result: no tab stays Running.
 - Notice banners (one text + at most one action) use `theme::notice_banner` with a stable
   `id_salt`; do not hand-roll another `Frame`.
 - `PageNavAction::OpenProject` must carry an `OpenProjectSelection` that has passed launcher-side
@@ -122,8 +144,13 @@ state arrives.
 - To change archive import/export, edit `import_page.rs` or `export_page.rs`.
 - To change global launcher settings, environment probes, AI install-type reconciliation, Torch
   upgrade UI, or the Python console, edit `settings_page.rs`.
+- To change how an environment job is admitted, stops the backend or reports its end, edit
+  `env_maintenance.rs`; the progress bars and console of installer runs, `install_console.rs`.
 - To change what the System info tab shows or how it words it, edit `system_info/report.rs`;
   a new hardware fact belongs in `ms_sysprobe::system_facts`, never in the page.
+- To change the Python dependencies tab's wording or layout, edit `python_deps/row_view.rs` /
+  `python_deps/view.rs`; what counts as missing, offered or installed belongs to
+  `crates/ms-installer/src/python_deps/`.
 - To change the System registration tab's layout, texts or worker flow, edit
   `system_registration.rs`; what is broken, which actions exist and how they run belong to
   `crates/ms-os-integration` (`report.rs`, `actions.rs`).

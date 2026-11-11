@@ -13,7 +13,7 @@ Key items:
 
 Notes:
 Input is a `pip freeze` snapshot keyed by normalized package name
-(`utils::freeze_installed_packages`) plus the recorded choice
+(`python_deps::freeze_installed_packages`) plus the recorded choice
 (`choice_store::read_torch_choice_record`). `Unrecorded` keeps the legacy version-only rule,
 so an install made before the record existed is never re-prompted.
 */
@@ -28,7 +28,7 @@ use super::catalog::{ROCM_TORCH_VERSION, ROCM_TORCHVISION_VERSION, TORCH_VERSION
 /// Package name of PyTorch itself.
 ///
 /// PyTorch is not part of the torch-dependent extras and is deliberately absent from
-/// [`crate::utils::required_dependency_specs`]: unlike every other dependency it has a VERSION
+/// [`crate::python_deps::required_dependency_specs`]: unlike every other dependency it has a VERSION
 /// and FLAVOUR requirement, not a presence requirement, so it is expressed by
 /// [`torch_readiness`] instead.
 const TORCH_PACKAGE_NAME: &str = "torch";
@@ -89,7 +89,7 @@ fn flavour_display_name(flavour: TorchFlavour) -> &'static str {
 /// Returns the installed PyTorch version, if the environment has one.
 ///
 /// `installed` is a `pip freeze` snapshot keyed by normalized package name (see
-/// [`crate::utils::freeze_installed_packages`]).
+/// [`crate::python_deps::freeze_installed_packages`]).
 #[must_use]
 pub fn installed_torch_version(installed: &HashMap<String, String>) -> Option<&str> {
     installed.get(TORCH_PACKAGE_NAME).map(String::as_str)
