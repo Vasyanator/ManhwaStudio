@@ -13,7 +13,9 @@ How a read works:
   1. parse `layers.json` as untyped JSON and read its `schema_version` (absent ⇒ treated as v1);
   2. if newer than supported, log and parse best-effort (a newer binary wrote it);
   3. if older, run the forward migration chain `migrate_value` up to the current version;
-  4. deserialize the (now current-shaped) JSON into `LayersManifest`.
+  4. deserialize the (now current-shaped) JSON into `LayersManifest` and RE-STAMP it to the current
+     version, so a later forward-only write records the current version instead of re-emitting the
+     old one.
 
 Adding a new schema version (e.g. a future step that retires `layer_idx`/`text_groups`):
   1. bump `LAYERS_SCHEMA_VERSION` in `manifest.rs`;

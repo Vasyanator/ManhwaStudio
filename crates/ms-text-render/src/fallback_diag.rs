@@ -24,6 +24,28 @@ serves IS rendered correctly — just not in the selected typeface. That is why 
 result is INFORMATION, and only `missing` (`.notdef`, a tofu box) is a real loss.
 This is a different question from `crates/ms-tab-typing/src/panel/font_coverage.rs`, which
 statically ranks a FONT against the typesetting LANGUAGE before any text exists.
+
+Contract details:
+- Collected ONCE in `pipeline::render_text_to_image`, right after
+  `Buffer::shape_until_scroll` and BEFORE the mode router; each mode's own image
+  constructor leaves `font_fallbacks` at `default()` and the router assigns it on the way
+  out. Do not move it into the per-glyph draw passes.
+- The reference point is the set of FAMILY names the caller supplied (selected face plus
+  every registered inline `<font=...>` face). Family-level, so a real Bold/Italic of the
+  same family in another FILE still counts as the caller's font. A caller face with no
+  family name, or a name no registered face declares, silences the diagnostic entirely:
+  without a reference point every glyph would look like a fallback, and a wrong report
+  is worse than none.
+- Hot-path cost is why it is always on: resolving the expected ids is one pass over the
+  ~50 base faces per render, then per glyph one `u16` compare plus a linear scan of 1-5
+  `fontdb::ID`s; nothing is allocated until a glyph fails it (two capacity-0 vectors for
+  a text the selected font fully serves).
+- Typed data, never a `warnings` string: the UI needs (character, font), not prose.
+  `warnings` stays prose about DEGRADATIONS the renderer performed (faux italic/bold
+  substitution, unchanged layout text); a fallback is not a degradation.
+- `raster::trim_rendered_image_to_alpha_bounds` propagates the report (cropping changes
+  pixels, not which font drew which character). Shown by
+  `crates/ms-tab-typing/src/panel/create_presets.rs` (`font_fallback_status_lines`).
 */
 
 use crate::types::{FontFallbackReport, FontFallbackUse};

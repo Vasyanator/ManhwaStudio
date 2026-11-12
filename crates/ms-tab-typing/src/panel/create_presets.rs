@@ -31,6 +31,75 @@ Notes:
 Extracted verbatim from `panel.rs`. Methods are `pub(super)` so the `panel`
 module root and its sibling submodules can call them. `use super::*;` pulls in
 the parent module's types and imports.
+
+More contracts:
+- Preset picker (`draw_create_presets_body`, `ms_widgets::PresetPicker`): the widget owns rows, wheel
+  rule, no-op filter, popup-height id bucket, armed delete and warning line; this panel owns what each
+  `PresetPickerAction` means. Rows: «Нет», an ACTION row that CREATES a preset, then the sorted names.
+  `create_global_preset` names the preset itself (`typing.presets.default_name`, the LOWEST free 1-based
+  index, so a freed index is reused) and inherits `capture_current_preset`. THE WHEEL NEVER REACHES THE
+  CREATE ROW (`preset_wheel_target` cycles «Нет» + real presets), or a stray scroll would mint presets.
+  The popup's total row count is folded into its `id_salt` (`popup_id_bucket`; cap from the LIVE style,
+  `Spacing::combo_height` over a lower bound on the row pitch). A creation is REFUSED under
+  `missing_font` (the capture would record the substituted neighbour font), with the reason in the
+  status line.
+- `global_preset_picker` (`PresetPickerState`) holds the RENAME buffer and the armed delete, re-synced
+  with `reset_to` on every selection change (apply, create, save, «Нет», delete); disabled when nothing
+  is selected. `save_current_preset` commits both halves. THE NAME IS THE IDENTITY (the
+  `presets_by_name` key): a rename is remove-then-insert; an empty name or one another preset holds is
+  REFUSED with a status line. The buffer is taken VERBATIM (whitespace included, as names are stored);
+  only a completely empty name is refused.
+- `delete_selected_preset` drops the preset and goes through `deselect_global_preset` (the «Нет» path,
+  which runs `restore_default_local_set_after_deselect`). The cross-instance merge has no tombstone, so a
+  second running instance can re-add a deleted preset (accepted).
+- UNSAVED-CHANGES WARNING = a flag plus a string compare, never a per-frame payload rebuild (the document
+  reaches ~127 KB): `selected_preset_dirty` is raised at the one parameter dispatch
+  (`local_presets::store_current_params_snapshot` -> `mark_selected_global_preset_dirty`), by the
+  structural local-preset operations on a global preset's live set, by a FONT switch under a font-mode
+  preset and by an IDENTITY-MODE switch; cleared by create, a successful save, apply and deselect;
+  RE-RAISED on `PresetStoreEvent::SaveFailed` only when the event's preset name (captured in
+  `spawn_presets_save` with the ticket and the generation) is still the current selection. A pending
+  rename counts (`selected_preset_has_unsaved_changes`, verbatim compare). Residual limitation: one flag
+  tracks one selection, so a preset deselected before its failed write lands is not marked when
+  re-selected (the failure is still reported).
+- CAPTURE takes the SESSION memory only (`capture_current_preset`, shared by create and save): no
+  fan-out of the current profile into every loaded font's key.
+- A PRESET NAMING AN UNAVAILABLE FONT is NOT applied (`apply_preset_by_name`: `missing_font`, selection
+  and parameters untouched); a preset with an empty `font` keeps the current selection. A font-mode preset
+  of the ad-hoc identity routes through `select_adhoc_font` (no profile applied; an absent recipe blocks
+  as damaged).
+- NOTHING IS READ ON THE GUI THREAD: `spawn_presets_seed` (from `create_state::new`) runs
+  `read_presets_seed` on a worker; the panel starts with NO presets and installs them from
+  `PresetStoreEvent::Seeded` in the per-frame drain (`poll_preset_store_events`: seed, migration,
+  presets merged from another instance, save failure -> status line). Until the seed lands the baseline is
+  `SaveBaseline::Absent`, so an early save merges the file in; a preset saved before the seed wins over its
+  stored namesake.
+- ONE-SHOT LEGACY MIGRATION, gated on the AUTHORITATIVE font list: when the document is missing (or was
+  quarantined) the seed worker also reads `user_config.TextTab.create_presets`;
+  `finish_legacy_presets_migration` runs only once `font_list_is_authoritative` (a COMBINED-loader list);
+  until then the payload is parked in `pending_legacy_presets_migration` and drained by
+  `poll_font_reload_results` (running earlier would miss imported fonts and freeze the references
+  forever). A failed font reload leaves it parked and logged (the next launch retries).
+  `migrate_legacy_presets`: primary references collapse by NAME (path-only refused), profile keys via
+  `font_profiles_keyed_by_identity`, profile bodies upgraded by `tab/codec::upgrade_text_params_to_v2`;
+  unresolvable data kept verbatim and logged; a clashing name kept as `"{name} (N)"`.
+- Font combo (`draw_font_combo(ui, &FontComboSpec)`, both panels): `ms_widgets::SearchableComboBox` in
+  `RowLayout::Wide`; rows = display label in the font's own face + its render identity; coverage reaches
+  rows as `primary_color` + `tooltip`. It opens as a plain list; the filter field appears on typing or the
+  square magnifier button, so `font_combo_button_width` budgets both buttons
+  (`SearchableComboBox::search_button_overhang`) and the edit panel keeps `FONT_COMBO_FACE_ROW_RESERVE_PT`
+  for its face combo. Preview registration is bounded by DRAWN rows, deliberately uncapped.
+  `FontComboOutcome::user_pick` (edge from `create_main_text::font_combo_user_pick`: a popup commit, even
+  on the selected row, or a wheel step that moved) is the ONLY value allowed to write an inline span's
+  font label. The two writeback branches differ on purpose: create clears `missing_font` and consults
+  the per-font memory (`handle_create_font_selection_change`), edit only resets the face index.
+- Diagnostics wording: `font_coverage_tooltip` resolves the writing-system and language names from
+  `text_language()` (`ScriptGroup::script_name_key` / `TextLanguage::name_key` through
+  `i18n_resolve::resolve_key`), so it fits any typesetting language; `font_fallback_status_lines` /
+  `truncated_char_list` / `MAX_SHOWN_CHARS` word the per-render report; colours are
+  `ms_theme::status::WARNING` (fallback = information) / `ERROR` (tofu). `custom_font_fallback_hint`
+  explains, under the create panel's combo, that disabled characters of a custom font came from the
+  fallback font.
 */
 
 use super::*;

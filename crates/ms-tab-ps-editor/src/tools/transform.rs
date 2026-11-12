@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/tools/transform.rs
+File: crates/ms-tab-ps-editor/src/tools/transform.rs
 
 Purpose:
 Move / rotate / scale tool for the PS-like editor. It manipulates the active raster layer's
@@ -317,7 +317,7 @@ mod tests {
     /// Runs ONE frame of `interact` with the pointer state the tab would hand the tool.
     ///
     /// `primary_pressed` is masked with `in_viewport` on purpose: `draw_canvas` passes
-    /// `input.primary_pressed && pointer_in_viewport` (`../../mod.rs`), so a press landing on a
+    /// `input.primary_pressed && pointer_in_viewport` (`../canvas_draw.rs`, `draw_canvas`), so a press landing on a
     /// floating panel reaches the tool with `primary_pressed == false`, and a test must not be able
     /// to assert a combination the tab cannot produce.
     fn frame(
@@ -345,7 +345,7 @@ mod tests {
         let page_size = stack.size();
         let mut ctx = PsToolContext {
             active_layer_bound: bound,
-            // Taken from the stack, like the real call site in `../mod.rs`.
+            // Taken from the stack, like the real call site in `../canvas_draw.rs` (`draw_canvas`).
             page_idx: stack.page_idx(),
             page_size,
             pointer_image: Some(pointer),

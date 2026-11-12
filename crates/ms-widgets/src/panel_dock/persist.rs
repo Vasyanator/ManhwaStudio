@@ -79,6 +79,25 @@ The single EXCEPTION to that monolithic decode is `tab_extras`, which has its ow
 tolerant `Deserialize` (`StoredTabExtrasMap`): a malformed value there costs its
 own content and nothing else. The arrangement's policy is deliberately left
 alone — see that type's contract for why the two differ.
+
+COMPATIBILITY IS ON READ, NOT ON ROUND TRIP (accepted). An older build reads a
+file carrying `tab_extras`, but its first write of that program tab drops the
+field: the writer replaces the whole per-tab entry rather than merging into it, so
+the user's expanded sections come back at their defaults once (the arrangement is
+unaffected). A merge policy would cost the "last writer of a program tab wins"
+simplicity of the writer.
+
+UNDECODED KEYS (known constraint, unreachable today). The writer merges `layouts`
+and `tab_extras` per key but REPLACES the global `sub_windows` list
+(`PanelLayoutSnapshot::coalesce`), while `layouts_from_user_settings` decodes only
+the keys present in the caller's `defaults`. A stored program-tab key the running
+build does not pass there keeps its layout in the file but loses its sub-window
+association on the next write. The studio builds `defaults` from every tab's
+`StudioTab::default_dock_layout` (`Tabs::dock_layout_defaults`,
+`src/studio/tabs.rs`), so every dock host is in it; the constraint becomes real
+only when a build stops hosting the dock in a program tab whose layout is stored.
+The fix then is to keep undecoded keys addressable or to move the window list
+under the per-key merge.
 */
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -20,8 +20,32 @@ Notes:
 - Canvas-wide selections (quick / advanced OCR, image crop) are `Drag` gestures on
   `ms_input::view::SURFACE`: the router claims them at the press and the canvas raises its capture
   area; `tab/canvas_input.rs` drives them from `InputFrame::claimed`.
-- Bubble commands carry the conditions that used to be the tab's "block canvas bubble hotkeys"
-  check (detector edit modes, advanced recognition open); the router never fires them there.
+- Bubble commands (scope `Tab(Translation)`) carry `NotContext` of the two detector edit modes and
+  the advanced-recognition window, the one place that keeps bubble commands out of those states;
+  where a command may run is its declared conditions, never a check in its execute arm
+  (`host/hotkeys.rs`). Panel toggles use exact modifiers (Shift+S is not S).
+- Mode precedence: image crop beats advanced OCR, which beats quick OCR; in the `Sub` scope the
+  brush erase mode (under `brush.active`) beats quick OCR, so Shift in a brush erases and never
+  arms OCR. The create-image command fires on the press completing its exact chord (Shift+Q
+  never fires it), and that press cannot activate the crop mode until Q is released.
+- Canvas-wide gestures sample the recent-character parameter during the gesture. Quick OCR is
+  off in the mask edit and with the advanced window open, advanced OCR with the window open.
+  Which OCR a finger makes is a binding (its touch alternative), not an OCR panel setting; a
+  title's stored `OCR.finger_selection` is ignored and left untouched.
+- Lines edit targets: handle 50 > line 40 > lines page 5, hits taken at the PRESS point. The
+  mask brush size is the shared `brush.*` set (`MaskBrush::apply_input`).
+- The advanced-recognition window publishes its own view surface (`adv_rec_view_id`, its layer
+  as capture layer) and zooms by the shared `view.*` set while the router's focus is that view.
+  The bubble card menu (`translation.bubble_card.menu`) opens through
+  `ms_input::touch::context_menu_popup`.
+- Contexts: the canvas's (`EDITABLE`) first, then the tab's. The canvas locks its own zoom while
+  an OCR / crop rectangle claim runs. Hooks see the frame through
+  `TranslationTabState::input_frame` (set by `begin_input_frame`, dropped by `end_input_frame`).
+- Every hint text naming a binding (bottom hint, panel titles and open buttons, selection hints,
+  mask edit hints, the advanced window, recent-character cards, the canvas page menu's "Create
+  bubble" via `CanvasHooks::page_menu_create_bubble_shortcut`) comes from
+  `TranslationInputLabels::from_registry`, rebuilt every frame by the host. Widget-owned input
+  (text editing, `Wheel*` widgets, egui context menus) is not a binding.
 */
 
 use ms_canvas::CanvasHintRow;

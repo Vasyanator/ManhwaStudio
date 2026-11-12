@@ -29,6 +29,9 @@ Notes:
   refuses N:1): the patch convolution stays two tensors in two parameters,
   `qwen3vl_patch_conv.SplitPatchConv`. `.weight` is temporal index 0, `.weight.1`
   index 1, proven on the real files.
+- The deepstack blocks are per model (4B: 5, 11, 17; 8B: 8, 16, 24): the
+  table holds both sets and `mmproj_mismatches` refuses a config that puts one
+  in another slot.
 - `clip.vision.is_deepstack_layers` is an array, and `gguf_stream` keeps no arrays.
   The deepstack layers are checked by the `v.deepstack.N.*` tensor names instead,
   which are what the weights fill; the recorded headers pin that the two agree.

@@ -48,6 +48,30 @@ Key functions:
 Notes:
 NOTHING here may be called on the GUI thread except the `draw_*` helpers, `poll_*` and
 `spawn_*`: every other function performs a blocking IPC round trip.
+
+Contracts:
+- Availability: every source except PaddleOCR requires Torch (`MaskSource::requires_torch`), and
+  the whole section requires a reachable backend. `MaskSource::is_available` is the ONLY place
+  that rule lives; a host that also blocks for a reason of its own (a busy worker, a locked
+  frame) adds that reason beside it, never instead of it.
+- Text-detector sources go through the translation module's typed detector helpers; the
+  watermark source calls `watermark.detect` itself under the same contract: the answer is binary
+  alpha in REGION coordinates — an L8 mask PNG at the region resolution, decoded through
+  `region_png::decode_mask_png` (the `ms_tools::png_wire` decoder plus the `ms_text_detect::mask`
+  0/255 normalization and guard).
+- Watermark model ids (`slbr` / `wdnet` / `splitnet`) are wire values and the persisted selection
+  identity, so they stay literals; only the display label is an i18n key resolved at render time
+  (the same split as `LamaModelSpec`). The catalog lives ONCE, here (`WATERMARK_MODEL_SPECS`); the
+  mask source and the standalone `watermark_removal/` tool both read it from here.
+- A unit test never starts a real detection: `spawn_mask_generation` reaches the backend and, for
+  the Torch sources, downloads weights into `config::models_dir()` — for a test binary, whatever
+  directory it was launched from. A host that starts detections holds the spawner in a
+  `MaskGenerationSpawner` field defaulted to `spawn_mask_generation`, and its tests install a stub;
+  the default is always the real spawner, so no product path changes.
+- Detector model downloads are cancellable: `MaskGenerationJob` owns the `EnsureCtx` flag and sets
+  it when dropped (both hosts' «cancel generation», editor / host drop); download events arrive as
+  `ModelDownload` messages, the job keeps the latest and `draw_progress` draws it through
+  `ms_tab_translation::model_download_status`, the one owner of that text and bar.
 */
 use ms_backend_ipc as backend_ipc;
 use ms_config as config;

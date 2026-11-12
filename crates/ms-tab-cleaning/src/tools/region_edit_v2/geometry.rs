@@ -6,7 +6,7 @@ GUI-free geometry core of the on-canvas region frame: every rule of the frame th
 rather than painting or input. Nothing here touches `egui::Ui`, `egui::Context`,
 `egui::Painter`, a texture or any input state, which is what makes all of it unit-testable
 without a window; `Rect` / `Pos2` / `Vec2` are used as plain geometry only (the
-`src/widgets/panel_dock/` precedent).
+`ms_widgets::panel_dock` precedent).
 
 Key structures:
 - `FrameConstraints`, `AspectLimit`, `SizeViolation`: the consumer's size requirements and
@@ -32,6 +32,29 @@ frame stores and what `CanvasView::replace_overlay_region_px` consumes), everyth
 SCREEN POINTS. Every function is pure: no interior mutability, no globals, same output for
 the same input. Design and the decisions behind it: `dev-docs/region_edit_v2_plan.md`
 (§1, §2 D2/D3/D6, §4).
+
+Contracts:
+- Size rules have ONE owner, here. A consumer declares DATA (`FrameConstraints`: grid, side floor
+  and ceiling, area floor and ceiling, an `AspectLimit` of two independent maxima, an allowed-size
+  table, an upscale allowance `max_upscale` = K), written as `..FrameConstraints::UNCONSTRAINED`
+  updates so a new rule reads as absent everywhere. A size is valid when SOME `k` in `1..=K` makes
+  `k·w × k·h` pass every rule, so `check_size(..).is_none()` exactly when
+  `upscale_factor_for(..).is_some()`; a consumer that sends the region upscaled takes `k` from
+  `upscale_factor_for`, never from its own evaluation. `snap_size` never returns a size larger than
+  the page; a rule set no size on the page satisfies yields a red frame, not an error. The
+  test-only `size_oracle.rs` pins the original four rules to their legacy answers.
+- A dock panel is cut from the viewport RELATIVE to the hitbox, per axis (`usable_viewport_for`):
+  a cut is a full-width or full-height band, so a panel sharing neither the hitbox's columns nor
+  its rows costs nothing, one sharing exactly one axis is cut from the edge it lies on, and one
+  over the hitbox is cut from the edge that removes the LEAST AREA (slab × viewport height against
+  slab × viewport width). Choosing by smallest SLAB is wrong: a right-docked panel starting near
+  the viewport top then cuts a full-width band and the frame cannot be dragged above the panel's
+  bottom edge. The cut set depends on the frame's position and converges (a correction only pushes
+  the hitbox AWAY from the cutting edge and the clamp never pulls it back; the fixed-point test).
+- The keep-in-view correction is truncated toward zero: rounding to the nearest page pixel
+  overshoots and, at exactly half a pixel, alternates between two origins every frame; a sub-pixel
+  overhang is tolerated, which is what makes the clamp terminate. Drag deltas still round to
+  nearest (`input.rs`).
 */
 
 use egui::{Pos2, Rect, Vec2, pos2, vec2};

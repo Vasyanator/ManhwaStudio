@@ -19,7 +19,8 @@ Main responsibilities:
 - `small`: `fetch_small` — a capped in-memory body under the same retry / resume rule.
 - `unpack`: `zip_member_atomic` — one archive member extracted, verified and renamed;
   `stage_members` — several members staged to `<dest>.tmp`, all or nothing (`UnpackError`);
-  `list_members` — an archive's regular files with their sizes.
+  `list_members` — an archive's regular files with their sizes; tar extension headers capped
+  at `TAR_EXTENSION_MAX_BYTES`.
 - `busy`: `BusyGuard::{try_acquire, acquire_waiting}`, `dest_key` — at most one holder per
   id in the process.
 - `error`: `DownloadError`, the typed failure of `file`, `small`, `unpack` and the busy wait.

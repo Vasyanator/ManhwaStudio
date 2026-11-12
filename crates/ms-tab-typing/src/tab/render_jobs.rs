@@ -13,6 +13,38 @@ submodules of `tab` can use them. `use super::*;` pulls in the parent module's t
 imports. Struct/enum definitions and the rest of the big `impl TypingTextOverlayLayer`
 block remain in `tab.rs`; these methods reach the private items that stay there as
 descendants of module `tab`.
+
+Contracts:
+- Chapter load (`ensure_loader_started`, clears `overlays` at the START of an open so a switched-away
+  chapter never lingers): a legacy chapter's `text_info.json` + its PNGs are read on workers, trying
+  the unsaved `layers/`, committed `layers/`, then legacy `text_images/`; legacy placement schemas are
+  normalized IN MEMORY by `ms_models::layer_model::text_payload::migrate_overlay_entries` (absolute
+  ribbon `x`/`y` via `project::LegacyRibbonGeometry`, top-left `u`/`v` via the PNG footprint) and
+  `text_info.json` is never rewritten. The eager chapter migration (`ms_models::layer_model::migrate`)
+  renames the PNGs and retires the file to `.bak` last. The loader's COMPLETION (`poll_loader`) MERGES
+  its overlays into `self.overlays` by `(uid, page)` (`helpers::merge_loaded_overlays`, replace in place
+  or append) instead of replacing them — a migrated chapter's empty load would otherwise wipe the
+  doc-created runtimes the instant it finished ("text shows then vanishes").
+- External images are RASTER LAYERS, not overlays: «вставить/выбрать картинку» ->
+  `create_upload::request_create_image_overlay` -> `render_store::render_and_store_created_raster`
+  (worker: DECODE ONLY) -> `poll_create_raster_jobs` -> `add_created_raster_to_doc` (GUI thread, no
+  disk I/O): a `pixels_dirty` raster node on top of the doc page, the WHOLE page save enqueued, the new
+  raster selected via `pending_select_raster_uid`. Existing `overlay_type:image` overlays keep working.
+  The page job seeds an unstaged page from the committed manifest (a typeset page keeps its text) and
+  its text half writes the doc's CURRENT text in the same transaction (a page whose last text was
+  deleted stays present-but-empty). The saver gives a new raster `max(disk Z) + 1`, which exceeds its
+  doc Z when the disk page still holds a node the doc dropped, so the create also enqueues the doc's own
+  band order (`persist_unified_band_order`): disk Z == doc Z. Without a shared doc the worker persists
+  the raster itself (`persist::add_page_raster`) and the page cache reloads
+  (`invalidate_raster_cache_for_page`, which never evicts a doc page with a pending save).
+- Raster effects are NON-DESTRUCTIVE: `render_store::render_raster_effects` renders the chain from the
+  ORIGINAL `base_file`, and `poll_raster_effects_jobs` persists via `doc.enqueue_raster_effects` (the
+  off-thread effects-only saver path: a `_fx` PNG, base kept; sync `persist::update_raster_effects` when
+  no doc / saver), so effects survive a restart and removing them restores the original.
+- `apply_edit_overlay_render_result` hands the pixels to `doc.set_text_render` (the render never writes
+  the PNG itself, see `render_store.rs`); while the layout editor is open on that overlay it syncs
+  `center_page_px` to `frame_page_rect.center()` (see `panels.rs`).
+- Centering centers at the render dispatch sites: see "Centering assist" in `tab/draw_page.rs`.
 */
 
 use super::*;

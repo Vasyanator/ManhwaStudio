@@ -40,6 +40,14 @@ Key functions:
 - rotate_page_raster(): the crop's rotation — an exact pixel permutation for a
   quarter turn, an inverse-mapped resample for a fine angle (premultiplied
   bilinear for images, nearest neighbour for masks).
+  EXACTNESS: with `angle_deg == 0.0` a crop is BIT-EXACT (the quarter turn is
+  `image::imageops::rotate90/180/270`, the crop copies pixels). A fine angle
+  inverse-maps every canvas pixel centre through `RotatedPage::unmap_point`;
+  RGBA is interpolated bilinearly on PREMULTIPLIED alpha (straight alpha would
+  halo transparent colour into the edge), masks use nearest neighbour at EVERY
+  resample step of every op (`ComposeSource::nearest`, rationale at its
+  declaration). Canvas area the rotated page does not cover stays transparent,
+  so each category's compose background shows through.
 
 Notes:
 Uses `std::fs` directly (not the `ms_storage::global` seam): the transaction needs

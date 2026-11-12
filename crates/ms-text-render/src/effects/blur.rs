@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/effects/blur.rs
+File: crates/ms-text-render/src/effects/blur.rs
 
 Purpose:
 Blur-based post-effects нового рендера typing.

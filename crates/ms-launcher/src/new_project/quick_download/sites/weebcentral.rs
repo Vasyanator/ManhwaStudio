@@ -26,7 +26,7 @@ being fetched.
 */
 
 use super::super::html::{extract_html_tags, get_html_attr, html_unescape};
-use super::super::http::fetch_text_with_headers;
+use super::super::http::{HttpSession, fetch_text_with_headers};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{dedupe_preserve, normalize_network_url, path_segments};
 
@@ -40,7 +40,7 @@ const WEEBCENTRAL_IMAGES_QUERY: &str = "is_prev=False&current_page=1&reading_sty
 /// # Errors
 /// Returns `QuickDownloadError` when `url` is not a `/chapters/<id>` URL, when the
 /// fragment request fails, or when the fragment holds no images.
-pub(crate) fn weebcentral_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn weebcentral_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     if !is_weebcentral_chapter_url(url) {
         return Err(QuickDownloadError {
             user_message: t!("launcher.new_project.quick_dl.invalid_url_error").to_string(),
@@ -52,7 +52,7 @@ pub(crate) fn weebcentral_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownl
     let chapter_url = weebcentral_chapter_url(url);
     let images_url = weebcentral_images_url(&chapter_url);
     let fragment =
-        fetch_text_with_headers(&images_url, &weebcentral_fragment_headers(&chapter_url))?;
+        fetch_text_with_headers(http, &images_url, &weebcentral_fragment_headers(&chapter_url))?;
     let image_urls = extract_weebcentral_image_urls(&fragment, &chapter_url);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

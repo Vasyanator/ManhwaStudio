@@ -40,6 +40,29 @@ The two transforms COMPOSE: the vector warp is baked into `source_rgba` by the r
 The base texture is a reconstructable GPU cache (kept resident as RGBA, re-uploaded/re-rendered if
 lost) held only for the duration of a vector-transform session.
 `use super::*;` pulls in the parent module's types, constants, and the pure `mesh_geometry` helpers.
+
+Contracts:
+- Vector mode is TEXT-only and available only for `Normal` / `Shape` / `CustomVectorLines` layouts
+  (`vector_transform_allowed_for_layout_mode`). The two transform kinds are independent and COMPOSE
+  (`transform_mode_kind`, gated by `transform_mode_overlay_idx`): RASTER edits the runtime `deform_mesh`
+  (post-process baked on top of the PNG), VECTOR bakes into the PNG through the renderer.
+- PLACEMENT CONTRACT: the UI normalizes handle positions over a footprint of the stored source dims (the
+  un-warped PNG size) centred on `center_page_px` (`vector_footprint_page_point` /
+  `vector_footprint_local_uv`); the renderer uses a warp box of those dims centred on the un-warped
+  content and pads the warped PNG so the warp-box centre is the PNG centre (`ms-text-render`
+  MODULE_README, MESH WARP; detail in its `outline_warp.rs` header). So `center_page_px` stays the
+  centre of the UN-WARPED footprint for every
+  warp, and drawing the baked PNG `from_center_size(center_page_px, ...)` (canvas, flatten, export, PS
+  composite) puts the warped text where the preview showed it; the PNG may carry transparent margin on
+  the side opposite the growth. Residual mismatch: a one-sided effect (shadow) is warped by the preview
+  but not by the renderer. An identity working mesh round-trips to identity `points_norm` (a renderer
+  no-op).
+- LIVE PREVIEW base: transient `vector_transform_base` + `vector_transform_base_rx`, cleared on exit.
+  An overlay with NO `raster_transform` reuses its resident `source_rgba` / texture as the base (no
+  render); otherwise a one-off off-thread render with the warp cleared supplies it
+  (`render_vector_transform_base`, never written to disk). The plain baked PNG is hidden while the
+  preview draws (`vector_transform_preview_active`). On settle / reset the sharp re-render swaps
+  `source_rgba` and the base is invalidated, re-derived on the next drag.
 */
 
 use super::*;

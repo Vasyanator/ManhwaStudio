@@ -15,6 +15,50 @@ Key items:
 
 Notes:
 `FauxGlyphStyle` is declared in `pipeline/mod.rs`.
+
+Degrade of an unserviceable real style (predicates: `font_registry`'s header):
+- Real ITALIC is the one modification the renderer synthesizes out of thin air, so it is
+  the one that has to degrade: when the selected family (or an inline `<font=...>`
+  family) ships no italic face, the request becomes FAUX italic at
+  `SYNTHESIZED_ITALIC_SLANT_DEG` (12 degrees, the `italicAngle` matching real Italic faces
+  declare) — whole overlay by setting `faux_italic_slant_deg` on a params copy before
+  anything reads the flags, inline by rewriting the mapped `InlineStyleSpan`s in place
+  before they feed the attrs or the per-glyph faux resolution.
+- Real BOLD on a family with no face at `Weight::BOLD` becomes FAUX bold at
+  `FauxBoldParams::default()` (the `<b=default>` strength: 3 % of the em, sharp,
+  `outward_only == false`).
+- Never silent: one `runtime_log::log_warn` plus one user-visible
+  `RenderedTextImage.warnings` entry each (deferred until the kept run, see the pool
+  header). Loading the family's own Italic/Bold FILE, or explicit faux parameters, still
+  wins over the synthesized default.
+
+Advance and bounds:
+- The horizontal pen step grows by `2*outer_delta + expand_px`, where `outer_delta`
+  carries the counter compensation and sign (`FauxGlyphStyle::outer_delta_px`,
+  legitimately negative under thinning), under `Fixed`/`Auto`; the trailing glyph's
+  extra is folded into `line_width_px` so alignment never overshoots. Anything deriving
+  a distance from `FauxGlyphStyle` uses `outer_delta_px()`, never the raw
+  `FauxOutlineParams::d_px()` (which ignores the compensation).
+- Pen and width combine the shaped advance with the faux delta through
+  `run_layout::faux_floored_advance`, which floors the pair at zero IN THE DIRECTION THE
+  RUN ADVANCES (negative for RTL): a thinning delta (up to `-0.20 * em`) would otherwise
+  step a zero-advance combining mark or narrow punctuation BACKWARDS. Explicit tracking
+  stays outside the floor (negative letter-spacing requests overlap); a zero delta
+  returns the advance untouched, so non-faux runs stay bit-identical. `Optical` instead
+  measures the offset outlines and normalizes true ink gaps (no pen growth, no
+  `expand`).
+- `faux_bounds_pads` widens bounds by the miter overhang (up to `4*|outer_delta|`) and the
+  shear overhang (`|shear| * dy`), keyed to the MAGNITUDE: a thinning offset strays
+  outside the plain ink too (the miter apex at a reflex vertex of an outer ring is pushed
+  up to `4*|d|` along the inward bisector and the NonZero fill inks that spike). The
+  vertical ink-height stacking grows via the padded ink profile (thinning deliberately
+  does NOT shrink it) and the column visual width includes the same overhangs.
+- `resolve_faux_counter_flag` stamps the per-glyph counter flag onto `FauxGlyphStyle`;
+  it does nothing outside the `outward_only` mode. Per-glyph resolution follows the
+  inline-span-over-global rule (`faux_style_for_glyph`).
+- `base_attrs_real_bold_italic`: `force_* && faux present` keeps the SELECTED face (no
+  Bold/Italic matching); `force_*` without faux keeps the legacy real-face behaviour
+  byte-identically.
 */
 
 use crate::font_registry::{

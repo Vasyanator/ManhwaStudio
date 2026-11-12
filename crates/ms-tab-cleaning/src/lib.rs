@@ -66,13 +66,10 @@ pub use tab::{CleaningDrawParams, CleaningTabState};
 /// `studio.rs::restore_panel_dock` before the first frame. `pub`, not crate-private: the
 /// caller lives in the binary.
 pub use tab::cleaning_default_dock_layout;
-/// Test-only door: marks the process as a test process so the cloud-edit tool never writes the
-/// user's `ai_api_edit_settings` file. A dependent crate's test that builds `CleaningTabState`
-/// calls it first (with this crate's `test-support` feature enabled from `[dev-dependencies]`).
+/// Test-only door: marks the process as a test process, so no cleaning tool or region-edit
+/// engine reads (or quarantines) or writes its settings file in the user's data directory, and
+/// the hosted tools' «Постобработка» files stay untouched too. A dependent crate's test that
+/// builds `CleaningTabState` calls it FIRST (a load started before it reads the real file), with
+/// this crate's `test-support` feature enabled from `[dev-dependencies]`.
 #[cfg(any(test, feature = "test-support"))]
-pub use tools::suppress_ai_api_editor_settings_persistence_for_tests;
-/// Test-only door: marks the process as a test process so neither hosted region-edit tool writes
-/// its «Постобработка» file (`ai_editor_postprocess_settings`, `ai_api_edit_postprocess_settings`).
-/// Same use as the door above.
-#[cfg(any(test, feature = "test-support"))]
-pub use tools::suppress_region_edit_postprocess_persistence_for_tests;
+pub use tools::suppress_settings_persistence_for_tests;

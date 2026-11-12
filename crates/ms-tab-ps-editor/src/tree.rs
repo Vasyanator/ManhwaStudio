@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/tree.rs
+File: crates/ms-tab-ps-editor/src/tree.rs
 
 Purpose:
 Builds the unified, Photoshop-like layer tree shown in the PS editor's layers panel. It is a pure
@@ -29,7 +29,11 @@ the structural band order the ▲▼ / grouping ops persist (`unified_band_order
 The WHOLE emitted list is top-to-bottom, the base tail included: the base layers are appended last
 (they are the bottom of the composite) but in REVERSE stack order, so `Клин` — which `draw_composite`
 paints OVER `Исходник` — is listed above it. The `LayerStack` vector order itself is never changed:
-it is load-bearing for compositing, and only this view is reordered.
+it is load-bearing for compositing, and only this view is reordered. A base leaf IS keyed
+(`RowSel::Base`) so it can be the panel's primary row; its structural lock is enforced by each
+consumer (`layers_panel.rs`). A transformation-layer row ranks above a text at equal Z, has no eye
+and no `RowSel`, and its ▲▼ go through `move_band_ref(BandRef::Surface)`, so every band order this tab
+persists carries the surfaces' Z.
 */
 
 use super::layers::{LayerId, LayerStack};

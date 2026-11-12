@@ -23,6 +23,32 @@ Notes:
   layout-frame bounds) wastes little area; the trim removes it.
 - The plain pass is a full render (effects included) and costs as much as the
   page pass; callers render page products on settle, never per frame.
+
+Contract details (PAGE RENDER in `../MODULE_README.md` is the summary):
+- Mesh: node `(i, j)` of `PageWarp` is the PAGE position of the plain render's image point
+  `(j/(cols-1)*W, i/(rows-1)*H)`, `[W, H] = domain_size` (the size `render_text_to_image`
+  returns for the same params), bilinear; `effect_scale` is page px per text px.
+- Flattening: the DRAWN outlines' bezier tolerance is divided by the mesh's largest
+  stretch (`outline_warp::draw_flatten_tolerance`, a tolerance-keyed `OutlineKey`,
+  `glyph_blit::resolve_draw_outline_for_glyph`), so curves keep a ~0.2 px chord error in
+  PAGE px; every MEASUREMENT keeps the default tolerance, so the page pass lays out
+  exactly like the plain pass; faux-bold round joins keep their default chord.
+- Effects after the warp, in page px: every length scaled by `effect_scale`
+  (`EffectSpec::scaled`; a stroke keeps a uniform page width, shadow offsets / gradient
+  and motion directions are PAGE directions). The image is first padded by
+  `ceil(effect_scale * (font_size + 2))`, because the paths trim before effects and the
+  stroke does not grow its canvas.
+- Output: a trimmed straight-alpha page-px image and its top-left page pixel
+  (`PageRenderedText::origin_page_px`); no rotation, no scale, not centred.
+  `RenderedTextImage::layout_origin` (crate-private) is moved by trim / effects / exit pad
+  and cleared by the mirror. Every layout route supports the page pass (Normal, rotated,
+  vertical, formula, shape, vector lines, raster lines).
+- Refusals (`PageRenderRefusal`, never silent; the caller draws the plain render through
+  its raster mesh instead): `ColorGlyphs` (a glyph drawn from a bitmap with ink: colour /
+  emoji / embedded bitmap), `DomainMismatch` (stale mesh), `OutputTooLarge` (hull or
+  padded canvas over 16384 px a side or 64 Mpx), `UnsupportedEffect { "reflect" }`,
+  `LayoutNotTrackable` (defensive). A malformed mesh is rejected earlier by
+  `PageWarp::new` (`PageWarpError`).
 */
 
 use super::{render_text_pass, render_text_to_image};

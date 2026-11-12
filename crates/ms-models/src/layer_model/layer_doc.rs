@@ -2,20 +2,15 @@
 File: models/layer_model/layer_doc.rs
 
 Purpose:
-The foundational shared, in-memory, per-page layer document that both view tabs (the PS editor and
-the typing tab) will eventually read and edit instead of their own separate caches. Both tabs always
-display the SAME page (a shared page index), so this document is current-page-centric: pages are
-loaded on demand and can be evicted.
+The shared, in-memory, per-page layer document that the PS editor and the typing tab read and edit;
+it is the SOLE writer of their text and raster layers (every create / edit / move / rasterize goes
+through it; nothing writes `text_info.json`). Pages are loaded on demand and can be evicted.
 
-A `LayerNode` is the unified notion of a layer — a raster node (pixels from any source) or a text
-node (re-renderable from text params) — mirroring the on-disk `manifest::LayerKindRec` capability
-model. This step (step 1) implements the types plus the RASTER node load / flush / in-memory ops,
-backed by the existing `persist` functions. Text-node DISK loading is a follow-up (step 1b); the
-`Text` node body type is defined now and exercised by a unit test so it is real, not dead code.
-
-Persistence is via the existing `persist` API: `load_page_rasters` / `load_page_bands` on the way
-in, `save_page_rasters` + `update_raster_effects` on the way out. The doc is authoritative over the
-rasters it holds, so a flush writes the doc's effects chain (not merely whatever was on disk).
+A `LayerNode` is the unified notion of a layer — a raster node, a text node (re-renderable from text
+params), or a transformation-layer node — mirroring the on-disk `manifest::LayerKindRec` model.
+Persistence goes through `persist`: the doc is authoritative over the nodes it holds, so a flush
+writes the doc's state (effects chain included), not merely whatever was on disk. `flush_page`
+writes the whole page, `flush_page_text` only its text (rasters on disk untouched).
 
 The doc exposes BOTH a synchronous flush (`flush_page` / `flush_page_text`, byte-stable, used by
 tests and read-back paths) and an ADDITIVE async path: with an optional `LayerSaver` enabled
@@ -50,6 +45,71 @@ and the placement entry point `set_layer_placement` live in `../surface/doc_ops.
 tracks which pages carry surface state (`surface_pages`) and attaches the page's `SurfacesEdit` to
 every save of such a page (`attach_surfaces_edit`, `write_page_surfaces`), and re-materializes a
 bound layer whose image changed size inside the mutators that change it.
+
+Page load (`ensure_page_loaded` = `decode_page_payload` + `insert_decoded_page`):
+- `decode_page_payload(page, primary, fallback, legacy_text_dir, page_sizes)` is a PURE associated
+  fn: all disk I/O, PNG decode and legacy migration, returning an owned, `Send`
+  `DecodedPagePayload` (z-sorted, re-ranked raster + text nodes and raster groups). The PS page
+  loader runs it lock-free on its worker; `insert_decoded_page` then takes the doc lock only to MOVE
+  it in, so no doc lock is held across a decode. An already-resident page discards the payload
+  (live edits are never clobbered) and does not bump; a real insert bumps the page.
+- `page_sizes` must be the FULL chapter page-size map: the absolute-ribbon legacy migration solves a
+  chapter-wide scale from every page's aspect, and a partial map corrupts geometry PERMANENTLY (any
+  doc edit then flushes the page inline and ignores `text_info.json`). Typing builds it from its
+  memoized page-dimension cache, PS from `project.pages` (memoized, the loaded page seeded from the
+  stack size).
+- `legacy_text_dir` (the un-migrated `text_images/`) is the LAST text source after primary /
+  fallback, used for both the `text_info.json` read and the overlay-PNG lookups, so a never-migrated
+  chapter's text shows in the doc (hence in the PS editor). A uid-less legacy entry gets a
+  deterministic uid (`text_payload::stable_overlay_uid`, UUIDv5 of the PNG name) matching the
+  typing loader. Gate (both tabs): it is passed only while
+  `migrate::manifest_has_inline_text(committed_layers_dir)` is false, computed once per chapter and
+  cached (typing `doc_legacy_text_dir`, PS `doc_legacy_text_dir_cache`), so a stale
+  `text_info.json` never resurrects a deleted overlay.
+- Lazy migration gate (per page): a page carrying ANY inline text node is migrated
+  (`write_page_text_payload` always writes the page's full text set; inline image overlays use
+  `is_image: true` with `render_data: Null`) and IGNORES `text_info.json`; a page with none reads it
+  (migration on read) and goes inline on its first flush. Legacy `TextGroup` bands are flattened
+  into per-text bands on read, keeping the page-Y visual order.
+- The text node carries `text_layer_idx` (authoritative, so a flush persists it for new overlays),
+  the PS pin meta and the PS-owned pin / z / group fields, preserved across a flush.
+
+Change tracking: every mutator records its page through the private `bump_page(page)` (advances
+`version`, stamps `page_revisions[page]`); there is no page-less bump. Callers editing through
+`node_mut` call `mark_page_changed(page)`. Persistence bookkeeping (`pixels_dirty`, save epochs,
+acks) never bumps. Guarded by `page_revision_tracks_every_content_change` (an exhaustive field
+fingerprint: a new node / group field fails to compile there until classified; contract in
+`../MODULE_README.md` "Model revisions").
+
+Centering assist (persisted since schema v4):
+- `extra_centers` (`RenderedTextExtraInfo`) is written ONLY by `set_text_render`, in the SAME
+  mutation as the pixels, so the stored centers always describe the stored `rendered_file`; it is
+  projected back onto the typing runtime by its `sync_from_doc`. It lives on the node because every
+  render re-projects on the same call stack (a runtime-only copy would be wiped). Converted to / from
+  `manifest::TextCentersRec` here (`text_centers_rec_from` / `extra_centers_from_rec`):
+  `ms-text-render` has no serde dependency and must not gain one.
+- `centering_frame` is owned the other way round: the typing runtime is the LIVE owner and pushes it
+  here from its placement sync (never per frame); `sync_from_doc` only SEEDS a runtime frame that is
+  still `None` (a drag in progress wins). It is not tied to the pixels and survives re-renders.
+
+Saver wiring: the studio enables the saver once on the shared doc (`enable_background_saver(gate)`);
+PS per-edit / raster flushes and typing text flushes ENQUEUE (sync-flush fallback without a saver).
+Callers saving MANY pages at once use `enqueue_pages_text_save` (one `SaverMsg::Jobs`, one pass, one
+commit). `enqueue_raster_effects` routes effects polls; for a resident raster BOUND to a
+transformation layer the job also carries the page's raster part and surfaces edit, because
+`set_effects` re-materializes its `transform` / `deform` when the drawn size changes and the effects
+writer never writes geometry. `flush_page_dropping_raster` / `enqueue_page_save_dropping_raster`
+save a page DROPPING a deleted raster uid (the writer otherwise preserves unowned rasters). Dirty
+flags clear only when the frame-loop poll consumes a SUCCESSFUL ack whose per-kind epoch still
+matches the latest edit; a failed or stale completion leaves the kind dirty, and a failed current
+raster ack re-dirties every resident raster of the page. A current successful ack retires its epoch
+even for a non-resident page. `has_pending_saves` is the doc-wide "unacknowledged save" signal.
+Group meta: `DocPage::groups` is the ONE in-session source of a group's visibility / opacity for
+every composite consumer (typing canvas + export, PS `sync_view_from_doc`); `set_group_meta` edits
+it (non-finite opacity refused), the page's next save writes it through `save_page_rasters`'
+`groups`. Text pin meta: `text_pinned` is never written (the writer always pins);
+`text_pinned_by_group` is written by the text flush; a legacy overlay takes both from its v2 node,
+else `false`.
 */
 
 use std::collections::{HashMap, HashSet};

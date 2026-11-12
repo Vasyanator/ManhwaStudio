@@ -53,6 +53,93 @@ Notes:
   is compensated by keeping the offset relative to the centered offset; the cross-tab viewport
   snapshot uses the same strip-independent horizontal coordinate (`PendingScrollOffset::FromCenter`,
   resolved after the strip widths of the pass are known).
+
+Page strip and coordinate spaces:
+- The strip deliberately zeroes the ambient `item_spacing` while allocating page rows, so screen
+  tops stay linear in world space and `ViewTransform` (`screen = world*scale + translation`) can
+  reproduce them; inter-page gaps come only from `edge_margin` / `page_spacing`. The spacing is
+  restored before aside / on-top bubbles are drawn (their widgets inherit the ui style).
+- `reserve_canvas_page_frame` derives one per-frame `ViewTransform` from the first laid-out page
+  (`scale == state.zoom`); every page's screen `image_rect` and `page_in_view` come from it, and a
+  once-guarded check warns when the transform rect drifts > 0.5 px from the allocated rect.
+- Strip width (`canvas_row_screen_width_for_content`) is the widest of: the viewport, the content
+  row (page + aside gutters, keeps a far aside column reachable) and the widest page grown by
+  `RIBBON_SIDE_FREE_SPACE_FACTOR` (0.9) of its own width on each side. A webtoon ribbon and a wide
+  manga page thus get the same freedom relative to their width; a scroll range appears as soon as
+  `2.8 * widest_page_screen_width > viewport_width`, so the zoom anchor keeps a stable X range.
+- CONTENT space (world * zoom) and SCROLL-OFFSET space (measured by the `ScrollArea` from the
+  strip's left edge) differ by `viewport_content_inset_x`. Every content abscissa turned into an
+  offset passes through that inset and is clamped to `[0, max_scroll_offset_x_for_viewport]`
+  (`scroll_offset_for_zoom_anchor`, `try_apply_pending_focus`), which is why focusing the center
+  of the widest page lands exactly on the centered offset. Directed zoom is anchored in world space.
+
+Viewport transfer and focus:
+- `CanvasViewportSnapshot::scroll_x_from_center` = scroll offset minus the centered offset
+  (`max_scroll_offset_x_for_viewport / 2`) of the publishing canvas, in screen points at the snapshot
+  zoom; `scroll_y` stays raw. A page sits at `(strip - page) / 2`, so a raw x would differ per tab.
+  The receiver's strip is known only after `draw` rebuilt its aside presence, so
+  `apply_viewport_snapshot` queues `PendingScrollOffset::FromCenter`, resolved after the pass stored
+  its strip widths; other deferred offsets (an applied focus) are `Absolute`.
+- `laid_out` mirrors `scene.scroll_inner_rect.is_some()`. A snapshot from a never-drawn canvas (the
+  app seeds the shared snapshot from a fresh `CanvasView`; a reload can hand it on before layout)
+  transfers the ZOOM ONLY: no offset, no pending anchor / focus change, no centering change.
+- `focus_page` applies the zoom at once and records ONE `pending_focus` the draw pass resolves once
+  the page's world rect is known, so focusing a never-laid-out canvas (page manager -> unvisited
+  tab) still scrolls. A newer `focus_page` / `apply_viewport_snapshot` replaces or drops it.
+
+Horizontal centering (`HorizontalCenteringState`):
+- One-shot with a delayed latch: page sizes arrive asynchronously, so it re-centers while geometry
+  is PROVISIONAL (some page has neither a size nor `SourcePageLoadState::Failed`) and latches when
+  it settles, or at once on a competing intent (an offset read back that the canvas did not
+  request = a user scroll, a laid-out snapshot restore, an applied focus).
+- The user-scroll verdict is valid only against a frame that requested an offset, so a frame with
+  an unusable viewport width (`<= 1.0`) and a provisional frame whose strip fits are skipped and
+  forget the pending request (else egui's own clamp reads as a user scroll and pins the ribbon
+  left). Viewport width comes from `scene.scroll_inner_rect` (first frame: `canvas_rect`).
+- Strip-width compensation: gutters exist only on pages with an aside bubble, so the strip also
+  changes with the first / last aside bubble, focus-mode Aside selection, `show_bubbles`,
+  `aside_second_column`, bubble width and `aside_scale_pct`. With the previous `StripLayoutStamp`
+  (strip width, zoom, viewport width), a change of the strip width ONLY requests
+  `compensated_scroll_x` (offset relative to center preserved, clamped to the new range). It is
+  the LAST candidate after zoom anchor, pending scroll request and centering win, and runs only
+  while centering is `Latched` and no focus is pending. Zoom and viewport changes are not
+  compensated here.
+
+Wheel under the capture area (`forward_wheel_hidden_by_capture_layer`, right after the scene
+`ScrollArea::show`): egui wheel-scrolls a `ScrollArea` only when the top layer under the pointer is
+its own, and the capture `Area` is on top while raised and one frame after it is lowered. When egui
+reports the capture layer at the pointer and wheel scrolling is not suppressed
+(`CanvasFrameParams::suppress_wheel_scroll`: claim lock, zoom modifier, zoom drag), the canvas
+replays egui 0.36.2's wheel branch on the stored `scroll_area::State` (same bounds, per-axis
+consumption; pinned by the wheel tests). The delta is post-router (owned axes zeroed) and folded by
+egui (Shift -> horizontal; Ctrl wheel leaves none). Known difference: a nested `ScrollArea` under
+the pointer is not scrolled first.
+
+Bottom hint (`draw_canvas_bottom_hint`, right after the floating controls): content is opt-in per
+tab (`set_bottom_hint(Option<CanvasBottomHint>)` every frame; `None` hides it; only Translation and
+Typing set one, from `canvas.bottom_hint.*` keys with binding labels read from the input registry).
+A row may carry `CanvasHintHelp` (`CanvasHintRow::with_help`): a "?" whose tooltip shows text and/or
+an animation. `draw_hint_rows_grid` switches to three columns (with `min_col_width(0.0)`, the default
+minimum inflates the 14 pt icon column) as soon as ANY row has help; the shortcuts chip shares the
+grid and its rows must stay help-free (it renders inside a tooltip). The overlay is pinned just above
+the horizontal scrollbar (or the inner viewport bottom) and never overlaps it; collapsed = an up
+arrow, expanded slides a panel up. `bottom_hint_collapsed` is seeded by the tab
+(`set_bottom_hint_collapsed`) and read back for the tab's persistence. `scene.canvas_bottom_hint_rect`
+is a hole of the view and touch surfaces.
+
+Ribbon tab body (`draw_ribbon_tab_body`: page counter, zoom row, "show bubbles", bubble opacity):
+the zoom row carries the hover-only shortcuts chip (`canvas.shortcuts_hint.*`, right-aligned with
+`egui::containers::Sides` in `draw_zoom_and_shortcuts_row`; rows = `view.*` action title + CURRENT
+binding label from `input::CanvasLabels`). `Sides` stretches to the full width, which is safe only
+because a dock body has a finite width and the dock re-measures a tab's HEIGHT only
+(`CollapsiblePanel` reports the width it was GIVEN). A row's height is a size request, its width is
+not, so the initial width is derived from the widest row by hand (`CANVAS_RIBBON_TAB_INITIAL_SIZE_PX`).
+
+Pixel grid: `draw_pixel_grid_on_page` applies the canvas threshold
+(`device_pixels_per_source = zoom * pixels_per_point` vs `PIXEL_INSPECTION_MIN_DEVICE_PX`) and
+delegates to the gate-free `pixel_grid` painter in one late overlay pass. The same notion drives
+NEAREST sampling of source tiles, clean overlay and text mask; overlay / text-mask tile draws
+viewport-cull against the visible clip rect.
 */
 
 use super::bubble_aside_ui;

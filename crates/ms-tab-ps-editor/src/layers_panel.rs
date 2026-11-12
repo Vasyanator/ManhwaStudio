@@ -17,6 +17,44 @@ Key functions:
 
 Notes:
 Base rows are selectable but structurally locked (`RowSel::is_base`).
+
+The tree is rebuilt each frame by `tree::build_unified_tree` into an owned snapshot, so the render
+loop can mutate `panel_selection` without borrowing the stack; rasters, texts, surfaces and groups
+share one Z-ordered tree (groups may mix rasters and texts). Multi-select: plain = replace,
+Ctrl/Cmd = toggle, Shift = range (`select_row`). The row context menu groups the selection
+(`GroupOp` -> `apply_group_op` -> `persist_grouping`). Per-row detail (opacity, fx, merge, delete,
+rasterize, ▲▼) lives in the active-layer strip (`draw_active_controls`, keyed on `panel_primary`).
+The body has NO scroll area and no height reserve of its own: the dock draws every body inside a
+bounded `ScrollArea::both` and sizes the panel from the content's measured height.
+Doc-level view facts: group visibility / opacity (`write_group_meta` -> `LayerDoc::set_group_meta`,
+because the typing canvas and export fold the same groups; the eye persists at once, an opacity drag
+writes per value and records ONE step per gesture, `group_opacity_gesture`), the text eye
+(`write_text_visibility`, so a text hidden here is hidden in typing and its export) and group
+collapse (`LayerDoc::set_group_collapsed` via `route_to_doc`, persisted at once, no undo step). The
+two grouping axes stay independent: `Layer.group` / `group_uid` (this tree) vs typing's `layer_idx`
+text groups. Base-layer visibility and opacity are VIEW-ONLY session state (base layers are not doc
+nodes): `apply_panel_actions` writes `Layer::visible` straight onto the stack, no doc route, no
+history step; `draw_composite` honours both.
+
+Active row contract: while a page is loaded `panel_primary` is always `Some` and names an existing
+row. `normalize_panel_primary` is the one enforcer (re-points a `None` / dangling primary at
+`LayerStack::active_id()`, prunes `panel_selection` / `panel_anchor`); it runs at the tail of
+`sync_view_from_doc` (every doc-driven row removal passes there), after the page-load projection in
+`poll_loader` (also when a failed decode made it return early) and after the no-doc removal fallback
+in `apply_panel_actions`. `merge_down` assigns `active_row_sel()` directly, because its `set_active`
+runs after the projection. Highlight = in the multi-selection OR the primary row (`row_is_selected`;
+a page load seeds the primary with an empty selection); a collapsed group header borrows a hidden
+primary member's highlight (`group_row_is_selected`). Base rows: `select_row` makes one a solo
+primary, `selectable_row_order` keeps them out of Shift ranges, `draw_leaf_row` skips the grouping
+menu, `move_band_one` / `apply_group_op` refuse them, and the strip's `RowSel::Base` arm offers only
+name and (view-only) opacity. The primary row is view state: not a history step.
+
+Merge target: `merge_candidates_by_band_z` reserves band Z 0 for `Клин` and shifts rasters up by one;
+`raster_below_uid` picks the visually-below neighbour by unified band Z, not the stack neighbour. The
+bottom-most raster merges INTO `Клин`; `Исходник` is never a target and no base layer is the upper
+participant. `select_active_layer_fully` selects the active layer's footprint (page rect for a
+page-sized layer, transformed quad otherwise; a TEXT primary row uses `PsTextLayer::footprint_polygon`,
+a deformed one the AABB of its control points); clicking a row requests it too.
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */

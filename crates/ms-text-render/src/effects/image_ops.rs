@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/effects/image_ops.rs
+File: crates/ms-text-render/src/effects/image_ops.rs
 
 Purpose:
 Общие image/math helper'ы для post-effects нового рендера typing.

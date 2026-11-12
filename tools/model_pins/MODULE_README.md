@@ -44,6 +44,9 @@ sources.json -> load_sources -> process_source (per kind handler) -> rows + chec
   - `hf_tree_sizes`: `repo`, `revision`, optional `paths` / `allow_patterns`; a `{path: size}`
     listing at the resolved commit, nothing downloaded. `--sizes-out` writes it as a file;
   - `url_manifest`: `base_url` + `path`; downloads `manifest.json` and its `files` list (Surya).
+  `hf_repo` / `hf_tree_sizes` take `"gated": true` for a repository that needs a Hugging Face token:
+  run with `HF_TOKEN` set (an account that accepted the model's terms); without it the source is
+  refused before any request.
   Every source has a unique `id` and a `note` naming the code it was derived from.
 - `make_easyocr_fixture.py`: writes `crates/ms-sysprobe/fixtures/easyocr_scripts.json` (the
   mirror of easyocr's `config.py` tables, the `Reader.__init__` recognizer if-chain and the
@@ -61,6 +64,9 @@ sources.json -> load_sources -> process_source (per kind handler) -> rows + chec
 - **Downloads are untrusted data.** The tool only hashes files and reads zip member bytes; it
   never executes, imports or unpickles them. Remote-supplied relative paths (HF tree, Surya
   manifest) pass `safe_relpath`, so they cannot escape the scratch directory.
+- **The `HF_TOKEN` value never leaves for another host and is never logged.** `open_url` attaches
+  it only to https URLs on exactly `huggingface.co`, as an unredirected header (Hugging Face
+  redirects file bytes to CDN hosts whose signed URLs need none); `Net` keeps it out of `repr`.
 - **The scratch directory must be outside the repository** (`check_scratch` refuses otherwise);
   it holds several GB and is deleted by hand after the run.
 - **A source never aborts the run.** A permanent failure is recorded as `status: "failed"` with

@@ -15,7 +15,7 @@ host, or from the subdomain on a mirror. Page images are recognized by a `/comic
 */
 
 use super::super::html::{collect_anchor_hrefs_containing, extract_html_tags, get_html_attr};
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{
     dedupe_preserve, extract_host, normalize_network_url, path_segments, query_param,
@@ -26,7 +26,7 @@ use super::super::url_util::{
 /// # Errors
 /// Returns `QuickDownloadError` when no comic id can be derived, when the archive lists no
 /// chapters, when a fetch fails, or when the chapter page has no matching images.
-pub(crate) fn comicfury_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn comicfury_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let comic_id = comicfury_id(url).ok_or_else(|| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.comicfury_no_comic_error").to_string(),
         log_message: format!("comicfury url '{url}' has no comic id"),
@@ -37,7 +37,7 @@ pub(crate) fn comicfury_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloa
     } else {
         format!("https://comicfury.com/read/{comic_id}/archive")
     };
-    let html = fetch_text(&archive_url, None)?;
+    let html = fetch_text(http, &archive_url, None)?;
     let chapter_url = if archive_url == url {
         archive_url
     } else {
@@ -50,7 +50,7 @@ pub(crate) fn comicfury_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloa
             })?
     };
 
-    let chapter_html = fetch_text(&chapter_url, None)?;
+    let chapter_html = fetch_text(http, &chapter_url, None)?;
     let mut image_urls = Vec::new();
     for tag in extract_html_tags(&chapter_html) {
         if tag.is_end || !tag.name.eq_ignore_ascii_case("img") {

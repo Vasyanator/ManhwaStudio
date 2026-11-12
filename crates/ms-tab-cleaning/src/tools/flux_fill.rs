@@ -14,11 +14,16 @@ FILE HEADER (cleaning/tools/flux_fill.rs)
 - Прогресс: кадры `progress` несут `step/total/label`.
 - Wire: the `image ++ mask` request blob, the unload call, the strict result-PNG decode and the
   `CallError` mapping are the shared `tools::backend_call` ones; the streaming call stays here.
-- UI: the quant picker and its download block stay visible over the collapsed parameters.
+- UI: the quant picker (with a ✓/«скачать» hint) and its download block stay visible over the
+  «Параметры (FLUX.1 Fill)» section, which is collapsed by default; seam matching (`seamless`,
+  default on) is a toggle.
 - Хранение настроек: отдельный файл `flux_fill_inpaint_settings.json`
-  (см. `config::flux_fill_inpaint_settings_path`).
+  (см. `config::flux_fill_inpaint_settings_path`), loaded and saved on background threads; a test
+  process neither reads nor writes it
+  (`user_data_suppressed_by_tests`).
 */
 use super::base::{CleaningTool, RegionMaskInpaintToolBase, RegionOverlayFrame, StrokePoint};
+use super::region_edit_v2::engine_settings_file::user_data_suppressed_by_tests;
 use crate::input::CleaningLabels;
 use ms_input::{ContextId, InputFrame};
 use ms_backend_ipc as backend_ipc;
@@ -205,7 +210,12 @@ pub struct FluxFillInpaintTool {
     save_rx: Option<Receiver<()>>,
     progress: Arc<Mutex<FluxSharedProgress>>,
     /// Status and download of the quants; the job itself belongs to the job service.
-    downloads: OcrModelDownloadController,
+    ///
+    /// `Some` in the product; `None` in a TEST process (`user_data_suppressed_by_tests`), where a
+    /// real controller reads the Hugging Face token and its probes could adopt — hash and
+    /// mark — the developer's real model files. Without it the quants show their plain names
+    /// and no download block is drawn.
+    downloads: Option<OcrModelDownloadController>,
 }
 
 impl Default for FluxFillInpaintTool {
@@ -220,7 +230,7 @@ impl Default for FluxFillInpaintTool {
             dirty: false,
             save_rx: None,
             progress: Arc::new(Mutex::new(FluxSharedProgress::default())),
-            downloads: OcrModelDownloadController::new(),
+            downloads: (!user_data_suppressed_by_tests()).then(OcrModelDownloadController::new),
         };
         tool.request_settings_load();
         tool
@@ -281,16 +291,19 @@ impl FluxFillInpaintTool {
     /// Per-frame status and job upkeep: the selected bundle gets the full probe (adoption of
     /// files found on disk included), the other quants a status for their dropdown mark.
     fn poll_downloads(&mut self, ctx: &egui::Context) {
+        let Some(downloads) = self.downloads.as_mut() else {
+            return;
+        };
         if let Some(specs) = selected_specs(&self.settings.quant) {
-            self.downloads.probe_unknown(&specs);
+            downloads.probe_unknown(&specs);
         }
         for &quant in Flux1FillQuant::all() {
             let spec = flux1_fill_gguf_spec(quant);
-            if self.downloads.state_for(spec.id) == OcrModelDownloadState::Unknown {
-                self.downloads.request_status(spec);
+            if downloads.state_for(spec.id) == OcrModelDownloadState::Unknown {
+                downloads.request_status(spec);
             }
         }
-        if self.downloads.poll() || self.downloads.is_active() {
+        if downloads.poll() || downloads.is_active() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -433,7 +446,7 @@ impl CleaningTool for FluxFillInpaintTool {
             |ui| {
                 draw_flux_progress_ui(ui, &ui_progress);
                 // Over the collapsed parameters: a run without its files names this button.
-                changed |= draw_flux_model_ui(ui, settings, downloads);
+                changed |= draw_flux_model_ui(ui, settings, downloads.as_mut());
                 egui::CollapsingHeader::new(t!("cleaning.tools.flux.params_heading")).id_salt("cleaning.tools.flux.params_heading")
                     .id_salt("cleaning_flux_params_collapse")
                     .default_open(false)
@@ -468,29 +481,33 @@ impl CleaningTool for FluxFillInpaintTool {
     }
 }
 
-/// The quant picker with each quant's state, and the download block of the selected bundle.
-/// Returns `true` if the selection changed.
-fn draw_flux_model_ui(ui: &mut egui::Ui, settings: &mut FluxSettings, downloads: &mut OcrModelDownloadController) -> bool {
+/// The quant picker with each quant's state, and the download block of the selected bundle
+/// (none without a controller: a test process). Returns `true` if the selection changed.
+fn draw_flux_model_ui(ui: &mut egui::Ui, settings: &mut FluxSettings, downloads: Option<&mut OcrModelDownloadController>) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(t!("cleaning.tools.flux.quant_label"));
-        let label = Flux1FillQuant::from_key(&settings.quant).map_or_else(|| settings.quant.clone(), |quant| quant_label(quant, downloads));
+        let label = Flux1FillQuant::from_key(&settings.quant).map_or_else(|| settings.quant.clone(), |quant| quant_label(quant, downloads.as_deref()));
         WheelComboBox::from_id_salt("cleaning_flux_quant_picker")
             .selected_text(label)
             .show_ui(ui, |ui| {
                 for &quant in Flux1FillQuant::all() {
-                    let item = quant_label(quant, downloads);
+                    let item = quant_label(quant, downloads.as_deref());
                     changed |= ui.selectable_value(&mut settings.quant, quant.wire().to_string(), item).changed();
                 }
             });
     });
     match selected_specs(&settings.quant) {
-        Some(specs) => match draw_ocr_model_download(ui, &downloads.panel_snapshot(&specs)) {
-            ModelDownloadAction::Download => downloads.start_download(&specs),
-            ModelDownloadAction::Verify => downloads.start_verify(&specs),
-            ModelDownloadAction::Cancel => downloads.cancel(),
-            ModelDownloadAction::None => {}
-        },
+        Some(specs) => {
+            if let Some(downloads) = downloads {
+                match draw_ocr_model_download(ui, &downloads.panel_snapshot(&specs)) {
+                    ModelDownloadAction::Download => downloads.start_download(&specs),
+                    ModelDownloadAction::Verify => downloads.start_verify(&specs),
+                    ModelDownloadAction::Cancel => downloads.cancel(),
+                    ModelDownloadAction::None => {}
+                }
+            }
+        }
         None => {
             ui.colored_label(ms_theme::status::ERROR, tf!("cleaning.tools.flux.unknown_quant_error", quant = settings.quant));
         }
@@ -585,9 +602,12 @@ fn draw_flux_params_ui(ui: &mut egui::Ui, settings: &mut FluxSettings) -> bool {
 }
 
 /// A quant dropdown label: "✓" for a quant whose bundle is complete, a download hint while it is
-/// known not to be, the plain token until the probes answer.
-fn quant_label(quant: Flux1FillQuant, downloads: &OcrModelDownloadController) -> String {
-    quant_label_for(quant.wire(), &downloads.panel_snapshot(&flux1_fill_package_specs(quant)).state)
+/// known not to be, the plain token until the probes answer (always, without a controller).
+fn quant_label(quant: Flux1FillQuant, downloads: Option<&OcrModelDownloadController>) -> String {
+    match downloads {
+        Some(downloads) => quant_label_for(quant.wire(), &downloads.panel_snapshot(&flux1_fill_package_specs(quant)).state),
+        None => quant_label_for(quant.wire(), &OcrModelDownloadState::Unknown),
+    }
 }
 
 /// [`quant_label`] over the bundle's aggregated state.
@@ -680,7 +700,14 @@ fn unload_flux() -> Result<(), String> {
     Ok(())
 }
 
+/// Reads the settings file, falling back to the defaults for a missing, unreadable or
+/// unparsable one. A test process reads nothing and gets the defaults
+/// (`user_data_suppressed_by_tests`: the path is the user's real data directory). Runs on
+/// a worker thread.
 fn load_flux_settings() -> FluxSettings {
+    if user_data_suppressed_by_tests() {
+        return FluxSettings::default();
+    }
     let path = config::flux_fill_inpaint_settings_path();
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
@@ -689,7 +716,16 @@ fn load_flux_settings() -> FluxSettings {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
+/// Writes the settings file, creating its directory. A test process writes nothing and answers
+/// `Ok` (`user_data_suppressed_by_tests`). Runs on a worker thread.
+///
+/// # Errors
+/// A user-facing message when the directory cannot be created, the settings cannot be
+/// serialized, or the file cannot be written.
 fn save_flux_settings(settings: &FluxSettings) -> Result<(), String> {
+    if user_data_suppressed_by_tests() {
+        return Ok(());
+    }
     let path = config::flux_fill_inpaint_settings_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -711,6 +747,16 @@ mod tests {
         let tag = ms_i18n::LocaleTag::parse("en").expect("the `en` tag parses");
         ms_i18n::set_locale(&tag).expect("the embedded English catalog installs");
         guard
+    }
+
+    /// A test process builds no download controller (its probes could adopt — hash and mark —
+    /// the developer's real model files); the quants then show their plain names.
+    #[test]
+    fn a_test_process_builds_no_download_controller() {
+        let tool = FluxFillInpaintTool::default();
+        assert!(tool.downloads.is_none(), "no controller in a test process");
+        let quant = Flux1FillQuant::all()[0];
+        assert_eq!(quant_label(quant, None), quant_label_for(quant.wire(), &OcrModelDownloadState::Unknown));
     }
 
     #[test]

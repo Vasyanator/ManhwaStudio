@@ -9,8 +9,11 @@ failures map onto `FetchError` and how the engine resumes over a real connection
 Covered: a mid-body disconnect resumed with `Range` into a 206, 416 with `Content-Range`,
 503 with `Retry-After` (transient), 404 (permanent with its status), connection refused and a
 stalled server (transient, through the per-read timeout), a TLS failure (permanent), a
-cross-origin redirect hop (identity from `X-Linked-Etag`, bearer dropped), and the pure
-classification of ureq errors including the non-exhaustive wildcard.
+cross-origin redirect hop (identity from `X-Linked-Etag`, bearer dropped), the pure
+classification of ureq errors including the non-exhaustive wildcard, and the cancel watch (a
+stalled body of `fetch_part` and a stalled head of `fetch_small` end within 2 s of a cancel,
+`Cancelled`, the `.part` kept; a close-delimited body woken with EOF by the cancel is
+`Cancelled` too, never a short success).
 
 Notes:
 - Loopback only, no network. Every response carries `Connection: close` unless the case is
@@ -279,4 +282,115 @@ fn ureq_errors_classify_with_a_permanent_default() {
     assert!(!transient(ureq::Error::Other("unknown".into())));
     assert_eq!(classify_transport_error(&ureq::Error::StatusCode(503)), FetchError::Transient { detail: "HTTP status 503".to_owned(), retry_after: None });
     assert_eq!(classify_transport_error(&ureq::Error::StatusCode(403)), FetchError::Permanent { detail: "HTTP status 403".to_owned(), status: Some(403) });
+}
+
+/// Sets `cancel` after `delay` on its own thread; the returned handle joins it.
+fn cancel_after(cancel: &std::sync::Arc<AtomicBool>, delay: Duration) -> JoinHandle<()> {
+    let cancel = std::sync::Arc::clone(cancel);
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    })
+}
+
+#[test]
+fn a_cancel_interrupts_a_stalled_body_read_and_keeps_the_part() {
+    let (base, server) = serve(vec![
+        // The head and 10 of 100 bytes, then nothing for 4 s: only the cancel can end the read.
+        Reply::Stall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789".to_vec(), Duration::from_secs(4)),
+    ]);
+    let root = tempfile::Builder::new().prefix("ms-download-ureq-").tempdir_in(std::env::temp_dir()).unwrap_or_else(|err| panic!("temp dir: {err}"));
+    let part = root.path().join("model.bin.part");
+    // The production read timeout: the test proves the cancel, not the timeout, ends the read.
+    let fetcher = UreqFetcher::with_config(FetcherConfig::default());
+    let policy = RetryPolicy { sleep: &no_sleep, ..RetryPolicy::standard() };
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let engine = ResumableFetch { fetcher: &fetcher, retry: &policy, cancel: &cancel, log_tag: "[test]", log_context: "file=model.bin" };
+    let url = format!("{base}/model.bin");
+    let request = PartRequest { url: &url, part: &part, offset: 0, expected_size: Some(100) };
+    let setter = cancel_after(&cancel, Duration::from_millis(300));
+    let started = Instant::now();
+    let result = engine.fetch_part(&request, None, &mut |_| {});
+    let elapsed = started.elapsed();
+    setter.join().unwrap_or_else(|_| panic!("the cancel thread panicked"));
+    assert!(matches!(result, Err(StreamError::Cancelled)), "{result:?}");
+    assert!(elapsed < Duration::from_secs(2), "the cancel must end the stalled read, took {elapsed:?}");
+    assert_eq!(std::fs::read(&part).unwrap_or_else(|err| panic!("read part: {err}")), b"0123456789", "the staged bytes stay");
+    join(server);
+}
+
+#[test]
+fn a_cancel_interrupts_a_stalled_head_of_a_small_fetch() {
+    // Accepts the request and answers nothing.
+    let (base, server) = serve(vec![Reply::Stall(Vec::new(), Duration::from_secs(4))]);
+    let fetcher = UreqFetcher::with_config(FetcherConfig::default());
+    let policy = RetryPolicy { sleep: &no_sleep, ..RetryPolicy::standard() };
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let url = format!("{base}/manifest.json");
+    let request = crate::SmallRequest { url: &url, max_bytes: 1024 };
+    let setter = cancel_after(&cancel, Duration::from_millis(300));
+    let started = Instant::now();
+    let result = crate::fetch_small(&fetcher, &policy, &cancel, &request, "[test]", "file=manifest.json");
+    let elapsed = started.elapsed();
+    setter.join().unwrap_or_else(|_| panic!("the cancel thread panicked"));
+    assert!(matches!(result, Err(crate::DownloadError::Cancelled)), "{result:?}");
+    assert!(elapsed < Duration::from_secs(2), "the cancel must end the stalled request, took {elapsed:?}");
+    join(server);
+}
+
+#[test]
+fn an_uncancelled_download_is_not_slowed_by_the_watch() {
+    let file = body(500);
+    let (base, server) = serve(vec![Reply::Raw(response("HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n", &file))]);
+    let root = tempfile::Builder::new().prefix("ms-download-ureq-").tempdir_in(std::env::temp_dir()).unwrap_or_else(|err| panic!("temp dir: {err}"));
+    let part = root.path().join("model.bin.part");
+    let fetcher = fetcher();
+    let policy = RetryPolicy { sleep: &no_sleep, ..RetryPolicy::standard() };
+    let cancel = AtomicBool::new(false);
+    let engine = ResumableFetch { fetcher: &fetcher, retry: &policy, cancel: &cancel, log_tag: "[test]", log_context: "file=model.bin" };
+    let url = format!("{base}/model.bin");
+    let request = PartRequest { url: &url, part: &part, offset: 0, expected_size: Some(500) };
+    let started = Instant::now();
+    let staged = engine.fetch_part(&request, None, &mut |_| {}).unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(staged, 500);
+    // The watcher is woken at the end, not waited out for a whole poll period.
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+    join(server);
+}
+
+/// ureq's shutdown may wake a blocked read with EOF, which a close-delimited body (no
+/// `Content-Length`, no chunking) cannot tell from its end: a cancel must still be `Cancelled`,
+/// never the partial body as a success.
+#[test]
+fn a_cancel_during_a_close_delimited_body_is_cancelled_not_a_short_success() {
+    let close_delimited = || Reply::Stall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"partial\":".to_vec(), Duration::from_secs(4));
+    let (base, server) = serve(vec![close_delimited(), close_delimited()]);
+    let policy = RetryPolicy { sleep: &no_sleep, ..RetryPolicy::standard() };
+
+    let fetcher = UreqFetcher::with_config(FetcherConfig::default());
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let url = format!("{base}/api.json");
+    let request = crate::SmallRequest { url: &url, max_bytes: 1024 };
+    let setter = cancel_after(&cancel, Duration::from_millis(300));
+    let started = Instant::now();
+    let small = crate::fetch_small(&fetcher, &policy, &cancel, &request, "[test]", "file=api.json");
+    setter.join().unwrap_or_else(|_| panic!("the cancel thread panicked"));
+    assert!(matches!(small, Err(crate::DownloadError::Cancelled)), "{small:?}");
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+
+    // The file engine without a size: also `Cancelled`, the staged bytes kept.
+    let root = tempfile::Builder::new().prefix("ms-download-ureq-").tempdir_in(std::env::temp_dir()).unwrap_or_else(|err| panic!("temp dir: {err}"));
+    let part = root.path().join("api.json.part");
+    let fetcher = UreqFetcher::with_config(FetcherConfig::default());
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let engine = ResumableFetch { fetcher: &fetcher, retry: &policy, cancel: &cancel, log_tag: "[test]", log_context: "file=api.json" };
+    let part_request = PartRequest { url: &url, part: &part, offset: 0, expected_size: None };
+    let setter = cancel_after(&cancel, Duration::from_millis(300));
+    let started = Instant::now();
+    let staged = engine.fetch_part(&part_request, None, &mut |_| {});
+    setter.join().unwrap_or_else(|_| panic!("the cancel thread panicked"));
+    assert!(matches!(staged, Err(StreamError::Cancelled)), "{staged:?}");
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+    assert_eq!(std::fs::read(&part).unwrap_or_else(|err| panic!("read part: {err}")), b"{\"partial\":");
+    join(server);
 }

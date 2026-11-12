@@ -11,6 +11,20 @@ Main responsibilities:
 - Persist user selections in `UserConfig` when available.
 - Detect human-readable device names for CUDA, DirectML, and MiGraphX.
 - Provide CUDA/ROCm diagnostics for the Rust settings tab.
+
+Notes:
+- Every write is `UserConfig.update(mutator)` touching only its own keys (a
+  serialized re-read + write of the on-disk `user_config.json` / `.db` via the
+  root `docstore.py`); automatic fallbacks and the model-limit normalization at
+  startup are best-effort (logged, never abort a query), and the limit is
+  written only when the stored value differs.
+- Large-model limits (`large_models_limits_store(floors)`): a `None` cap
+  removes its key; a retired `General.large_models_keep_policy` is ignored with
+  one INFO log and left in place; floors are delegated to the cache-side store.
+- Defaults and the sentinel `not-selected`: `runtime/MODULE_README.md`
+  ("Device selection").
+- GPU names are read through `wmic` / `powershell` SUBPROCESSES only: no
+  in-process WMI / COM before `import torch` (TheRock #9305).
 """
 
 from __future__ import annotations

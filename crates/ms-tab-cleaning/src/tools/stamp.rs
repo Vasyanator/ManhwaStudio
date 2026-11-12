@@ -6,6 +6,7 @@ FILE HEADER (cleaning/tools/stamp.rs)
   - `StampTool`: состояние UI, режима источника, фонового кэша страниц и активного штриха/прямоугольника.
   - `StampMode`: выбор между папкой `alt_vers` и clone-stamp из текущей страницы.
   - `CurrentImageStampSource`: какой слой текущей страницы используется как источник штампа.
+    Defaults (English): `StampMode::CurrentImage` with `OriginalAndOverlay` («Исходник + клин»).
   - `StampScratch`: временный буфер штриха по видимой области (как у `zamazka`, без спама в модель на каждый move).
   - `SourceLoadRequest/SourceLoadResult`: очередь фоновой загрузки одной текущей alt-страницы.
 - Notes (English, per CLAUDE.md §3):

@@ -28,6 +28,58 @@ Notes:
   `capture_clipboard_events`); they are declared here as fixed, read-only rows only.
 - Every pointer gesture defaults to the LEFT button: right / middle drags no longer move bubbles
   or handles. Menus are the right-button click gestures.
+
+The declared set (scope `Canvas`):
+- Commands `canvas.bubble.undo` (Ctrl+Z), `redo` (Ctrl+Shift+Z / Ctrl+Y), `duplicate` (Ctrl+D), all
+  under `Context(canvas.editable)`; fixed read-only rows `canvas.bubble.{copy,cut,paste}`.
+- Gestures: `canvas.bubble.select` (click) / `menu` (RIGHT click) / `drag` on `canvas.bubble.body`,
+  `canvas.bubble.move` on `.move_handle`, `move_rect` on `.rect`, `resize` on `.handle`,
+  `canvas.image_area.{move_rect,move,move_anchor,resize}` on `canvas.image_rect` /
+  `canvas.image_area` / `.anchor` / `.handle`, `canvas.page.click` (click) / `menu` (RIGHT click) on
+  `canvas.page`. Drags and the page menu need `canvas.editable`; select, the bubble menu and the
+  page click also serve read-only canvases.
+- Target priorities (higher wins among hit candidates): bubble handle 90, image-area handle 85,
+  image-area anchor 84, image area 83, image rect 82, move handle 80, bubble rect 75, bubble body 60
+  (the on-top body AND the aside card: one gesture binds one target), page 10; `view.surface` 0 is
+  the view set's canvas-wide target. A widget passes its candidates with hit flags to
+  `InputFrame::gesture_for` (`CanvasView::drag_hit_among`).
+- Context `canvas.editable` is published while `editable` (`CanvasView::input_contexts`, forwarded
+  by every canvas tab's `StudioTab::input_contexts`). The `view.*` set is gated by no canvas
+  context: every viewer acts only on input focused on ITS view and the zoom commands need a view
+  focus (`Condition::ViewFocus`), so a tab without a viewer (PS editor) keeps those keys. A Typing
+  layer rotates with Ctrl+wheel through its own Sub-scope axis, which shadows `view.zoom`.
+
+How `lib.rs` applies the frame (`apply_input_frame`, before the scene pass):
+- the history commands; the zoom commands at their focus (pointer on this view, else this primary
+  view's centre); the `view.zoom` axis at the pointer, one sample per source (`zoom_axis_factor`:
+  x1.1 per wheel notch, `exp(delta)` for a pinch); the `view.zoom_drag` claim of this view
+  (`ZoomDrag`: followed only from its `Started` frame, horizontal movement, `zoom_drag_factor`, until
+  the button or the zoom modifier is released); `view.pan` (`begin_canvas_frame`:
+  `DragScroll::Always`). Wheel scrolling is off while the zoom modifier is held over the view or a
+  zoom drag runs.
+- View lock (`claim_locks_view`): while any other claim runs on this view (a Cleaning stroke /
+  selection / press action, a Translation OCR or crop rectangle, the Typing create rectangle) no
+  zoom (keys, axis, finger pinch: a pinch pans) and no wheel scrolling apply. One rule for all tabs.
+- Bubble widgets lock (`bubble_widgets_locked`: zoom drag or `view.pan` held): every bubble widget
+  senses hover only, so Space+drag on a bubble pans and no handle resizes during a zoom drag.
+- View surface (`publish_view_surface`, end of `draw`): `ViewId` content-named from the scroll salt
+  (`view_id_for`), rect = canvas rect, holes = the bottom hint, the Hangul window and the scrollbars
+  (no canvas-wide gesture arms over a scrollbar), `capture_layer`, `primary`, the touch owner.
+- Capture area (`draw_capture_area`): a full-canvas `click_and_drag` `Area` raised only while
+  `InputFrame::canvas_wide_armed(view)` and `view.pan` is NOT held (a Space+drag press must reach
+  the `ScrollArea`), so the claimed press reaches no widget. It is `Order::Background` on purpose
+  (`capture_layer_for`): above the central panel's root layer, below dock panels / popups / windows,
+  and code treating a non-background layer under the pointer as occlusion still sees bare canvas.
+  The wheel it hides is replayed by `scene::forward_wheel_hidden_by_capture_layer`.
+- Menus open through the one canvas menu path (`ms_input::touch::context_menu_popup`) from the menu
+  gestures or egui's long touch on a touch hole; a secondary click the menu binding does not own
+  skips the popup for that frame (`CanvasView::bubble_menu_popup` / `page_menu_clicked`).
+- Widget-owned, not bindings: the primary press that selects a bubble at once (on-top body, aside
+  card, the `OnTopFocusMode::Aside` pre-pass), text editing, the card-drag refusal while a widget has
+  keyboard focus, buttons, the ribbon tab widgets, the scrollbars, the bottom-hint arrow and the
+  Hangul keyboard.
+- The canvas exposes no zoom / scroll / drag blocking setters: tab behaviour reaches it only as
+  declared actions, claims, contexts and `CanvasHooks`.
 */
 
 use eframe::egui;

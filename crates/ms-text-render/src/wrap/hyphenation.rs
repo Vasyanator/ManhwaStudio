@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/wrap/hyphenation.rs
+File: crates/ms-text-render/src/wrap/hyphenation.rs
 
 Purpose:
 Runtime-перенос строк горизонтального wrap-ядра: по ширине строки выбирает точку

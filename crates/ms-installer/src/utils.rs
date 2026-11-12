@@ -59,10 +59,9 @@ use ms_config as config;
 use crate::command_runner::{RetryRun, run_command_streaming, run_command_with_retry};
 use crate::python_deps::{
     BASE_DEPENDENCIES, DependencyInstallRequest, ENABLE_PADDLE_CUDA_EXTRA_PACKAGES_INSTALL, PipInstallRunner,
-    PostTorchInstallTarget, TORCH_DEPENDENCIES, constraint_args, freeze_installed_packages,
+    PostTorchInstallTarget, TORCH_DEPENDENCIES, freeze_installed_packages,
     install_missing_static_dependencies, install_static_python_dependencies, install_torch_python_dependencies,
-    missing_dependency_specs, required_dependency_specs, resolve_runtime_pip_runner, resolve_uv_executable,
-    run_pip_install_with_retry, uninstall_conflicting_module_distributions,
+    required_dependency_specs, resolve_runtime_pip_runner, resolve_uv_executable,
 };
 use ms_sysprobe::python_manager;
 use ms_config::version_format::{compare_release_versions, version_core};
@@ -119,8 +118,8 @@ const LINUX_BINARY_ASSET_NAME_X86_64: &str = "manhwastudio_rs";
 const LINUX_BINARY_ASSET_NAME_AARCH64: &str = "manhwastudio_rs_linux_arm64";
 const PYTHON_VERSION_REQUEST: &str = "3.11";
 
-/// Sends a stage + overall progress update (values clamped to 0..=1); a closed channel is
-/// ignored.
+/// Sends a stage + overall progress update (values clamped to 0..=1); a closed channel (window
+/// gone) is ignored.
 pub(super) fn send_progress(
     tx: &mpsc::Sender<InstallEvent>,
     stage_value: f32,
@@ -128,6 +127,8 @@ pub(super) fn send_progress(
     overall_value: f32,
     overall_label: impl Into<String>,
 ) {
+    // `Err` only means the receiving window is gone (closed, which also sets the worker's cancel
+    // flag): nobody is left to show this to, so dropping it is the whole handling.
     let _ = tx.send(InstallEvent::Progress {
         stage_value: stage_value.clamp(0.0, 1.0),
         stage_label: stage_label.into(),
@@ -138,7 +139,16 @@ pub(super) fn send_progress(
 
 /// Sends one installer-console line; a closed channel (window gone) is ignored.
 pub(crate) fn send_console_line(tx: &mpsc::Sender<InstallEvent>, line: impl Into<String>) {
+    // `Err` only means the receiving window is gone (closed, which also sets the worker's cancel
+    // flag): nobody is left to show this to, so dropping it is the whole handling.
     let _ = tx.send(InstallEvent::ConsoleLine(line.into()));
+}
+
+/// Sends the installer window's current-step text; a closed channel (window gone) is ignored.
+pub(crate) fn send_step(tx: &mpsc::Sender<InstallEvent>, text: impl Into<String>) {
+    // `Err` only means the receiving window is gone (closed, which also sets the worker's cancel
+    // flag): nobody is left to show this to, so dropping it is the whole handling.
+    let _ = tx.send(InstallEvent::Step(text.into()));
 }
 
 #[derive(Deserialize)]
@@ -174,6 +184,8 @@ pub struct ExternalUpdateTarget {
     pub executable_path: PathBuf,
 }
 
+/// Sends a stage + overall progress update to the update window (values clamped to 0..=1); a
+/// closed channel (window gone) is ignored.
 fn send_update_progress(
     tx: &mpsc::Sender<UpdateWorkerEvent>,
     stage_value: f32,
@@ -181,6 +193,8 @@ fn send_update_progress(
     overall_value: f32,
     overall_label: impl Into<String>,
 ) {
+    // `Err` only means the receiving window is gone (closed, which also sets the worker's cancel
+    // flag): nobody is left to show this to, so dropping it is the whole handling.
     let _ = tx.send(UpdateWorkerEvent::Progress {
         stage_value: stage_value.clamp(0.0, 1.0),
         stage_label: stage_label.into(),
@@ -191,9 +205,21 @@ fn send_update_progress(
 
 /// Sends one console line to the update window; a closed channel is ignored.
 pub(crate) fn send_update_console_line(tx: &mpsc::Sender<UpdateWorkerEvent>, line: impl Into<String>) {
+    // `Err` only means the receiving window is gone (closed, which also sets the worker's cancel
+    // flag): nobody is left to show this to, so dropping it is the whole handling.
     let _ = tx.send(UpdateWorkerEvent::ConsoleLine(line.into()));
 }
 
+/// Sends the update window's current-step text; a closed channel (window gone) is ignored.
+fn send_update_step(tx: &mpsc::Sender<UpdateWorkerEvent>, text: impl Into<String>) {
+    // `Err` only means the receiving window is gone (closed, which also sets the worker's cancel
+    // flag): nobody is left to show this to, so dropping it is the whole handling.
+    let _ = tx.send(UpdateWorkerEvent::Step(text.into()));
+}
+
+/// Adapts the installer-event steps (`python_deps`, `torch/`, `download.rs`) to the update
+/// window: [`Self::sender`] returns an `InstallEvent` sender whose step, console and progress
+/// events a forwarding thread re-sends as `UpdateWorkerEvent`s on `tx`.
 struct UpdateToInstallEventBridge<'a> {
     tx: &'a mpsc::Sender<UpdateWorkerEvent>,
 }
@@ -207,25 +233,14 @@ impl UpdateToInstallEventBridge<'_> {
             .spawn(move || {
                 while let Ok(event) = install_rx.recv() {
                     match event {
-                        InstallEvent::Step(text) => {
-                            let _ = update_tx.send(UpdateWorkerEvent::Step(text));
-                        }
-                        InstallEvent::ConsoleLine(line) => {
-                            let _ = update_tx.send(UpdateWorkerEvent::ConsoleLine(line));
-                        }
+                        InstallEvent::Step(text) => send_update_step(&update_tx, text),
+                        InstallEvent::ConsoleLine(line) => send_update_console_line(&update_tx, line),
                         InstallEvent::Progress {
                             stage_value,
                             stage_label,
                             overall_value,
                             overall_label,
-                        } => {
-                            let _ = update_tx.send(UpdateWorkerEvent::Progress {
-                                stage_value,
-                                stage_label,
-                                overall_value,
-                                overall_label,
-                            });
-                        }
+                        } => send_update_progress(&update_tx, stage_value, stage_label, overall_value, overall_label),
                         InstallEvent::TorchPreflightReady(_) | InstallEvent::Finished(_) => {}
                     }
                 }
@@ -256,7 +271,7 @@ pub(super) fn run_install_worker(
     let torch_deps_range = alloc_progress_range(&mut progress_cursor, 0.24);
     let windows_post_range = (progress_cursor, 1.0_f32);
 
-    let _ = tx.send(InstallEvent::Step(t!("installer.utils.preparing_dirs_status").to_string()));
+    send_step(tx, t!("installer.utils.preparing_dirs_status"));
     prepare_install_root_dir(&root_dir)?;
     let installer_dir = root_dir.join("installer_files");
     fs::create_dir_all(&installer_dir)
@@ -269,11 +284,11 @@ pub(super) fn run_install_worker(
     let resolved_arch = detect_arch()?;
     let platform = detect_platform()?;
 
-    let _ = tx.send(InstallEvent::Step(tf!("installer.utils.searching_uv_status", platform = platform, resolved_arch = resolved_arch)));
+    send_step(tx, tf!("installer.utils.searching_uv_status", platform = platform, resolved_arch = resolved_arch));
     let asset = fetch_latest_uv_asset(platform, &resolved_arch, cancel)?;
     let archive_path = downloads_dir.join(&asset.name);
 
-    let _ = tx.send(InstallEvent::Step(tf!("installer.utils.downloading_asset_status", asset = asset.name)));
+    send_step(tx, tf!("installer.utils.downloading_asset_status", asset = asset.name));
     download_asset(
         &AssetDownload {
             asset: &asset,
@@ -288,9 +303,7 @@ pub(super) fn run_install_worker(
 
     let uv_dir = installer_dir.join("uv");
     if uv_dir.exists() {
-        let _ = tx.send(InstallEvent::Step(
-            t!("installer.utils.removing_old_uv_status").to_string(),
-        ));
+        send_step(tx, t!("installer.utils.removing_old_uv_status"));
         fs::remove_dir_all(&uv_dir).map_err(|e| {
             tf!("installer.utils.clear_old_uv_folder_error", uv_dir = uv_dir.display(), e = e)
         })?;
@@ -298,9 +311,7 @@ pub(super) fn run_install_worker(
     fs::create_dir_all(&uv_dir)
         .map_err(|e| tf!("installer.utils.create_uv_dir_error", uv_dir = uv_dir.display(), e = e))?;
 
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.extracting_uv_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.extracting_uv_status"));
     extract_archive(
         &archive_path,
         &uv_dir,
@@ -326,7 +337,7 @@ pub(super) fn run_install_worker(
         ("UV_CACHE_DIR", uv_cache_dir_str.as_str()),
     ];
 
-    let _ = tx.send(InstallEvent::Step(tf!("installer.utils.installing_python_status", python_version_request = PYTHON_VERSION_REQUEST)));
+    send_step(tx, tf!("installer.utils.installing_python_status", python_version_request = PYTHON_VERSION_REQUEST));
     run_command_with_retry(
         &uv_exe,
         &root_dir,
@@ -337,18 +348,14 @@ pub(super) fn run_install_worker(
 
     let managed_venv_dir = installer_dir.join("venv");
     if managed_venv_dir.exists() {
-        let _ = tx.send(InstallEvent::Step(
-            t!("installer.utils.removing_old_venv_status").to_string(),
-        ));
+        send_step(tx, t!("installer.utils.removing_old_venv_status"));
         fs::remove_dir_all(&managed_venv_dir).map_err(|e| {
             tf!("installer.utils.clear_old_venv_folder_error", managed_venv_dir = managed_venv_dir.display(), e = e)
         })?;
     }
 
     let managed_venv_dir_str = managed_venv_dir.to_string_lossy().into_owned();
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.creating_venv_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.creating_venv_status"));
     run_command_with_retry(
         &uv_exe,
         &root_dir,
@@ -363,9 +370,7 @@ pub(super) fn run_install_worker(
     )?;
     let python_exe = python_manager::resolve_python_executable_in_dir(&managed_venv_dir)?;
 
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.searching_app_zip_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.searching_app_zip_status"));
     // The archive is verified against the release's `SHA256SUMS` before it is published into
     // `downloads/`, i.e. before it can be extracted (`release.rs`).
     let app_release = fetch_latest_app_release("install-worker", cancel)?;
@@ -374,9 +379,7 @@ pub(super) fn run_install_worker(
     let app_zip_sha256 = app_checksums.pin_for(app_asset)?;
     let app_zip_path = downloads_dir.join(APP_ZIP_ASSET_NAME);
 
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.downloading_app_zip_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.downloading_app_zip_status"));
     download_asset(
         &AssetDownload {
             asset: app_asset,
@@ -399,9 +402,7 @@ pub(super) fn run_install_worker(
         tf!("installer.utils.create_temp_app_extract_error", app_extract_dir = app_extract_dir.display(), e = e)
     })?;
 
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.extracting_app_zip_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.extracting_app_zip_status"));
     extract_archive(
         &app_zip_path,
         &app_extract_dir,
@@ -412,9 +413,7 @@ pub(super) fn run_install_worker(
     )?;
     flatten_single_root_dir(&app_extract_dir)?;
 
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.copying_app_files_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.copying_app_files_status"));
     merge_dir_contents(&app_extract_dir, &root_dir)?;
     write_embedded_app_icon(&root_dir)?;
     copy_launcher_to_install_dir(launcher_exe_path.as_deref(), &root_dir, tx)?;
@@ -429,9 +428,7 @@ pub(super) fn run_install_worker(
         tf!("installer.utils.delete_temp_app_extract_error", app_extract_dir = app_extract_dir.display(), e = e)
     })?;
 
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.installing_base_deps_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.installing_base_deps_status"));
     install_static_python_dependencies(DependencyInstallRequest {
         root_dir: &root_dir,
         pip_runner: &pip_runner,
@@ -535,9 +532,7 @@ pub(super) fn run_environment_repair_worker(
 
     // Only the installer-owned subtree is created here; `prepare_install_root_dir`
     // (root creation + Windows ACL rewrite) belongs to a real install, not a repair.
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.repair.preparing_dirs_status").to_string(),
-    ));
+    send_step(tx, t!("installer.repair.preparing_dirs_status"));
     let installer_dir = root_dir.join("installer_files");
     fs::create_dir_all(&installer_dir)
         .map_err(|e| tf!("installer.utils.create_installer_files_error", e = e))?;
@@ -567,9 +562,7 @@ pub(super) fn run_environment_repair_worker(
     let installed = freeze_installed_packages(&pip_runner, &python_exe, &root_dir, None)?;
     // A repaired environment may already hold a torch: the base installs must keep it too.
     let constraints = write_torch_constraints(&root_dir, &installed)?;
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.installing_base_deps_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.installing_base_deps_status"));
     install_missing_static_dependencies(
         DependencyInstallRequest {
             root_dir: &root_dir,
@@ -707,9 +700,7 @@ fn ensure_repair_python_environment(
     }
 
     let managed_venv_dir = root_dir.join("installer_files").join("venv");
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.creating_new_venv_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.creating_new_venv_status"));
     if managed_venv_dir.exists() {
         // Reached only when NO interpreter resolved anywhere, so this directory is a
         // broken installer-managed leftover. The user's own `venv/` is never here.
@@ -761,19 +752,24 @@ pub(crate) fn run_update_binary_stage(root_dir: PathBuf, tx: &mpsc::Sender<Updat
     let result = run_update_binary_stage_inner(&root_dir, None, tx, cancel);
     match result {
         Ok(UpdateBinaryStageOutcome::RelaunchStarted) => {
+            // `Err`: the update window is gone; the stage's outcome has no one left to inform.
             let _ = tx.send(UpdateWorkerEvent::RelaunchStarted);
         }
         Ok(UpdateBinaryStageOutcome::NoUpdate {
             local_version,
             remote_version,
         }) => {
+            // `Err`: the update window is gone; the stage's outcome has no one left to inform.
             let _ = tx.send(UpdateWorkerEvent::NoUpdate {
                 local_version,
                 remote_version,
             });
         }
         Err(err) => {
-            let _ = tx.send(UpdateWorkerEvent::Finished(Err(err)));
+            // The window shows the failure; when it is gone, keep it in the session log instead.
+            if tx.send(UpdateWorkerEvent::Finished(Err(err.clone()))).is_err() {
+                ms_log::runtime_log::log_warn(format!("[Update] update window gone; the binary stage failed: {err}"));
+            }
         }
     }
 }
@@ -786,19 +782,24 @@ pub(crate) fn run_external_update_binary_stage(
     let result = run_update_binary_stage_inner(&target.root_dir, Some(&target.executable_path), tx, cancel);
     match result {
         Ok(UpdateBinaryStageOutcome::RelaunchStarted) => {
+            // `Err`: the update window is gone; the stage's outcome has no one left to inform.
             let _ = tx.send(UpdateWorkerEvent::RelaunchStarted);
         }
         Ok(UpdateBinaryStageOutcome::NoUpdate {
             local_version,
             remote_version,
         }) => {
+            // `Err`: the update window is gone; the stage's outcome has no one left to inform.
             let _ = tx.send(UpdateWorkerEvent::NoUpdate {
                 local_version,
                 remote_version,
             });
         }
         Err(err) => {
-            let _ = tx.send(UpdateWorkerEvent::Finished(Err(err)));
+            // The window shows the failure; when it is gone, keep it in the session log instead.
+            if tx.send(UpdateWorkerEvent::Finished(Err(err.clone()))).is_err() {
+                ms_log::runtime_log::log_warn(format!("[Update] update window gone; the binary stage (external copy) failed: {err}"));
+            }
         }
     }
 }
@@ -815,11 +816,15 @@ pub(crate) fn run_update_continuation_stage(
 ) {
     match run_update_continuation_stage_inner(&root_dir, own_version, torch_selection, tx, cancel) {
         Ok(UpdateContinuationOutcome::Completed) => {
+            // `Err`: the update window is gone; the stage's outcome has no one left to inform.
             let _ = tx.send(UpdateWorkerEvent::Finished(Ok(())));
         }
         Ok(UpdateContinuationOutcome::WaitingForTorchChoice) => {}
         Err(err) => {
-            let _ = tx.send(UpdateWorkerEvent::Finished(Err(err)));
+            // The window shows the failure; when it is gone, keep it in the session log instead.
+            if tx.send(UpdateWorkerEvent::Finished(Err(err.clone()))).is_err() {
+                ms_log::runtime_log::log_warn(format!("[Update] update window gone; the continuation stage failed: {err}"));
+            }
         }
     }
 }
@@ -858,9 +863,7 @@ fn run_update_binary_stage_inner(
         ),
     );
 
-    let _ = tx.send(UpdateWorkerEvent::Step(
-        t!("installer.utils.checking_latest_release_status").to_string(),
-    ));
+    send_update_step(tx, t!("installer.utils.checking_latest_release_status"));
     send_update_progress(tx, 0.0, t!("installer.common.preparation"), 0.0, t!("installer.utils.stage_update_binary"));
     let release = fetch_latest_app_release("update-binary-stage", cancel)?;
     let remote_version = release.tag.clone();
@@ -876,7 +879,7 @@ fn run_update_binary_stage_inner(
         });
     }
 
-    let _ = tx.send(UpdateWorkerEvent::Step(tf!("installer.utils.version_available_status", remote_version = remote_version)));
+    send_update_step(tx, tf!("installer.utils.version_available_status", remote_version = remote_version));
     // The binary is verified against the release's `SHA256SUMS` before it is published into
     // `downloads/`, i.e. before it can replace the program (`release.rs`).
     let checksums = release.checksums.fetch(cancel)?;
@@ -945,7 +948,7 @@ fn run_update_continuation_stage_inner(
 
     // Resolve this binary's own release BEFORE the environment is touched: if it is not
     // listed (or lacks the archive / `SHA256SUMS`), the stage stops with nothing changed.
-    let _ = tx.send(UpdateWorkerEvent::Step(t!("installer.utils.finding_own_release_status").to_string()));
+    send_update_step(tx, t!("installer.utils.finding_own_release_status"));
     let app_release = fetch_app_release_by_tag(own_version, "update-continuation", cancel)?;
     send_update_console_line(tx, format!("[Update] Program files from release {}", app_release.tag));
 
@@ -1190,9 +1193,7 @@ fn ensure_uv_managed_python_environment(
         && python_manager::resolve_python_executable_in_dir(&managed_venv_dir).is_ok();
 
     if !has_uv_managed_venv {
-        let _ = tx.send(UpdateWorkerEvent::Step(
-            t!("installer.utils.creating_new_venv_status").to_string(),
-        ));
+        send_update_step(tx, t!("installer.utils.creating_new_venv_status"));
         if managed_venv_dir.exists() {
             fs::remove_dir_all(&managed_venv_dir).map_err(|e| {
                 tf!("installer.utils.remove_old_env_error", managed_venv_dir = managed_venv_dir.display(), e = e)
@@ -1279,9 +1280,7 @@ fn ensure_uv_runtime(
         return Ok(uv_exe);
     }
 
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.downloading_uv_for_update_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.downloading_uv_for_update_status"));
     fs::create_dir_all(&uv_dir)
         .map_err(|e| tf!("installer.utils.create_uv_dir_error", uv_dir = uv_dir.display(), e = e))?;
     let downloads_dir = root_dir.join("installer_files").join("downloads");
@@ -1371,6 +1370,8 @@ fn maybe_update_torch(
                 TorchInstallSelection::SkipCpu
             }
             TorchPreflightResult::Choose(prompt) => {
+                // `Err`: the update window is gone, so no choice can be asked; the stage still
+                // returns `WaitingForTorchChoice` and ends.
                 let _ = tx.send(UpdateWorkerEvent::TorchChoiceRequired(prompt));
                 return Ok(UpdateContinuationOutcome::WaitingForTorchChoice);
             }
@@ -1389,6 +1390,18 @@ fn maybe_update_torch(
     Ok(UpdateContinuationOutcome::Completed)
 }
 
+/// The update continuation's dependency step: installs what the environment lacks of
+/// `python_deps::required_dependency_specs(install_type)` through the shared group step
+/// (`python_deps::install_missing_static_dependencies`: `cv2` cleanup, the readiness "missing"
+/// rule, then pip / wheel / setuptools upgrade and one spec per command), in one pass under the
+/// installed torch's constraints file. Its installer events reach the update window through
+/// [`UpdateToInstallEventBridge`]; progress maps onto `overall_range`.
+///
+/// PyTorch itself is not in that list: the update flow refreshes it through the Torch stage
+/// (`maybe_update_torch`), which runs before this step and needs the right wheel index.
+///
+/// # Errors
+/// The failed freeze, constraints file, uninstall or install, or the localized cancel text.
 fn install_missing_dependencies_for_update(
     root_dir: &Path,
     pip_runner: &PipInstallRunner,
@@ -1399,65 +1412,25 @@ fn install_missing_dependencies_for_update(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let installed = freeze_installed_packages(pip_runner, python_exe, root_dir, Some(tx))?;
-    // PyTorch itself is deliberately absent from this list: the update flow installs
-    // or refreshes it through the dedicated Torch stage (`maybe_update_torch`), which
-    // needs the right wheel index.
     let required = required_dependency_specs(install_type);
     // Keep the installed torch (any flavour) through these PyPI installs.
     let constraints = write_torch_constraints(root_dir, &installed)?;
-    let constraint_args = constraint_args(constraints.as_deref());
     let install_tx = UpdateToInstallEventBridge { tx }.sender();
-    // An environment from an older installer may hold `opencv-python` beside the required
-    // headless build: remove the colliding cv2 distributions first, so the pass below
-    // (re)installs the required one into a clean `cv2`.
-    let installed = uninstall_conflicting_module_distributions(
-        pip_runner,
-        python_exe,
-        root_dir,
-        &required,
-        &installed,
-        &install_tx,
-        cancel,
-    )?;
-    let missing = missing_dependency_specs(&required, &installed);
-
-    if missing.is_empty() {
-        send_update_progress(
-            tx,
-            1.0,
-            t!("installer.utils.python_deps_current_status"),
-            overall_range.1,
-            t!("installer.utils.deps_current_status"),
-        );
-        return Ok(());
-    }
-
-    let total = missing.len().max(1) as f32;
-    for (idx, dep) in missing.iter().enumerate() {
-        let start_ratio = idx as f32 / total;
-        let end_ratio = (idx + 1) as f32 / total;
-        let _ = tx.send(UpdateWorkerEvent::Step(tf!("installer.utils.installing_missing_dep_status", dep = dep)));
-        let mut args = vec![*dep];
-        args.extend(constraint_args.iter().map(String::as_str));
-        run_pip_install_with_retry(
+    install_missing_static_dependencies(
+        DependencyInstallRequest {
+            root_dir,
             pip_runner,
             python_exe,
-            root_dir,
-            &args,
-            RetryRun { action_name: &tf!("installer.utils.install_missing_dep_action", dep = dep), attempts: 3, tx: Some(&install_tx), cancel },
-        )?;
-        send_update_progress(
-            tx,
-            end_ratio,
-            tf!("installer.utils.installed_dep_status", dep = dep),
-            lerp(overall_range.0, overall_range.1, end_ratio),
-            tf!("installer.utils.deps_progress", idx = idx + 1, missing = missing.len()),
-        );
-        if start_ratio == 0.0 {
-            send_update_console_line(tx, "[Update] Missing dependencies are being installed");
-        }
-    }
-    Ok(())
+            tx: &install_tx,
+            cancel,
+            label: t!("installer.utils.python_deps_label"),
+            dependencies: &required,
+            constraints: constraints.as_deref(),
+            overall_start: overall_range.0,
+            overall_end: overall_range.1,
+        },
+        &installed,
+    )
 }
 
 /// Downloads `app_release`'s archive (verified against its `SHA256SUMS`) and merges it over
@@ -1469,9 +1442,7 @@ fn download_and_extract_app_archive_for_update(
     overall_range: (f32, f32),
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let _ = tx.send(UpdateWorkerEvent::Step(
-        t!("installer.utils.downloading_app_zip_status").to_string(),
-    ));
+    send_update_step(tx, t!("installer.utils.downloading_app_zip_status"));
     let downloads_dir = root_dir.join("installer_files").join("downloads");
     fs::create_dir_all(&downloads_dir)
         .map_err(|e| tf!("installer.utils.create_downloads_dir_error", downloads_dir = downloads_dir.display(), e = e))?;
@@ -1512,7 +1483,14 @@ fn download_and_extract_app_archive_for_update(
     flatten_single_root_dir(&staging_dir)?;
     remove_staged_platform_binary(&staging_dir)?;
     merge_dir_contents(&staging_dir, root_dir)?;
-    let _ = fs::remove_dir_all(&staging_dir);
+    // The program files are already merged, so a leftover staging tree only wastes disk space;
+    // the next update clears it before extracting. Logged, never fatal.
+    if let Err(err) = fs::remove_dir_all(&staging_dir) {
+        ms_log::runtime_log::log_warn(format!(
+            "[Update] could not remove the extraction staging directory '{}' after the merge: {err}",
+            staging_dir.display()
+        ));
+    }
     send_update_progress(
         tx,
         1.0,
@@ -2062,9 +2040,7 @@ fn finalize_windows_post_install(
         return Ok(());
     }
 
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.windows_integration_setup_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.windows_integration_setup_status"));
     send_progress(
         tx,
         0.10,

@@ -19,6 +19,10 @@ Main responsibilities:
   `runtime.torch_device.clear_torch_cache`, MPS cache left alone).
 
 Notes:
+- Device policy (unlike `flux_fill.py`, the user's choice is honoured): a
+  configured discrete `cuda:<n>` or `cpu` is used as is, a configured
+  integrated GPU is overridden (WARNING) by the largest discrete device, and
+  an unset / plain `cuda` choice takes that device too (CPU when none).
 - `memory_snapshot`, `_clear_torch_cache` and `_resolve_selected_backend_device`
   are all replaced by the test suite through this module object, so every
   consumer in the package reaches them as `hardware.<name>(...)`.

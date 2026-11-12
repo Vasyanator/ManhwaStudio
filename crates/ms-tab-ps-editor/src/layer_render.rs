@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/layer_render.rs
+File: crates/ms-tab-ps-editor/src/layer_render.rs
 
 Purpose:
 GPU-side painting helpers for the PS editor canvas: the per-layer tiled texture cache, and the
@@ -21,7 +21,9 @@ Notes:
 Each grid carries the `TextureOptions` its tiles are uploaded with, driven by the «Сглаживание»
 checkbox of the «PS редактор» tab. Flipping it re-uploads (`set_options` -> `mark_all_dirty`)
 instead of keeping a second handle per tile: this cache is not registered with `memory_manager`,
-so dual handles would be untracked, unevictable GPU memory.
+so dual handles would be untracked, unevictable GPU memory (the canvas' `TextureTile` pattern is
+deliberately not used). Each grid is sized to its layer's own image, not the page (base layers are
+page-sized).
 Tiles are uploaded with a per-frame budget so the initial upload of a tall page is spread across
 frames and never stalls the GUI thread. Drawing maps each tile's image-space rect through the
 `ViewTransform` and tints by the layer opacity. The checkerboard is the studio's

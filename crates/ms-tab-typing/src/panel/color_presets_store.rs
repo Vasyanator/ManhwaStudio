@@ -50,6 +50,35 @@ Notes:
   is literally the same type (`char_table::SnapshotWriter`). It is NOT mirrored
   in one respect: `favorites.rs` quarantines synchronously from its GUI-thread
   `toggle`, which this store must not do.
+
+More contracts:
+- The set is ONE per tab (`TypingTopPanelState::color_presets`, above `create_panel` / `edit_panel`, so
+  the two panels cannot drift or read / write the title document twice). Shape
+  `{ "version": 1, "colors": [[r,g,b,a], …] }` (`config::COLOR_PRESETS_FILE`).
+- Exactly one document state — `Ready` — permits a write; `Loading`, `Quarantining`, `NewerVersion`,
+  `Unreadable` and `QuarantineFailed` refuse the save and log why (replacing an unread document would
+  overwrite the cells it never saw). `NewerVersion` refuses permanently, with a WARN naming the path.
+- `save` only records intent: on `Invalid` it stores a quarantine request and switches to
+  `Quarantining`; the free-`.bad`-name probe (up to 100 `exists`) and the rename run in the
+  `typing-quarantine-color-presets` worker started by `poll`, and the pending change reaches the writer
+  only after the rename is CONFIRMED. Rebinding to another title drops a request not started yet, and a
+  verdict for an unbound target is discarded.
+- Durability is contents-only (same for `char_favorites.json`): no directory fsync (a lost write costs
+  one preset edit). A missing document is not an error and is NOT written: the set starts from the
+  built-in palette (`PresetDefaults::Palette`) and the file appears on the first confirmed cell.
+- The path is pushed once per frame from `TypingTabState::draw` through `facade::set_color_presets_path`
+  (next to `set_project_favorites_path`); the same call drives `poll`, the ONLY place the store starts or
+  finishes disk work; an identical path is a no-op (one read per TITLE change).
+- Drawing: `ColorPresetsBinding` (`panel.rs`) = a per-pass `Option<&mut ColorPresets>` PLUS the collected
+  "a cell was overwritten" verdict; every selector draws through `ColorPresetsBinding::draw_selector`, the
+  single place recording it (a bare option would force ~15 sites to propagate a second return value).
+  `facade::draw_params_tab_body` / `draw_effects_tab_body` create it and call `ColorPresetsStore::save`
+  once after the pass. `None` is legitimate: the Settings-pane effect-defaults editor has no title and
+  passes `ColorPresetsBinding::none()` (stock egui color button).
+- Accepted limitation shared with `char_table/favorites.rs`: the free `*.bad` name is chosen by an
+  `exists` probe and a separate rename, so two instances quarantining one document in the same instant
+  can pick one name and the second replaces the first copy (closing it needs a rename-without-replace
+  primitive `Storage` lacks; the loss is one copy of an already-corrupt file).
 */
 
 use super::char_table::{SnapshotTarget, SnapshotWriter};

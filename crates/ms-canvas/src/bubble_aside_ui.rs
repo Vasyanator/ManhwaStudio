@@ -67,6 +67,38 @@ Notes:
   priorities replace the hand-written "skip the red rect over a handle / area / anchor" guards.
   Left button by default; the primary press-select is widget-owned feedback; every widget senses
   hover only while `bubble_widgets_locked` (zoom drag, pan).
+
+Image bubble (a GROUP of text areas, `RuntimeBubble.text_areas`, persisted in `extra["text_areas"]`
+through `helpers::{parse_image_text_areas, serialize_image_text_areas}`):
+- The red `rect_coords` is the single image-area rectangle (drawn red, movable, 8 resize handles),
+  not a text area. For page-crop bubbles it is the crop region: `crop_rect` is kept equal to it on
+  save and `helpers::image_area_rect_from_bubble` resolves the crop region as the image area, so the
+  canvas owns the only red rect (the translation tab draws no crop overlay of its own).
+- Every text area (area 0 included) is an independent image-space sub-box clamped inside
+  `rect_coords`, with its own anchor (inside its rect), text, resize handles and palette colour
+  (`image_area_palette`, a reverse rainbow from blue). The card side comes from
+  `image_bubble_side_from_areas` (sign of `sum(anchor_u - 0.5)`).
+- Editable card: preview, one framed row block per area (original / description / translation), an
+  "add area" button, then the action row; each area draws its rect, anchor and a link aimed at its
+  block's center. Read-only: one `AsideItem` per area, each an ordinary text-only card placed by its
+  own anchor side.
+- Drag routing (`AsideDragTarget`): a row block moves only its area; the card body outside blocks,
+  or empty space inside the red rect, moves the red rect (areas + anchors follow); an area rect on
+  the page moves that area; an anchor moves only inside its own area.
+
+Hint card (editable): no header, no ORIGINAL field, one `SpellcheckedTextEdit::singleline` bound to
+`Bubble.text` (id salt `("aside_hint", bid)`), an action row with delete only, then the tab-owned
+footer. It registers like the ordinary fields (`note_focused_bubble_text_input` under
+`BubbleTextField::Translation`, since the line lives in the buffer the translation field edits, plus
+`schedule_text_upsert` / `commit_text_upsert_now`). `aside_body_mode` pins hints (like image bubbles)
+to `Full`, and `estimate_aside_body_height` has a matching hint branch: a shape change not mirrored
+there makes the packer reserve a wrong slot height for a frame. A read-only hint (shown in cleaning /
+typing because its checkbox is on) uses the ordinary read-only label path.
+
+Font coverage: every bubble string about to be drawn is offered once per card to
+`ms_widgets::ui_fonts::ensure_covers` (idempotent, one atomic load once settled), which starts the
+background install of the extended `fonts/ui/ext` tier on the first uncovered character. Keep such
+calls to places that draw chapter text.
 */
 
 use super::helpers::{

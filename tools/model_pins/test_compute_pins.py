@@ -7,7 +7,9 @@ injected sleep (budget reset after progress), short bodies, permanent 4xx, 416 o
 part, the Drive interstitial, HF revision/tree resolution with LFS and git-blob cross-checks,
 listing-only pins (``sha_from_tree``, ``hf_tree_sizes``),
 Surya manifest expansion with path-traversal refusal, zip-member md5 cross-checks, GitHub asset
-digest checks, per-source failure isolation and the scratch-inside-repo refusal.
+digest checks, per-source failure isolation, the scratch-inside-repo refusal and the Hugging Face
+token rule (sent only to huggingface.co, never onto a redirect, never logged; a gated source
+without one refused up front).
 
 Run: ``python3 -I -m unittest discover -s tools/model_pins -p 'test_*.py' -v``
 """
@@ -61,10 +63,13 @@ class FakeOpener:
     def __init__(self, script: dict[str, list[Any]]) -> None:
         self.script = {url: list(items) for url, items in script.items()}
         self.requests: list[tuple[str, str | None]] = []
+        #: Per request: URL, ``Authorization`` value, and whether a redirect would copy it.
+        self.auth: list[tuple[str, str | None, bool]] = []
 
     def __call__(self, request: urllib.request.Request, timeout: float) -> FakeResponse:
         url = request.full_url
         self.requests.append((url, request.get_header("Range")))
+        self.auth.append((url, request.get_header("Authorization"), "Authorization" in request.headers))
         queue = self.script.get(url)
         if not queue:
             raise AssertionError(f"unexpected request {url}")
@@ -99,9 +104,9 @@ class Base(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp)
 
-    def ctx(self, script: dict[str, list[Any]]) -> tuple[cp.Context, FakeOpener]:
+    def ctx(self, script: dict[str, list[Any]], hf_token: str | None = None) -> tuple[cp.Context, FakeOpener]:
         opener = FakeOpener(script)
-        net = cp.Net(opener=opener, sleep=self.sleeps.append, policy=cp.RetryPolicy(max_attempts_without_progress=2))
+        net = cp.Net(opener=opener, sleep=self.sleeps.append, policy=cp.RetryPolicy(max_attempts_without_progress=2), hf_token=hf_token)
         return cp.Context(net=net, scratch=self.tmp), opener
 
 
@@ -348,6 +353,65 @@ class SourceTest(Base):
         for source_id in ("a", "b"):
             self.assertEqual(cp.process_source(ctx, {"id": source_id, "kind": "url", "url": url})["status"], "ok")
         self.assertEqual(len(opener.requests), 1)
+
+
+class HfTokenTest(Base):
+    TOKEN = "hf_secret_test_value"
+
+    def _gated_script(self) -> tuple[str, dict[str, list[Any]]]:
+        """A gated ``o/r`` repository with one small file."""
+        cfg = b'{"x": 1}'
+        git = hashlib.sha1(f"blob {len(cfg)}\0".encode() + cfg).hexdigest()
+        commit = "c" * 40
+        h = cp.HF_ENDPOINT
+        return commit, {
+            f"{h}/api/models/o/r/revision/main": [ok(json.dumps({"sha": commit}).encode())],
+            f"{h}/api/models/o/r/tree/{commit}?recursive=1": [ok(json.dumps([{"type": "file", "path": "config.json", "size": len(cfg), "oid": git}]).encode())],
+            f"{h}/o/r/resolve/{commit}/config.json": [ok(cfg)],
+        }
+
+    def test_the_token_goes_only_to_huggingface_and_never_onto_a_redirect(self) -> None:
+        _, script = self._gated_script()
+        other = "https://example.test/x.bin"
+        script[other] = [ok(b"x")]
+        ctx, opener = self.ctx(script, hf_token=self.TOKEN)
+        with self.assertLogs(cp.log, "DEBUG") as logs:
+            res = cp.process_source(ctx, {"id": "g", "kind": "hf_repo", "repo": "o/r", "gated": True, "paths": ["config.json"]})
+            self.assertEqual(cp.process_source(ctx, {"id": "u", "kind": "url", "url": other})["status"], "ok")
+        self.assertEqual(res["status"], "ok", res)
+        hf = [(auth, redirected) for url, auth, redirected in opener.auth if url.startswith(cp.HF_ENDPOINT + "/")]
+        self.assertEqual(len(hf), 3)
+        self.assertTrue(all(auth == f"Bearer {self.TOKEN}" and not redirected for auth, redirected in hf))
+        self.assertEqual([auth for url, auth, _ in opener.auth if url == other], [None])
+        self.assertFalse(any(self.TOKEN in line for line in logs.output))
+        self.assertNotIn(self.TOKEN, repr(ctx.net))
+
+    def test_a_gated_source_without_a_token_is_refused_before_any_request(self) -> None:
+        _, script = self._gated_script()
+        for kind in ("hf_repo", "hf_tree_sizes"):
+            ctx, opener = self.ctx(script)
+            res = cp.process_source(ctx, {"id": "g", "kind": kind, "repo": "o/r", "gated": True, "paths": ["config.json"]})
+            self.assertEqual(res["status"], "failed", res)
+            self.assertIn(cp.HF_TOKEN_ENV, res["error"])
+            self.assertEqual(opener.requests, [])
+
+    def test_an_ungated_source_is_read_without_a_token(self) -> None:
+        _, script = self._gated_script()
+        ctx, opener = self.ctx(script)
+        res = cp.process_source(ctx, {"id": "p", "kind": "hf_repo", "repo": "o/r", "paths": ["config.json"]})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertTrue(all(auth is None for _, auth, _ in opener.auth))
+
+    def test_token_host_rule(self) -> None:
+        self.assertTrue(cp.is_hf_token_url("https://huggingface.co/api/models/o/r"))
+        for url in ("http://huggingface.co/o/r", "https://cdn-lfs.huggingface.co/x", "https://huggingface.co.evil.test/x",
+                    "https://evil.test/huggingface.co/x", "https://api.github.com/x"):
+            self.assertFalse(cp.is_hf_token_url(url), url)
+
+    def test_read_hf_token(self) -> None:
+        self.assertIsNone(cp.read_hf_token({}))
+        self.assertIsNone(cp.read_hf_token({cp.HF_TOKEN_ENV: "  "}))
+        self.assertEqual(cp.read_hf_token({cp.HF_TOKEN_ENV: " t1 \n"}), "t1")
 
 
 class GuardTest(unittest.TestCase):

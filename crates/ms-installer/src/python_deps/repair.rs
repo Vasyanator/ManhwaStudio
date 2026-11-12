@@ -14,8 +14,8 @@ Notes:
 Worker-thread only. The worker takes `&PythonEnvJob` as proof that the environment-job slot is
 held; stopping the AI backend (the maintenance lease) is the caller's duty. It offers no cancel,
 like the Torch upgrade. Installation reuses `install_steps::install_missing_static_dependencies`
-unchanged (cv2 cleanup, strict filter, `-c` constraints), so a repair installs exactly what the
-installer's own repair would for those specs.
+unchanged (cv2 cleanup, the readiness "missing" filter, `-c` constraints), so a repair installs
+exactly what the installer's own repair would for those specs.
 */
 
 use std::path::PathBuf;
@@ -150,7 +150,7 @@ pub fn run_dependency_repair_worker(
             continue;
         }
         // The freeze stays the pre-repair snapshot for the second group: its specs are absent
-        // or out of spec there exactly as in the fresh scan, so the strict filter keeps them.
+        // or out of spec there exactly as in the fresh scan, so the "missing" filter keeps them.
         install_missing_static_dependencies(
             DependencyInstallRequest {
                 root_dir: &root,

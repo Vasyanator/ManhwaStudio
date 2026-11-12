@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/layout/vertical.rs
+File: crates/ms-text-render/src/layout/vertical.rs
 
 Purpose:
 Vertical raster/layout path staged рендера typing.

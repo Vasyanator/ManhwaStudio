@@ -37,7 +37,9 @@ Notes:
   20.6 dB mirrored).
 - numpy, cv2 and torch are imported lazily inside the functions, so importing
   this module stays cheap.
-- `aot.py` keeps its own fit and composite (it predates this module).
+- `aot.py` keeps its own fit and pad (INTER_LINEAR / INTER_NEAREST fit,
+  per-axis reflect pad to >= 128 px); they differ from this module's, so
+  routing AOT here would change its pixels (`test_aot_geometry.py`).
 """
 
 from __future__ import annotations

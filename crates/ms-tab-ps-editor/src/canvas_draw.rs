@@ -21,7 +21,59 @@ Key functions:
   their displayed list, kept together.
 
 Notes:
-A finished brush stroke is committed OUTSIDE the routing gate (see `commit_brush_stroke`).
+A finished brush stroke is committed OUTSIDE the routing gate (see `commit_brush_stroke`): it hangs
+off the tool's stroke-end latch (`BrushTool::take_stroke_finished`), never off
+`input.primary_released`. A release during a middle-button or Space pan arrives on a frame the gate
+diverts, so a commit inside the gate would never run: no undo entry, a `Клин` stroke that never
+reaches `CleanOverlaysModel`, and a raster's pixels riding into the NEXT stroke's commit. Do not move
+it back inside the gate or re-key it on a pointer edge.
+
+Input gate: `canvas_pointer_occluded` = an open popup, or the pointer in one of THIS frame's
+`panel_rects`, or anything above `Order::Background` at the pointer; `draw_canvas` ORs in the active
+tool's `PsTool::captures_canvas_pointer`. It gates `hovered`, hence the wheel, the zoom anchor and
+tool routing. Panning is NOT gated (a pan begun on bare canvas survives crossing a panel), and
+neither is `handle_hotkeys`, so no on-canvas surface can disable undo / redo — nothing that could may
+be added beside it (a whole-canvas block flag would be exactly that mistake). The same
+gate hides the tool's cursor preview: `overlay_pointer` (pure, `raster_ops.rs`) drops the pointer
+when occluded and `PsTool::gesture_in_flight` is false. The in-flight term is asked of the TOOL and
+must never become `input.primary_down`: a press that begins on a panel holds the button too and the
+tools correctly refuse it.
+
+Brush keys and eyedropper are the tab's (a tool never sees an `egui::Context`):
+`brush_shortcuts` decodes every brush key once per frame and forwards it to `BrushTool`, whose
+`hotkey_rows` lists the same keys (edit both together). It is suppressed while a widget holds
+keyboard focus, like `handle_hotkeys`, and it scans the frame's key EVENTS with
+`Modifiers::matches_exact` (`collect_brush_key_actions`) because `[` and `Shift+[` differ while
+`key_pressed` ignores modifiers and `consume_*` ignore an extra Shift. Alt + LEFT is the eyedropper
+(`sample_visible_composite`, which needs `self.bands`); it refuses to sample while
+`PsTool::gesture_in_flight` (Alt pressed mid-stroke), while `BrushTool` stands aside for a whole
+hold that began with Alt down — both guards are needed so a stroke and a sample never share a
+gesture. Tab-level shortcuts (`handle_hotkeys`: tool letters, Ctrl+D, undo / redo, raw input — this
+tab is not input-migrated) sit next to `ps_editor_common_hotkey_rows` so the dispatched and listed
+keys cannot drift.
+
+Tool results: `apply_tool_actions` drains `PsTool::take_actions` from EVERY tool once per frame at
+the end of `draw` (the one site reached every frame; `draw_canvas` returns early with no resident
+page). A request naming a non-resident page is dropped and logged; the rect is CLIPPED to the active
+layer, a wrong-length coverage buffer is refused (never padded); the write goes through
+`commit_pixel_region`, like the brush stroke. `commit_pixel_region` routes by layer kind: `Raster`
+builds `edit_op::raster_pixels_diff` FIRST (the push and the next projection sync `base_image` and
+would erase the "before"), then the doc push records one `RasterPixels` step; `Clean` goes to
+`write_clean_region_to_model`; `Source` does nothing. `ToolOutcome::dirty` becomes
+`TiledTexture::mark_dirty_rect` in layer-local pixels; `sync_render_cache` rebuilds a layer's grid
+when its image size changed.
+
+Pixel inspection is MANUAL here («Сглаживание» / «Сетка пикселей», plain non-persisted bools):
+`layer_texture_options` is the one sampling decision, followed by every layer grid (reconciled
+before the budgeted upload sweep, never inside it) and by text overlays, so a magnified page never
+settles with smoothed text over unsmoothed art; a flip spreads over a few frames at
+`TILE_UPLOAD_BUDGET_PER_FRAME`, which is why `upload_layers` requests repaints. The grid is one late
+overlay pass right after the «Коррекция» pass (same contract as the canvas' grid overlay), and keeps
+the `canvas::pixel_inspection_recommended_for` zoom gate as a cost guard, so the checkbox stays
+enabled and shows nothing until the zoom suffices. It is a PAGE grid: it matches the identity base
+layers' texels, not a rotated / scaled / deformed raster's — accepted, a per-layer grid would need
+non-axis-aligned lines, which `tessellate_path` blurs. `draw_correction_pass` runs between
+`draw_composite` and the grid (`correction/MODULE_README.md`).
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */
@@ -158,8 +210,7 @@ impl PsEditorTabState {
         // It is deliberately narrow: it withholds the wheel, the zoom anchor, the routing to
         // `interact` and the tool's own cursor preview, and NOTHING else — the undo/redo shortcuts
         // live in `handle_hotkeys`, which never consults this gate, so an on-canvas surface can
-        // never disable them (the mistake the cleaning tab's whole-canvas `block_canvas_zoom` flag
-        // makes, `tabs/cleaning/tools/MODULE_README.md`).
+        // never disable them (a whole-canvas block flag would).
         let pointer_occluded = input.hover_pos.is_some_and(|pos| {
             self.canvas_pointer_occluded(ctx, pos)
                 || self.tools[self.active_tool_idx].captures_canvas_pointer(pos)
@@ -1136,9 +1187,14 @@ impl PsEditorTabState {
     /// uses — the two base layers first (they are not bands), then the user rasters in the order,
     /// visibility and group-folded opacity of [`composite_steps`] (the shared ordering owner).
     ///
+    /// Each layer is read as the canvas draws it ([`sample_as_drawn`]): a raster with its own deform
+    /// mesh, or bound to a transformation layer (its materialized warp), through that mesh. The
+    /// per-call cost is one pass over each meshed layer's triangles — it runs on the GUI thread on
+    /// every frame Alt + the primary button is held.
+    ///
     /// TEXT overlays are deliberately NOT sampled: they are drawn by the typing renderer and have
     /// no `Layer` buffer to read. That is an accepted limitation of the brush's Alt+click
-    /// eyedropper, recorded in `tools/MODULE_README.md`.
+    /// eyedropper, recorded in `tools/MODULE_README.md` («Contracts and invariants»).
     ///
     /// Returns the STRAIGHT (un-premultiplied) colour, or `None` when the composite is fully
     /// transparent there — sampling a hole would otherwise set the brush colour to black.
@@ -1167,7 +1223,7 @@ impl PsEditorTabState {
             if opacity <= 0.0 {
                 continue;
             }
-            px = over(scale_premultiplied(sample_layer_world(layer, wx, wy), opacity), px);
+            px = over(scale_premultiplied(sample_as_drawn(layer, wx, wy), opacity), px);
         }
         for (_, step) in raster_plan {
             match step {
@@ -1175,7 +1231,7 @@ impl PsEditorTabState {
                     let Some(layer) = stack.layer(id) else {
                         continue;
                     };
-                    px = over(scale_premultiplied(sample_layer_world(layer, wx, wy), opacity), px);
+                    px = over(scale_premultiplied(sample_as_drawn(layer, wx, wy), opacity), px);
                 }
                 // No text views were passed in, so the plan holds rasters only.
                 PsStep::Text { .. } => {}

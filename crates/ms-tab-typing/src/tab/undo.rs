@@ -29,6 +29,31 @@ Notes:
   sync_overlay_state_into_doc` and `selection_rasters.rs::persist_current_page_rasters`.
 - Text content and parameter edits are NOT in the history (they are renders, not layer edits).
 - `use super::*;` pulls in the parent module's types; methods are `pub(super)` for the siblings.
+
+Recording contract:
+- Recorded (observer style, right after the edit reached the doc): every placement gesture as ONE
+  `Geometry` step — a move session (pointer, nudge hold, finger), an overlay rotation / deform-handle /
+  brush drag, a raster rotation / perspective drag, a scale command, a Ctrl+wheel spin (coalesced: one
+  step after 0.5 s of quiet, before any other record or undo, and at the tab-leave / exit /
+  save-to-project flushes; dropped by DISCARD and when its page went stale meanwhile, so it never lands
+  after a newer step of another tab), raster perspective-mode entry and «Сбросить трансформацию» of both
+  kinds; the eye (`Visibility`), mask clip of overlays and rasters (`MaskClip`), ⬆/⬇ (`ZOrder`), delete
+  and create / duplicate / image import (`NodeLifecycle`, a create after its render landed in the doc).
+  An overlay's `before` is its runtime placement at gesture start (`undo_before` of the move session /
+  drag state); a raster's is the doc's value at the write.
+- Transformation layers: create / delete (`SurfaceLifecycle`), grid, source and source-position edits
+  (`SurfaceGeometry`), name / transform kind (`SurfaceParams`) and the warp switch of a bound layer
+  (`Geometry`) are one step each; a placement of a bound layer carries its binding.
+- Not recorded: text content and render-parameter edits (incl. vector transform, width drags,
+  auto-typing), the image panel's raster transform fields, the automatic clamps.
+- A current projection adopts the new revision after the synchronous push (no re-projection); a stale
+  one re-projects.
+- The gate (`undo_blocker`) refuses — `false` + trace log — while a move session, any drag, a
+  vector-transform session, a transformation-layer editor drag, the layout editor, or a load / save /
+  render job is in flight (the work `maybe_reproject_from_doc_version` backs off for). The «Слои» row
+  is disabled while the mask is edited, like the commands; the layout editor hides the panel body.
+  Before an undo, live text geometry of every current page is reconciled into the doc so the
+  re-projection cannot drop an unrecorded deferred edit.
 */
 
 use super::*;

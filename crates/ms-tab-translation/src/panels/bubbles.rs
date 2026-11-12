@@ -20,6 +20,7 @@ Main flow:
 - `draw_bubbles_panel` -> `BubblesPanelState::draw`: renders controls, applies filters, draws card list.
 - `flush_text_updates`: debounced write-through of text/original text into `CanvasView`; the editor
   stays protected from the older record until the sent text arrived (`SentPanelTexts`).
+  `flush_text_updates_of` sends chosen bubbles' drafts at once (a canvas merge asks for them).
 - `draw_card`: renders one bubble card, queues footer/ImageBubble patches, and exposes card-level context menu actions
   (the card senses clicks behind its widgets; the menu opens on the `translation.bubble_card.menu` gesture).
 - filter/cache helpers: `sync_editor_from_project` (the per-draw follow of `project.bubbles`: editors plus
@@ -443,6 +444,9 @@ pub struct BubblesPanelContext<'a> {
     pub footer_overrides: &'a mut HashMap<i64, BubbleFooterState>,
     pub pending_footer_patches: &'a mut HashMap<i64, Map<String, Value>>,
     pub pending_footer_patch_changed_at: &'a mut HashMap<i64, f64>,
+    /// The footer patches the tab flushed on this frame (the record does not show them yet),
+    /// read by the image controls after the queued patch (see [`image_control_source`]).
+    pub footer_patches_in_flight: &'a HashMap<i64, Map<String, Value>>,
     pub pending_characters_refresh: &'a mut bool,
     pub last_is_known_character: &'a mut bool,
     pub last_character_name: &'a mut String,
@@ -554,24 +558,44 @@ impl BubblesPanelState {
             })
             .collect::<Vec<_>>();
         for bubble_id in ready {
-            self.pending_text_flush_at.remove(&bubble_id);
-            let Some(editor) = self.editor.get(&bubble_id) else {
-                continue;
+            self.send_pending_text(canvas, bubbles, bubble_id, now_s);
+        }
+    }
+
+    /// Sends the texts of `bubble_ids` that still wait for their debounce through `canvas` now,
+    /// exactly as their debounce would ([`Self::flush_text_updates`]); ids without a pending text
+    /// are left alone. A canvas merge calls it (`CanvasHooks::flush_bubble_text_drafts_before_merge`)
+    /// right before it rewrites the bubbles, so a draft becomes part of the merge instead of
+    /// overwriting the merged bubble once its debounce ends.
+    pub fn flush_text_updates_of(&mut self, canvas: &mut CanvasView, bubbles: &[Bubble], bubble_ids: &[i64], now_s: f64) {
+        for bubble_id in bubble_ids {
+            if self.pending_text_flush_at.contains_key(bubble_id) {
+                self.send_pending_text(canvas, bubbles, *bubble_id, now_s);
+            }
+        }
+    }
+
+    /// Ends the debounce of `bubble_id` and writes its editor texts through `canvas`, protecting
+    /// the editor until they arrived ([`SentPanelTexts`], keyed on the record in `bubbles`). A
+    /// write `canvas` refuses (it no longer holds the bubble) is logged and gets no protection.
+    fn send_pending_text(&mut self, canvas: &mut CanvasView, bubbles: &[Bubble], bubble_id: i64, now_s: f64) {
+        self.pending_text_flush_at.remove(&bubble_id);
+        let Some(editor) = self.editor.get(&bubble_id) else {
+            return;
+        };
+        if !canvas.set_bubble_texts_from_panel(bubble_id, Some(editor.text.clone()), Some(editor.original_text.clone()), now_s, true) {
+            ms_log::runtime_log::log_warn(format!("[translation::bubbles_panel] text flush refused: the canvas no longer holds bubble {bubble_id}"));
+            return;
+        }
+        if let Some(record) = bubbles.iter().find(|bubble| bubble.id == bubble_id) {
+            let sent = SentPanelTexts {
+                text: editor.text.clone(),
+                original_text: editor.original_text.clone(),
+                record_text: record.text.clone(),
+                record_original_text: record.original_text.clone(),
+                sent_at_s: now_s,
             };
-            if !canvas.set_bubble_texts_from_panel(bubble_id, Some(editor.text.clone()), Some(editor.original_text.clone()), now_s, true) {
-                ms_log::runtime_log::log_warn(format!("[translation::bubbles_panel] text flush refused: the canvas no longer holds bubble {bubble_id}"));
-                continue;
-            }
-            if let Some(record) = bubbles.iter().find(|bubble| bubble.id == bubble_id) {
-                let sent = SentPanelTexts {
-                    text: editor.text.clone(),
-                    original_text: editor.original_text.clone(),
-                    record_text: record.text.clone(),
-                    record_original_text: record.original_text.clone(),
-                    sent_at_s: now_s,
-                };
-                self.sent_texts.insert(bubble_id, sent);
-            }
+            self.sent_texts.insert(bubble_id, sent);
         }
     }
 
@@ -1231,11 +1255,23 @@ impl BubblesPanelState {
         image_error: &mut Option<String>,
     ) {
         ui.add_space(4.0);
+        // What the controls show is the user's newest edit, not the record: the queued patch, else
+        // the patch flushed on this frame, else the record. Read once, before any control queues.
+        let (shown_source_type, has_crop_rect, shown_crop_page_idx, mut description) = {
+            let queued = panel_ctx.pending_footer_patches.get(&bubble_id);
+            let in_flight = panel_ctx.footer_patches_in_flight.get(&bubble_id);
+            let shown = |key: &str| image_control_source(key, queued, in_flight, &bubble.extra);
+            (
+                bubble_extra_string(shown("image_source_type"), "image_source_type"),
+                shown("crop_rect").contains_key("crop_rect"),
+                bubble_extra_i32(shown("crop_page_idx"), "crop_page_idx", i32::try_from(bubble.img_idx).unwrap_or(0)),
+                bubble_extra_string(shown("description"), "description"),
+            )
+        };
+        // An absent type reads as "external" everywhere (the canvas flush included).
+        let shown_source_type = if shown_source_type.is_empty() { "external".to_string() } else { shown_source_type };
         ui.horizontal_wrapped(|ui| {
-            let mut source_type = bubble_extra_string(&bubble.extra, "image_source_type");
-            if source_type.is_empty() {
-                source_type = "external".to_string();
-            }
+            let mut source_type = shown_source_type.clone();
             WheelComboBox::from_id_salt(("image_bubble_source_type", bubble_id))
                 .selected_text(if source_type == "page_crop" {
                     t!("translation.bubbles.image_source_page_crop")
@@ -1255,7 +1291,10 @@ impl BubblesPanelState {
                         t!("translation.bubbles.image_source_page_crop"),
                     );
                 });
-            if bubble_extra_string(&bubble.extra, "image_source_type") != source_type {
+            // Compared with what was shown (defaulted as above), so only a user choice is queued: a
+            // choice still in its debounce, or the default of a record without the key, queued
+            // again every frame would restart the debounce for good.
+            if shown_source_type != source_type {
                 queue_footer_patch(
                     panel_ctx.pending_footer_patches,
                     panel_ctx.pending_footer_patch_changed_at,
@@ -1264,7 +1303,7 @@ impl BubblesPanelState {
                     Value::String(source_type.clone()),
                     now_s,
                 );
-                if source_type == "page_crop" && !bubble.extra.contains_key("crop_rect") {
+                if source_type == "page_crop" && !has_crop_rect {
                     queue_footer_patch(
                         panel_ctx.pending_footer_patches,
                         panel_ctx.pending_footer_patch_changed_at,
@@ -1309,12 +1348,7 @@ impl BubblesPanelState {
                 }
             } else {
                 ui.label(t!("translation.bubbles.page_field_label"));
-                let mut page_number = bubble_extra_i32(
-                    &bubble.extra,
-                    "crop_page_idx",
-                    i32::try_from(bubble.img_idx).unwrap_or(0),
-                )
-                .saturating_add(1);
+                let mut page_number = shown_crop_page_idx.saturating_add(1);
                 let max_page = i32::try_from(project.pages.len())
                     .unwrap_or(i32::MAX)
                     .max(1);
@@ -1339,7 +1373,6 @@ impl BubblesPanelState {
             }
         });
 
-        let mut description = bubble_extra_string(&bubble.extra, "description");
         if ui
             .add(
                 egui::TextEdit::multiline(&mut description)
@@ -1498,6 +1531,24 @@ impl BubblesPanelState {
     }
 }
 
+/// The map an image-bubble control reads `key` from: the bubble's `queued` footer patch when it
+/// has the key, else its patch flushed on this frame (`in_flight`; the record is a frame behind
+/// the model), else the `record`'s `extra`. Parsing stays with the usual `bubble_extra_*` helpers.
+/// The one read order of the panel card's and the canvas footer's image controls.
+#[must_use]
+pub(crate) fn image_control_source<'a>(
+    key: &str,
+    queued: Option<&'a Map<String, Value>>,
+    in_flight: Option<&'a Map<String, Value>>,
+    record: &'a Map<String, Value>,
+) -> &'a Map<String, Value> {
+    [queued, in_flight]
+        .into_iter()
+        .flatten()
+        .find(|patch| patch.contains_key(key))
+        .unwrap_or(record)
+}
+
 fn queue_footer_patch(
     pending_footer_patches: &mut HashMap<i64, Map<String, Value>>,
     pending_footer_patch_changed_at: &mut HashMap<i64, f64>,
@@ -1606,16 +1657,14 @@ pub(crate) fn image_bubbles_dir(project: &ProjectData) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUBBLES_PANEL_SENT_TEXT_TIMEOUT_SECS, BubbleFooterState, BubblesPanelState, ImageBubbleSave, bubble_footer_state_from_record, copy_image_bubble_file, default_image_crop_rect, keep_footer_override_while_queued, write_image_bubble_png};
-    use crate::panels::composition::tests::{test_project, text_bubble};
+    use super::{BUBBLES_PANEL_SENT_TEXT_TIMEOUT_SECS, BubbleFooterState, BubblesPanelState, ImageBubbleSave, bubble_footer_state_from_record, copy_image_bubble_file, default_image_crop_rect, image_control_source, keep_footer_override_while_queued, write_image_bubble_png};
+    use crate::panels::composition::tests::{TestBubblesModel, test_bubbles_model, test_project, text_bubble};
     use ms_canvas::CanvasView;
-    use ms_models::bubbles_model::{BubblesModel, SharedCanvasSettings};
     use ms_sysprobe::paste_image::ClipboardImage;
     use ms_project::Bubble;
     use serde_json::{Map, Value};
     use std::collections::HashMap;
-    use std::path::Path;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     fn bubble_at(img_u: f32, img_v: f32) -> Bubble {
         Bubble {
@@ -1749,13 +1798,14 @@ mod tests {
         text_bubble(1, 0.5, "source", text)
     }
 
-    /// A canvas holding the bubbles of `bubbles` (documents under `dir`).
-    fn canvas_holding(dir: &Path, bubbles: &[Bubble]) -> CanvasView {
-        let model = BubblesModel::new_with_staging_probe(bubbles.to_vec(), dir.join("bubbles.json"), dir.join("unsaved_bubbles.json"), SharedCanvasSettings::default(), None, false);
+    /// A canvas holding the bubbles of `bubbles`, and the model fixture that must outlive the
+    /// test body (its drop stops the saver and removes the documents' temp directory).
+    fn canvas_holding(bubbles: &[Bubble]) -> (CanvasView, TestBubblesModel) {
+        let model = test_bubbles_model(bubbles.to_vec());
         let mut canvas = CanvasView::default();
-        canvas.set_bubbles_model(Arc::new(Mutex::new(model)));
+        canvas.set_bubbles_model(Arc::clone(&model));
         canvas.sync_shared_models_while_hidden(&test_project(bubbles.to_vec()));
-        canvas
+        (canvas, model)
     }
 
     /// A panel synced from `record` with "typed" in the editor and its debounce over at 0.3 s.
@@ -1781,9 +1831,9 @@ mod tests {
     /// moves the allocation; the arrived record ends the protection.
     #[test]
     fn the_flush_frames_do_not_revert_and_the_arrived_record_ends_the_protection() {
-        let dir = tempfile::tempdir().expect("temp dir");
         let old = translated("old");
-        let mut canvas = canvas_holding(dir.path(), std::slice::from_ref(&old));
+        // Held for its drop: it stops the saver before the temp directory goes.
+        let (mut canvas, _model_guard) = canvas_holding(std::slice::from_ref(&old));
         let mut panel = panel_with_typed_text(&old);
 
         frame(&mut panel, &mut canvas, std::slice::from_ref(&old), 0.3);
@@ -1798,13 +1848,58 @@ mod tests {
         assert_eq!(editor_text(&panel), Some("typed"));
     }
 
+    /// A merge asks for the drafts of its two bubbles inside their debounce: a pending one is
+    /// sent at once (and protected like any flush), an id without one is left alone, and the
+    /// regular flush has nothing left to send over the merged bubble.
+    #[test]
+    fn a_merge_takes_a_draft_still_inside_its_debounce() {
+        let old = translated("old");
+        // Held for its drop: it stops the saver before the temp directory goes.
+        let (mut canvas, _model_guard) = canvas_holding(std::slice::from_ref(&old));
+        let mut panel = panel_with_typed_text(&old);
+
+        panel.flush_text_updates_of(&mut canvas, std::slice::from_ref(&old), &[1, 2], 0.1);
+        assert!(!panel.has_pending_text_updates(), "the draft left the debounce");
+        assert!(panel.has_sent_texts_awaiting_record());
+        assert!(canvas.has_pending_bubble_edits(), "the canvas holds the draft now");
+
+        // The merged record shows next: the editor follows it, and no later flush resends "typed".
+        frame(&mut panel, &mut canvas, &[translated("merged")], 0.3);
+        assert!(!panel.has_sent_texts_awaiting_record());
+        assert!(!panel.has_pending_text_updates());
+        assert_eq!(editor_text(&panel), Some("merged"));
+    }
+
+    /// The image controls show the queued patch first, then the patch flushed on this frame,
+    /// then the record, per key.
+    #[test]
+    fn image_controls_read_the_queued_patch_then_the_flushed_one_then_the_record() {
+        let mut record = Map::new();
+        record.insert("description".to_string(), Value::String("record".to_string()));
+        record.insert("image_source_type".to_string(), Value::String("external".to_string()));
+        let mut queued = Map::new();
+        queued.insert("description".to_string(), Value::String("queued".to_string()));
+        let mut in_flight = Map::new();
+        in_flight.insert("description".to_string(), Value::String("flushed".to_string()));
+        in_flight.insert("image_source_type".to_string(), Value::String("page_crop".to_string()));
+
+        let read = |key: &str, queued: Option<&Map<String, Value>>, in_flight: Option<&Map<String, Value>>| {
+            image_control_source(key, queued, in_flight, &record).get(key).and_then(Value::as_str).map(str::to_string)
+        };
+        assert_eq!(read("description", Some(&queued), Some(&in_flight)).as_deref(), Some("queued"));
+        assert_eq!(read("image_source_type", Some(&queued), Some(&in_flight)).as_deref(), Some("page_crop"), "per key");
+        assert_eq!(read("description", None, Some(&in_flight)).as_deref(), Some("flushed"));
+        assert_eq!(read("description", None, None).as_deref(), Some("record"));
+        assert_eq!(read("crop_rect", Some(&queued), Some(&in_flight)), None, "absent everywhere reads the record");
+    }
+
     /// A record that is neither the sent text nor the one seen at the flush is a newer write
     /// (an undo past the edit, a merge): it wins on the first frame it shows.
     #[test]
     fn a_newer_write_after_the_flush_wins_at_once() {
-        let dir = tempfile::tempdir().expect("temp dir");
         let old = translated("old");
-        let mut canvas = canvas_holding(dir.path(), std::slice::from_ref(&old));
+        // Held for its drop: it stops the saver before the temp directory goes.
+        let (mut canvas, _model_guard) = canvas_holding(std::slice::from_ref(&old));
         let mut panel = panel_with_typed_text(&old);
         frame(&mut panel, &mut canvas, std::slice::from_ref(&old), 0.3);
 
@@ -1817,9 +1912,9 @@ mod tests {
     /// hands it to the record, so neither it nor a write that never lands stays shadowed.
     #[test]
     fn an_undo_to_the_old_record_wins_at_the_timeout() {
-        let dir = tempfile::tempdir().expect("temp dir");
         let old = translated("old");
-        let mut canvas = canvas_holding(dir.path(), std::slice::from_ref(&old));
+        // Held for its drop: it stops the saver before the temp directory goes.
+        let (mut canvas, _model_guard) = canvas_holding(std::slice::from_ref(&old));
         let mut panel = panel_with_typed_text(&old);
         frame(&mut panel, &mut canvas, std::slice::from_ref(&old), 0.3);
 
@@ -1846,9 +1941,9 @@ mod tests {
     /// alone settles it, so a repaint driven by it cannot run on.
     #[test]
     fn a_gone_bubble_ends_the_protection_without_a_panel_draw() {
-        let dir = tempfile::tempdir().expect("temp dir");
         let old = translated("old");
-        let mut canvas = canvas_holding(dir.path(), std::slice::from_ref(&old));
+        // Held for its drop: it stops the saver before the temp directory goes.
+        let (mut canvas, _model_guard) = canvas_holding(std::slice::from_ref(&old));
         let mut panel = panel_with_typed_text(&old);
         panel.flush_text_updates(&mut canvas, std::slice::from_ref(&old), 0.3);
         assert!(panel.has_sent_texts_awaiting_record());

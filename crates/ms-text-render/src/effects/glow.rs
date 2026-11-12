@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/effects/glow.rs
+File: crates/ms-text-render/src/effects/glow.rs
 
 Purpose:
 Glow-based post-effects нового рендера typing.

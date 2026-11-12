@@ -133,19 +133,25 @@ impl LamaEngine {
     /// A disconnected channel keeps the in-memory settings and unblocks saving, so a crashed
     /// loader cannot freeze persistence forever.
     fn poll_settings_load(&mut self) {
+        self.receive_settings_load(None);
+    }
+
+    /// [`Self::poll_settings_load`], blocking at most `wait` for a load still in flight (the
+    /// teardown flush passes `teardown_load_wait`; `None` never blocks). Same edit-wins rule.
+    fn receive_settings_load(&mut self, wait: Option<Duration>) {
         let Some(rx) = self.settings_rx.as_ref() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(settings) => {
+        match take_settings_load(rx, wait, LAMA_LOG_LABEL) {
+            SettingsLoadAnswer::Landed(settings) => {
                 if !self.dirty {
                     self.settings = settings;
                 }
                 self.settings_loaded = true;
                 self.settings_rx = None;
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
+            SettingsLoadAnswer::Pending => {}
+            SettingsLoadAnswer::Lost => {
                 self.settings_loaded = true;
                 self.settings_rx = None;
             }
@@ -360,9 +366,11 @@ impl LamaEngine {
 
 impl AiEngine for LamaEngine {
     /// The value the settings saver still owes, written now on the teardown worker. A settings
-    /// load that landed meanwhile is applied first, so its gate is the real one.
+    /// load still in flight is awaited first while an edit is owed (bounded, the shared
+    /// `teardown_load_wait`) and applied under the edit-wins rule, so its gate is the real one
+    /// and an edit made before it landed is written instead of dropped.
     fn flush_settings_blocking(&mut self) {
-        self.poll_settings_load();
+        self.receive_settings_load(teardown_load_wait(self.dirty));
         self.saver.flush_blocking(SaveGate { dirty: &mut self.dirty, loaded: self.settings_loaded, blocked: false }, &self.settings);
     }
 
@@ -766,6 +774,37 @@ mod tests {
             settings_save_due(engine.dirty, engine.settings_loaded, engine.saver.rx.is_some()),
             "the surviving edit is what gets written next"
         );
+    }
+
+    /// S-129: a teardown that begins before the settings load landed waits for it (bounded),
+    /// keeps the edit made before it (the edit wins) and WRITES that edit — not drops it because
+    /// the saver refuses to write before the load. The load lands only after the flush started.
+    #[test]
+    fn a_teardown_that_beats_the_load_still_writes_the_edit() {
+        static WRITES: std::sync::Mutex<Vec<LamaSettings>> = std::sync::Mutex::new(Vec::new());
+        fn record(settings: &LamaSettings) -> Result<(), String> {
+            WRITES.lock().map_err(|err| err.to_string())?.push(settings.clone());
+            Ok(())
+        }
+        let mut engine = LamaEngine::new();
+        let (tx, rx) = mpsc::channel();
+        engine.settings_rx = Some(rx);
+        engine.settings_loaded = false;
+        engine.dirty = false;
+        engine.saver = SettingsSaver::new(record, "test");
+        engine.settings.inpaint_size = LAMA_INPAINT_SIZE_MIN;
+        engine.note_settings_changed();
+        let from_file = LamaSettings { inpaint_size: LAMA_INPAINT_SIZE_MAX, ..LamaSettings::default() };
+        let late_loader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx.send(from_file).is_ok()
+        });
+        engine.flush_settings_blocking();
+        assert!(late_loader.join().expect("the late loader thread ran"), "the engine still listened for the load");
+        let writes = WRITES.lock().expect("the test log");
+        assert_eq!(writes.len(), 1, "the edit is written once, synchronously, at teardown");
+        assert_eq!(writes[0].inpaint_size, LAMA_INPAINT_SIZE_MIN, "the edit, not the file, is written");
+        assert!(engine.settings_loaded && !engine.dirty, "the load was taken and nothing is owed any more");
     }
 
     /// With nothing edited, the load applies as it always did.

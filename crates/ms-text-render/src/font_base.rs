@@ -33,7 +33,106 @@ Notes:
 Deliberate cost of dropping the system database (`dev-docs/unicode_base_font_plan.md`,
 decision 1): a script that `fonts/ui` does not ship renders as tofu instead of being
 covered by whatever the machine has installed. The fix is to extend `fonts/ui`, never
-to reintroduce `FontSystem::new()`.
+to reintroduce `FontSystem::new()`. Coverage inside the named scripts is also PARTIAL
+by nature: the rare-plane fonts ship what they ship, and the rest of each block stays
+tofu.
+
+Contracts (FONT BASE AND FALLBACK in `MODULE_README.md` is the summary):
+- Tier storage IS the load-on-demand contract. `core`/`bold` are registered as
+  `fontdb::Source::Binary` over the `&'static` bytes `ms-fonts` already holds, so the
+  renderer shares ONE copy with the egui UI. `ext` (~80 MB, 44 files) is registered as
+  `fontdb::Source::File`: fontdb maps such a file only to read its `name` table and
+  drops the mapping at once, and the bytes enter the address space at the first
+  `FontSystem::get_font`. Do not build a custom lazy loader.
+- RESIDENT REUSE: a caller may SELECT a bundled font as its own font (the typing
+  panel's "built-in interface font", `dev-docs/unicode_base_font_plan.md` phase 5).
+  `build_base_database` indexes every resident buffer by its ADDRESS and length
+  (`resident_face_ids`), and `font_registry::load_font_content` adopts the
+  already-registered face instead of loading the bytes a second time (which would put
+  a duplicate `(family, weight, style)` face into every pooled system). Keyed by buffer
+  identity, not content hash, so an unrelated byte-identical file is never rerouted;
+  the loader re-validates each id against the system it loads into, because fontdb ids
+  are database-local (the typing panel's throwaway metric system has its own empty
+  db). No taint check runs on that path: nothing was added.
+- FALLBACK WEIGHT: every face EXCEPT the `bold` tier is registered at
+  `Weight::NORMAL`, whatever its `OS/2` declares (`FALLBACK_FACE_WEIGHT`; such a face
+  is removed and pushed back re-weighted, keeping its position — pinned by
+  `base_face_order_follows_the_registration_order`). cosmic-text admits a candidate
+  into the script and common passes only when `font_weight_diff == 0` (or a variable
+  `wght` axis covers it), and `90-HanaMinB`/`91-HanaMinA` declare 500: as declared they
+  would be unreachable at every normal-weight run AND through the final pass (they are
+  forbidden). Only `bold` keeps its declared weight.
+- `MsFallback` pins the three cosmic-text fallback lists:
+  - `common_fallback` is the whole permitted stack in `NN-` order (`core`, then every
+    non-forbidden `ext` family), so at weight 400 the bundle serves a missing character
+    in OUR order, not in the final pass's, which since cosmic-text 0.17 sorts emoji
+    faces FIRST (pinned by
+    `a_neutral_character_shipped_by_math_and_emoji_resolves_to_math`); on a run shaped
+    at another weight the final pass still decides (accepted residual).
+  - `script_fallback` maps a writing system to the ONE bundled font that serves it
+    (Han/Hiragana/Katakana -> Source Han Sans K, then the rare-plane fonts; Hangul ->
+    Source Han Sans K; Arabic -> Noto Sans Arabic; ...), which keeps on-demand mapping
+    targeted instead of a scan.
+  - `forbidden_fallback` holds the four large rare-CJK fonts (Plangothic P1/P2, HanaMin
+    A/B, ~73 MB together) so the final "try every face" pass never mmaps them; they stay
+    reachable through the script chains only (a non-400 run's variable-`wght` probe maps
+    every file face, forbidden ones included, transiently: ~0.4 ms per attrs set).
+  - The chain is LOCALE-BLIND and the system locale is replaced by a fixed `en-US`.
+- The family names in those tables are matched against the bundled files' `name`
+  tables (a real coupling to `fonts/ui`). A name the resolved stack does not ship is
+  dropped with one warning; `the_shipped_bundle_backs_every_family_the_fallback_tables_name`
+  fails on drift. A script NOT in the table still works as long as a non-forbidden font
+  covers it (it falls through to the common chain), so a new `30-NotoSans<Script>` file
+  in `fonts/ui/ext` needs no code change; naming it only makes the choice precise.
+- A script whose ONLY coverage sits in a FORBIDDEN font is unreachable (tofu, no
+  diagnostic) until `SCRIPT_FAMILIES` names it. Counted off the shipped `cmap` tables,
+  84 537 codepoints in 78 writing systems exist only inside the four forbidden fonts,
+  and every one of those writing systems has an entry (Han and kana through the
+  rare-plane chains, the `91-HanaMinA` group — Runic, Old Turkic, Carian, Lisu, Old
+  Italic, Lycian, Lydian, part of Coptic and Linear B — and the Plangothic group —
+  Tangut, SignWriting, Khitan Small Script, Jurchen, Nushu, Cuneiform, Egyptian
+  Hieroglyphs, Old Hungarian, Glagolitic and ~55 more). A font added to
+  `FORBIDDEN_FAMILIES` must come with the script entries that keep its exclusive
+  coverage reachable; `every_forbidden_only_codepoint_is_reachable_through_a_script_chain`
+  walks the shipped `cmap` tables and fails on the first writing system that loses its
+  chain.
+- A writing system that already had a profile face keeps it FIRST when a rare-plane
+  font is appended (Arabic, Armenian, Balinese, Cyrillic, Devanagari, Ethiopic, Greek,
+  Hebrew, Kannada, Lao, Mongolian, Myanmar, Oriya, Syriac, Tamil, Telugu), so ordinary
+  text is unchanged and only genuinely missing codepoints reach Plangothic; pinned by
+  `appending_a_rare_plane_font_keeps_the_profile_face_first`.
+- Armenian, Greek, Hebrew, Oriya, Jurchen and Proto-Cuneiform (forbidden-only
+  codepoints of Unicode 17) get their rare-plane font through `SCRIPT_TAILS`: the
+  builder puts the whole permitted stack between the script's own face and the tail.
+  The script chain runs BEFORE the common chain, so a tail right after the profile face
+  would capture the run's `Common`/`Inherited` characters (seen: `!?` in Hebrew text
+  moving from `Noto Sans` to `Plangothic P2`); pinned by
+  `a_tail_after_the_permitted_stack_keeps_neutral_characters_where_they_were`.
+- FOUR SCRIPT CLASSES CANNOT BE ADDRESSED AT ALL: cosmic-text derives a run's scripts
+  from its characters and drops `Common`, `Inherited`, `Latin` and `Unknown`
+  (`cosmic-text-0.19.0/src/shape.rs:289-298`), so `script_fallback` is never called
+  with them. Such characters go through the OTHER scripts of their run, or, alone,
+  straight to the common chain and the final pass, neither of which reaches a forbidden
+  font. The bundle has 1 120 `Common`, 355 `Inherited`, 17 `Latin` and 2 370 `Unknown`
+  codepoints only a forbidden font ships; they render beside text of a script whose
+  chain reaches that font and stay tofu alone. Structural, not an omission: the
+  exhaustive guard skips exactly them.
+- Residual at weight 700: the weight-filtered fallback passes cannot reach the 400-weight
+  fallback fonts, so a rare-plane CJK character inside a bold run of a family that ships
+  a real Bold stays tofu (pinned by `the_rare_han_chain_is_reachable_at_the_shaped_weight`);
+  removing it needs bold companions in `fonts/ui`, not matching code.
+
+Test access: the `test_bundle` submodule (test-only) is the only way a test reaches the
+SHIPPED bundle. A cargo test runs with the package root as working directory, so
+`ms_fonts::stack()` never resolves the repository bundle and a test built on
+`new_render_font_system()` silently measures an EMPTY database (that is how "the base
+holds exactly the bundle" once compared 0 with 0). `test_bundle` addresses `fonts/ui`
+through `CARGO_MANIFEST_DIR`, feeds it through the production builders
+(`build_base_database`, `build_fallback_tables`, `MsFallback`), and
+`test_bundle::shaped_glyphs` reports `(glyph_id, family)` per glyph so a reachability
+test can tell "drawn by font X" from `.notdef`. A production-constructor assertion stays
+next to it where it still proves something (an empty database proves nothing scanned
+the OS fonts).
 */
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -456,7 +555,7 @@ static FALLBACK_TABLES: OnceLock<FallbackTables> = OnceLock::new();
 /// today the `examples/text_render_test.rs` example — build their `FontSystem` the way production
 /// does instead of calling `FontSystem::new()` and silently testing against the
 /// operator's installed fonts. Production render code must go through the pool
-/// (`with_leased_font_system`), never through this constructor directly.
+/// (`FontSystemPool::with_leased`), never through this constructor directly.
 #[must_use]
 pub fn new_render_font_system() -> FontSystem {
     FontSystem::new_with_locale_and_db_and_fallback(

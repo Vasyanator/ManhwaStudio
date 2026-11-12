@@ -62,6 +62,11 @@ run its tab bodies) and DEFERRED viewports while none does
 (`PanelDockState::show_idle_sub_windows`): an idle window then repaints only on
 its own events instead of with every main-window frame, and hands its close
 button and geometry over through `window::IdleWindowReport`.
+
+A panic inside a tab body loses that tab's extras for the frame: the take / run /
+put-back around `TabExtras` is not an unwind guard. Harmless only because a GUI
+thread panic is fatal for this application; do not reuse the pattern where
+unwinds are caught.
 */
 
 pub mod cross_window;

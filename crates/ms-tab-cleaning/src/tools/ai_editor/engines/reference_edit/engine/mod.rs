@@ -167,8 +167,9 @@ pub struct ReferenceEditEngine {
     /// existing unmarked tree, all on its own workers; polled every frame by
     /// [`Self::poll_catalog_bundle`].
     ///
-    /// `Some` for the engine the product builds ([`Self::new`]); `None` in a TEST build, where a
-    /// real controller could adopt — hash and mark — the developer's real model files.
+    /// `Some` for the engine the product builds ([`Self::new`]); `None` in a TEST process
+    /// (`user_data_suppressed_by_tests`), where a real controller could adopt — hash and mark —
+    /// the developer's real model files.
     pub(super) downloads: Option<OcrModelDownloadController>,
     /// Says when files on disk may have changed: a catalog job's end, or a store revision move.
     pub(super) catalog_watch: CatalogDiskWatch,
@@ -191,9 +192,9 @@ impl ReferenceEditEngine {
     #[must_use]
     pub(in crate::tools::ai_editor::engines) fn new(desc: &'static EngineDescriptor) -> Self {
         let mut engine = Self::at_rest(desc);
-        // A test build gets no controller: its automatic adoption would hash and mark the
-        // developer's real model files.
-        if !cfg!(test) {
+        // A test process (`user_data_suppressed_by_tests`) gets no controller: its automatic
+        // adoption would hash and mark the developer's real model files.
+        if !user_data_suppressed_by_tests() {
             engine.downloads = Some(OcrModelDownloadController::new());
         }
         engine.request_settings_load();
@@ -275,11 +276,18 @@ impl ReferenceEditEngine {
     /// [`Self::poll_settings_load`] with the capability source of a deferred selection decision
     /// injected (tests pass a fixed snapshot; production reads `AiCaps::current`).
     pub(super) fn poll_settings_load_with(&mut self, caps: impl FnOnce() -> AiCaps) {
+        self.receive_settings_load_with(None, caps);
+    }
+
+    /// [`Self::poll_settings_load_with`], blocking at most `wait` for a load still in flight
+    /// (the teardown flush passes `teardown_load_wait`; `None` never blocks). Same edit-wins
+    /// rule, same deferred selection decision.
+    fn receive_settings_load_with(&mut self, wait: Option<Duration>, caps: impl FnOnce() -> AiCaps) {
         let Some(rx) = self.settings_rx.as_ref() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(load) => {
+        match take_settings_load(rx, wait, self.desc.log_label) {
+            SettingsLoadAnswer::Landed(load) => {
                 self.settings_save_blocked = load.save_blocked();
                 self.settings_problem = load.problem.clone();
                 if !self.dirty {
@@ -291,8 +299,8 @@ impl ReferenceEditEngine {
                 self.settings_loaded = true;
                 self.settings_rx = None;
             }
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
+            SettingsLoadAnswer::Pending => return,
+            SettingsLoadAnswer::Lost => {
                 self.settings_loaded = true;
                 self.settings_rx = None;
                 // The file was never read: the in-memory settings are DEFAULTS, and a switch
@@ -730,9 +738,11 @@ fn same_region_size(a: Option<&OverlayRectPx>, b: Option<&OverlayRectPx>) -> boo
 
 impl AiEngine for ReferenceEditEngine {
     /// The value the shared `SettingsSaver` still owes, written now on the teardown worker. A
-    /// settings load that landed meanwhile is applied first, so its gate is the real one.
+    /// settings load still in flight is awaited first while an edit is owed (bounded, the
+    /// shared `teardown_load_wait`) and applied under the edit-wins rule, so its gate is the real
+    /// one and an edit made before it landed is written instead of dropped.
     fn flush_settings_blocking(&mut self) {
-        self.poll_settings_load();
+        self.receive_settings_load_with(teardown_load_wait(self.dirty), AiCaps::current);
         self.saver.flush_blocking(
             SaveGate { dirty: &mut self.dirty, loaded: self.settings_loaded, blocked: self.settings_save_blocked },
             &self.settings,
@@ -1229,6 +1239,35 @@ mod tests {
         assert_eq!(engine.model_readiness(), RefEditModelReadiness::RootNotAbsolute);
         engine.seed_input.clear();
         assert!(engine.run_block_reason().is_some());
+    }
+
+    /// S-129: a teardown that begins before the settings load landed waits for it (bounded),
+    /// keeps the edit made before it (the edit wins) and WRITES that edit — not drops it because
+    /// the saver refuses to write before the load. The load lands only after the flush started.
+    #[test]
+    fn a_teardown_that_beats_the_load_still_writes_the_edit() {
+        static WRITES: std::sync::Mutex<Vec<RefEditSettings>> = std::sync::Mutex::new(Vec::new());
+        fn record(settings: &RefEditSettings) -> Result<(), String> {
+            WRITES.lock().map_err(|err| err.to_string())?.push(settings.clone());
+            Ok(())
+        }
+        let mut engine = ReferenceEditEngine::at_rest(&FLUX3);
+        let (tx, rx) = mpsc::channel();
+        engine.settings_rx = Some(rx);
+        engine.saver = SettingsSaver::new(record, "test");
+        engine.settings.steps = 5;
+        engine.note_settings_changed();
+        let from_file = RefEditSettingsLoad { settings: RefEditSettings { steps: 30, ..RefEditSettings::default() }, problem: None };
+        let late_loader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx.send(from_file).is_ok()
+        });
+        engine.flush_settings_blocking();
+        assert!(late_loader.join().expect("the late loader thread ran"), "the engine still listened for the load");
+        let writes = WRITES.lock().expect("the test log");
+        assert_eq!(writes.len(), 1, "the edit is written once, synchronously, at teardown");
+        assert_eq!(writes[0].steps, 5, "the edit, not the file, is written");
+        assert!(engine.settings_loaded && !engine.dirty, "the load was taken and nothing is owed any more");
     }
 
     /// A user edit outranks a settings load that lands after it; an untouched engine adopts the

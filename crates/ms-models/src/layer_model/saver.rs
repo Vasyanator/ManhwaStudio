@@ -45,13 +45,44 @@ Key types:
 Key functions:
 - `PageSaveJob::merge_in_place` / `merge_raster_parts` — per-page coalescing.
 - `LayerSaver::shutdown` / `shutdown_discarding` — drain-then-stop vs. drop-queued-then-stop.
-- `LayerSaver::note_action` — reports one save gesture to the gate (called before its enqueue).
+- `LayerSaver::note_action` — reports one save gesture to the gate (called AFTER its enqueue).
 - `worker_loop` (hold / due decision, `next_message` bounded wait) → `run_bucket` (group a pass by manifest) → `run_manifest_pass` (prepare text PNGs,
   apply every job to one transaction, commit once).
 
 Notes:
 The whole point is that `PageSaveJob` carries OWNED `ColorImage`s, not borrows, so the worker can run
 the real `persist::*` write path while the doc is free for the GUI thread.
+
+Contracts:
+- Per drain pass, jobs are grouped by `layers_dir`; per group each job's text PNGs are encoded first
+  (outside the lock; a failure fails only that page's text), then ONE `ManifestTxn` applies every job
+  in the order rasters -> text -> effects -> structural (each job its own rollback unit; a failing or
+  panicking job is rolled back and fails alone), then ONE commit. A text write whose page would come
+  out identical to the page effective on disk (staging page, else the committed page it would be
+  seeded from) and that wrote no text PNG is ELIDED; loader and merge resolve per page, so they see
+  the same page either way.
+- The doc's job builder carries raster pixels only when `pixels_dirty` (bounds a queued job's
+  memory); the sync flush and the PS persist always carry them.
+- Raster merge (`merge_raster_parts`): `removed_uids` is the union minus uids the newer job carries;
+  an earlier DIRTY layer keeps its flag + pixels over a newer clean one; a layer the earlier job
+  carried that the newer one neither carries nor removes is kept, placed before the newer job's
+  layers (the writer's preserved-first tree order), so a coalesced write is byte-identical to the
+  sequential writes. `removed_uids` of a queued raster delete survive coalescing.
+- Effects half: a TARGETED per-raster update (`Vec<EffectsSaveItem>`, latest wins per uid), never a
+  rewrite of the page raster set, and the only path that can express the CLEAR case (empty chain +
+  `display_image: None`); the whole-page raster reconcile skips empty chains.
+- Structural half: APPENDED on coalesce (edits compose), applied inside the transaction WITHOUT the
+  doc lock (lock order stays `MANIFEST_LOCK` -> document lock) and acknowledged as its own
+  `SaveKind::Structural` epoch: a raster ack clears the page's raster `pixels_dirty`, which a
+  pixel-less structural job must never do. `StructuralEdit::Surfaces` is a full page state the doc
+  attaches to its own jobs of a page with surface state.
+- `Barrier` (`barrier_blocking`) waits for every prior job and returns the pages whose LATEST text
+  write failed (raster / effects failures do not revoke text ownership). It runs only in the
+  save-to-project merge worker and at teardown, NEVER on the GUI thread.
+- Autosave hold: before each drain the gate epoch is polled; while holding, the wait is
+  `recv_timeout(min(gate.wait_deadline(), 1 s))`. Every async funnel of the doc (and the PS raw-handle
+  page save through `LayerDoc::note_autosave_action`) reports ONE action AFTER its send;
+  `bump_dirty_epoch` never does.
 */
 
 use ms_thread::{self as thread, JoinHandle};

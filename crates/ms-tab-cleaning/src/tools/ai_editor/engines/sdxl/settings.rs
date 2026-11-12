@@ -10,7 +10,8 @@ this file only writes it, atomically, through the shared `write_settings_json`.
 Main responsibilities:
 - own `SdxlMode` and its wire spelling;
 - own `SdxlSettings` — one full parameter set per mode — and the per-mode defaults;
-- own `SdxlPersisted`, the on-disk document, and read/write it on worker threads;
+- own `SdxlPersisted`, the on-disk document, and read/write it on worker threads (a test
+  process does neither: `user_data_suppressed_by_tests`);
 
 Key structures:
 - `SdxlMode`, `SdxlSettings`, `SdxlPersisted`, `SdxlRunConfig`
@@ -197,9 +198,14 @@ pub(super) struct SdxlRunConfig {
 /// Reads the settings file, falling back to defaults on any error.
 ///
 /// A missing file is the normal first-run case and a corrupt one must not block the tool, so
-/// neither is reported: the engine simply starts from its defaults. Runs on a worker thread.
+/// neither is reported: the engine simply starts from its defaults. A test process reads
+/// nothing and gets the defaults (`user_data_suppressed_by_tests`: the path is the user's
+/// real data directory). Runs on a worker thread.
 #[must_use]
 pub(super) fn load_sdxl_settings() -> SdxlPersisted {
+    if user_data_suppressed_by_tests() {
+        return SdxlPersisted::default();
+    }
     let path = config::sdxl_inpaint_settings_path();
     let Ok(raw) = fs::read_to_string(&path) else {
         return SdxlPersisted::default();
@@ -213,17 +219,18 @@ pub(super) const SDXL_LOG_LABEL: &str = "SDXL Inpaint";
 /// Writes `persisted` to the engine's settings file, replacing it atomically (the shared
 /// `write_settings_json`). Runs on a worker thread (the saver's, or the studio teardown worker).
 ///
-/// A test build of this crate writes NOTHING and answers `Ok(())`, like the FLUX engines'
-/// writers: the path is the user's real data directory, and the saver's teardown flush can
-/// reach this function from any test that leaves a loaded, dirty engine behind (the engines
-/// are built only inside this crate, so `cfg!(test)` covers every test that reaches it).
+/// A test process writes NOTHING and answers `Ok(())`, like every cleaning settings writer
+/// (`user_data_suppressed_by_tests`: this crate's tests, and another crate's test that
+/// armed the latch before building the cleaning tab): the path is the user's real data
+/// directory, and the saver's teardown flush can reach this function from any test that leaves
+/// a loaded, dirty engine behind.
 ///
 /// # Errors
 /// Returns a user-facing message when the data directory cannot be created, when the
 /// document cannot be serialized, or when the write fails.
 pub(super) fn save_sdxl_settings(persisted: &SdxlPersisted) -> Result<(), String> {
-    if cfg!(test) {
-        ms_log::runtime_log::log_info(format!("[cleaning] {SDXL_LOG_LABEL} settings not written: a test build never writes the user's settings file"));
+    if user_data_suppressed_by_tests() {
+        ms_log::runtime_log::log_info(format!("[cleaning] {SDXL_LOG_LABEL} settings not written: a test process never writes the user's settings file"));
         return Ok(());
     }
     write_settings_json(&config::sdxl_inpaint_settings_path(), persisted).map_err(|err| match err {

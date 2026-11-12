@@ -44,6 +44,9 @@ Notes:
   `build_dit_meta`).
 - Where the DiT's bytes live during a run (device, RAM, disk, block by block)
   is the large-model manager's decision; nothing here moves a loaded DiT.
+- A GGUF DiT computes on path `gguf`, which no calibration table measures yet
+  (its forecast says `calibrated: false`). Every GGUF refusal names the format
+  id and the wire field (`format`).
 - GGUF: the names are the BFL state keys verbatim (no name bridge), and
   `convert_dit_tensor` already keeps `uint8` rows as stored and casts the F32
   / BF16 plain tensors to bf16, so the large-model spec loads a GGUF DiT with

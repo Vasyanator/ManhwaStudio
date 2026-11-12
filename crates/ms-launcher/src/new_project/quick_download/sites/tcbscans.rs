@@ -18,7 +18,7 @@ what lets one module serve every mirror.
 */
 
 use super::super::html::{extract_html_tags, get_html_attr};
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{dedupe_preserve, normalize_network_url};
 
@@ -30,8 +30,8 @@ const PAGE_IMAGE_CLASS: &str = "fixed-ratio-content";
 /// # Errors
 /// Returns `QuickDownloadError` when the chapter page cannot be fetched or read, or when it
 /// carries no `fixed-ratio-content` image.
-pub(crate) fn tcbscans_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
-    let html = fetch_text(url, None)?;
+pub(crate) fn tcbscans_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+    let html = fetch_text(http, url, None)?;
     let image_urls = parse_tcbscans_images(&html, url);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

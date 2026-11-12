@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/effects/parse.rs
+File: crates/ms-text-render/src/effects/parse.rs
 
 Purpose:
 Парсинг JSON-конфига effects для нового рендера typing.

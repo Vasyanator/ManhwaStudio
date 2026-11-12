@@ -1,6 +1,6 @@
 //! Tests of the footer character data (`tab/characters.rs`): footer tracking recompute, the
 //! chapter-typed names, the autocomplete base order and its reassembly on roster reloads, the
-//! life of a footer override around its patch.
+//! life of a footer override around its patch, the new-bubble defaults over a queued patch.
 
 use super::{Map, RecentCharacterEntry, TranslationTabState, Value, footer_additional_character_names};
 use super::characters::{
@@ -8,11 +8,10 @@ use super::characters::{
     footer_tracking_should_recompute,
 };
 use crate::panels::bubbles::{BubbleFooterState, footer_no_character, footer_no_characters};
-use crate::panels::composition::tests::test_project;
+use crate::panels::composition::tests::{TestBubblesModel, test_bubbles_model, test_project};
 use ms_canvas::CanvasView;
-use ms_models::bubbles_model::{BubblesModel, SharedCanvasSettings};
+use ms_models::bubbles_model::BubblesModel;
 use ms_project::{Bubble, ProjectData};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -230,12 +229,11 @@ fn a_roster_reload_keeps_the_chapter_collected_names() {
     );
 }
 
-/// A canvas bound to a model of one text bubble #1 named "Ann" (documents under `dir`), and the
-/// project copy the studio would hold of it.
-fn canvas_over_one_bubble(dir: &Path) -> (CanvasView, Arc<Mutex<BubblesModel>>, ProjectData) {
+/// A canvas bound to a model of one text bubble #1 named "Ann" (documents in the fixture's temp
+/// directory, removed after its saver stopped), and the project copy the studio would hold of it.
+fn canvas_over_one_bubble() -> (CanvasView, TestBubblesModel, ProjectData) {
     let bubble = character_bubble(1, Some("text"), "Ann");
-    let model = BubblesModel::new_with_staging_probe(vec![bubble.clone()], dir.join("bubbles.json"), dir.join("unsaved_bubbles.json"), SharedCanvasSettings::default(), None, false);
-    let model = Arc::new(Mutex::new(model));
+    let model = test_bubbles_model(vec![bubble.clone()]);
     let project = test_project(vec![bubble]);
     let mut canvas = CanvasView::default();
     canvas.set_bubbles_model(Arc::clone(&model));
@@ -258,8 +256,7 @@ fn sync_project_copy(project: &mut ProjectData, model: &Mutex<BubblesModel>) {
 /// frame, so a later model change is not shadowed.
 #[test]
 fn a_footer_override_ends_the_frame_after_its_patch_reached_the_model() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let (mut canvas, model, mut project) = canvas_over_one_bubble(dir.path());
+    let (mut canvas, model, mut project) = canvas_over_one_bubble();
     let mut tab = TranslationTabState::default();
     tab.queue_footer_patch(1, "character_name", Value::String("Bob".to_string()), 0.0);
     let edited = BubbleFooterState { bubble_order: 0, is_known_character: true, character_name: "Bob".to_string(), clarification: String::new() };
@@ -277,7 +274,7 @@ fn a_footer_override_ends_the_frame_after_its_patch_reached_the_model() {
     sync_project_copy(&mut project, &model);
     tab.flush_footer_patches(&mut canvas, &project, 10.1);
     assert!(tab.footer_overrides.is_empty());
-    assert!(tab.footer_overrides_in_flight.is_empty());
+    assert!(tab.footer_patches_in_flight.is_empty());
     assert_eq!(tab.footer_state_for(&project.bubbles[0]).character_name, "Bob");
 }
 
@@ -285,8 +282,7 @@ fn a_footer_override_ends_the_frame_after_its_patch_reached_the_model() {
 /// override must end all the same, or it would shadow the record for good.
 #[test]
 fn a_patch_that_wrote_nothing_does_not_leave_its_override_behind() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let (mut canvas, model, project) = canvas_over_one_bubble(dir.path());
+    let (mut canvas, model, project) = canvas_over_one_bubble();
     let revision = model.lock().expect("model lock").revision();
     let mut tab = TranslationTabState::default();
     tab.queue_footer_patch(1, "character_name", Value::String("Ann".to_string()), 0.0);
@@ -302,8 +298,7 @@ fn a_patch_that_wrote_nothing_does_not_leave_its_override_behind() {
 /// An edit queued on the frame of a flush keeps the override: it now bridges the newer patch.
 #[test]
 fn a_newer_patch_keeps_the_override_past_the_flush() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let (mut canvas, model, mut project) = canvas_over_one_bubble(dir.path());
+    let (mut canvas, model, mut project) = canvas_over_one_bubble();
     let mut tab = TranslationTabState::default();
     tab.queue_footer_patch(1, "character_name", Value::String("Bob".to_string()), 0.0);
     let edited = BubbleFooterState { bubble_order: 0, is_known_character: true, character_name: "Bobby".to_string(), clarification: String::new() };
@@ -321,8 +316,7 @@ fn a_newer_patch_keeps_the_override_past_the_flush() {
 /// end it, and it would shadow a later undo (and an order the record does not have).
 #[test]
 fn a_recent_character_rank_leaves_no_override() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let (mut canvas, model, project) = canvas_over_one_bubble(dir.path());
+    let (mut canvas, model, project) = canvas_over_one_bubble();
     let mut tab = TranslationTabState::default();
     tab.last_bubble_order = 9;
     tab.recent_characters.push_back(RecentCharacterEntry { is_known_character: true, character_name: "Bob".to_string(), clarification: String::new() });
@@ -330,4 +324,63 @@ fn a_recent_character_rank_leaves_no_override() {
     assert!(tab.apply_recent_character_rank_to_latest_bubble(&mut canvas, &project, 1));
     assert_eq!(model_character(&model).as_deref(), Some("Bob"));
     assert!(tab.footer_overrides.is_empty());
+}
+
+/// The defaults of a new bubble are MERGED into a footer patch the user queued before the
+/// tracking pass saw the bubble: the queued value wins (patch, override and the "last" values),
+/// the other defaults join it, and the queued debounce stamp stays.
+#[test]
+fn new_bubble_defaults_merge_into_a_queued_patch() {
+    let mut tab = TranslationTabState::default();
+    tab.last_is_known_character = true;
+    tab.last_character_name = "Ann".to_string();
+    tab.last_clarification = "whisper".to_string();
+    tab.queue_footer_patch(5, "character_name", Value::String("Bob".to_string()), 1.5);
+    let mut fresh = character_bubble(5, Some("text"), "");
+    fresh.extra.clear();
+
+    tab.apply_defaults_for_new_bubble(&fresh, true);
+
+    let patch = &tab.pending_footer_patches[&5];
+    assert_eq!(patch.get("character_name").and_then(Value::as_str), Some("Bob"), "the user's value stays");
+    assert_eq!(patch.get("clarification").and_then(Value::as_str), Some("whisper"), "a default joins it");
+    assert_eq!(patch.get("translation_status").and_then(Value::as_str), Some("untranslated"));
+    assert!(patch.contains_key("bubble_order"));
+    assert_eq!(tab.pending_footer_patch_changed_at.get(&5), Some(&1.5), "the queued debounce is kept");
+    assert_eq!(tab.footer_overrides[&5].character_name, "Bob");
+    assert_eq!(tab.last_character_name, "Bob");
+}
+
+/// With nothing queued the defaults form the patch alone and carry no debounce stamp, so they
+/// go out on the next flush.
+#[test]
+fn new_bubble_defaults_alone_have_no_debounce_stamp() {
+    let mut tab = TranslationTabState::default();
+    tab.last_character_name = "Ann".to_string();
+    let mut fresh = character_bubble(6, Some("text"), "");
+    fresh.extra.clear();
+
+    tab.apply_defaults_for_new_bubble(&fresh, true);
+
+    assert_eq!(tab.pending_footer_patches[&6].get("character_name").and_then(Value::as_str), Some("Ann"));
+    assert!(!tab.pending_footer_patch_changed_at.contains_key(&6));
+}
+
+/// The canvas footer's image controls show the queued patch first, then the patch flushed on
+/// this frame, then the record; an absent source type reads as "external".
+#[test]
+fn the_image_footer_shows_the_newest_value() {
+    let mut tab = TranslationTabState::default();
+    let mut record = character_bubble(7, Some("image"), "");
+    record.extra.clear();
+    assert_eq!(tab.image_footer_shown_state(&record), ("external".to_string(), false));
+
+    let mut flushed = Map::new();
+    flushed.insert("image_source_type".to_string(), Value::String("page_crop".to_string()));
+    flushed.insert("crop_rect".to_string(), Value::Array(Vec::new()));
+    tab.footer_patches_in_flight.insert(7, flushed);
+    assert_eq!(tab.image_footer_shown_state(&record), ("page_crop".to_string(), true));
+
+    tab.queue_footer_patch(7, "image_source_type", Value::String("external".to_string()), 1.0);
+    assert_eq!(tab.image_footer_shown_state(&record), ("external".to_string(), true), "the queued choice wins, per key");
 }

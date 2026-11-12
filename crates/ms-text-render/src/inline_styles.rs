@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/inline_styles.rs
+File: crates/ms-text-render/src/inline_styles.rs
 
 Purpose:
 Отдельная подсистема inline-style тегов для staged рендера typing.
@@ -19,6 +19,30 @@ Notes:
   weight/style (`FauxFaceBaseline`) and the style is synthesized geometrically
   at the glyph seam (`pipeline/`, `FauxGlyphStyle`); bare `<b>`/`<i>` keep
   the legacy real-Bold/Italic-face behavior.
+- Faux grammar: `<b=thicken[,sharp|round][,out|both][,expand]>` / `<b=default>` /
+  `<i=slant_deg>` (machine keys `b=`/`i=` take the same payload); bare `<b>`/`<i>` and
+  valueless machine keys keep the real faces.
+- `FauxFaceBaseline::from_registered_face` is threaded from `pipeline/`'s selected face
+  into EVERY `apply_inline_style_to_attrs` call site (rich-text spans, the one
+  `pipeline::hyphen::wrapped_hyphen_attrs`, the `FormulaRenderRequest`), so a global real
+  bold/italic never leaks under faux geometry. A face that declares no weight/style
+  falls back to `Weight::NORMAL`/`Style::Normal`, so a Regular selected face is
+  byte-identical to a hardcoded reset. Why the SELECTED face and not a hardcoded
+  400/upright: the app lists a family's Regular/Bold/Light FILES as separate entries,
+  cosmic-text matches weight EXACTLY (and abandons the family when nothing matches),
+  and a pooled system carries the whole bundled base while the provider registers only
+  the selected file, so any deviation can silently select a bundled fallback font.
+- RESOLUTION ORDER in `apply_inline_style_to_attrs` is BASELINE FIRST: an inline
+  `<font=...>` is resolved first (its family/stretch win, and its own weight/style become
+  the span's effective baseline); only then does `bold` pick `Weight::BOLD` (real) or the
+  baseline weight (faux), and `italic` likewise. Resolving the inline font last would
+  overwrite weight/style and swallow `<b><font=X>..</font></b>`. An inline face that
+  declares no weight/style leaves both attrs and the baseline untouched.
+- SINGLE TAG VOCABULARY: `parse_inline_tag` decides what a `<…>` body means (value- and
+  font-size-dependent), the style parser applies its payload, and
+  `classify_inline_tag_body` exposes the same decision to `wrap/forms/`. Never grow a
+  second dispatch table: the two would drift and restored tags would land next to the
+  wrong words.
 */
 
 use super::font_registry::{InlineFontRegistry, RegisteredFontFace, normalize_inline_font_label};

@@ -33,6 +33,21 @@ Notes:
 - `program_root` is the tests' patch point (through this module object).
 - The source id is always `stock` (D12: FLUX.3 has one encoder model); the
   precision order is the client's (Rust `ms_config`: bf16 > q8_0 > q4_k_m).
+- An entry is the caption's `EncodedText.tokens` `[L, 20480]` bf16 under the
+  tensor `text_tokens`, keyed by the exact (wire-stripped) caption,
+  `max_sequence_length` 4096 (`config.TEXT_MAX_TOKENS`) and the encoder
+  provenance (format = encoder format id, fp8 false); the width filter is the
+  DiT's `in_channels.text`.
+- Encoder identity: sha256 of `text_encoder/config.json`,
+  `chat_template.json` and the sorted (name, size) of the bf16 shards, or the
+  GGUF file's (name, size). An encoder that cannot be identified still runs;
+  its encode is just not remembered (the cache never fails a run).
+- Memory: at most `PROMPT_EMBED_CACHE_ENTRIES` (8) entries and
+  `PROMPT_EMBED_CACHE_BYTES` (512 MiB; the newest entry is kept even above
+  it), per library id (`""` = a request without `prompt_library`: the
+  calibration tool, tests); kept by `unload()`. Every fresh TEXT encode is
+  remembered with the provenance computed before the load; a library read
+  stays in memory, so a file is read once.
 - No legacy format exists: a container that is not v2 is refused on import.
 """
 

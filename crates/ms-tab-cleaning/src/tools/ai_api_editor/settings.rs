@@ -15,7 +15,6 @@ Key structures:
 
 Key functions:
 - `load_api_edit_settings()`, `save_api_edit_settings()`
-- `suppress_settings_persistence_for_tests()`: the test-only door that arms the sticky latch
 - `ApiEditSettings::{capture, selection}`: the bridge to the engine's live state
 
 Notes:
@@ -25,19 +24,17 @@ or newer file is skipped, never mapped onto another provider. A document of an e
 still carry `dilate_px` / `feather_px` (the removed «Вклейка в страницу» blend): unknown keys are
 ignored on load (no `deny_unknown_fields`) and dropped by the next save; their values are not
 carried over into the host's post-processing.
-The file IO runs on worker threads only, and a test process never writes the file (the file is
-the user's): `save_api_edit_settings` refuses under `cfg!(test)` OR once the sticky test latch
-is armed (`persistence_suppressed_by_tests`, the pattern of
-`ms-tab-typing/src/panel/font_settings_store.rs`).
+The file IO runs on worker threads only, and a test process neither reads nor writes the file
+(the file is the user's): both functions ask the cleaning crate's one test-process latch,
+`engine_settings_file::user_data_suppressed_by_tests`.
 */
 
-use crate::tools::region_edit_v2::engine_settings_file::{SettingsWriteError, write_settings_json};
+use crate::tools::region_edit_v2::engine_settings_file::{SettingsWriteError, user_data_suppressed_by_tests, write_settings_json};
 use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count};
 use ms_ai_api::image_edit::{ImageEditProvider, ImageEditSelection, ProviderChoice};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Current format version written to the file. Read back only for diagnostics: every field is
 /// `#[serde(default)]`, so an older or partial document loads with defaults for what it lacks.
@@ -131,9 +128,14 @@ impl ApiEditSettings {
 
 /// Reads the settings file. A missing file is the first-run case and yields the defaults
 /// silently; an unreadable or malformed one yields the defaults and a warning in the log (the
-/// next user edit then replaces it). Runs on a worker thread.
+/// next user edit then replaces it). A test process reads nothing and gets the defaults
+/// (`user_data_suppressed_by_tests`: the path is the user's real data directory). Runs on
+/// a worker thread.
 #[must_use]
 pub(super) fn load_api_edit_settings() -> ApiEditSettings {
+    if user_data_suppressed_by_tests() {
+        return ApiEditSettings::default();
+    }
     let path = ms_config::ai_api_edit_settings_path();
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
@@ -152,48 +154,20 @@ pub(super) fn load_api_edit_settings() -> ApiEditSettings {
     }
 }
 
-/// `true` once this process has been identified as a TEST process; never cleared.
-///
-/// Why a runtime latch and not `cfg!(test)` alone: `cfg!(test)` holds only while THIS crate is
-/// its own test target. Another crate's test binary (the app's, which builds the cleaning tab
-/// and with it this tool) links this crate as a plain dependency, where `cfg!(test)` is false
-/// and a save would write the developer's real settings file. A `test-support` feature gate on
-/// the save itself would not do either: `cargo build --all-targets` unifies dev-dependency
-/// features into the runnable binary, which would then silently stop saving. So the feature
-/// only exposes the door (`suppress_settings_persistence_for_tests`), and the door arms this
-/// latch at runtime.
-static TEST_PROCESS_LATCH: AtomicBool = AtomicBool::new(false);
-
-/// Marks this process as a test process: from now on the cloud-edit tool never writes its
-/// settings file. Sticky. For tests only: this crate's own (`cfg(test)`) and, through the
-/// `test-support` feature enabled from a `[dev-dependencies]` entry, any other crate's test
-/// that builds the cleaning tab.
-#[cfg(any(test, feature = "test-support"))]
-pub fn suppress_settings_persistence_for_tests() {
-    TEST_PROCESS_LATCH.store(true, Ordering::Release);
-}
-
-/// Whether the settings file must not be written because this process runs tests:
-/// `cfg!(test)` for this crate's own tests, the latch for every other crate's.
-#[must_use]
-fn persistence_suppressed_by_tests() -> bool {
-    cfg!(test) || TEST_PROCESS_LATCH.load(Ordering::Acquire)
-}
-
 /// Names this engine in the shared settings saver's log lines.
 pub(super) const API_EDIT_LOG_LABEL: &str = "cloud image edit (API)";
 
 /// Writes `settings` to the settings file, replacing it atomically (the shared
 /// `write_settings_json`). Runs on a worker thread (the saver's, or the studio teardown
-/// worker). A test process writes nothing (`persistence_suppressed_by_tests`): the path is the
-/// user's real data directory.
+/// worker). A test process writes nothing (`user_data_suppressed_by_tests`): the path is
+/// the user's real data directory.
 ///
 /// # Errors
 /// A technical description naming the failed step and the path. It is only LOGGED (by the
 /// saver), never shown in the panel, so it is not localized (`dev-docs/i18n_exclusions.md`:
 /// log text).
 pub(super) fn save_api_edit_settings(settings: &ApiEditSettings) -> Result<(), String> {
-    if persistence_suppressed_by_tests() {
+    if user_data_suppressed_by_tests() {
         return Ok(());
     }
     let path = ms_config::ai_api_edit_settings_path();
@@ -278,14 +252,5 @@ mod tests {
         assert!(save_api_edit_settings(&ApiEditSettings::default()).is_ok());
         let after = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
         assert_eq!(before, after);
-    }
-
-    /// The test-only door arms the sticky latch that suppresses saving in a test binary where
-    /// `cfg!(test)` is false (another crate's).
-    #[test]
-    fn the_test_door_arms_the_sticky_latch() {
-        suppress_settings_persistence_for_tests();
-        assert!(TEST_PROCESS_LATCH.load(Ordering::Acquire));
-        assert!(persistence_suppressed_by_tests());
     }
 }

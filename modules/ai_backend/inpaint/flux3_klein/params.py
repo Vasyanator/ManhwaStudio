@@ -254,7 +254,13 @@ def _is_int(value: object) -> bool:
 
 
 def default_seed(caption: str) -> int:
-    """The reference's deterministic seed for `caption`: sha256 of its UTF-8 bytes mod 2**32."""
+    """The reference's deterministic seed for `caption`: sha256 of its UTF-8 bytes mod 2**32.
+
+    The service-level default for a `Flux3Request` without a seed, kept for parity
+    with the reference `generate.py` (the golden and characterization tests rely on
+    it). The app's region editor never reaches it: `region.py` always sends a seed,
+    drawing a random one for a wire `seed: null` and echoing it in the answer.
+    """
     return int(hashlib.sha256(caption.encode("utf-8")).hexdigest(), 16) % 2**32
 
 

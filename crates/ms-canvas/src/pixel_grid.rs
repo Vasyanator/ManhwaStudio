@@ -29,7 +29,9 @@ Two properties must survive any edit here:
   `MIN_ZOOM` over a tall webtoon page an unbounded version emits ~80 000 segments per frame.
 - Lines are emitted with `Painter::line_segment` only. `epaint` snaps a line SEGMENT to the physical
   pixel grid (`tessellate_line_segment`), while a polyline / `Shape::closed_line` goes through
-  `tessellate_path` and blurs (`src/tabs/ps_editor/tools/MODULE_README.md`).
+  `tessellate_path` and blurs (`crates/ms-tab-ps-editor/src/tools/MODULE_README.md`).
+- `pub mod` because `ms-tab-ps-editor` paints the same grid from its own viewport; anything else
+  that magnifies page pixels reuses `draw_pixel_grid` rather than growing a second grid.
 */
 
 use eframe::egui;

@@ -2,11 +2,11 @@
 File: crates/ms-canvas/src/view_transform.rs
 
 Purpose:
-Shadow-only world<->screen affine transform for the canvas. It captures the
-same mapping the `ScrollArea`-based page layout already produces
-(`screen = world * scale + translation`), but nothing consumes it yet: future
-camera-based increments will make it authoritative and replace the implicit
-`ScrollArea` zoom/scroll math.
+World<->screen affine transform for the canvas (`screen = world * scale + translation`).
+The `ScrollArea` still allocates the page strip and owns scrolling, but each page's
+authoritative screen `image_rect` and its `page_in_view` visibility come from this
+transform: `scene.rs::reserve_canvas_page_frame` builds one per frame from the first
+laid-out page and maps every page through `world_rect_to_screen`.
 
 Key structures:
 - DVec2: minimal f64 2D vector (no external dependency; see note below).

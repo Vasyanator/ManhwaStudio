@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ms_download::busy::{BusyGuard, dest_key};
-use ms_download::resumable::{FetchError, FetchResponse, FetcherConfig, RangeFetcher, ResumableFetch, RetryPolicy, StreamEvent, UreqFetcher};
+use ms_download::resumable::{AbortHandle, FetchError, FetchResponse, FetcherConfig, RangeFetcher, ResumableFetch, RetryPolicy, StreamEvent, UreqFetcher};
 use ms_download::unpack::{ArchiveKind, ListError, UnpackError, WantedMember, list_members, stage_members, staging_path};
 use ms_download::{DownloadError, Expected, FileEvent, FileRequest, RejectHtml, SmallRequest, fetch_small, fetch_verified};
 use serde_json::Value;
@@ -531,6 +531,11 @@ impl RangeFetcher for SizeCap<'_> {
             }
             _ => Ok(response),
         }
+    }
+
+    // An adapter forwards its inner fetcher's handle, so the cancel watch still reaches the socket.
+    fn abort_handle(&self) -> Option<AbortHandle> {
+        self.inner.abort_handle()
     }
 }
 

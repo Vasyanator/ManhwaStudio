@@ -16,7 +16,7 @@ on-disk library (`watermark_library.rs`). It owns three things neither of those 
 3. AUTO-MATCH RANKING: deciding which library entries carry the mark a chapter just
    measured, and in which order;
 4. the CARD MATERIAL a library screen draws without recomputing anything — the mark
-   composited on white (`render_mark_on_white`) and the typed warning set
+   composited on white (`render_mark_on_white_in`) and the typed warning set
    (`entry_warnings`).
 
 Main responsibilities:
@@ -47,7 +47,7 @@ Key functions:
   `trim_entry_footprint()`, `trim_entry_geometry()`, `run_reference_intake()`,
   `rank_library_candidates()`,
   `stored_calibration()`, `conditioning_from_stored()`, `engine_background()`,
-  `luma_of_level()`, `render_mark_on_white()`, `entry_warnings()`.
+  `luma_of_level()`, `render_mark_on_white_in()`, `entry_warnings()`.
 
 Notes:
 - The ideal reference pair is white + black: the closed form is then `c = I|B=0` and
@@ -140,6 +140,27 @@ Notes:
   written planes always match the written crops. Getting the shift wrong would subtract the mark
   in the wrong place across a whole chapter, which is what
   `a_trimmed_template_finds_the_mark_at_the_same_absolute_pixels` pins in the engine.
+  `FootprintTrimOutcome` is typed (`NoMark` for an empty entry, `AlreadyTight`, `Trimmed`),
+  because "nothing to do" is a state, not a failure; `trim_entry_geometry` (`EntryTrim`) is the
+  measuring half the intake calls, so a trim forced by an incoming crop and that crop's own write
+  are one operation.
+- The joint-footprint rule's items are `measure_mark_extents`, `joint_footprint`,
+  `centre_on_extent`, `centre_in_stated_rect`, `crop_holds` and `AlignSearch`. The joint footprint
+  stands down entirely when a crop's extent spans a whole axis (a background that is not flat
+  makes every pixel deviate), the engine's own self-limiting behaviour. The footprint area has
+  three refusals, each naming what the user can act on: a crop holding no mark (`Misaligned`: the
+  rectangle was not put on the mark), a crop whose RAW extent runs past the background its side
+  claims (`TooSmall`, naming the SIDE), and a crop placed further than
+  `REFERENCE_REGISTRATION_DRIFT_PX` from its own extent.
+- A capture is NOT refused for sitting against the page border: the admission floor is the
+  engine's own `min_ring_pixels`, a pixel COUNT, and the clipped ring's partialness is recorded
+  with the measurement, never treated as an assertion. `CropMargins` is owned here.
+- AUTO-MATCH is shape-independent (`MarkSignature`) and additionally requires the footprint to
+  agree, because `c`/`s` are per pixel. That is why TRIMMING an entry takes it out of auto-match
+  for a chapter that still measured the loose box (`dev-docs/known_gaps.md` KG-012); the fix is to
+  trim the chapter's own footprint too, never to loosen the filter. Ranking
+  (`rank_library_candidates`, `candidate_improves`): a fully measured entry outranks one resting on
+  an assertion whenever the verdict cannot separate them.
 */
 use std::path::{Path, PathBuf};
 
@@ -150,7 +171,7 @@ use super::watermark_library::{
     EntrySummary, LibraryPlanes, LibrarySample, LoadedEntry, LoadedPlanes, ManualBackgroundRef,
     SaveEntryRequest, StoredAlpha, StoredAlphaAssumption, StoredCalibration,
     StoredSampleBackground, StoredSampleOrigin, StoredSignature, StoredSourceRef,
-    load_entry_planes,
+    load_entry_planes_in,
 };
 use crate::watermark_chapter::{
     AlphaAssumption, AlphaSource, AlphaUncertainty, CalibrationSample, CompositingOperator,
@@ -788,14 +809,15 @@ fn stored_calibration_of(entry: &EntrySummary) -> StoredCalibration {
 /// template's size, a plane whose length does not match the footprint, or a persisted
 /// compositing operator this build does not implement — the last is refused rather than
 /// approximated with alpha blending, which would be confidently wrong for a multiply mark.
-pub(super) fn render_mark_on_white(entry_id: &str) -> Result<Option<RgbaImage>, String> {
-    render_mark_on_white_from(load_entry_planes(entry_id)?)
+///
+/// `root` is the library directory the entry lives in (`LibraryRoot::resolve`, on the worker).
+pub(super) fn render_mark_on_white_in(root: &Path, entry_id: &str) -> Result<Option<RgbaImage>, String> {
+    render_mark_on_white_from(load_entry_planes_in(root, entry_id)?)
 }
 
-/// [`render_mark_on_white`] against planes already read from an explicit library root.
+/// [`render_mark_on_white_in`] against planes already read.
 ///
-/// Split out so the composite can be exercised against a temporary library instead of the
-/// installation's own, the same way every `*_in` function of `watermark_library.rs` is.
+/// Split out so the composite can be exercised without any library on disk.
 fn render_mark_on_white_from(loaded: Option<LoadedPlanes>) -> Result<Option<RgbaImage>, String> {
     let Some(loaded) = loaded else {
         return Ok(None);
@@ -2540,10 +2562,46 @@ mod tests {
         guard
     }
 
-    fn fixture_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("manhwastudio-wm-reference-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    /// A fresh fixture directory for one test (see [`UniqueFixtureDir`]); not created yet.
+    fn fixture_dir(name: &str) -> UniqueFixtureDir {
+        UniqueFixtureDir::new(name)
+    }
+
+    /// A fixture directory under the OS temp dir whose name is unique to this process and call,
+    /// removed on drop — also when the test fails, so no run leaves it behind. Derefs to the
+    /// directory's `Path`; keep it alive for as long as the test uses the directory.
+    struct UniqueFixtureDir(PathBuf);
+
+    impl std::ops::Deref for UniqueFixtureDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for UniqueFixtureDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl UniqueFixtureDir {
+        fn new(name: &str) -> Self {
+            static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!("manhwastudio-wm-reference-{name}-{}-{serial}", std::process::id())))
+        }
+    }
+
+    impl Drop for UniqueFixtureDir {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("could not remove the test fixture {}: {err}", self.0.display());
+            }
+        }
     }
 
     fn intake(files: Vec<PathBuf>) -> ReferenceIntakeRequest {
@@ -2895,7 +2953,6 @@ mod tests {
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A second trim of an entry that has already been trimmed must change nothing at all.
@@ -2995,7 +3052,6 @@ mod tests {
             outcome.reports.iter().all(|report| report.dx == 0 && report.dy == 0),
             "identically framed crops need no shift"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -----------------------------------------------------------------------------------
@@ -3109,7 +3165,6 @@ mod tests {
                 "the footprint is the mark's, so the order the crops were picked in cannot change it"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A crop that CUT the mark is refused by name, with the side to re-cut.
@@ -3150,7 +3205,6 @@ mod tests {
             "and the side to re-cut: {}",
             err.message
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A crop that holds the mark but not the background around it is refused with the numbers
@@ -3197,7 +3251,6 @@ mod tests {
                 err.message
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A crop whose own mark extent disagrees with where the mark actually correlates, by more
@@ -3238,7 +3291,6 @@ mod tests {
             "the refusal names the crop at fault: {}",
             err.message
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// IMPROVING an entry keeps the entry's own geometry: the joint rule may not move a stored
@@ -3246,7 +3298,8 @@ mod tests {
     /// against it.
     #[test]
     fn improving_an_entry_keeps_its_stored_footprint_and_anchors() {
-        let (built, dir) = separable_entry("improve-geometry");
+        // `_fixture` holds the crops' directory until the test ends (RAII guard, removed on drop).
+        let (built, _fixture) = separable_entry("improve-geometry");
         let stored = (built.width, built.height);
         let mut base = loaded_from("wm-improve-geometry", &built);
         base.meta.anchors = vec![480, 1120];
@@ -3272,9 +3325,6 @@ mod tests {
             vec![480, 1120],
             "and the anchors themselves are carried through untouched"
         );
-        for dir in [dir, crop_dir] {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 
     #[test]
@@ -3303,7 +3353,6 @@ mod tests {
             ReferenceRefusal::Background,
             "a one-level crop set is a BACKGROUND refusal, so the panel can say what to drag next"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3328,7 +3377,6 @@ mod tests {
             run_reference_intake(intake(vec![bright, almost])).is_err(),
             "a spread below the engine's own floor must be refused"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3341,7 +3389,6 @@ mod tests {
         );
         assert!(run_reference_intake(intake(vec![only])).is_err());
         assert!(run_reference_intake(intake(Vec::new())).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3370,7 +3417,6 @@ mod tests {
         }
         let structured = write_reference(&dir, "structured.png", &noisy);
         assert!(run_reference_intake(intake(vec![white, structured])).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3405,7 +3451,6 @@ mod tests {
             "alignment score {} must clear the floor",
             outcome.reports[1].ncc
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Builds the two-sample set the closed form is defined on, over a 2x1 footprint, and
@@ -3599,7 +3644,6 @@ mod tests {
             outcome.request.samples[1].background,
             StoredSampleBackground::Manual { level: [0.0, 0.0, 0.0] }
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An asserted level is a colour, not a free number: what reaches the fit is bounded and
@@ -3900,7 +3944,7 @@ mod tests {
     }
 
     /// The white+black entry every delete test starts from: separable, two crops, a model.
-    fn separable_entry(name: &str) -> (SaveEntryRequest, PathBuf) {
+    fn separable_entry(name: &str) -> (SaveEntryRequest, UniqueFixtureDir) {
         let dir = fixture_dir(name);
         let footprint = (40, 32);
         let margin = 6;
@@ -4000,7 +4044,8 @@ mod tests {
         let drawn = (40, 32);
         let drawn_margin = 6;
         let colour = [20.0, 30.0, 25.0];
-        let (built, dir) = separable_entry("re-drag");
+        // `_fixture` holds the crops' directory until the test ends (RAII guard, removed on drop).
+        let (built, _fixture) = separable_entry("re-drag");
 
         // (a) TOO SMALL — the crop is short of the entry's STORED footprint, which the intake
         // measured from the mark itself when the entry was created. Two pixels are enough.
@@ -4082,10 +4127,6 @@ mod tests {
             2,
             "the entry keeps its own crop and gains the new one"
         );
-
-        for dir in [dir, small_dir, shifted_dir, white_dir] {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 
     /// An EMPTY entry — no template, no footprint, no samples — accepts its FIRST crop, and
@@ -4144,7 +4185,6 @@ mod tests {
             !outcome.conditioning.is_separable(),
             "and the verdict must not claim a separability one level cannot give"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A crop cut against the page border carries LESS background on one side, and the intake
@@ -4201,7 +4241,6 @@ mod tests {
             "the level is the background it was cut from: {:?}",
             report.level
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The ONE thing a stated [`CropMargins`] decides: a side the cutter had to clip at the page
@@ -4270,7 +4309,6 @@ mod tests {
         let refusal = measure_mark_extents(&images, &files, &[Some(full)])
             .expect_err("a mark crossing into background the cutter claims to have left is cut");
         assert_eq!(refusal.refusal, ReferenceRefusal::TooSmall);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// GAP 1 + GAP 2, through the CANVAS: an entry with no template and no samples takes its
@@ -4327,7 +4365,6 @@ mod tests {
             (canvas.request.width, canvas.request.height),
             "stating the margins may not change the footprint"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A TIGHT entry still refuses a crop that genuinely missed part of the mark, and names the
@@ -4340,7 +4377,8 @@ mod tests {
     #[test]
     fn a_tight_entry_still_refuses_a_crop_that_cut_the_mark_and_names_the_side() {
         let _guard = locale_guard();
-        let (built, dir) = separable_entry("tight-refuses-cut");
+        // `_fixture` holds the crops' directory until the test ends (RAII guard, removed on drop).
+        let (built, _fixture) = separable_entry("tight-refuses-cut");
         let base = loaded_from("wm-tight-cut", &built);
         assert!(
             matches!(
@@ -4389,9 +4427,6 @@ mod tests {
             "and it names the side the user has to give room on: {}",
             refusal.message
         );
-        for dir in [dir, crop_dir] {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 
     /// THE USER'S OWN ENTRY: a template-only entry with ZERO samples whose mark is flush
@@ -4487,7 +4522,6 @@ mod tests {
             outcome.request.planes.is_some(),
             "and a model IS produced: the deposit at that level is exact"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Alignment compares GRADIENT MAGNITUDE on both sides, so a crop on a dark background
@@ -4546,7 +4580,6 @@ mod tests {
             "white plus black is the exact case: {:?}",
             outcome.conditioning
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Deleting a crop REFITS the entry from the ones that remain. Down to one crop the model
@@ -4554,7 +4587,8 @@ mod tests {
     /// verdict degrades to say so, which is the honest report, not a refusal.
     #[test]
     fn deleting_a_crop_refits_the_entry_and_degrades_the_verdict() {
-        let (built, dir) = separable_entry("drop-one");
+        // `_fixture` holds the crops' directory until the test ends (RAII guard, removed on drop).
+        let (built, _fixture) = separable_entry("drop-one");
         assert_eq!(built.calibration.verdict, "separable");
         let kept_pixels = built.samples[1].image.as_raw().clone();
 
@@ -4594,7 +4628,6 @@ mod tests {
         assert_eq!((rewrite.width, rewrite.height), (built.width, built.height));
         assert_eq!(rewrite.name, built.name);
         assert_eq!(rewrite.anchors, built.anchors);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Deleting the LAST crop is allowed and leaves a template-only entry: no model, no
@@ -4603,7 +4636,8 @@ mod tests {
     /// `save_entry` writes it and `load_entry` reads it back.
     #[test]
     fn deleting_the_last_crop_leaves_a_template_only_entry() {
-        let (built, dir) = separable_entry("drop-last");
+        // `_fixture` holds the crops' directory until the test ends (RAII guard, removed on drop).
+        let (built, _fixture) = separable_entry("drop-last");
         let one_left = drop_entry_sample(loaded_from("wm-drop-last", &built), 0)
             .expect("dropping one of two crops must succeed");
         let empty = drop_entry_sample(loaded_from("wm-drop-last", &one_left), 0)
@@ -4618,18 +4652,17 @@ mod tests {
             (built.width, built.height),
             "the template — and therefore the footprint — outlives the crops"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// An index past the end is refused with a reason instead of panicking: the row list the
     /// user clicked may have been rewritten by another instance since it was read.
     #[test]
     fn a_crop_index_past_the_end_is_refused() {
-        let (built, dir) = separable_entry("drop-oob");
+        // `_fixture` holds the crops' directory until the test ends (RAII guard, removed on drop).
+        let (built, _fixture) = separable_entry("drop-oob");
         let err = drop_entry_sample(loaded_from("wm-drop-oob", &built), 9)
             .expect_err("an index past the end must be refused");
         assert!(!err.is_empty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

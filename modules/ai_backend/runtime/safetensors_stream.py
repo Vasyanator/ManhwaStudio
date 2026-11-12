@@ -47,6 +47,24 @@ Notes:
   pages only when the handle closes, so the peak still reaches the whole
   checkpoint. A `read()` into a `bytearray` plus `torch.frombuffer` leaves
   exactly one live tensor.
+- The filler contract (`fill_module_from_safetensors`): files in the given
+  order, each in file order, ONE tensor at a time (no earlier file tensor is
+  referenced when one is read; pinned here and by FLUX.2's characterization
+  tests). Key conversion is exactly one form. Whenever the keys are known from
+  the headers (1:1, or `expected_keys_of`), unexpected / duplicate / missing
+  keys are refused before the first read; otherwise per tensor, missing after
+  the last read (`MissingWeightsError`, a `ValueError` carrying `missing`). A
+  tensor yielding only `LEAVE_ON_META` keys is not read. The default writer
+  checks the shape and copies with `.to(device)` into
+  `nn.Parameter(requires_grad=False)` / the buffer. On any refusal the module
+  is partially filled and must be discarded.
+- Progress: bytes are counted per `READ_CHUNK_BYTES` (16 MiB) chunk, so one
+  large tensor reports several times; at most every
+  `PROGRESS_MIN_INTERVAL_SECONDS` (0.2 s: the UI derives the read speed from
+  consecutive frames), plus exactly one 100% frame after the last write. The
+  interval is for checkpoint LOADS only; downloads pace their own frames.
+- A service whose tests patch its own `is_torch_available` passes that binding
+  as `torch_available`.
 - torch is imported lazily inside `read_tensor` and
   `fill_module_from_safetensors`; everything else is stdlib, so header parsing
   and validation work without torch. `tensor_container` is imported lazily by

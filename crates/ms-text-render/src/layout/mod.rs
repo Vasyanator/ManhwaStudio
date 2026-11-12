@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/layout/mod.rs
+File: crates/ms-text-render/src/layout/mod.rs
 
 Purpose:
 Каркас layout-подсистемы нового рендера typing.

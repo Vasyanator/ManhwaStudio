@@ -23,7 +23,20 @@ Notes:
   kept bubble received it, as two undo entries. It is one direct `BubblesModel::merge_into` instead.
 - It runs from `apply_pending_actions`, after the scene pass: a card's write-back of its live text
   runs after that card's menu command, so a merge applied from the menu would be overwritten.
+- Texts a tab still debounces outside the canvas (the translation bubbles panel) are pulled in
+  first through `CanvasHooks::flush_bubble_text_drafts_before_merge`; the tab's panel is drawn
+  after this drain, so a draft left there would overwrite the merged bubble later.
 - The order is `ms_project::bubble_order` over the model's order, the composition panel's order.
+- Neighbours: only `Text` bubbles, other classes skipped, pages crossed, unplaced records not in
+  the order; found by one allocation-free scan per open frame that equals a stable sort. An item
+  with no neighbour, a bubble not in the model yet, or a `merge_conflict` (a drag, a pending paste
+  or delete on either bubble) is disabled. The translation panel's card menu has no merge.
+- Join: each of `text` / `original_text` joins on a new line, absorbed text first for "previous",
+  last for "next", a blank side adding nothing; the kept bubble keeps id, geometry, type, `extra`.
+- Drain: re-validates ids, classes, gesture, paste and delete (a refusal is logged, reported through
+  `CanvasHooks::on_bubble_merge_refused`, not retried); flushes pending edits first so typing keeps
+  its own undo entry; takes ONE history capture; tells the hooks `Delete` for the absorbed id. One
+  undo restores both bubbles in the runtime and the model.
 */
 
 use super::bubble_runtime::BubbleRuntimeState;
@@ -220,13 +233,20 @@ impl CanvasView {
         self.bubble_runtime.pending_merge = Some(BubbleMergeRequest { kept, absorbed, direction });
     }
 
-    /// Runs the queued merge, if any, and tells the hooks the absorbed bubble was deleted. A
-    /// refused merge is logged, reported to the hooks (the tab tells the user) and dropped, not
-    /// retried: nothing changed, and the user can choose it again.
+    /// Runs the queued merge, if any, and tells the hooks the absorbed bubble was deleted. First
+    /// the hooks hand over their still-debounced texts of both bubbles
+    /// (`CanvasHooks::flush_bubble_text_drafts_before_merge`). A refused merge is logged, reported
+    /// to the hooks (the tab tells the user) and dropped, not retried: nothing changed apart from
+    /// those texts reaching the runtime, and the user can choose it again.
     pub(super) fn drain_pending_merge(&mut self, ctx: &egui::Context, project: &ProjectData, hooks: &mut dyn CanvasHooks) {
         let Some(request) = self.bubble_runtime.pending_merge.take() else {
             return;
         };
+        // The tab's own drafts of either bubble (panel typing inside its debounce) reach the
+        // runtime first, so the merge's flush writes them and the join includes them; left with the
+        // tab they would overwrite the kept bubble once their debounce ends.
+        let now_s = ctx.input(|input| input.time);
+        hooks.flush_bubble_text_drafts_before_merge(self, project, [request.kept, request.absorbed], now_s);
         match self.merge_bubbles(project, request) {
             Ok(()) => hooks.on_bubble_action(BubbleAction::Delete, request.absorbed),
             Err(refusal) => {
@@ -779,6 +799,67 @@ mod tests {
 
         assert!(with_snippet > without_snippet + MERGE_SNIPPET_MAX_WIDTH_PX * 0.5, "{without_snippet} -> {with_snippet}");
         assert!(with_snippet < without_snippet + MERGE_SNIPPET_MAX_WIDTH_PX * 1.5, "{without_snippet} -> {with_snippet}");
+    }
+
+    /// A tab that still debounces typed texts outside the canvas, as the translation bubbles
+    /// panel does: it hands them over when asked and records the ids it was asked for.
+    #[derive(Default)]
+    struct DraftHooks {
+        drafts: std::collections::HashMap<i64, (String, String)>,
+        asked: Vec<[i64; 2]>,
+    }
+
+    impl CanvasHooks for DraftHooks {
+        fn flush_bubble_text_drafts_before_merge(&mut self, canvas: &mut CanvasView, _project: &ProjectData, bubble_ids: [i64; 2], now_s: f64) {
+            self.asked.push(bubble_ids);
+            for bubble_id in bubble_ids {
+                if let Some((text, original_text)) = self.drafts.remove(&bubble_id) {
+                    assert!(canvas.set_bubble_texts_from_panel(bubble_id, Some(text), Some(original_text), now_s, true));
+                }
+            }
+        }
+    }
+
+    /// A draft the tab still debounces for either bubble is part of the merge (and keeps its own
+    /// undo entry), so nothing is left to overwrite the merged bubble afterwards.
+    #[test]
+    fn the_tabs_pending_drafts_are_merged_not_left_to_overwrite_the_result() {
+        let model = test_model(vec![record(1, 0, 0.1, "first", "one"), record(2, 0, 0.2, "second", "two")]);
+        let mut canvas = synced_canvas(&model);
+        let before = model_state(&model);
+        let mut hooks = DraftHooks::default();
+        hooks.drafts.insert(2, ("second typed".to_string(), "two".to_string()));
+        hooks.drafts.insert(1, ("first typed".to_string(), "one".to_string()));
+
+        canvas.request_bubble_merge(2, 1, BubbleMergeDirection::Previous);
+        canvas.apply_pending_actions(&egui::Context::default(), &empty_project(), &mut hooks);
+
+        assert_eq!(hooks.asked, vec![[2, 1]]);
+        assert!(hooks.drafts.is_empty(), "both drafts were handed over");
+        let merged = vec![row(2, "first typed\nsecond typed", "one\ntwo")];
+        assert_eq!(model_state(&model), merged);
+        assert_eq!(runtime_state(&canvas), merged);
+
+        assert!(canvas.try_undo_bubbles_history());
+        assert_eq!(model_state(&model), vec![row(1, "first typed", "one"), row(2, "second typed", "two")], "the drafts keep their own undo entry");
+        assert!(canvas.try_undo_bubbles_history());
+        assert_eq!(model_state(&model), before);
+    }
+
+    /// A refused merge still takes the drafts: they reach the runtime and the regular flush.
+    #[test]
+    fn a_refused_merge_still_takes_the_drafts_into_the_runtime() {
+        let model = test_model(vec![record(1, 0, 0.1, "first", ""), record(2, 0, 0.2, "second", "")]);
+        let mut canvas = synced_canvas(&model);
+        canvas.bubble_runtime.pending_delete.insert(1);
+        let mut hooks = DraftHooks::default();
+        hooks.drafts.insert(2, ("second typed".to_string(), String::new()));
+
+        canvas.request_bubble_merge(2, 1, BubbleMergeDirection::Previous);
+        canvas.drain_pending_merge(&egui::Context::default(), &empty_project(), &mut hooks);
+
+        assert_eq!(canvas.bubble_runtime.runtime_bubbles[&2].text, "second typed");
+        assert!(canvas.bubble_runtime.pending_upsert.contains(&2), "the regular flush writes it");
     }
 
     #[test]

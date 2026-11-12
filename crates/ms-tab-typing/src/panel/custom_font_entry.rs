@@ -47,6 +47,16 @@ Notes:
   face, so no Apply registers a new face. Worst case: one new registration per saved font
   per properties-window session that changed its recipe (the committed face, shown once the
   window closes), never one per Apply.
+
+- `content_hash` of a saved entry = the first 8 bytes of its recipe key, so a recipe or source change
+  re-keys its preview registration; the entry keeps its OWN kerning pairs (`font_custom_kerning(saved
+  identity)`) and the list is re-sorted stably by label. The first PANEL list build of the process starts
+  the disk-cache prune with the listed keys (`load_fonts`). The ad-hoc entry (label localized at display
+  time) sits right after the bundled entry (`fonts::prepend_synthetic_entries`; index 0 without the
+  bundle), is never the default selection (`FontEntry::is_panel_synthetic`), never a provider key and
+  never compiled by itself. A preview asks for a disk-cache load of a saved face at most once per 10 s
+  while it is not in the service's memory; the settings analysis uses `font_admin::font_bytes_blocking`,
+  the character table probes saved custom fonts through their compiled face on its worker.
 */
 
 use super::*;

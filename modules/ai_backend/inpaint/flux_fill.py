@@ -26,6 +26,32 @@ Main responsibilities:
 Notes:
 The heavy packages (torch/diffusers/transformers) are imported lazily. Missing
 packages or weights surface as explicit errors.
+- On-disk layout (Rust catalog): `side_models/FLUX.1-Fill-dev-GGUF/` holds the
+  GGUF quants of `YarvixPA/FLUX.1-Fill-dev-GGUF` and, under `components/`, the
+  diffusers VAE / CLIP-L / T5-XXL / scheduler / tokenizers of the open
+  `ostris/Flex.1-alpha`. `require_paths` refuses a relative path, a non-`.gguf`
+  file and missing components (`_components_present`: `model_index.json` plus
+  the four big files) before any decode or lease; it judges the disk, not a
+  quant name, and there is no default quant. Those diagnostics are English:
+  the user-facing "download it" text and button are Rust's, which refuses such
+  a run before sending it.
+- Why the transformer config is vendored: a GGUF file carries no diffusers
+  config, and `from_single_file` without `config` resolves it from the GATED
+  `black-forest-labs/FLUX.1-Fill-dev` repo on every load. The load passes
+  `flux_fill_transformer/` with `local_files_only=True`;
+  `_transformer_config_dir` answers a `str` (diffusers refuses another type)
+  and raises `FileNotFoundError` when the file is missing, because a `config`
+  that is not an existing directory is taken for a repo id. `in_channels` is
+  384 (the Fill model's config, not plain FLUX.1's).
+- Generation is not interruptible; the handler observes a cancel before the
+  run and once it returns. A failing progress callback is logged once per call
+  and never aborts the generation; `ipc/handlers/flux_fill.py` streams it as
+  `progress` frames (`phase` / `step` / `total` / `label`, no preview blob).
+- Device: `_select_discrete_device` delegates to
+  `runtime.torch_device.resolve_discrete_backend_device(...,
+  honour_configured=False)` (the one owner of the iGPU rule), takes the
+  discrete device with the most memory, makes it current, and falls back to
+  CPU rather than use an iGPU. `General.ai_device` is ignored by design.
 At the default `dtype: "bf16"` the safetensors components (VAE / CLIP / T5) are
 requested at the dtype they are already stored in, so no host-side cast
 materializes them in anonymous memory and every host->device copy of theirs hits

@@ -43,6 +43,41 @@ baked in, `CustomExportFaces::bundle_plan`); failures are warnings only.
 The export worker barriers the shared layer saver before composing: under the autosave
 gate the saver holds enqueued writes, and the page flatten can fall back to the staging
 `layers.json`.
+
+More contracts:
+- `build_page_job` (called by `request_export` for every page) runs the page's residency pass
+  (`ensure_raster_layers_for_page` -> `sync_from_doc`) FIRST and builds the text/image overlay snapshot
+  (`export_overlay_snapshots_for_page`) after it — otherwise the text of migrated / v3 pages the user
+  never visited (materialized only on load) would be dropped. Snapshots carry `uid` / `group_uid` /
+  `visible`; the page's bands and groups ride along.
+- PS rasters are composited from an ON-SCREEN SNAPSHOT (`TypingExportRasterSnapshot` from
+  `raster_layers_by_page`: post-effects display RGBA + transform / deform + uid / group; band Z from the
+  job's `bands`), so the bake matches the canvas; only a job with NO snapshot falls back to the
+  `layers.json` disk read (disk rasters, groups and bands — the bands then also give the TEXT band Z). A
+  pure disk re-read dropped rasters whose `_fx.png` or staging manifest was missing / stale.
+- `flatten_page_rgba` draws a full-opacity item byte-identically and scales a dimmed one's alpha once;
+  a NaN opacity omits the item and is logged once. It honours PS group visibility / opacity for rasters
+  and text and the text node's own visibility.
+- Клин fallback (`load_clean_overlay_snapshot_for_export`): when the in-memory `CleanOverlaysModel` holds
+  no overlay for the page, the worker decodes the file the overlay LOADER would load
+  (`clean_assign::probe_page_clean` in `LOADER_CLEAN_SCOPE` + `loadable_file`: staged shadows committed,
+  a size-mismatched file is not exported), READ-ONLY — never written back into the model (that would
+  mark the page save-dirty and let the autosave overwrite the staged клин). Clean visibility in this tab
+  is a UI concern; the export always composites the клин.
+- Alpha: `color_image_to_rgba` returns STRAIGHT RGBA via `to_srgba_unmultiplied` (egui `Color32` is
+  premultiplied; `to_array()` would premultiply text twice and grey antialiased stroke edges). Every
+  `source_rgba` consumer (display upload, mask clip, effects, export) treats it as straight. Colors stored
+  in `render_data` are straight-alpha too (serialize `Color32` as unmultiplied sRGBA).
+- `resolve_export_route` maps (format x destination x re-pagination) onto `StreamedFiles`,
+  `RepaginatedPng` or `Pdf`; incompatible combinations (PSD + re-pagination, format / destination
+  mismatch) are hard errors, never reinterpreted. The destination is the `ms_platform` dialog target
+  (`TypingExportDestination::{Folder(FolderTarget), PdfFile(SaveTarget)}`): the run writes into its
+  write location and `export_typing_pages` commits it on the export worker only after the whole output
+  was written; a failed run is never committed, a commit failure is reported like any export failure.
+- `encode_export_page_png` encodes through `image_encode` with `KeepRgba` and no ICC and must stay
+  byte-identical to a bare `PngEncoder` (guarded by a test here).
+- KNOWN GAP (accepted, single-image Phase 0): `psd_export.rs` lists EVERY text snapshot as a plain
+  visible PSD layer; see its header.
 */
 
 use super::*;

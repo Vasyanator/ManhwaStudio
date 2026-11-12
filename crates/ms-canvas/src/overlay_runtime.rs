@@ -42,6 +42,19 @@ Notes:
   `CleanOverlaysModel::delta_since`; own writes advance it only when the canvas was fully synced,
   and the read-only lazy load (`ensure_overlay_for_page_size`) never advances it. Own writes record
   the page stamp they produced (`own_write_stamps`), so a re-listed own page is not re-fetched.
+- `sync_from_model` (top of every `draw`) asks `delta_since(synced_overlays_revision)`, and
+  `plan_overlay_sync` decides per changed page under the same brief lock: re-fetch a cached page,
+  keep a cached page whose `page_change_revision` still equals the canvas' own last write (keeps
+  local-only stamp-preview pixels), or copy nothing for an uncached page (it loads lazily).
+- `page_generation` moves on every change of a page's CPU overlay (own edit, model sync, lazy load,
+  drop): equal readings mean untouched pixels. `page_settled` also answers true for a page the last
+  draw did not process (waiting would be pointless).
+- Memory-pressure eviction may drop only reconstructable GPU texture pages together with their
+  prepare state and dirty tiles (the next draw re-prepares the whole page); a non-pinned page is
+  reconstructable even with prepare work, and its snapshot counts the prepared payload's bytes. It
+  never drops `overlay_images`, the prepare work of a pinned (visible) page, or shared model state.
+- Source-page GPU residency and texture eviction need a live egui context, so they are verified
+  manually; pure tests target the memory-manager policy.
 - Публичный API для остальных вкладок по-прежнему проходит через `CanvasView`;
   этот модуль обслуживает только внутренний runtime bucket overlay-подсистемы.
 */

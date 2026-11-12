@@ -20,6 +20,7 @@ A child of the crate root (`lib.rs`); reaches the root's types, constants and im
 */
 
 use super::*;
+use crate::composite::PageSampler;
 
 use ms_models::layer_model::geometry::MeshGrid;
 
@@ -173,8 +174,10 @@ pub(crate) fn page_footprint_rect(layer: &Layer, size: [usize; 2]) -> Option<(us
 /// Composites `layer_ids` (bottom-to-top, src-over) within the selection into a new raster layer
 /// **cropped to the selection bounds** and placed in page space, then pushed on top of `stack`.
 /// For [`ClipMode::Cut`] the selected pixels are cleared from every chosen layer except the
-/// immutable source. Layers are sampled through their transforms, so partial/rotated/scaled source
-/// layers contribute correctly. Returns the selection bounds, or `None` when there is nothing to do.
+/// immutable source. Layers are sampled as drawn (`composite_rect`: through a deform mesh when they
+/// have one, else through their transforms), so partial/rotated/scaled/warped source layers
+/// contribute correctly, and the cut clears the same pixels ([`clear_selected_pixels`]). Returns
+/// the selection bounds, or `None` when there is nothing to do.
 pub(crate) fn clip_into_new_layer(
     stack: &mut LayerStack,
     selection: &Selection,
@@ -249,9 +252,22 @@ pub(crate) fn clip_into_new_layer(
 
 /// Clears every pixel of `layer` whose page position falls inside the selection.
 ///
-/// An identity (axis-aligned, page-placed) layer is cleared directly over the bounds; a
-/// transformed layer is scanned in its own pixel space, each pixel mapped to page space.
+/// A layer with a valid deform mesh (its own, or a binding's materialized warp) clears
+/// [`cut_clear_pixels`] over the selection bounds (the box `composite_rect` composited): every
+/// image pixel whose centre maps through the drawn triangles into a selected page pixel, plus every
+/// pixel the as-drawn copy lifted — so nothing of the cut stays visible and lift ⊆ clear. An identity (axis-aligned, page-placed) layer is cleared directly over the
+/// bounds; another transformed layer is scanned in its own pixel space, each pixel mapped to page
+/// space.
 pub(crate) fn clear_selected_pixels(layer: &mut Layer, selection: &Selection, bounds: SelectionBounds) {
+    let clip = [bounds.min_x, bounds.min_y, bounds.max_x.saturating_add(1), bounds.max_y.saturating_add(1)];
+    if let Some(sources) = cut_clear_pixels(layer, clip, |x, y| selection.contains(x, y)) {
+        for src in sources {
+            if let Some(px) = layer.image.pixels.get_mut(src) {
+                *px = Color32::TRANSPARENT;
+            }
+        }
+        return;
+    }
     let [w, h] = layer.image.size;
     if layer.transform.is_identity_for(layer.image.size) {
         for y in bounds.min_y..=bounds.max_y.min(h.saturating_sub(1)) {
@@ -288,11 +304,15 @@ pub(crate) fn rotate_vec(v: Vec2, angle: f32) -> Vec2 {
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
-/// Whether any opaque pixel of `layer` lies inside the selection within `bounds` (transform-aware).
+/// Whether any drawn, non-transparent pixel of `layer` lies inside the selection within `bounds`.
+/// The layer is read as the canvas draws it ([`PageSampler`]: through a deform mesh when it has a
+/// valid one, else through its transform), the same read the copy then composites.
 pub(crate) fn layer_touches_selection(layer: &Layer, selection: &Selection, bounds: SelectionBounds) -> bool {
+    let clip = [bounds.min_x, bounds.min_y, bounds.max_x.saturating_add(1), bounds.max_y.saturating_add(1)];
+    let drawn = PageSampler::within(layer, clip);
     for y in bounds.min_y..=bounds.max_y {
         for x in bounds.min_x..=bounds.max_x {
-            if selection.contains(x, y) && sample_layer_world(layer, x, y).a() > 0 {
+            if selection.contains(x, y) && drawn.at(x, y).a() > 0 {
                 return true;
             }
         }

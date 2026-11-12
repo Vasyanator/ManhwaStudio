@@ -29,6 +29,28 @@ Extracted verbatim from `tab.rs`. Free fns are `pub(super)` so `tab.rs` and
 sibling submodules of `tab` can use them. `use super::*;` pulls in the parent
 module's types and imports. `struct TypingEditImageEffectsRequest` stays in
 `tab.rs` and is used here through `use super::*;`.
+
+Contracts:
+- TEXT renders hand their pixels to `insert_runtime_overlay` / `apply_edit_overlay_render_result`, which
+  call `doc.set_text_render` (stores the image, marks the node `pixels_dirty`); the doc's text flush
+  encodes `ps_p{page:04}_{uid}_text.png`. A per-render write to `overlay.file_name` would also be a
+  permanent orphan, since an in-session create's `file_name` is not the doc's name and
+  `prune_orphan_pngs` only matches the `ps_p{page:04}_` prefix.
+- Image overlays use the same runtime layer with an effects-only `render_data` (`{ "effects": [...] }`):
+  text layout parameters stay hidden, only transform and effects are editable. They keep the imported
+  picture and the post-effect picture as separate PNGs: `file` is the post-effect image (display and
+  export), `image_original_file` the untouched source, so effects can be re-edited or removed without
+  loss. With effects the post-effect image is a `_fx` sibling; removing all effects reverts the display
+  to the original and cleans the `_fx` file up. Effects re-render on a worker via
+  `render_next::apply_effects_to_image`; the source PNG is read from the staging dir, falling back to
+  the committed `text_images` dir.
+- The 3x3 shape-variant preview renders one worker thread per tile, a grid row at a time, cancellable
+  through one shared flag; the GUI thread only receives finished RGBA tiles.
+- `paint_shape_variant_checkerboard` (palettes `ms_theme::checkerboard::INK_PREVIEW_*`; only the
+  dark / light CHOICE is typing's) and the ONLY luminance rule for rendered text against a backdrop:
+  `shape_variant_luminance` (Rec.709 over white, 0..255) with its two-way form
+  `use_dark_shape_variant_checkerboard`. The value is `pub(crate)` because `panel` picks one of three
+  greys behind a local-preset row and must not grow a second luminance rule.
 */
 
 use super::*;

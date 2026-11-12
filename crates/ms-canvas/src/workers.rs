@@ -26,6 +26,14 @@ Notes:
 - Overlay tiling and overlay-autosave PNG encoding are CPU-bound and run on the global rayon
   pool from inside these already-dedicated worker threads (no nested private pools). The parallel
   paths reproduce the exact tile layout / file set of their sequential references.
+- Overlay autosave schedule: with `spawn_overlay_autosave_thread(.., Some(gate))` a pass runs when
+  the project's `AutosaveGate` epoch moves (checked on each <= 1 s control slice; the model's dirty
+  set is the held state), else every 30 s.
+- `OverlayAutosaveControl`: a pass is admitted and marked `writing` under the control lock;
+  `pause_blocking()` waits out an in-flight pass and blocks new ones until its guard drops;
+  `request_stop_now()` exits without writing (a cancelled pass restores its snapshots);
+  `request_flush_and_stop()` runs one final pass, then exits. The owner joins the thread before
+  structural page operations, the discard delete and teardown. Never block on it from the GUI.
 */
 
 use super::OVERLAY_TILE_SIDE;

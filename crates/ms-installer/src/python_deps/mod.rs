@@ -31,9 +31,8 @@ pub use catalog::required_dependency_specs;
 pub use env_job::{EnvJobBusy, EnvJobKind, EnvJobSlot, PythonEnvJob, env_job_generation, running_env_job, try_begin_env_job};
 pub(crate) use catalog::{BASE_DEPENDENCIES, TORCH_DEPENDENCIES};
 pub(crate) use install_steps::{
-    DependencyInstallRequest, ENABLE_PADDLE_CUDA_EXTRA_PACKAGES_INSTALL, PostTorchInstallTarget, constraint_args,
+    DependencyInstallRequest, ENABLE_PADDLE_CUDA_EXTRA_PACKAGES_INSTALL, PostTorchInstallTarget,
     install_missing_static_dependencies, install_static_python_dependencies, install_torch_python_dependencies,
-    uninstall_conflicting_module_distributions,
 };
 pub use repair::{DependencyRepairError, RepairOutcome, RepairSelection, repair_specs, run_dependency_repair_worker};
 pub use report::{
@@ -43,4 +42,3 @@ pub use report::{
 pub use runner::{PipInstallRunner, resolve_runtime_pip_runner};
 pub(crate) use runner::{resolve_uv_executable, run_pip_install_with_retry, run_pip_uninstall_with_retry};
 pub use status::{ProvidedBy, SpecStatus, UnverifiableReason, freeze_installed_packages, missing_specs_for_readiness};
-pub(crate) use status::missing_dependency_specs;

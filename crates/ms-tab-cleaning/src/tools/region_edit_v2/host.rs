@@ -95,6 +95,90 @@ and the clean-overlay undo stay on for the whole session; while the frame is up 
 from its own `Response`s (`frame.rs`); `apply_input` runs the brush-size actions on the brush in
 use and the stroke undo. The canvas never sees a press over the frame: the frame's `Area` occludes
 the canvas view for the router.
+
+Contracts (the pass order and the panel split are in `MODULE_README.md`, "The generic host"):
+- Only the spec differs between hosted tools: `tool_id`, `title`, `log_tag`, both id salts,
+  `catalog` and `postprocess` (file, legacy files, section salt). A salt and a post-process file
+  are unique per tool (two tools sharing one share stored widget state) and frozen once shipped.
+- What is pushed when: mask layers on construction (engine 0) and on `select_engine` ONLY (a
+  declaration of another count is refused on a locked frame); `constraints()` and
+  `allows_empty_mask()` every frame (`push_engine_rules`, free because `set_constraints` only
+  re-validates); the backend / Torch flags and the rectangle every frame after the pass.
+  `set_region` carries `geometry_settled` = `!drag_active()`: an engine may DISPLAY an unsettled
+  rectangle but must not start work off it. The engine is polled every frame, panel visible or
+  not (`poll` drains its channels and runs its settings saver; a test pins it).
+- Main panel: `RunOptionsCtx::mask_painted` is `!MaskStack::is_empty()` (marks never count);
+  `RunOptionsCtx::marks_reference` is "marks drawn AND the mode in force is «Отдельный
+  референс»", i.e. exactly when `prepare_run_marks` would build `RunMarks::Reference`.
+  `draw_parameters` gets a `ParametersCtx` (`parameters_ctx`: marks drawn, mode in force, marks
+  colour, the `cleaning.frame.marks_rect` label from `CleaningLabels::frame_marks_rect`); its
+  `ParametersRequest` is applied right after the draw (`apply_parameters_request`): a mode outside
+  the engine's `marks_support()` is refused and logged, a colour first cancels a pending
+  eyedropper sampling; neither is persisted.
+- The host owns the marks mode and packages the marks: `select_engine` sets the new engine's
+  preferred mode, the per-frame re-read moves an unsupported mode to the preferred one (logged),
+  otherwise the user's choice stands. `prepare_run_marks`: nothing drawn -> region unchanged and
+  `RunMarks::None`; Overlay -> composited over the region; Reference -> region unchanged plus a
+  composited copy; Layer -> region unchanged plus the straight-alpha layer. An engine never
+  composites. Marks colour presets are the shipped palette, not persisted; an eyedropper sampling
+  is cancelled whenever the selector is not drawn (mask mode, hidden panel, deactivation).
+- Marks are instructions, never content: after an Overlay run `accept_result` restores every
+  marked pixel the engine handed back UNTOUCHED (`restore_untouched_marked_pixels`); a pixel the
+  engine changed is its answer and is kept.
+- Apply validates the size and refuses (D7): `check_result_fits` rejects a wrong size or an
+  out-of-overlay rectangle before `replace_overlay_region_px` could rescale or clip; the same check
+  runs on the engine's answer (`accept_result`) and on the loaded region (`hand_region_to_engine`).
+  Never relax any of them into a rescale.
+- One engine-switch rule (D15): `engine_switch_refusal` over the pure `switch_refusal`, read by
+  every picker button (its refusal as the disabled tooltip) and by `select_engine` (refuses,
+  logs). In order: `Processing` refuses (a run, a sequence gap, a landing derivation, a mask
+  generation or its load: only the selected engine is polled and cancelled;
+  `engine_switch_busy_hint`); then the selected engine's `switch_block_reason()`; then, on a frame
+  that is not `Free`, a target with ANOTHER mask-layer count (`engine_switch_layers_hint`).
+  `ResultPending` is allowed. An equal-count switch keeps layers, undo, marks and the marks brush;
+  the marks mode moves to the new engine's preferred one (every `MarksSupport` holds it, so marks
+  are never dropped). Every catalog engine declares one layer today
+  (`every_catalog_engine_declares_one_mask_layer` in `../ai_editor/`). A switch never resizes the
+  frame: a refused rectangle turns red and the main panel spells the rules out
+  (`constraint_lines`, plus the nearest legal size from `snap_size` when one exists). A
+  one-engine catalog draws no picker (`engine_picker_shown`); the empty-catalog error still shows.
+- `AiEngine::cancel` ends the run for the host at once; an engine whose worker cannot be
+  interrupted keeps it until it ends (drained in `poll`, answer never reported) and refuses a new
+  start meanwhile through `run_block_reason` (the cloud engine does).
+- Runtime gating has three levels: each engine's `ai_requirement()` (default `Torch` when
+  `requires_torch()`; FLUX answers `TorchOrSdcpp`); the tool button's requirement is their UNION
+  (`catalog_requirement`: met as soon as one engine is; `None` for an empty catalog, a
+  runtime-free engine or a mix no single `AiRequirement` expresses); the picker draws each engine
+  as an `AiButton` with strict `AiCaps`, and a selected engine whose runtime goes away stays
+  selected. The SELECTED configuration is enforced at «Обработать» by `run_block_reason()` (the
+  engine's own reason, then `requires_torch()` against the pushed flag,
+  `cleaning.region_edit.torch_required_error`), read by the button AND `start_run`.
+- `AiEngine::on_selected` fires on user events only (`select_engine`, `CleaningTool::activate`)
+  with the strict `AiCaps` of that moment, never per frame; an engine whose settings still load
+  defers the decision until they land.
+- Mask generation belongs to the host, the mask's MEANING to the engine. The block is drawn for
+  every engine; `../mask_generation.rs` owns sources, rules, worker and validation. A generated
+  mask enters the SELECTED layer through `MaskStack::set_active_from_alpha` (one undo step) and is
+  refused, never rescaled, on a size mismatch. `mask_generation_block_reason` is read by the button
+  AND the click; a detection locks the frame for its whole duration and `cancel_run` drops its
+  receiver; it starts through the `spawn_detection` field (`MaskGenerationSpawner`) so tests stub
+  the real detector.
+- The loader has one slot for both purposes: a stale load answer is dropped on its job id, and
+  `PendingLoad::purpose` says run or detection. A missing clean overlay is `None`, never a
+  fabricated chunk; once an overlay exists, a failed or wrong-size capture is a `CaptureError`
+  with a user message and a log.
+- `report_error` shows a localized sentence and logs `"{log_tag} {text} | {detail}"`; a technical
+  reason never enters a translated string.
+- GUI-thread work of a job is bounded: capturing the in-memory overlay chunk at start, at most ONE
+  per-pixel pass at hand-off when marks are drawn (`prepare_run_marks`), one region copy for a
+  raw-answer engine (`RunCapture`), the same order of work once on accept. They stay here because
+  moving them into the shared loader would widen `base.rs`'s `RegionLoadRequest` for every tool.
+  The post-process runs on its own worker; the GUI thread only re-uploads each finished derivation
+  (`replace_image` shares the pixels), up to once per frame while a dial is dragged.
+- `t!` keys: the host's own under `cleaning.tools.area_editor.*`; the frame vocabulary it repeats
+  is `cleaning.region_frame.*` (`button.*`, `status.result_settling`), the brush-size label
+  `cleaning.common.size_label`, generation-block keys `cleaning.mask_editor.*`, the dock caption
+  `cleaning.tab.area_editor_tab`.
 Design and the decisions behind it: `dev-docs/region_edit_v2_plan.md` (§13).
 */
 

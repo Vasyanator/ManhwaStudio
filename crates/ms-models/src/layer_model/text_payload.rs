@@ -7,8 +7,52 @@ overlay records its position (`img_x_px`/`img_y_px`), rotation in DEGREES (`rota
 `scale`, and an optional `deform_mesh`. In memory every layer uses the canonical center-anchored
 `TransformRec` (rotation in RADIANS) and `DeformRec`. This module is the ONE place that converts
 between the two, so the deg↔rad boundary, the center fallback, and the mesh validation rules live in
-exactly one spot — shared by the PS editor (`tabs/ps_editor/text_layers.rs`) and, once text overlays
-become unified layer nodes, the typing tab.
+exactly one spot — shared by the typing loader, the doc loader (`layer_doc`), the eager migration and
+the typing tab's storage writer, so an old chapter resolves identically everywhere (the doc is the
+authoritative text writer: a divergent decode would snap legacy text to page center and bake that
+into the inline payload permanently).
+
+READ — `decode_overlay_placement(obj, page_size)` covers the legacy per-entry vocabulary:
+- position `img_x_px` / `img_y_px` (page px) -> `img_u` / `img_v` or bare `u` / `v` (center-anchored,
+  page-relative) -> page center; rotation `rotation_deg` or its `angle` alias (deg -> rad); scale
+  `scale` or its `user_scale` alias;
+- deform `deform_mesh` (`points_px` or legacy `points_uv`; decoded at its own density;
+  `decode_deform_mesh` is the single mesh parser) or a `transform_uv` quad expanded to a
+  `geometry::DEFORM_EDIT_GRID` (13x13) projective mesh (`geometry::projective_mesh_points`).
+
+CROSS-ENTRY migration — `migrate_overlay_entries` normalizes the oldest families to modern
+`img_u` / `img_v` BEFORE per-entry decode (both the typing loader and the doc loader run it):
+- absolute ribbon `x` / `y` + `region_w` / `region_h` (via `ms_project::LegacyRibbonGeometry`): recovers a
+  CHAPTER-WIDE scale from every page's aspect, so it needs the FULL chapter page-size map (a partial
+  map defaults other pages to a square aspect and corrupts the solve);
+- bare `u` / `v` is a CENTRE by default and copied verbatim; `legacy_uv_anchor` returns which
+  `LegacyUvAnchor` convention an entry uses (`W` = page width px, `us` = `user_scale`, PNG aspect for
+  the height):
+  - `TkinterScaledTopLeft` (`region_w` / `region_h`, or `page` with none of `text` / `style` /
+    `user_scale`): the corner of the SCALED box — shift by half `w_frac * W * us`;
+  - `QtUnscaledTopLeft` (`text`, no top-level `align`, no nested `style`): every Qt overlay item pins
+    its transform origin to the box centre (`old_or_test/text_tab_old/text_overlay_item.py:118`,
+    `old_or_test/2.X/ui_new/tabs/text_tab/text_overlay_item.py:222`), so `u` / `v` is the corner of
+    the UNSCALED box — shift by half `w_frac * W`, `us` NOT entering the position;
+  - `Centre` (top-level `align`, a nested `style`, or nothing recognizable): verbatim.
+  The `region_*` markers are tested first, so a Tkinter entry that also carries `text` cannot fall
+  into the Qt clause. (Treating every `u` / `v` as top-left displaced the Qt-2.X majority by half its
+  footprint; treating both top-left generations alike mis-shifts each by a `user_scale` factor.)
+- For the two top-left generations ONLY, the displayed SIZE is normalized too: both drew the strip at
+  `w_frac * W * us` while the modern decoder sizes from the PNG's pixels times the scale (drift:
+  median 14 px, up to ~6 %), so with `w_frac` and the PNG size known it writes an explicit
+  `scale = w_frac * W * us / png_w`, preferred by the decoder over `user_scale`. Centre families are
+  left alone.
+- Degradation: the caller's `png_size` callback (used only in the top-left cases) returns `(0.0, 0.0)`
+  for a missing PNG; `w_frac` alone still fixes the HORIZONTAL half shift, the vertical half drops to
+  0 and no `scale` is injected; without a usable `w_frac` there is no shift. An entry whose page index
+  is ABSENT from the page-size map (`[1, 1]` placeholder) is copied verbatim on the top-left paths.
+  All callers resolve the PNG by `Path::file_name()` (overlay PNGs sit flat in the text dirs, a legacy
+  `file` may carry a directory prefix).
+
+WRITE — `encode_transform_fields` (center -> `img_x` / `img_y`, rad -> `rotation_deg`) and
+`encode_deform_mesh` (`DeformRec` -> `deform_mesh`) are the single serialization point of the disk
+vocabulary; the typing tab's `build_storage_overlay_entry` calls them.
 */
 
 use super::geometry;

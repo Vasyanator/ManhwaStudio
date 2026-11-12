@@ -88,7 +88,12 @@ pub struct SdxlEngine {
     /// What the last unload attempt reported.
     unload_status: Option<String>,
     /// Probes and explicit downloads of the pinned SDXL specs (configs, curated model).
-    downloads: OcrModelDownloadController,
+    ///
+    /// `Some` in the product; `None` in a TEST process (`user_data_suppressed_by_tests`), where a
+    /// real controller reads the Hugging Face token and its probes could adopt — hash and
+    /// mark — the developer's real model files. Without it no download block is drawn and the
+    /// run gate reads the required download as still being checked.
+    downloads: Option<OcrModelDownloadController>,
     /// The 9-channel weights field: free text plus the curated model as its one listed choice.
     weights_combo: EditableComboBox,
 }
@@ -119,7 +124,7 @@ impl SdxlEngine {
             run_status: None,
             unload_rx: None,
             unload_status: None,
-            downloads: OcrModelDownloadController::new(),
+            downloads: (!user_data_suppressed_by_tests()).then(OcrModelDownloadController::new),
             weights_combo: EditableComboBox::new("cleaning_sdxl_engine_weights_path"),
         };
         engine.request_settings_load();
@@ -154,11 +159,17 @@ impl SdxlEngine {
     /// A disconnected channel keeps the in-memory settings and unblocks saving, so a crashed
     /// loader cannot freeze persistence forever.
     fn poll_settings_load(&mut self) {
+        self.receive_settings_load(None);
+    }
+
+    /// [`Self::poll_settings_load`], blocking at most `wait` for a load still in flight (the
+    /// teardown flush passes `teardown_load_wait`; `None` never blocks). Same edit-wins rule.
+    fn receive_settings_load(&mut self, wait: Option<Duration>) {
         let Some(rx) = self.settings_rx.as_ref() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(persisted) => {
+        match take_settings_load(rx, wait, SDXL_LOG_LABEL) {
+            SettingsLoadAnswer::Landed(persisted) => {
                 if !self.dirty {
                     self.mode = SdxlMode::from_wire(&persisted.mode);
                     self.nine_channel = persisted.nine_channel;
@@ -168,8 +179,8 @@ impl SdxlEngine {
                 self.settings_loaded = true;
                 self.settings_rx = None;
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
+            SettingsLoadAnswer::Pending => {}
+            SettingsLoadAnswer::Lost => {
                 self.settings_loaded = true;
                 self.settings_rx = None;
             }
@@ -262,12 +273,15 @@ impl SdxlEngine {
         let Some(first) = specs.first() else {
             return;
         };
+        let Some(downloads) = self.downloads.as_mut() else {
+            return;
+        };
         ui.strong(external_model_display_name(first));
-        let snapshot = self.downloads.panel_snapshot(specs);
+        let snapshot = downloads.panel_snapshot(specs);
         match draw_ocr_model_download(ui, &snapshot) {
-            ModelDownloadAction::Download => self.downloads.start_download(specs),
-            ModelDownloadAction::Verify => self.downloads.start_verify(specs),
-            ModelDownloadAction::Cancel => self.downloads.cancel(),
+            ModelDownloadAction::Download => downloads.start_download(specs),
+            ModelDownloadAction::Verify => downloads.start_verify(specs),
+            ModelDownloadAction::Cancel => downloads.cancel(),
             ModelDownloadAction::None => {}
         }
         ui.separator();
@@ -423,9 +437,11 @@ impl SdxlEngine {
 
 impl AiEngine for SdxlEngine {
     /// The value the settings saver still owes, written now on the teardown worker. A settings
-    /// load that landed meanwhile is applied first, so its gate is the real one.
+    /// load still in flight is awaited first while an edit is owed (bounded, the shared
+    /// `teardown_load_wait`) and applied under the edit-wins rule, so its gate is the real one
+    /// and an edit made before it landed is written instead of dropped.
     fn flush_settings_blocking(&mut self) {
-        self.poll_settings_load();
+        self.receive_settings_load(teardown_load_wait(self.dirty));
         let persisted = self.persisted();
         self.saver.flush_blocking(SaveGate { dirty: &mut self.dirty, loaded: self.settings_loaded, blocked: false }, &persisted);
     }
@@ -558,7 +574,11 @@ impl AiEngine for SdxlEngine {
         if specs.is_empty() {
             return None;
         }
-        download_block_reason(specs, &self.downloads.panel_snapshot(specs))
+        match self.downloads.as_ref() {
+            Some(downloads) => download_block_reason(specs, &downloads.panel_snapshot(specs)),
+            // No controller (a test process): nothing is known about the files, so the run waits.
+            None => load_blocked_reason(&bundle_key(specs), None),
+        }
     }
 
     /// Starts one pass on a worker thread.
@@ -629,9 +649,11 @@ impl AiEngine for SdxlEngine {
         }
         // Probed here, not in the panel: the run gate reads this state with the panel closed.
         let required = self.required_download();
-        self.downloads.probe_unknown(required);
-        if self.downloads.poll() || self.downloads.is_active() {
-            ctx.request_repaint();
+        if let Some(downloads) = self.downloads.as_mut() {
+            downloads.probe_unknown(required);
+            if downloads.poll() || downloads.is_active() {
+                ctx.request_repaint();
+            }
         }
 
         let Some(job) = self.run_rx.as_mut() else {
@@ -648,7 +670,9 @@ impl AiEngine for SdxlEngine {
                 self.run_rx = None;
                 // The worker re-checks the disk; a refusal there (a download removed since the
                 // last probe) must also refresh the block that offers the button.
-                self.downloads.request_bundle_status(required);
+                if let Some(downloads) = self.downloads.as_mut() {
+                    downloads.request_bundle_status(required);
+                }
                 let message = tf!("cleaning.mask_editor.processing_error", err = err);
                 self.run_status = Some(message.clone());
                 EnginePoll::Failed(message)
@@ -830,6 +854,22 @@ mod tests {
         assert!(engine.run_status.is_some(), "cancel says so in the status slot");
     }
 
+    /// A test process builds no download controller (its probes could adopt — hash and mark —
+    /// the developer's real model files), and the run gate then still waits for the required
+    /// download instead of treating the unknown files as installed.
+    #[test]
+    fn a_test_process_builds_no_download_controller() {
+        let mut engine = SdxlEngine::new();
+        assert!(engine.downloads.is_none(), "no controller in a test process");
+        engine.mode = SdxlMode::NineChannel;
+        engine.nine_channel.model_path = local("anime.safetensors");
+        assert_eq!(
+            engine.run_block_reason(),
+            load_blocked_reason(&bundle_key(engine.required_download()), None),
+            "the required download reads as still being checked"
+        );
+    }
+
     /// A single-file checkpoint and the curated id wait for their pinned download: refused
     /// while the controller has not reported it installed (here: never probed), and the
     /// required bundle is the mode's config spec or the curated model respectively.
@@ -987,6 +1027,37 @@ mod tests {
             settings_save_due(engine.dirty, engine.settings_loaded, engine.saver.rx.is_some()),
             "the surviving edit is what gets written next"
         );
+    }
+
+    /// S-129: a teardown that begins before the settings load landed waits for it (bounded),
+    /// keeps the edit made before it (the edit wins) and WRITES that edit — not drops it because
+    /// the saver refuses to write before the load. The load lands only after the flush started.
+    #[test]
+    fn a_teardown_that_beats_the_load_still_writes_the_edit() {
+        static WRITES: std::sync::Mutex<Vec<SdxlPersisted>> = std::sync::Mutex::new(Vec::new());
+        fn record(settings: &SdxlPersisted) -> Result<(), String> {
+            WRITES.lock().map_err(|err| err.to_string())?.push(settings.clone());
+            Ok(())
+        }
+        let mut engine = SdxlEngine::new();
+        let (tx, rx) = mpsc::channel();
+        engine.settings_rx = Some(rx);
+        engine.settings_loaded = false;
+        engine.dirty = false;
+        engine.saver = SettingsSaver::new(record, "test");
+        engine.nine_channel.model_path = "/typed-by-the-user.safetensors".to_string();
+        engine.note_settings_changed();
+        let from_file = SdxlPersisted::default();
+        let late_loader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx.send(from_file).is_ok()
+        });
+        engine.flush_settings_blocking();
+        assert!(late_loader.join().expect("the late loader thread ran"), "the engine still listened for the load");
+        let writes = WRITES.lock().expect("the test log");
+        assert_eq!(writes.len(), 1, "the edit is written once, synchronously, at teardown");
+        assert_eq!(writes[0].nine_channel.model_path, "/typed-by-the-user.safetensors", "the edit, not the file, is written");
+        assert!(engine.settings_loaded && !engine.dirty, "the load was taken and nothing is owed any more");
     }
 
     /// With nothing edited, the load applies as it always did.

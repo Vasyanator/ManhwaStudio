@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/tools/brush.rs
+File: crates/ms-tab-ps-editor/src/tools/brush.rs
 
 Purpose:
 Photoshop-like round brush for the PS-like editor. Paints (or erases) onto the active editable
@@ -65,7 +65,7 @@ in `interact`. `PsTool::gesture_in_flight` publishes the same marker so the tab 
 identical rule to the brush CURSOR CIRCLE.
 
 Alt + LEFT is the eyedropper and is executed by the TAB, not here: sampling the visible composite
-needs the band Z order, which lives in `../mod.rs` and is not part of `PsToolContext`. This file
+needs the band Z order, which the tab holds (`canvas_draw.rs`) and `PsToolContext` does not. This file
 only refuses to start a stroke while Alt is held (`suppress_stroke`).
 
 THE CURSOR IS THE PIXELS, NOT A CIRCLE. `draw_overlay` outlines the exact set of pixels the next
@@ -78,7 +78,27 @@ in the two cases where a staircase would be a lie or unreadable: a rotated or sc
 brush paints in LAYER-local pixels, which are not axis-aligned on screen there), and a view showing
 fewer than `PIXEL_OUTLINE_MIN_SCALE` screen px per image px. `draw_overlay` cannot see the layer
 stack, so `interact` captures the destination grid into `cursor_grid_origin` for it — the same
-per-frame overlay cache `TransformTool` keeps for its gizmo.
+per-frame overlay cache `TransformTool` keeps for its gizmo. A soft tip also gets an outer SMOOTH
+ring at its nominal radius (the reach the 50 % contour hides); the Alt + right drag HUD adds a
+diameter / hardness readout. The outline is drawn as `Shape::line_segment` dash runs through the
+marquee's `walk_dash_runs`, never a polyline (see `draw_pixel_outline`).
+
+The Shift straight line is scoped to ONE Shift hold — deliberately NOT Photoshop's rule (which
+chains from the previous stroke whatever happened in between): a stamp becomes the anchor
+(`last_stamp_world`) only while Shift is held, the anchor survives while Shift stays down
+(Shift+click chains) and is dropped when Shift comes up (a LEVEL check every routed frame) or on
+`freeze`. The Shift AXIS constraint during a drag is separate (`StrokeState::anchor_world`).
+
+A finished stroke is announced by a one-shot LATCH (`take_stroke_finished`), set only through
+`end_stroke` — the first frame with the button up, `freeze`, and `end_stroke_for_commit`, which the
+tab runs before every abandonment (tool switch, page switch, suppressed-frame Esc). `reset` never
+latches (a commit must not fire later against a replaced page) and cannot restore pixels already in
+`layer.image`; `base_image` is untouched either way. The reported `dirty` is this frame's segment
+box; the tab keeps the stroke union for the undo bound.
+
+The hardness kernel is deliberately NOT shared with the cleaning tab's brush
+(`ms-tab-cleaning` `tools/base.rs`): that one combines coverage with `max()` for an opaque fill
+while this one lerps toward `opacity` at `flow`; a shared kernel would silently change one of them.
 */
 
 use super::{DirtyRect, PsHotkeyRow, PsTool, PsToolContext, PsToolId, ToolOutcome};
@@ -183,7 +203,7 @@ const HARDNESS_STEP: f32 = 0.25;
 const PIXEL_OUTLINE_MIN_SCALE: f32 = 2.0;
 /// Length of one black or white run of the pixel outline, in SCREEN px.
 ///
-/// The same 4 px the selection marquee uses (`MARQUEE_DASH_PX`, `../mod.rs`), so the tab's two
+/// The same 4 px the selection marquee uses (`MARQUEE_DASH_PX`, `../lib.rs`), so the tab's two
 /// "outline over arbitrary artwork" overlays read as one visual language. Kept as its own constant
 /// because the cursor and the marquee are independent design knobs.
 const CURSOR_DASH_PX: f32 = 4.0;
@@ -367,7 +387,7 @@ impl BrushTool {
     /// This — not the pointer-release edge — is what tells the tab to commit a stroke (record the
     /// undo diff and push the pixels to the shared doc / `CleanOverlaysModel`). A release delivered
     /// on a frame whose canvas input went to a pan never reaches `interact`, so a commit keyed on
-    /// the raw release loses the whole stroke; see `../mod.rs` (`commit_brush_stroke`).
+    /// the raw release loses the whole stroke; see `../canvas_draw.rs` (`commit_brush_stroke`).
     #[must_use]
     pub fn take_stroke_finished(&mut self) -> bool {
         std::mem::take(&mut self.stroke_finished)
@@ -394,7 +414,7 @@ impl BrushTool {
     /// to the brush.
     ///
     /// `delta_y` is the frame's smooth scroll delta. The TAB owns the decision that this wheel is
-    /// the brush's — it calls this only with Shift held and the brush active (`../mod.rs`,
+    /// the brush's — it calls this only with Shift held and the brush active (`../canvas_draw.rs`,
     /// `draw_canvas`) — so there is deliberately no modifier test here. Notches are accumulated so
     /// a high-resolution wheel does not jump, and the sub-notch remainder survives between
     /// gestures on purpose: two short flicks then add up instead of each losing a fraction.
@@ -631,7 +651,7 @@ impl PsTool for BrushTool {
 
         // A stroke may BEGIN on the press frame or on any later held frame, but only on bare
         // canvas. Gating on `primary_pressed` alone cannot work: the tab hands the tool
-        // `primary_pressed && pointer_in_viewport` (`../mod.rs`, `draw_canvas`), so over a floating
+        // `primary_pressed && pointer_in_viewport` (`../canvas_draw.rs`, `draw_canvas`), so over a floating
         // panel that flag is already false and the guard would never fire. `stroke` is the
         // in-flight marker; while it is `None` no stroke exists, so a pointer outside the viewport
         // must not start one. Once a stroke IS in flight it continues across a panel, mirroring the
@@ -1832,7 +1852,7 @@ mod tests {
     /// Runs ONE frame of `interact` with the pointer state the tab would hand the tool.
     ///
     /// `primary_pressed` is deliberately masked with `in_viewport`: `draw_canvas` passes
-    /// `input.primary_pressed && pointer_in_viewport` (`../mod.rs`), so a press landing on a
+    /// `input.primary_pressed && pointer_in_viewport` (`../canvas_draw.rs`, `draw_canvas`), so a press landing on a
     /// floating panel reaches the tool with `primary_pressed == false`. Letting a test set that
     /// combination freely would let it assert a state the tab cannot produce.
     fn frame(
@@ -1860,7 +1880,7 @@ mod tests {
         let page_size = stack.size();
         let mut ctx = PsToolContext {
             active_layer_bound: false,
-            // Taken from the stack, like the real call site in `../mod.rs`.
+            // Taken from the stack, like the real call site in `../canvas_draw.rs` (`draw_canvas`).
             page_idx: stack.page_idx(),
             page_size,
             pointer_image: Some(pointer),
@@ -1898,7 +1918,7 @@ mod tests {
         let page_size = stack.size();
         let mut ctx = PsToolContext {
             active_layer_bound: false,
-            // Taken from the stack, like the real call site in `../mod.rs`.
+            // Taken from the stack, like the real call site in `../canvas_draw.rs` (`draw_canvas`).
             page_idx: stack.page_idx(),
             page_size,
             pointer_image: Some(pointer),
@@ -2447,7 +2467,7 @@ mod tests {
         let mut selection = None;
         let mut ctx = PsToolContext {
             active_layer_bound: false,
-            // Taken from the stack, like the real call site in `../mod.rs`.
+            // Taken from the stack, like the real call site in `../canvas_draw.rs` (`draw_canvas`).
             page_idx: stack.page_idx(),
             page_size,
             pointer_image: Some(Pos2::new(20.0, 20.0)),
@@ -2901,7 +2921,7 @@ mod tests {
             let mut selection = None;
             let mut ctx = PsToolContext {
                 active_layer_bound: false,
-                // Taken from the stack, like the real call site in `../mod.rs`.
+                // Taken from the stack, like the real call site in `../canvas_draw.rs` (`draw_canvas`).
                 page_idx: stack.page_idx(),
                 page_size,
                 pointer_image: Some(Pos2::new(20.0, 20.0)),

@@ -338,6 +338,9 @@ mod tests {
     fn for_each_canvas_visits_every_canvas_once_with_the_active_one_last() {
         use CanvasSlot::{Cleaning, Translation, Typing};
         let mut translation = CanvasView::default();
+        // A test process: the cleaning tab's engines must neither read (nor quarantine) nor write
+        // the user's settings files, so the latch is armed before the tab starts their loads.
+        ms_tab_cleaning::suppress_settings_persistence_for_tests();
         let mut cleaning = CleaningTabState::default();
         let mut typing = TypingTabState::default();
         let mut pointers = Vec::new();
@@ -357,6 +360,9 @@ mod tests {
     #[test]
     fn view_sync_round_trip_through_ps_editor() {
         let mut translation = CanvasView::default();
+        // A test process: the cleaning tab's engines must neither read (nor quarantine) nor write
+        // the user's settings files, so the latch is armed before the tab starts their loads.
+        ms_tab_cleaning::suppress_settings_persistence_for_tests();
         let mut cleaning = CleaningTabState::default();
         let mut typing = TypingTabState::default();
         let mut ps_editor = PsEditorTabState::default();
@@ -451,6 +457,9 @@ mod tests {
         let ctx = egui::Context::default();
 
         let mut translation = CanvasView::default();
+        // A test process: the cleaning tab's engines must neither read (nor quarantine) nor write
+        // the user's settings files, so the latch is armed before the tab starts their loads.
+        ms_tab_cleaning::suppress_settings_persistence_for_tests();
         let mut cleaning = CleaningTabState::default();
         let mut typing = TypingTabState::default();
         let mut ps_editor = PsEditorTabState::default();
@@ -510,6 +519,9 @@ mod tests {
     #[test]
     fn open_page_takes_ownership() {
         let mut translation = CanvasView::default();
+        // A test process: the cleaning tab's engines must neither read (nor quarantine) nor write
+        // the user's settings files, so the latch is armed before the tab starts their loads.
+        ms_tab_cleaning::suppress_settings_persistence_for_tests();
         let mut cleaning = CleaningTabState::default();
         let mut typing = TypingTabState::default();
         let mut ps_editor = PsEditorTabState::default();

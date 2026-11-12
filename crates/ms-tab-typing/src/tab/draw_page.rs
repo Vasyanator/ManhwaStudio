@@ -52,6 +52,58 @@ submodules of `tab` can use them. `use super::*;` pulls in the parent module's
 types and imports. Struct/enum definitions and the other `impl` blocks on
 `TypingTextOverlayLayer` remain in `tab.rs`; these methods reach the private items
 that stay there as descendants of module `tab`.
+
+Centering assist ("Помочь с центровкой", multi-file; this file holds its core):
+- UI: the «Действия» body (`panel/facade.rs`) hosts `typing.panel.centering_assist_toggle` on the
+  transient `TypingTopPanelState::centering_assist_enabled`, and an indented "Показывать центр" checkbox
+  (`centering_show_center`, default TRUE) above a bound-center `WheelComboBox` (`centering_assist_kind`:
+  image / mean / median, default Mean). All three are mirrored onto `TypingTextOverlayLayer` each frame
+  (`set_centering_assist`). The show-center flag gates ONLY the drawn marker (the red cross + circle in
+  `draw_centering_assist`); frame, handles, binding and the renderer centers follow
+  `centering_assist_enabled` alone. `centering_assist_enabled` / `centering_show_center` persist in
+  `user_config` `TextTab` (exit-only keys, `tab/studio_tab.rs`); the kind is session-only.
+- Renders: with the assist on, the production renders request both renderer centers
+  (`RenderExtraInfoRequest`) at the five dispatch sites landing in the live runtime (create, edit,
+  vector re-render / Ctrl+wheel / width drag, layout-editor re-render, shape-variant apply); the result
+  rides `TypingOverlayRuntime.extra`. STICKY CENTERS: four of the five request them when the assist is
+  on OR the layer already carries a measured center (`TypingOverlayRuntime::has_centering_centers`) —
+  the renderer returns all-`None` when not asked, so one assist-off edit would otherwise erase a
+  layer's stored centers; a never-centered layer pays nothing. CREATE is gated on the flag alone. The
+  panel-owned sites (create + edit) see the bit through the selection mirror
+  (`TypingSelectedOverlayForEdit.has_centering_centers` -> `TypingTopPanelState::
+  edit_overlay_has_centering_centers`, `false` in create mode); the layout-editor site reads it BEFORE
+  its optimistic `overlay.extra` clear.
+- CENTER OWNERSHIP: `TypingOverlayRuntime.extra` is a PROJECTION of the node's
+  `NodeBody::Text.extra_centers`: every text render goes through `route_to_doc(set_text_render(...,
+  extra))`, which re-projects on the same call stack, so a runtime-only center would be wiped at once.
+  Persisted with the PNG they describe (`layers.json` schema v4, `LayerRec.text_centers`);
+  `mesh_geometry::centering_chosen_img_px`'s fallback applies only to a layer never measured. The MEDIAN
+  weights every layout LINE equally (one sample per line); leading / trailing hanging punctuation is
+  excluded from both centers when hanging punctuation is ON (horizontal and formula layouts; the
+  vertical layout never hangs it).
+- FRAME HOME: `Option<CenteringFrame>` on `TypingOverlayRuntime`, not reset on re-render, persisted via
+  `NodeBody::Text.centering_frame` -> `LayerRec.centering_frame` (schema v4) with the OPPOSITE
+  direction to the centers: the runtime is the live owner, the node the durable copy. WRITE only in
+  `persist.rs::sync_overlay_state_into_doc` (next to `mask_clip`), never by the per-frame reconcile.
+  READ in `doc_layers::sync_from_doc` ONLY while the runtime's frame is `None` (a drag must win), not
+  gated on `pixels_changed` (an anchor the user placed). A frame-only edit moves no layer, so the
+  corner-resize handler (equality-guarded) and the lazy creation mark the deferred save themselves.
+  On disk the frame has no rotation (`CenteringFrameRec`; its angle is the overlay's total visual
+  angle). TEXT layers only.
+- BINDING INVARIANT: while the assist is on for the selected text overlay, the chosen center
+  (`mesh_geometry::centering_chosen_center_page_px`) equals the frame center. `reconcile_centering_frame`
+  (once per frame, before `draw_entries`) creates the frame lazily, makes it FOLLOW a whole-layer move
+  drag, and otherwise (re-render, rotation, kind switch, corner resize) keeps the frame and moves the
+  LAYER back to a FIXED POINT (`centering_reconcile_target_center`: the target pre-clamped through the
+  visibility limit `clamp_translation_within_visible`, strict-pixel snapping and the apply-step page /
+  box clamp, then compared with the current center), so an unreachable target converges in one move and
+  a move already there marks nothing. Meshes translate rigidly. Corner handles are hit-tested inside the
+  selected overlay's own `ui.interact` (`centering_frame_drag`), because the body senses
+  `click_and_drag` and egui would not award the drag to a later overlapping widget. Assist-driven moves
+  DEFER their save. Off, the feature costs a flag mirror plus an early-returning reconcile call. Pure
+  geometry in `tab/mesh_geometry.rs`, tested in `tab/tests.rs`.
+- Raw input reads that remain here: the sticky-frame click (`click_in_selected_frame`) reads egui's
+  primary click — hit-test glue assuming `typing.layer.select` stays on the left button.
 */
 
 use super::*;

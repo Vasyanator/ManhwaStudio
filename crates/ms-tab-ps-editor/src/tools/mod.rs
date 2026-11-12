@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/tools/mod.rs
+File: crates/ms-tab-ps-editor/src/tools/mod.rs
 
 Purpose:
 Tool subsystem for the PS-like editor. Defines the `PsTool` trait, the per-frame interaction
@@ -48,6 +48,14 @@ shared models itself.
 
 Hint TEXT belongs in `hotkey_rows`, never in `options_ui`: the shortcut panel renders it as a
 two-column grid, while `options_ui` is reserved for controls that actually change a parameter.
+Rows are rebuilt on every call (a language switch needs no invalidation); the unit tests assert
+both halves of every row non-empty against the reference `en` catalog (another catalog's missing
+key falls back to `en` and is not caught here).
+
+`secondary_down` and `pointer_delta` are RAW on purpose (gestures measured in drag distance, like the
+brush's Alt + right drag HUD): the canvas senses `click_and_drag`, so `Response::dragged()` is
+delayed by the click / drag ambiguity and `drag_delta()` stays zero until it resolves — the same
+reason the tab's pan gate reads `middle_down`.
 */
 
 pub mod brush;
@@ -189,7 +197,7 @@ impl PsHotkeyRow {
 /// undoable step.
 ///
 /// A tool may not perform this itself: an undo entry, the push to the shared `LayerDoc` and the
-/// `Клин` write-back to `CleanOverlaysModel` are all tab-side (`../mod.rs`), and a tool sees
+/// `Клин` write-back to `CleanOverlaysModel` are all tab-side (`../canvas_draw.rs`, `../history.rs`), and a tool sees
 /// neither. It therefore describes the write and hands it over through [`PsToolAction`].
 ///
 /// Geometry is in the ACTIVE LAYER's own pixel grid — the same space as [`DirtyRect`] and as the
@@ -452,7 +460,7 @@ pub trait PsTool: Send {
     /// legitimately continues with the button UP (the lasso's pending polygon) is still in flight.
     ///
     /// The tab asks this to decide whether [`PsTool::draw_overlay`] may keep following a pointer
-    /// that has moved over a floating dock panel (`../mod.rs`, `overlay_pointer`): a preview may
+    /// that has moved over a floating dock panel (`../raster_ops.rs`, `overlay_pointer`): a preview may
     /// not APPEAR under a panel, but one dragged there by a running gesture must stay visible.
     /// It must therefore NOT report `true` for a press the tool itself refused — that press holds
     /// the button down just like an accepted one, and reporting it would put the preview back under
@@ -506,7 +514,7 @@ pub trait PsTool: Send {
     // ------------------------------------------------------------------------------------------
 
     /// Consumes finished results from the tool's OWN worker channels; called once per frame for
-    /// EVERY tool, active or not, from `PsEditorTabState::poll_tools` (`../mod.rs`).
+    /// EVERY tool, active or not, from `PsEditorTabState::poll_tools` (`../frame.rs`).
     ///
     /// The GUI thread must never block (`CLAUDE.md` §5), so a tool that computes anything
     /// expensive owns a `Sender`/`Receiver` pair and drains it here with `try_recv` — never inside
@@ -587,16 +595,15 @@ pub trait PsTool: Send {
 
     /// Whether the tool's own on-canvas surface claims the pointer at `pointer_pos` (screen points).
     ///
-    /// The tab ORs this into its canvas occlusion gate (`canvas_pointer_occluded`, `../mod.rs`), so
+    /// The tab ORs this into its canvas occlusion gate (`canvas_pointer_occluded`, `../canvas_draw.rs`), so
     /// a `true` withholds the wheel, the zoom anchor and the routing to `interact` — and hides the
     /// tool's own cursor preview, which is the same gate. Answer `true` only over the surface's
     /// real hit area, re-projected from PAGE pixels this frame; a stale screen rect drifts as soon
     /// as the user pans.
     ///
-    /// It must stay as NARROW as possible, and it must never be widened into a modal block. The
-    /// cleaning tab paid for that lesson: its equivalent whole-canvas flag (`block_canvas_zoom`)
-    /// also disables the undo shortcuts, which is tolerable for a modal window and not for a
-    /// surface that lives on the canvas for a whole session. This hook cannot do that here — the
+    /// It must stay as NARROW as possible, and it must never be widened into a modal block: a
+    /// whole-canvas block would also disable the undo shortcuts, which is tolerable for a modal
+    /// window and not for a surface that lives on the canvas for a whole session. This hook cannot do that here — the
     /// PS editor's undo/redo runs in `handle_hotkeys`, which never consults the canvas gate — and
     /// it must not grow a sibling that can.
     fn captures_canvas_pointer(&self, _pointer_pos: Pos2) -> bool {
@@ -674,7 +681,7 @@ mod tests {
         assert!(slot.is_none());
     }
 
-    /// The tools the tab registers in `PsEditorTabState::default` (`../mod.rs`), in the same order.
+    /// The tools the tab registers in `PsEditorTabState::default` (`../lib.rs`), in the same order.
     /// Kept as a fixture so `hotkey_rows` is exercised for every SHIPPED tool, not just the ones a
     /// test happened to name; a new tool must be added here as well as to the tab.
     fn registered_tools() -> Vec<Box<dyn PsTool>> {

@@ -24,6 +24,35 @@ Notes:
 A doc undo / redo persists its page itself (`UndoOutcome::persist`); this tab never persists after
 one, it only refreshes its projection (and mirrors a raster delete / re-add into
 `deleted_raster_uids`, which its doc-sourced page persist drops).
+
+Chronology (`next_history_source`): undo compares the doc's top stamp (`peek_undo_seq`) with the
+stamp of this tab's stroke on top of the clean stack (`peek_undo_stamp`); redo takes the older of
+the two redo tops. Typing edits are doc entries, so they take part. An UNSTAMPED (cleaning-tab)
+stroke on top of the clean stack is never undone here: the doc step runs if any and
+`history_notice` says this tab's strokes beneath it are out of reach until it is undone in the
+cleaning tab. A clean step applies only while its stamp is still on top (re-checked under the model
+lock); on the shown page `refresh_clean_layer` refreshes `Клин` in place and the revision is adopted
+under the write path's rule. Linear undo: a doc step recorded from PS drops this tab's stamped
+strokes from the clean redo (`discard_stamped_redo`: the first stamped entry in redo order and
+everything after it); a stamped stroke clears the doc redo (`LayerDoc::clear_redo`).
+Gate (`history_blocker`): refused while a gesture lives only in this tab — a brush stroke union, a
+text drag, an open layer / group opacity drag, an effects render in flight or queued — and, at the
+key dispatch, while the pointer button is held (transform / deform drag).
+Recording sites (inside the mutation's doc lock where possible; nothing when the doc refused or
+nothing changed): raster pixels (`commit_pixel_region`, `RasterPixels`); placement (transform /
+deform release and text drag through `settle_layer_placement` -> `LayerDoc::set_layer_placement`,
+ONE `Geometry` step, tool gestures only when the press snapshot shows a change — never
+`set_node_geometry` for a gesture, which would silently UNBIND a bound layer); adds
+(`record_node_add`: panel add, copy / cut, rasterize) and deletes (`NodeLifecycle` with
+`node_snapshot`; a cut also records one whole-image `RasterPixels` per cut source raster, a
+rasterize is two steps); raster / text eye (`Visibility`); raster opacity (one `Opacity` per gesture,
+`opacity_gesture`); group eye / opacity (`GroupMeta`, `group_opacity_gesture`). NOT undoable here:
+merge-down, bake, effects, band / group reorders and grouping, base-layer visibility / opacity, the
+active row; an older entry of a node they removed is skipped as `TargetGone`, one of a node they
+changed applies its delta over the changed state.
+`history_status_lines` feeds «Горячие клавиши»: the caption of the step each key would take
+(`edit_op::layer_edit_kind_label` or a `Клин` stroke; a pixel step has one generic caption) and the
+last notice. Keys (`handle_hotkeys`): Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redo.
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */
@@ -458,24 +487,28 @@ impl PsEditorTabState {
     /// its own undo history, stamped with the layer history clock, which is how the one chronology
     /// of this tab's undo finds and orders it:
     /// - only the given rect is pushed — a ribbon page can be ~800x19000 px, so the whole buffer is
-    ///   never sent;
+    ///   never sent (two full-page RGBA copies plus a tiled diff, on the GUI thread, under the lock
+    ///   the autosave worker shares). The brush passes its stroke union, the cut the selection
+    ///   bounds, a merge the upper layer's `page_footprint_rect` (the only region a merge changes);
+    ///   an upper layer covering the whole page still costs a whole page;
     /// - `chunk` is a raw crop of the premultiplied `Layer::image`; the model converts it to
     ///   straight RGBA itself;
     /// - the model write happens FIRST and the local commit (`base_image` mirror, `pixels_dirty`)
     ///   only after the model accepted it — otherwise a rejected write would leave the edit alive
     ///   solely in this tab's stack, to die unnoticed at the next reload;
-    /// - the write is REFUSED when the model's materialized overlay for this page has a different
-    ///   size than the stack's page: `replace_region` would clamp to the MODEL's size and scale the
-    ///   chunk into it, landing a brush stroke scaled and misaligned. That legacy mismatch is the
-    ///   case `page_loader` answers with a transparent page-sized `Клин`, so it is a real state, and
-    ///   a silent rescale is exactly the incorrect fallback the project forbids. NOT covered: an
-    ///   overlay the model remembers a size for but has not materialized (only reachable through
-    ///   `detach_page_overlay`) — the model exposes no size accessor for that state;
+    /// - the write is REFUSED when `CleanOverlaysModel::overlay_size` (the page size the model
+    ///   REMEMBERS and normalizes writes to) differs from the stack's page: `replace_region` would
+    ///   scale the chunk into the model's size, landing a brush stroke scaled and misaligned. That
+    ///   legacy mismatch is the case `page_loader` answers with a transparent page-sized `Клин`, so
+    ///   it is a real state, and a silent rescale is exactly the incorrect fallback the project
+    ///   forbids. A detached page (no buffer, size still remembered) is covered too;
     /// - `last_overlay_revision` is adopted IN THE SAME LOCK SCOPE, but ONLY when it still equals
     ///   the revision read just before our own write — i.e. when nothing foreign changed the model
     ///   while this tab was away. Adopting it unconditionally would swallow a background writer's
     ///   bump (the page manager's clean-attach worker is one) and permanently suppress the reload
-    ///   that reconciles it, leaving the tab painting on stale pixels for the rest of the session.
+    ///   that reconciles it, leaving the tab painting on stale pixels for the rest of the session
+    ///   (this tab resyncs only on tab entry, which is why `canvas::overlay_runtime::
+    ///   replace_overlay_region` may adopt unconditionally and this path may not).
     ///   Declining to adopt costs one redundant full-page reload at the next
     ///   `sync_view_from_canvas`; it never costs the user's work, which the model already holds and
     ///   the reload restores from `overlay_rgba`.

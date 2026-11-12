@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/font_registry.rs
+File: crates/ms-text-render/src/font_registry.rs
 
 Purpose:
 Подсистема регистрации базового и inline-шрифтов нового рендера typing.
@@ -23,7 +23,8 @@ Main responsibilities:
 - отвечать на вопрос «может ли эта база обслужить такие attrs» —
   `family_has_matching_face` (style/stretch) и `family_has_face_of_requested_weight`
   (weight), guard для любой МОДИФИКАЦИИ attrs (см. UNSERVICEABLE-ATTRS GUARD в
-  `MODULE_README.md`).
+  `MODULE_README.md`). These two and `face_serves_real_style` are `pub` so
+  out-of-crate render harnesses apply the same rules.
 
 Notes:
 Fonts reach the render path by WORKING NAME through a `FontProvider`; the core
@@ -38,11 +39,49 @@ the font through a `FontProvider` and hands `load_font_content` the resulting
 `FontContent`. Do not reintroduce one: a path is where bytes come from, never what a
 font IS, and a second loader would key the face cache by something other than the
 content id.
+
+SELECTED FONT WINS (`displace_bundled_faces`): when the caller's own font declares a
+family name the BUNDLED base also declares (a user's own "Noto Sans", or any of the ~40
+bundled families), the bundled faces are REMOVED from that system's database. Without it
+the user's file is loaded, matched by name and never used: cosmic-text resolves
+`Family::Name` to the first `weight_diff == 0` face of the family in fontdb's query order
+(ties by face id, lowest wins) and the base is registered first. fontdb cannot reorder
+ids, so `remove_face` is the only lever. The scope is exactly the faces the system held
+BEFORE this cache loaded anything (`FontFaceCache::capture_preexisting_faces`), never a
+face an earlier render added. The system is then tainted and dropped by the pool: it no
+longer holds the base it was cloned from. A CALLER-vs-CALLER collision is NOT resolved by
+removal (both files may be inline fonts of one render; removing one would break its own
+text): taint-and-drop is the bound there.
+
+UNSERVICEABLE-ATTRS GUARD: a style the caller's family does not ship must never reach the
+shaper — cosmic-text would keep the upright face and mark it `FAKE_ITALIC`, which the
+renderer strips (`glyph_blit::raster_physical`), so the run would silently render upright.
+NO attrs modification is applied unless the family still has a face passing
+`face_serves_real_style` (exact `style` + `stretch`; emoji faces admitted only to keep
+decisions byte-identical, so the FAMILY condition is mandatory); `stretch` is only ever
+copied FROM a registered face. WEIGHT has its own predicate,
+`family_has_face_of_requested_weight` (family + `face_serves_real_style` + EXACT weight):
+cosmic-text's primary pick requires `font_weight_diff == 0` and does NOT rank down inside
+the family (`font/fallback/mod.rs:279-287`), so a missing 700 face jumps to another family
+(`Noto Sans Bold` on the bundled base), and the script/common fallback passes filter the
+same way (`fallback/mod.rs:299-303`), so at 700 every bundled 400-weight fallback font
+drops out and a rare glyph becomes tofu. How an illegal request degrades (faux italic /
+faux bold, with a warning) is owned by `pipeline/faux.rs`. The typing width metric uses
+the same rule. Any NEW code that writes `attrs.style/stretch/weight` with a value it did
+not read off a registered face must pass the matching predicate first.
+
+ELLIPSIS PATCH SEAM: `load_font_content` patches strictly BETWEEN the resident
+short-circuit and the fontdb registration. Patching earlier would give the bundled
+buffers a new address, register a second copy of the built-in font, trigger
+`displace_bundled_faces` and taint the system on every such render; the bundled
+`fonts/ui` stack is therefore never patched (and needs none: pinned by
+`the_shipped_bundle_survives_the_patch_unchanged`). The mode is read off the cache of
+the system being loaded into (`FontFaceCache::ellipsis_mode`), never passed in.
 */
 
 use super::font_ligature_patch::{self, EllipsisLigatureMode};
 use super::font_provider::{CustomKerningTable, FontContent, FontProvider};
-use super::font_system_pool::FontFaceCache;
+use super::font_system_pool::{FaceMatchKey, FontFaceCache, RENDER_RESTART_ERROR};
 use cosmic_text::{Attrs, Family, FontSystem, Stretch, Style, Weight, fontdb};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -258,6 +297,10 @@ pub struct InlineFontRegistryBuild {
     pub(crate) custom_kerning: CustomKerningMap,
 }
 
+/// The loader's error when fontdb finds no face in a content's bytes (shown to
+/// the user wrapped by the render's own message, as before).
+const FONTDB_PARSE_ERROR: &str = "fontdb не смог распарсить данные шрифта";
+
 /// Loads `content`'s bytes into `font_system` (deduplicated by `content.content_id`
 /// through `font_cache`) and returns the metadata of the face at `face_index`.
 ///
@@ -269,10 +312,19 @@ pub struct InlineFontRegistryBuild {
 /// deterministic on a reused system (a no-family face restores the system's
 /// pristine defaults).
 ///
+/// RENDER ADMISSION (`font_system_pool.rs`): inside a lease, the content is
+/// admitted to the render BEFORE any of its faces becomes visible to it — before a
+/// resident content is reused, and before a new one is registered (on a system
+/// that already held caller fonts, the new bytes are first parsed into a scratch
+/// database to learn their match keys). A refused content returns
+/// `Err(RENDER_RESTART_ERROR)` with the system untouched and the refusal recorded
+/// in `font_cache`; the caller must stop the render (the lease reruns it). Caches
+/// outside a lease are never refused.
+///
 /// Determinism guard: on a miss, if a DIFFERENT already-loaded content (different
-/// content id) shares this face's `(family, weight, style, stretch)`, the cache is
-/// marked tainted so the pool drops the system instead of reusing it (see
-/// `font_system_pool.rs`).
+/// content id) shares this face's `(family, weight, style, stretch)` — which
+/// admission only allows when the render itself loads both — the cache is marked
+/// tainted so the pool drops the system instead of reusing it.
 ///
 /// RESIDENT SHORT-CIRCUIT: when `content` carries the `'static` bytes of a BUNDLED
 /// `fonts/ui` font (the "built-in interface font" the typing panel offers), those
@@ -292,7 +344,8 @@ pub struct InlineFontRegistryBuild {
 /// ABOVE this and is therefore never patched.
 ///
 /// # Errors
-/// Returns an error string if fontdb cannot parse the bytes.
+/// Returns an error string if fontdb cannot parse the bytes, or
+/// [`RENDER_RESTART_ERROR`] when render admission refused the content.
 pub fn load_font_content(
     font_system: &mut FontSystem,
     font_cache: &mut FontFaceCache,
@@ -305,6 +358,9 @@ pub fn load_font_content(
     font_cache.capture_preexisting_faces(font_system);
 
     if font_cache.loaded_ids(content_id).is_some() {
+        if !font_cache.admit_resident_for_render(content_id) {
+            return Err(RENDER_RESTART_ERROR.to_string());
+        }
         // Cache hit: faces are already in this system's db. Reuse resolved
         // metadata, or resolve it from the already-loaded IDs on first request
         // for this face index.
@@ -330,10 +386,14 @@ pub fn load_font_content(
     // family became newly ambiguous, and tainting here would make every render with
     // the built-in font throw its pooled system away.
     if let Some(ids) = resident_ids_in(font_system, content.bytes()) {
+        let faces = FaceMatchKey::of_ids(font_system.db(), &ids);
+        if !font_cache.admit_for_render(content_id, &faces) {
+            return Err(RENDER_RESTART_ERROR.to_string());
+        }
         let selected = resolve_registered_face(font_system, &ids, face_index);
         // Adopted, not registered: the bundled buffer is the system's own base, so it
         // adds no caller bytes to the pool's byte budget.
-        font_cache.store_loaded(content_id, ids, 0);
+        font_cache.store_loaded(content_id, ids, 0, faces);
         font_cache.store_meta(content_id, face_index, selected.clone());
         apply_default_families(font_system, font_cache, &selected);
         return Ok(selected);
@@ -356,10 +416,35 @@ pub fn load_font_content(
     // `Arc<dyn AsRef<[u8]>>` the content holds, so the buffer is shared, not copied.
     // Its length is what this system now keeps resident (the pool's byte budget).
     let resident_bytes = (*data).as_ref().len();
+    // RENDER ADMISSION before registration: on a system holding fonts of earlier
+    // renders, learn this content's match keys on a scratch database first, so a
+    // refused content never enters this system (it is then reused, not dropped).
+    // On a history-free system admission cannot refuse, and the keys are read from
+    // the real registration below instead (no second parse).
+    if font_cache.render_preflight_required() {
+        let mut scratch = fontdb::Database::new();
+        let scratch_ids = scratch.load_font_source(fontdb::Source::Binary(data.clone()));
+        if scratch_ids.is_empty() {
+            return Err(FONTDB_PARSE_ERROR.to_string());
+        }
+        let faces = FaceMatchKey::of_ids(&scratch, &scratch_ids);
+        if !font_cache.admit_for_render(content_id, &faces) {
+            return Err(RENDER_RESTART_ERROR.to_string());
+        }
+    }
     let source = fontdb::Source::Binary(data);
     let loaded_ids = font_system.db_mut().load_font_source(source);
     if loaded_ids.is_empty() {
-        return Err("fontdb не смог распарсить данные шрифта".to_string());
+        return Err(FONTDB_PARSE_ERROR.to_string());
+    }
+    let faces = FaceMatchKey::of_ids(font_system.db(), &loaded_ids);
+    // Admits the content on a history-free system (where nothing can refuse it);
+    // after the preflight above it is already admitted and this is a no-op. A
+    // refusal here would mean the system now holds a face the render must not see,
+    // so it is tainted as well as refused (unreachable by construction).
+    if !font_cache.admit_for_render(content_id, &faces) {
+        font_cache.mark_tainted();
+        return Err(RENDER_RESTART_ERROR.to_string());
     }
 
     let selected = resolve_registered_face(font_system, &loaded_ids, face_index);
@@ -391,7 +476,7 @@ pub fn load_font_content(
         ));
     }
     // `load_font_source` returns a `TinyVec`; store an owned `Vec` in the cache.
-    font_cache.store_loaded(content_id, loaded_ids.to_vec(), resident_bytes);
+    font_cache.store_loaded(content_id, loaded_ids.to_vec(), resident_bytes, faces);
     font_cache.store_meta(content_id, face_index, selected.clone());
     apply_default_families(font_system, font_cache, &selected);
     Ok(selected)
@@ -678,7 +763,9 @@ pub fn normalize_inline_font_label(label: &str) -> String {
 /// Builds the inline-font registry for the requested labels, resolving each one
 /// through the caller-supplied `fonts` provider and loading its content through
 /// the shared `font_cache` so a reused `FontSystem` does not re-register duplicate
-/// faces. Unknown names and load failures become warnings, not errors.
+/// faces. Unknown names and load failures become warnings, not errors. When render
+/// admission refuses a font (`FontFaceCache::render_rejected`), the build stops at
+/// once and the caller must abandon the render (the lease reruns it).
 pub fn build_inline_font_registry(
     font_system: &mut FontSystem,
     font_cache: &mut FontFaceCache,
@@ -703,6 +790,9 @@ pub fn build_inline_font_registry(
         };
 
         match load_font_content(font_system, font_cache, &content, content.face_index) {
+            // Render admission refused this font: the render is discarded and rerun
+            // on another system, so stop loading (`font_system_pool.rs`).
+            Err(_) if font_cache.render_rejected() => return build,
             Ok(face) => {
                 // Strictly after the load: the face ids the overrides are keyed by
                 // only exist in the cache once the bytes are registered.

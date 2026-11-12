@@ -19,7 +19,7 @@ figure at all, the pages are `<img>` elements with the `aligncenter` class inste
 */
 
 use super::super::html::{extract_html_tags, get_html_attr};
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{dedupe_preserve, normalize_network_url};
 
@@ -31,8 +31,8 @@ const FALLBACK_IMAGE_CLASS: &str = "aligncenter";
 /// # Errors
 /// Returns `QuickDownloadError` when the chapter page cannot be fetched or read, or when
 /// neither the `<figure>` tier nor the `aligncenter` tier yields an image.
-pub(crate) fn dandadan_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
-    let html = fetch_text(url, None)?;
+pub(crate) fn dandadan_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+    let html = fetch_text(http, url, None)?;
     let image_urls = parse_dandadan_images(&html, url);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

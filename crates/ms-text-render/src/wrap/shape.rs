@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/wrap/shape.rs
+File: crates/ms-text-render/src/wrap/shape.rs
 
 Purpose:
 Shape-aware horizontal layout поверх общего wrap-ядра нового рендера typing.

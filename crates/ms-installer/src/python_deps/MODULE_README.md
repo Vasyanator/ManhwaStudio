@@ -14,13 +14,13 @@ the launcher's "Python dependencies" settings tab).
 catalog   BASE_DEPENDENCIES / TORCH_DEPENDENCIES -> required_dependency_specs(install type)
 status    freeze_installed_packages(runner, python) -> {normalized name -> version}
           evaluate_spec(spec, freeze) -> SpecStatus         THE per-spec verdict
-          missing_dependency_specs(required, freeze)        strict filter: installation
-          missing_specs_for_readiness(required, freeze)     softer filter: readiness only
+          missing_specs_for_readiness(required, freeze)     THE "missing" filter: readiness and
+                                                            every install into an existing env
           conflicting_module_distributions / remove_…       cv2 collision decision
 runner    resolve_runtime_pip_runner -> PipInstallRunner::{Uv, PythonPip}
           run_pip_install_with_retry / run_pip_uninstall_with_retry (crate::command_runner)
 install_steps
-          install_missing_static_dependencies = cv2 cleanup -> strict missing -> group install
+          install_missing_static_dependencies = cv2 cleanup -> missing -> group install
           install_static_python_dependencies  = pip/wheel/setuptools upgrade, one spec per command
           install_torch_python_dependencies   = torch extras after the Torch stage
 report    classify_dependencies(install type, freeze) -> rows (SpecStatus + RepairAvailability)
@@ -42,12 +42,13 @@ non-blocking and GUI-safe. PyTorch itself is `torch/`'s, the spec grammar
 - `catalog.rs`: the two lists, `required_dependency_specs`, the platform marker rule; tests for
   the install-type rule, spec parsing and the `requirements/*.txt` mirror.
 - `status.rs`: freeze parsing and name normalization, `evaluate_spec` / `SpecStatus` and the
-  strict and readiness "missing" filters over it, the interchangeable-distribution families, the
+  the "missing" filter over it, the interchangeable-distribution families, the
   `cv2` collision decision; tests for all of them.
 - `runner.rs`: `PipInstallRunner`, its resolution, `resolve_uv_executable` (also used by the uv
   provisioning in `utils.rs`), the pip install / uninstall commands.
 - `install_steps.rs`: `DependencyInstallRequest` and the group install steps with installer
-  progress, the real `cv2` uninstall, the post-Torch extras and the (disabled) Paddle CUDA step.
+  progress, the pure choice of what an existing environment lacks (`select_missing_specs`, tested
+  there), the real `cv2` uninstall, the post-Torch extras and the (disabled) Paddle CUDA step.
 - `report.rs`: the launcher report — a `DependencyRow` per applicable spec with its group,
   status and `RepairAvailability`, the read-only `TorchRow`, the worker-only scan and its typed
   `DependencyScanError`; tests for the classification rules.
@@ -64,23 +65,26 @@ non-blocking and GUI-safe. PyTorch itself is `torch/`'s, the spec grammar
   install from it never replaces the PyTorch build the Torch stage chose.
 - `required_dependency_specs`: base for `Base` and `None` (never a smaller requirement than
   reality), plus the torch extras for `Full`.
-- A version specifier binds EXISTING environments too: `missing_dependency_specs` reports a spec
+- A version specifier binds EXISTING environments too: `missing_specs_for_readiness` reports a spec
   whose package `pip freeze` does not list OR lists at a version the specifier rejects (PEP 440
   order, local `+…` tags ignored); installing that spec brings the package to the pin (upgrade or
   downgrade). An unparsable spec or installed version counts as missing (logged), never as
   satisfied. Every embedded spec must parse with `pip_spec::Requirement`
   (test `every_embedded_spec_parses`).
-- Two views of "missing" exist on purpose. Installation uses the strict
-  `missing_dependency_specs` (one concrete distribution per spec). Readiness uses
-  `missing_specs_for_readiness`, which additionally accepts any interchangeable distribution of the
-  same Python module (`ONNXRUNTIME_DISTRIBUTIONS`, mirroring `ms_sysprobe::ai_install_probe` plus the
+- One "missing" view serves readiness AND every install into an existing environment (repair,
+  update continuation, launcher repair, all through `install_missing_static_dependencies`):
+  `missing_specs_for_readiness`, the strict `SpecStatus::is_missing_strict` rule (one concrete
+  distribution per spec) softened to accept any interchangeable distribution of the same Python
+  module (`ONNXRUNTIME_DISTRIBUTIONS`, mirroring `ms_sysprobe::ai_install_probe` plus the
   WebGPU build; `OPENCV_DISTRIBUTIONS` for `cv2`) — only for a spec without a version
   specifier — because a working environment built on `onnxruntime-gpu`/`-webgpu`/`-migraphx`
-  must not be offered a repair on every launch. Readiness may only ever be SOFTER than installation.
-- `evaluate_spec` is the ONE owner of "is this spec satisfied"; every view (strict, readiness,
-  the report's rows) is a filter over `SpecStatus` (`is_missing_strict`,
-  `is_missing_for_readiness`). `Missing { provided_by: Some(_) }` is exactly the readiness
-  softening; `Unverifiable` counts as missing in both views.
+  must not be offered a repair on every launch, and installing the named build beside it would
+  put two builds of one module into it. Only a FRESH install (`install_static_python_dependencies`
+  over the whole group) installs the platform's concrete distribution unconditionally.
+- `evaluate_spec` is the ONE owner of "is this spec satisfied"; the "missing" view and the
+  report's rows are filters over `SpecStatus` (`is_missing_for_readiness`, built on
+  `is_missing_strict`). `Missing { provided_by: Some(_) }` is exactly the readiness softening;
+  `Unverifiable` counts as missing in both rules.
 - `RepairAvailability` is the ONE owner of "offered for install" in the launcher: `Offered`
   iff the status is readiness-missing and the group allows it. A row provided by an
   interchangeable distribution is never offered (installing `onnxruntime` beside
@@ -98,10 +102,11 @@ non-blocking and GUI-safe. PyTorch itself is `torch/`'s, the spec grammar
   upgrade): `try_begin` never blocks, a refusal names the holder, and dropping the
   `PythonEnvJob` (also by unwinding) frees it and, in the same critical section, advances the
   end generation (`env_job_generation`), the one signal that the environment may have changed.
-- `cv2` cleanup (`conflicting_module_distributions`, run before repair and the update
-  continuation install into an existing environment): when the required `opencv-python-headless`
-  meets another `OPENCV_DISTRIBUTIONS` member, EVERY installed member is removed (shared files
-  were overwritten) and the install pass reinstalls the required one. The onnxruntime family is
+- `cv2` cleanup (`conflicting_module_distributions`, run by `install_missing_static_dependencies`
+  before the "missing" filter, so for every install into an existing environment): when the
+  required `opencv-python-headless` meets another `OPENCV_DISTRIBUTIONS` member, EVERY installed
+  member is removed (shared files were overwritten), so the required one is missing again and
+  the install pass reinstalls it. The onnxruntime family is
   never cleaned (a GPU build is a user choice).
 - `dependency_marker_matches_current_platform` understands exactly the two
   `platform_system == / != "Windows"` markers used by the embedded lists and treats anything else
@@ -114,7 +119,8 @@ non-blocking and GUI-safe. PyTorch itself is `torch/`'s, the spec grammar
 - `install_missing_static_dependencies` skips a request with nothing missing entirely,
   including the pip / wheel / setuptools upgrade.
 - Commands retry through `crate::command_runner::run_command_with_retry` with the per-call-site
-  attempt budget in `RetryRun`; cancel is honoured before attempts and in the backoff, never
+  attempt budget in `RetryRun` (every command of `install_steps.rs`, the pip / wheel / setuptools
+  upgrade included, uses its one `PIP_COMMAND_ATTEMPTS`); cancel is honoured before attempts and in the backoff, never
   inside a running pip / uv.
 
 ## Editing map

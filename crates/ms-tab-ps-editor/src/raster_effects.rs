@@ -16,7 +16,14 @@ Key functions:
 
 Notes:
 Mirrors the typing tab's `apply_raster_effects_edit` pipeline; the GUI thread never runs
-`apply_effects_to_color_image`.
+`apply_effects_to_color_image`. `apply_effects_to_raster` parses the chain, clones the pre-effects
+base `ColorImage` (dropping the stack borrow first) and spawns an owned `PsRasterEffectsJob`; a render
+already in flight stashes the latest request in `pending_raster_effects` (latest-wins), re-dispatched
+after the poll. The poll's GUI-side apply: recenter anchoring, `edit_doc_node` routing (swap base /
+display / effects + bump generation), reversible `persist::update_raster_effects`, `render_cache`
+drop. A result whose raster moved since the job started is dropped (`doc_placement_matches`), never
+writing the job-start placement back. The base PNG is never rewritten by effects, only the `_fx`
+rendered PNG, so the chain stays reversible. Effects are not an undo step.
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */

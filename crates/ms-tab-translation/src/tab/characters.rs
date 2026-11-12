@@ -20,6 +20,35 @@ Key functions:
 - build_translation_character_names, footer_autocomplete_candidates,
   collect_chapter_character_names, collect_recent_character_history,
   footer_tracking_should_recompute, characters_file_signature: pure helpers.
+
+Contracts:
+- `character_names` is ASSEMBLED (`build_translation_character_names`) and its order IS the
+  suggestion priority: the "no character" sentinel, the `characters.json` roster, the names
+  typed on this chapter's bubbles, the built-in service names — trimmed, deduplicated
+  case-insensitively, first spelling kept. It stays ONE `Vec<String>`, borrowed, never cloned
+  per frame.
+- Its two consumers get different slices (correctness, not cosmetics): the bubbles panel's combo
+  box takes it whole (`character_names[0]` is its fallback); the footer's free-text
+  `AutocompleteLine` takes `footer_autocomplete_candidates` — the slice with a LEADING sentinel
+  removed (conditionally, never a blind `[1..]`), because the field splices a candidate's tail
+  from a word boundary: with "(не указан)" offered, typing "ук" would persist the fragment
+  `указан)` as a name one debounce later. Anything added to the list must be safe to splice.
+- `collect_chapter_character_names` uses the footer's `extra["character_name"]` reader, ignores
+  `is_known_character`, and drops blanks, both "no character" sentinels and the `Image` / `Hint`
+  classes; the sentinel filter is REQUIRED because `panels/bubbles.rs` persists the sentinel
+  when the «И.П.» checkbox is switched on for an unlisted name.
+- The chapter scan is gated by `sync_footer_tracking`'s `hook_bubbles_key` (the
+  `project.bubbles` allocation + revision) and reuses its snapshot; inside the gate the scan
+  always runs and only the reassembly is skipped when the set is unchanged. The revision moves
+  on every footer patch flush, so the scan must stay linear and allocation-light, and a name
+  typed in the footer joins the list one flush later. The chapter scan reads the
+  runtime-inclusive snapshot while `collect_recent_character_history` reads `project.bubbles`
+  (deliberate, documented at the call site).
+- External ImageBubble files are picked through ONE tab-level dialog slot
+  (`TranslationTabState::image_bubble_pick`, started by the canvas footer or a bubbles-panel
+  card, resolved per frame by `poll_image_bubble_pick`, both «choose file» buttons disabled while
+  it is open); the file is written to the chapter's unsaved `image_bubbles/` and stored as a
+  chapter-relative path, so the committed chapter resolves it after save.
 */
 
 use ms_canvas::{BubbleClass, CanvasView};
@@ -211,37 +240,54 @@ impl TranslationTabState {
         self.last_bubble_order = state.bubble_order;
     }
 
-    fn apply_defaults_for_new_bubble(&mut self, bubble: &Bubble, auto_insert_last_character: bool) {
-        let mut state = bubble_footer_state_from_record(bubble);
+    /// Queues the footer defaults of a bubble seen for the first time (status, the last speaker
+    /// when `auto_insert_last_character`, the next replica order) and advances the "last footer"
+    /// values from it.
+    ///
+    /// A field already set counts whether it is in the record or in a footer patch the user
+    /// queued for the bubble before this pass saw it (the canvas footer is drawn before it): the
+    /// defaults are MERGED into that queued patch and never replace it, and the override shows
+    /// the queued values. A queued patch keeps its debounce stamp; a defaults-only patch has none
+    /// and goes out on the next flush.
+    pub(super) fn apply_defaults_for_new_bubble(&mut self, bubble: &Bubble, auto_insert_last_character: bool) {
+        // The record as the user already edited it: its `extra` overlaid by the queued patch.
+        let edited = self.pending_footer_patches.get(&bubble.id).map(|queued| {
+            let mut edited = bubble.clone();
+            edited.extra.extend(queued.iter().map(|(key, value)| (key.clone(), value.clone())));
+            edited
+        });
+        let edited = edited.as_ref().unwrap_or(bubble);
+        let extra = &edited.extra;
+        let mut state = bubble_footer_state_from_record(edited);
         let mut patch = Map::new();
-        if !bubble.extra.contains_key("translation_status") {
+        if !extra.contains_key("translation_status") {
             patch.insert(
                 "translation_status".to_string(),
                 Value::String("untranslated".to_string()),
             );
         }
-        if auto_insert_last_character && !bubble.extra.contains_key("is_known_character") {
+        if auto_insert_last_character && !extra.contains_key("is_known_character") {
             state.is_known_character = self.last_is_known_character;
             patch.insert(
                 "is_known_character".to_string(),
                 Value::Bool(self.last_is_known_character),
             );
         }
-        if auto_insert_last_character && !bubble.extra.contains_key("character_name") {
+        if auto_insert_last_character && !extra.contains_key("character_name") {
             state.character_name = self.last_character_name.clone();
             patch.insert(
                 "character_name".to_string(),
                 Value::String(state.character_name.clone()),
             );
         }
-        if auto_insert_last_character && !bubble.extra.contains_key("clarification") {
+        if auto_insert_last_character && !extra.contains_key("clarification") {
             state.clarification = self.last_clarification.clone();
             patch.insert(
                 "clarification".to_string(),
                 Value::String(state.clarification.clone()),
             );
         }
-        if !bubble.extra.contains_key("bubble_order") {
+        if !extra.contains_key("bubble_order") {
             let order =
                 if self.last_page_idx == bubble.img_idx as i64 && self.last_bubble_order >= 0 {
                     self.last_bubble_order.saturating_add(1)
@@ -252,14 +298,16 @@ impl TranslationTabState {
             patch.insert("bubble_order".to_string(), Value::Number(order.into()));
         }
         if !patch.is_empty() {
-            self.pending_footer_patches.insert(bubble.id, patch);
+            // Only keys absent from the queued patch were added above, so nothing queued is
+            // overwritten here.
+            self.pending_footer_patches.entry(bubble.id).or_default().extend(patch);
             self.footer_overrides.insert(bubble.id, state.clone());
         }
 
         if auto_insert_last_character
-            || bubble.extra.contains_key("is_known_character")
-            || bubble.extra.contains_key("character_name")
-            || bubble.extra.contains_key("clarification")
+            || extra.contains_key("is_known_character")
+            || extra.contains_key("character_name")
+            || extra.contains_key("clarification")
         {
             self.last_is_known_character = state.is_known_character;
             self.last_character_name = state.character_name.clone();
@@ -433,7 +481,7 @@ impl TranslationTabState {
     /// wrote nothing (the record already had its values) has nothing to wait for either. Only
     /// the frame of the flush itself needs the override, see [`Self::flush_footer_patches`].
     pub(super) fn settle_footer_overrides(&mut self) {
-        for bubble_id in self.footer_overrides_in_flight.drain() {
+        for bubble_id in std::mem::take(&mut self.footer_patches_in_flight).into_keys() {
             if !self.pending_footer_patches.contains_key(&bubble_id) {
                 self.footer_overrides.remove(&bubble_id);
             }
@@ -445,7 +493,8 @@ impl TranslationTabState {
     /// An override must outlive its patch by exactly this frame: the flush runs in the overlay
     /// hook before the dock, and `project.bubbles` is one frame behind the model, so without
     /// the override the panel and the footer would read the OLD record now and the editor would
-    /// revert. The flushed ids wait in `footer_overrides_in_flight` for
+    /// revert. The flushed patches wait in `footer_patches_in_flight` (read by the panel's image
+    /// controls for the same reason) for
     /// [`Self::settle_footer_overrides`] on the next frame, which this method runs first.
     pub(super) fn flush_footer_patches(&mut self, canvas: &mut CanvasView, project: &ProjectData, now_s: f64) {
         self.settle_footer_overrides();
@@ -467,9 +516,10 @@ impl TranslationTabState {
             }
         }
         for bubble_id in done {
-            self.pending_footer_patches.remove(&bubble_id);
             self.pending_footer_patch_changed_at.remove(&bubble_id);
-            self.footer_overrides_in_flight.insert(bubble_id);
+            if let Some(patch) = self.pending_footer_patches.remove(&bubble_id) {
+                self.footer_patches_in_flight.insert(bubble_id, patch);
+            }
         }
     }
 

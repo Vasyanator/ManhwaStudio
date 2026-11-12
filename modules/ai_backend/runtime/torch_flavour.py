@@ -40,7 +40,15 @@ Notes:
   population, so concurrent first callers wait and every probe runs once. The one
   device query (`torch.cuda.get_device_properties`) runs on the first snapshot;
   it initializes torch's CUDA/HIP runtime state without allocating VRAM, as
-  the app's first `device.get` already does (runtime MODULE_README).
+  the app's first `device.get` already does (measured on gfx1201: 0 MiB; the
+  first tensor +202 MiB; `device_service._detect_cuda_device_names_locked`).
+- Without torch (including the simulate-missing override)
+  `torch_health_payload()` is `None` and the device probe is never called; any
+  failing fact also yields `None` (logged WARNING once, then DEBUG). The
+  payload's shape is an IPC contract (`PROTOCOL_VERSION`).
+- A new consumer of `flavour_of` / `is_rocm_build` gets a row in
+  `test_torch_flavour.py`'s site-agreement section (including
+  `modules/ai_device.py`).
 """
 
 from __future__ import annotations

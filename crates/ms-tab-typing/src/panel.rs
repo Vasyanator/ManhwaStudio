@@ -17,7 +17,7 @@ FILE HEADER (tabs/typing/panel.rs)
     чистой трансформации.
 - `TypingCreatePanelState`: параметры текста/эффектов, загрузка шрифтов, рендер preview
   в фоне (включается только для режима `Создание`), память параметров по каждому шрифту
-  и именованные пресеты (`fonts/presets.json`, версия 1: ОДИН ключ-идентичность главного
+  и именованные пресеты (`fonts/presets.json`, версия 3 — владелец `panel/presets_store.rs`: ОДИН ключ-идентичность главного
   шрифта + профили ТОЛЬКО тех шрифтов, что правились в этой сессии), а также
   отдельные пресеты формульной раскладки (`TextTab.formula_presets` в `user_config.json`).
   В базовых параметрах есть сворачиваемый блок `Расширенные параметры`,
@@ -105,7 +105,8 @@ FILE HEADER (tabs/typing/panel.rs)
     `Create/Edit` берут снимок путей при создании и подхватывают правки из настроек вживую
     через `poll_font_settings_changes` (ревизия стора). Отдельного чекбокса больше нет.
   - `ComboBox` шрифтов (`Шрифт`) отображает каждый пункт с его собственной гарнитурой:
-    UI-шрифт lazily регистрируется в `egui` по `(font_path, face_index)` и кэшируется.
+    UI-шрифт lazily регистрируется в `egui` по `(identity, content_hash, face_index)`
+    (`ms_widgets::font_preview::combo_font_family_name`) и кэшируется.
   - Дубликаты шрифтов (одно имя файла в корне/разных группах): `merge_duplicate_fonts`
     объединяет байт-идентичные копии (совпадает имя и хэш содержимого) в один пункт
     `FontEntry` с объединением групп (`groups`) и `alt_paths` для сопоставления по
@@ -139,7 +140,20 @@ child submodules under the `panel/` directory. `impl TypingTopPanelState` is in
 `inline_tags.rs`, `effect_cards.rs`, `fonts.rs`, `presets_io.rs`, `ui_helpers.rs`,
 `effect_parse.rs`; unit tests are in `panel/tests.rs`. Child modules use
 `use super::*;` and are descendants of `panel`, so they access the models'
-private fields directly. See `MODULE_README.md` for the per-file editing map.
+private fields directly. See `panel/MODULE_README.md` for the per-file editing map.
+
+- Export-block rules (pure fns here, unit-tested in `panel/tests.rs`): `repaginate_block_visible(format)`
+  hides «перенарезка» for `Psd` (the pipeline also rejects it, `tab/export.rs::resolve_export_route`);
+  `repaginate_default_for_format(format, comic_type)`: `Pdf` ON, `Png` / `Psd` OFF, a `ComicType::Pages`
+  title OFF for every format (applied on a format or comic-type change, never per frame);
+  `apply_repaginate_toggle(..)`: on a page-based title the first enabling click only raises
+  `repaginate_pages_warning` (drawn in `ms_theme::status::WARNING`), the second enables, disabling clears
+  it; `Ribbon` / `Custom` enable at once. `export_dialog_kind(format)` / `export_button_label_key(format)`:
+  one decision drives the button caption and the dialog (save-file for `Pdf`, folder otherwise);
+  `pdf_export_file_name(base)` builds «‹тайтл› ‹глава›.pdf». The picked `FolderTarget` / `SaveTarget` IS
+  the `TypingExportDestination`.
+- `ColorPresetsBinding`: see `panel/color_presets_store.rs`. `FontProfileMemory` /
+  `DefaultProfileWrite`: see `panel/create_render_data.rs` and `panel/font_settings_store.rs`.
 */
 use ms_config as config;
 use ms_log::trace::cat;

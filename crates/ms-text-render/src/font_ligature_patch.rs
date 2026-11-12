@@ -68,6 +68,25 @@ Implementation notes:
 - swash is used for the `cmap` lookup (the crate already depends on it and it
   handles every cmap format); the sfnt directory and GSUB are read directly
   because the patch needs absolute byte offsets into the file.
+- Activation: the patch is a SUB-PARAMETER of `replace_ellipsis_with_dots`; it applies
+  only when BOTH flags are set, decided once in `pipeline::ellipsis_ligature_mode`.
+- Both walk ceilings carry ~30x headroom over the worst of 2 267 real faces measured.
+  The dedup also keeps `EllipsisPatch.removed_rules` honest: a shared set is one rule,
+  not one per path reaching it.
+- The patch is a pure, deterministic, idempotent function of the bytes (what lets it
+  coexist with the pool's byte-identical-output requirement). A font with no such rule
+  comes back as THE SAME BUFFER (no copy): the fast path, and what keeps
+  `font_base::resident_face_ids`' address-based identity intact. Where in a load it runs
+  is owned by `font_registry::load_font_content` (see its header).
+- The process-wide memo is bounded by BOTH `MAX_CACHED_PATCHED_FONTS` (entries) and
+  `MAX_CACHED_PATCHED_BYTES` (resident patched bytes; one entry can be a 16 MB CJK face),
+  so every pooled system in `Remove` mode shares one `Arc` per font.
+- The pool is partitioned by `EllipsisLigatureMode` (see `font_system_pool.rs`).
+- Test fixture: `test_fixture` (`tests/fixtures/ellipsis_ligature.ttf`, a ~3 KB committed
+  subset built by `tools/make_ellipsis_ligature_fixture.py`). No bundled or tracked font
+  carries a `... -> ellipsis` ligature, so this fixture is the only reproducible source of
+  the negative case; change it only through the script and commit the regenerated file
+  with it.
 */
 
 use std::collections::{HashMap, HashSet};

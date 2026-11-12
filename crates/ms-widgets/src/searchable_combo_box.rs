@@ -109,15 +109,21 @@ ONLY for the rows drawn this frame plus the selected row on the button — egui'
 never evicts, so resolving every filtered row every frame would grow the font atlas without
 bound while the user scrolls a large catalog.
 
-The popup's list asks for its height explicitly every frame (`Ui::set_max_height` in
-`show_popup`), because an `Area` hands its body LAST frame's content size as this frame's
+The popup's list asks for its height explicitly every frame (`Ui::set_min_height` in
+`show_popup`, never `set_max_height`), because an `Area` hands its body LAST frame's content size as this frame's
 `max_rect`: without that the list could shrink with a query and never grow back within one
 opening. The full mechanism and the rejected alternatives are documented at that call site.
 
 The popup's open flag is a plain `bool` this widget owns, never `egui::ComboBox::is_open`:
 that helper needs the id egui derived internally, and passing an already-salted id to a
-combo box makes it answer `false` forever (`egui-0.35.0/src/containers/combo_box.rs:232`
+combo box makes it answer `false` forever (`egui-0.36.2/src/containers/combo_box.rs:232`
 re-salts what it is given).
+
+The two per-row marks are public fields, so a struct-literal construction must list them;
+the constructors plus the `primary_color(..)` / `tooltip(..)` builders are the intended shape.
+Product call site: the typing tab's font combo (`ms-tab-typing`
+`panel::create_presets::draw_font_combo`, both panels), whose coverage diagnostics are what
+the per-row marks exist for.
 */
 use super::autocomplete_line::ignore_case_prefix_len;
 use super::wheel_input_guard::{

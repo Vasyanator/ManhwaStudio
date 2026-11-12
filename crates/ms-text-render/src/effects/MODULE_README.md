@@ -26,7 +26,8 @@ The data flow is:
    (lengths x page px per text px; angles, percents and colours unchanged). A NEW
    length parameter of an effect must be added to `EffectSpec::scaled`, or it stays
    in text px on page renders. An effect that moves content without advancing
-   `content_origin_x/y` must move `warp_anchor` itself and keep or clear
+   `content_origin_x/y` must move `warp_anchor` and the `extra` centres itself
+   (`RenderedTextExtraInfo::shift` / `mirror_x` / `mirror_y`) and keep or clear
    `layout_origin` (the mirror clears it).
 5. Image modules mutate the `RenderedTextImage` RGBA buffer in place, growing the
    canvas only when the effect needs extra margin.

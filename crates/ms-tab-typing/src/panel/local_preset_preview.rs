@@ -57,6 +57,26 @@ Untestable here, and deliberately so: anything that needs a real render (a `Font
 with real font bytes and a leased `FontSystem`) or a GPU/`egui::Context` texture upload.
 The unit tests at the bottom cover only the pure parts — the key hash, the character cap
 and the downscale target math.
+
+Backdrop contrast rule (`choose_preview_backdrop`): three flat greys (`PreviewBackdrop`, levels 232 /
+128 / 64 — the extremes are the `ms_theme::checkerboard::INK_PREVIEW_*` origin greys), never a
+checkerboard (a pattern competes with the preset's colours). Each grey is scored as the pair
+`(W*min(contrast_outline, T) + min(contrast_main, T), W*contrast_outline + contrast_main)`, compared
+lexicographically, `W` = 4, `T = BACKDROP_CONTRAST_ENOUGH = 80`, the outline terms DROPPED when the
+preset has no visible outline; the saturation at `T` lets the MEDIUM grey win when the extremes each
+suit only one colour (white text in a black outline). The outline colour is the LAST matching element
+of `effects` (`last_visible_outline_color`; outline-like kinds: `stroke`, `glow_v1`, `glow_v2`,
+`soft_glow` and their read aliases, never `shadow`) because each effect composites UNDER the source, so
+the last is the outermost. The main colour comes from the DECODED `TextRenderParams::text_color`, never
+the raw JSON (schema 2 strips a default-black `text_color`). Luminance is
+`render_store::shape_variant_luminance` (the tab's one rule). The backdrop also decides the row's whole
+palette (grey, 1 px border, hover tint, selection outline: dark blue on the light grey, light blue on
+the medium and dark ones; hover black on light, white otherwise). It is chosen where the profile is
+decoded (`preview_backdrop`, once per requested render) and carried on the cache SLOT through `Pending`
+-> `Ready`; a failed render (missing font) is a logged STATE and the row falls back to
+`preview_label(name)`. At most 4 renders outstanding; the key is hash(35-char-capped name, profile
+JSON, row height); only `text`, `text_wrap_mode`, `new_line_after_sentence` and
+`enable_inline_style_tags` are overridden to force one line.
 */
 
 use super::ui_helpers::value_as_u8;

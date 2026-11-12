@@ -365,7 +365,89 @@ sentences.
   an empty name field sends none. Choosing a preset only writes its TEXT into the field (the
   settings-changed path); the embeddings are read by the run.
 - **The HF token never enters the settings file** and must never be logged; this module only
-  edits it (the token row, `HfTokenControl`).
+  edits it (the token row, `HfTokenControl`). It is the process-wide `ms_sysprobe::hf_token`
+  global in the OS secret store, seeded at startup; it never reaches a settings JSON or the backend.
+- **The prompt field is doubled**: an optional user-language field with «Перевести ↑» and a
+  Google / Yandex / DeepL picker fills the ENGLISH field, the only one sent (the translation tab's
+  `translate_texts_via_translator`, on a worker). The English field is never empty:
+  `FLUX2_DEFAULT_PROMPT` is substituted for a new settings file and for a missing or blank prompt,
+  because an empty prompt blocks the run gate.
+- **The working mode is derived from the painted mask, never a setting** (no switch, no persisted
+  field): "any byte above zero" is a mask, so a stray dot never
+  becomes permission to regenerate everything. The host's painted layer is never overwritten (the
+  solid buffer is built beside it), `allows_empty_mask()` is unconditionally `true`, and the HOST
+  tells the user an empty mask is legal (`draw_empty_mask_hint`). Every query path (`.status`, the
+  forecast, the prompt-cache calls) sends `whole_region = false` — no mask exists there, which is
+  why `to_params` takes the flag. `mask_dilate_px` is ignored when nothing is painted; its slider
+  is not faded (the engine cannot see the host's mask stack while drawing) and its hover text names
+  the condition.
+- **Size contract**: multiple of 16, shortest side >= 128 px, area <= 1 MP, aspect <= 8:1. The gate
+  is SPLIT and stays split: the frame validates against `constraints()`
+  (`Flux2KleinEngine::frame_constraints`), the run path re-validates the actual region with
+  `region_block_reason` (a test pins that both accept exactly the same regions), and
+  `flux2_run_block_reason` answers only for the model paths, their contents and the prompt.
+- **Generation without a local text encoder**: a cached prompt is enough, because the denoise and
+  the VAE decode never read the encoder. `flux2_run_block_reason` waives `text_encoder_path` on
+  `prompt_cached == Some(true)` ONLY (`None` is "not known"); transformer, VAE, tokenizer and
+  scheduler are never waived, and the backend keeps the final say (`_first_unavailable_reason`).
+  `.status.text_encoder_available` and `.prompt_cache.list.text_encoder_available` are three-state
+  (absent = not known; an empty path and a missing path are the same `false`). UI: the line under
+  the prompt turns amber unless the prompt is served, «Кэшировать» closes with its own tooltip (it
+  must encode), the picker, «Экспорт» and «Импорт» keep working.
+- **Readiness detail** (`flux2_model_readiness`): `Missing` carries the SET of missing components,
+  so one refusal names them all; an empty required path is decided locally, everything else waits
+  for the catalog — the emptiness check alone cannot see a fresh download-mode install, because
+  `effective_paths` derives non-empty paths under `config::flux2_klein_dir()`. The refusal text
+  differs by mode (a download is a button, a wrong manual path a field). A typed path re-asks
+  `.status` (`note_settings_changed`); `prompt_cache_state_for` applies the same "answer still
+  describes this" guard to the prompt half, and every consumer reads the catalog through
+  `Flux2KleinEngine::status_for_current_paths`. The readiness line and the INITIAL open state of
+  «Установка модели» come from the same verdict: the section starts folded and opens itself once,
+  on the first `Missing` that lands (`flux2_install_seed`), never from a `default_open` (which on
+  the first frame only ever sees `Unknown`); a fold the user moved retires that seeding. Only
+  `Missing` offers «Установить»; `Unknown` is neutral. The `Ready` line carries the forecast and
+  turns amber on `fits: false` (the spelled-out warning is inside the folded «Память и скорость»).
+- **The run status line** (`run_status`) carries only what no other surface says: finished,
+  recovered from an out-of-memory failure (`oom_recovered`), failed, cancelled. A starting run
+  CLEARS it instead of announcing itself.
+- **Cancel**: cancelling claims nothing on the bar of the next run (generation guard) and sends
+  the backend `CallHandle::cancel`, but the PyTorch backend observes it only before and after its
+  service call (`ipc/handlers/flux2_klein.py`): a FLUX.2 run has no mid-run cancel, the pass
+  finishes, the answer is discarded and the engine stays busy until that worker ends.
+- **Run answer**: the response `image_len` is validated with STRICT equality against the blob
+  length and the decoded PNG must be exactly the region size; `oom_recovered`, `degraded` /
+  `degrade_reason` (with the effective steps) are read; a degraded run names the steps it ran.
+- **Queries carry the normalized `params`**: the backend answers `.status` and the forecast about
+  the paths in the REQUEST, falling back to its last successful generation's paths when they are
+  absent — so a query without them would report "nothing configured" for paths just entered.
+  What reaches memory is LESS than what sits on disk for the encoder (the backend loads it truncated
+  to the decoder layers the pipeline reads), so `status.components[*].size_bytes` and the forecast
+  deliberately disagree for that component. `text_encoder_fp8` defaults off: quantizing costs
+  embedding quality and is the user's decision alone.
+- **Retired keys are dropped, never migrated**: `whole_region`, `max_sequence_length` (pinned to
+  `FLUX2_MAX_SEQ` = 512, the maximum, and part of every library entry's key) and `brush_radius`
+  (the host's `MaskBrush`) map to no field; without `deny_unknown_fields` serde drops them, no
+  migration exists or may be added, and a test pins that such a document loads identically.
+- **Per-component residency** (`.status` `components` for the text encoder, the transformer and
+  the VAE; one merged row per component, `flux2_component_rows`): `residency` has five states
+  (`not_loaded` / `ram` / `gpu` / `offloaded` / `mixed` — accelerate's offload leaves parameters on
+  `meta` with the bytes in a host map, and a load can leave a component split), and `actions` is
+  the AUTHORITY on what may be done now, never re-derived here (it depends on accelerate hooks, the
+  pipeline cache key and the memory guard). An ABSENT block is NOT KNOWN, never "not loaded";
+  `components_busy` says a generation holds the lock, and the block then draws no buttons. A row
+  the answer does not cover (tokenizer, scheduler always) keeps its presence half only; an unknown
+  residency literal leaves the row stateless with the literal on hover; an unknown action is
+  dropped. Transformer and VAE load and unload TOGETHER (one cache key per pipeline). Wire
+  contract: `dev-docs/flux2_component_residency.md`.
+- **Source mode** (`source_mode`: `manual` / `download`, two toggles at the top of «Установка
+  модели», exactly one body drawn) DEFAULTS TO MANUAL, and a file without the field loads as
+  manual: such a file carries hand-entered paths, and loading it as `download` would hide a working
+  configuration. In download mode the manual fields are never read and never written, so a finished
+  download writes nothing into the settings. The derived components sit under the variant's own
+  root beside the catalog's `tokenizer/` and `scheduler/`; the backend discovers those next to the
+  supplied paths and, for a GGUF component, in the installed klein packages
+  (`modules/ai_backend/inpaint/flux2_klein/MODULE_README.md`). The variant-residency line at the top of the
+  section is `variant_residency_hint`.
 - Layering: only `ui/` may draw, and it decides nothing a test would want to assert —
   the verdicts come from `decisions.rs` and the state belongs to `engine/`. No file here
   reaches another through a `super::sibling::` path, so none depends on another's private
@@ -400,6 +482,23 @@ sentences.
   both sides.
 - To change which marks modes the engine accepts or how a marks reference is validated,
   see `marks_support` and `run_input` in `engine/mod.rs`.
+- To change its size contract: `Flux2KleinEngine::frame_constraints` AND `region_block_reason`
+  together — the test that compares them fails otherwise.
+- To change which paths a run uses, or to add a third source mode: `effective_paths` and
+  `Flux2SourceMode`, never a second computation at a call site.
+- To change where the downloaded model lands, which files a variant / source / format needs or
+  which 9B transformer layout is used: `ms_sysprobe::ai_models::external_catalog::flux2_klein`
+  (`flux2_klein_package_specs`, `flux2_klein_weights_path`, `flux2_klein_transformer_layout`) over
+  `config::flux2_klein_dir` / `Flux2Variant::dir_name`, together with the backend's
+  `KLEIN_PACKAGE_DIR_NAMES` (`modules/ai_backend/inpaint/flux2_klein/components.py`,
+  drift-guarded by a Rust test). Where the HF token is stored or a second UI surface for it:
+  `ms_sysprobe::hf_token`, never here.
+- To move a control between sections: `Flux2PanelCtx::draw` (`ui/mod.rs`) is the whole order;
+  the bodies are `draw_prompt`, `draw_strength`, `draw_readiness`, `draw_install_section`,
+  `draw_memory_section`, `draw_advanced_section`.
+- To change what a line SAYS, edit its pure function and its test: `flux2_readiness_line`,
+  `flux2_component_rows` / `flux2_component_row_tooltip`, the shared `prompt_cache_line`
+  (`../shared/prompt_cache.rs`) and `large_model_resources::forecast_line`.
 - To change the object-removal LoRA: what is recommended or refused, `object_remove_lora.rs`;
   what travels, `object_remove_lora_path` / `params_for` in `settings.rs` and
   `flux2_sdcpp_prepare` in `sdcpp_request.rs`; its section, `ui/object_remove.rs`; its

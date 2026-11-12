@@ -34,6 +34,13 @@ Notes:
     split from the loader;
   - the `_scaled_mm` capability probe and the AUTO/SCALED_MM/DEQUANT
     resolution are new.
+- fp8 compute is never chosen silently: `Fp8Compute.AUTO` probes rowwise
+  `_scaled_mm` per device (result compared with the dequant path; a
+  definitive answer is cached for the process, an out-of-memory failure is
+  `transient` and probed again next time) and falls back to `DEQUANT` with a
+  WARNING naming the reason; an explicit `SCALED_MM` that fails the probe is a
+  `RuntimeError` before any weight is read. The applied path is reported in
+  `Flux3Result.applied.fp8_compute` and `health()["fp8_compute"]`.
 - The weights stay QUANTIZED in device memory; a dequantizing forward holds one
   transient bf16 weight (one layer) plus row-chunk temporaries
   (`_CHUNK_ELEMENTS`), never the whole model in bf16.

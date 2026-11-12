@@ -7,7 +7,7 @@ loading.
 
 Main responsibilities:
 - discover and load fonts from the project fonts directory PLUS a user-curated list
-  of imported system-font FILE paths (`load_fonts` / `load_imported_system_fonts`);
+  of imported system-font FILE paths (`load_fonts` / `load_imported_system_font_rows`);
 - read every font FILE exactly ONCE (`read_font_file` -> `FontFileData`): one
   `fs::read` plus one `fontdb` parse yield the face list (with each face's
   PostScript name), the representative face's family name, the language coverage
@@ -36,7 +36,7 @@ Main responsibilities:
   optional per-group alias into `virtual_group_aliases`, returning the merged
   (real + virtual) combobox group list. MUST run after merge/disambiguation/identity.
 - `load_system_fonts` enumerates ALL OS-installed fonts; it is the catalog source
-  for the settings font-import picker (`panel/font_settings.rs`), run off-thread,
+  for the settings font-import picker (`src/tabs/settings/typesetting/font_settings.rs`), run off-thread,
   and it publishes what it enumerated as the process-wide system-font NAME INDEX.
 - locate an imported system font BY NAME when its recorded path hint fails
   (`SystemFontNameIndex` / `system_font_name_index` / `locate_system_font_by_identity`):
@@ -47,7 +47,7 @@ Main responsibilities:
   returning just the confirmed identity plus the file path.
 - offer the bundled `fonts/ui` stack as ONE selectable font of the PANEL list
   (`BUNDLED_UI_FONT_IDENTITY`, `bundled_ui_font_entry`, `prepend_bundled_ui_font`);
-  see "Built-in interface font" in `MODULE_README.md` for the full contract;
+  see "Built-in interface font" in `panel/MODULE_README.md` and the contract below;
 - append the SAVED custom fonts at the end of the combined list build and put the panel's
   synthetic entries (bundled + ad-hoc custom) in front of a panel list
   (`prepend_synthetic_entries`); the custom entries themselves are built by
@@ -57,6 +57,100 @@ Main responsibilities:
 Notes:
 Extracted verbatim from panel.rs. Free fns are pub(super) so panel.rs can use
 them. use super::*; pulls in the parent module's types and imports.
+
+More contracts:
+- Imported-font resolution (`load_imported_system_font_rows`), one entry in three steps: (1) the recorded
+  `last_path` exists AND still claims the PostScript name -> used, one file read, no scan (a file
+  REPLACED by another font never matches); (2) else the name is looked up in the system-font name
+  index; a hit loads from there and rewrites the hint (`font_settings_store::set_system_font_path`);
+  (3) else the entry stays and its row carries the typed reason the HINT failed. A legacy entry with no
+  recorded name is accepted at step 1 and its name LEARNED (`learn_system_font_identity`); it cannot
+  reach step 2. EVERY stored import produces a ROW (`ImportedSystemFontRow`: stored identity, path hint,
+  loaded entry or typed `ImportedFontUnavailable`), which carries the remove action; `stored_identity`
+  is the DOCUMENT key (a loaded entry's `render_identity_name()` may carry a `%hash` suffix).
+- System-font NAME INDEX (`SystemFontNameIndex` / `system_font_name_index`): `fontdb` has no
+  PostScript-name query, so the index is our own pass over `fontdb::Database::load_system_fonts()`;
+  normalized name -> candidate FILES (a list: a few names are claimed by two files, e.g. a variable and
+  a static cut), skipping spec-invalid names. Built LAZILY, cached for the process, only off the GUI
+  thread (callers: the panel's reload worker, the settings pane's list load); step 1 means a document
+  whose hints resolve never scans (~90 ms for ~2300 faces on a desktop). Concurrent first callers share
+  one build (serialized, cache re-checked in the lock). `load_system_fonts` REFRESHES it with what it
+  enumerated. COLLISION RULE (`locate_system_font_by_identity`): every candidate is read and confirmed to
+  still claim the name; the winner is the LOWEST CONTENT HASH, ties by lexicographically first path —
+  the identity contract's bare-name rule, independent of enumeration order. In test builds the
+  enumerator returns only what a test installed (`test_install_system_faces`);
+  `test_system_font_index_builds` pins "step 1 does not scan".
+- ONE COMBINED LIST for both consumers: `build_combined_font_list(fonts_dir, refs)` builds folder +
+  imported, merges byte-identical copies across sources, sorts, assigns identities, runs the deferred
+  migration and the per-font settings passes (display names, then custom kerning) once; `load_fonts`
+  prepends the synthetic entries for the PANEL, `font_admin::load_font_lists` splits it into categories
+  for SETTINGS (folder = representative path under the fonts dir). Building settings categories
+  separately hid cross-source collisions (a membership written in settings matched no panel entry).
+- File parsing: `read_font_file` is the ONLY place a font file is read for the panel lists; the test
+  journal `FONT_FILE_PARSE_JOURNAL` records per read HOW MANY `fontdb` databases it built (a
+  thread-local counter), pinning one parse per file. Each `FontFaceEntry` carries its own
+  `post_script_name` (name id 6) and `FontEntry` the representative's, so nothing splits the decorated
+  display `label` (`#i Family | Style | wNNN | PSName`). Empty PostScript name = no usable face name
+  (unreadable file, a forbidden name, the bundled-stack entry).
+- NAME VALIDATION (`is_valid_post_script_name`): after trimming, 1..=63 printable-ASCII chars with none
+  of `[](){}<>/%`; an invalid name counts as ABSENT everywhere (identity falls back to family, then
+  label), the face `label` still shows the raw string, `read_font_file` warns once per parse; the picker
+  catalog validates silently.
+- DUPLICATE MERGE (`merge_duplicate_fonts`): clusters by `(valid PostScript name, content hash)`; the
+  path-sorted first copy is the representative, the rest go to `alt_paths`, folder groups are unioned.
+  A file claiming no identity (no valid name, or content hash `0` = not computed) NEVER merges (keyed by
+  its input position). COMBINED-LIST MERGE (`merge_duplicate_font_entries`, same key, BEFORE
+  `assign_font_identity_names`): the first entry in list order wins (folder before imported), keeping
+  label, folder groups and disambiguator; the folded entry contributes only its paths and its
+  display-name override when the representative has none; `groups` are NOT unioned (an imported file's
+  `groups = [None]` is a placeholder). The imported `"{stem} [system]"` labels are then renumbered over
+  the survivors (`renumber_imported_system_font_labels`, display only).
+- CONTENT HASH (`font_content_hash`): the first 8 bytes of the file's SHA-256, big-endian. Frozen: it is
+  spelled into PERSISTED identities (`DefaultHasher` has no cross-release guarantee).
+- IDENTITY (`assign_font_identity_names`, run wherever a panel list is finalized: `load_fonts` /
+  `build_combined_font_list` (authoritative) and the folder-only `folder_font_entries`; non-panel lists
+  keep `base_font_identity_name`): the representative face's PostScript name, original casing, compared
+  through `normalize_font_identity` (the one normalization, mirrored by provider and renderer); the ONLY
+  fallback is `base_font_identity_str`'s rule (family, else file-stem label). Only the COMBINED list's
+  identities are final, so nothing store-facing may be written from the folder-only pass. COLLISION
+  POLICY: identical bytes merge; different bytes each get `"{ps_name}%{16 hex of its own content hash}"`
+  (`suffixed_font_identity_name`, from the entry's own bytes, never a list position, and the WHOLE 64-bit
+  hash because contest detection compares whole hashes); the bare name stays a resolution alias of the
+  LOWEST-hash claimant; one warning per contested name listing every file. `%`
+  (`IDENTITY_HASH_SEPARATOR`) is a character the spec forbids, so no real name can be a suffixed
+  identity; a FALLBACK base identity containing it is suffixed unconditionally. `%` rather than `/`
+  because identities are shown next to file paths. Reserved names (`is_reserved_identity`: bundled
+  spellings OR `MSCustom…`) claimed by a user font are `%hash`-suffixed and warned about.
+- Per-font settings passes (`apply_display_name_overrides`, then `apply_custom_kerning`) are keyed by
+  identity and MUST run after `assign_font_identity_names`; the folder-only pass runs neither (nor the
+  migration). Display names are DISPLAY ONLY (`FontEntry::display_label()`; never persisted or sent to
+  the renderer); custom kerning goes to the renderer through the provider. Overrides of a merged entry
+  are a single lookup (one identity per cluster).
+- Virtual groups (`apply_virtual_groups`, at EVERY panel load site: `create_state::new` on the
+  folder-only list and the reload worker on the combined list, after merge / disambiguation /
+  identity): members matched by identity case-insensitively; membership appended into `groups` (so
+  `font_in_group` / `filtered_font_indices` and the ambiguous-label precedence govern virtual members);
+  aliases into `virtual_group_aliases` (display only, surfaced by `display_label_in_group(active_group)`
+  and used only by the font-selection combo); returns the merged combobox group list sorted
+  case-insensitively. A virtual name colliding with a folder group is skipped with a warning; members
+  with no loaded font are skipped silently (an empty group is tolerated).
+- BUILT-IN INTERFACE FONT (`BundledUiStack`, `bundled_ui_font_entry`, inserted at index 0 by
+  `prepend_bundled_ui_font` AFTER sorting and identity assignment; the contract summary is in
+  `panel/MODULE_README.md`): it points at the FIRST `core` file of `ms_fonts::stack()`; identity
+  `BUNDLED_UI_FONT_IDENTITY` (`"ManhwaStudio-UI"`) as `identity_name` AND `label`, with `original_name`
+  = the previous spelling `BUNDLED_UI_FONT_LEGACY_IDENTITY` (`"ManhwaStudio UI"`; both
+  `dev-docs/i18n_exclusions.md` §A7) — deliberately not the core font's real family ("Noto Sans"), or a
+  build without this entry would resolve to a user's own Noto Sans instead of `missing_font`; parking
+  the legacy spelling there keeps old projects selecting it in the PANEL (which matches `original_name`
+  as the family alias). `assign_font_identity_names` skips the entry as recipient and claimant; the
+  panel's ordered lookup and `TabFontProvider::from_fonts` are both first-wins over the SAME list, so it
+  also wins positionally in both; it claims no file-stem alias. COVERAGE is reported `Full` (it stands
+  for the whole chain: core + bold + ~44 `ext` files). SCOPE: panel lists only (`load_fonts`,
+  `create_state::new`); not in `font_admin::load_font_lists`; never the default selection.
+- Picker catalog hashing (`resolve_contested_catalog_content_hashes`, inside `load_system_fonts`): a
+  real `content_hash` only for identities two or more catalog files contest (otherwise two such rows
+  shared one preview registration); hashing the whole catalog was measured and rejected (~3.4 s for
+  ~2100 files against ~19 ms for the contested ones).
 */
 
 use super::*;

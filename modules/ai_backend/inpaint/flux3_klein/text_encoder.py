@@ -68,9 +68,16 @@ Notes:
   binding of `runtime.qwen3vl_encoder`.
 - torch is imported at module level; transformers, accelerate and PIL are
   imported inside the functions that need them.
-- GGUF encoder: the config, tokenizer and processor stay those of
-  `<root>/text_encoder`; the file holds no vision tower, so VL_REFS is refused
-  upstream (`params`).
+- GGUF encoder (Qwen's `Qwen3-VL-4B-Instruct-GGUF`, `general.architecture`
+  `qwen3vl`, text half only): the config, tokenizer and processor stay those of
+  `<root>/text_encoder`; the file holds no vision tower, so VL_REFS (any image
+  switch) is refused upstream (`params`; `wire.py` names `region_to_encoder` /
+  `references_to_encoder` and `text_encoder_format`). Names are bridged by
+  `runtime.qwen3_gguf` (blocks >= 33 never read; no Q/K permutation);
+  `require_gguf_text_encoder` checks block count >= 33, widths, head counts
+  and vocabulary against the config before the admission; the embedding and
+  linears become `GgufEmbedding` / `GgufLinear`, the F32 norms are cast to
+  bf16; the encode work is variant `text_gguf`.
 """
 
 from __future__ import annotations

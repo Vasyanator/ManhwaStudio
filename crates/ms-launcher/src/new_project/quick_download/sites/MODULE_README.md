@@ -10,11 +10,12 @@ One file per supported site, no shared state, no cross-site imports. `mod.rs` al
 dispatch is `../plan.rs`). Each site file exposes exactly one entry point:
 
 ```rust
-pub(crate) fn <site>_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError>
+pub(crate) fn <site>_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError>
 ```
 
-It receives the normalized chapter/series URL, performs whatever fetches that site needs
-(`super::super::http`), extracts the ordered page URLs, and returns a `SiteDownloadPlan` with the
+It receives the run's `HttpSession` and the normalized chapter/series URL, performs whatever
+fetches that site needs (`super::super::http`, always passing `http` so a cancel can abort them),
+extracts the ordered page URLs, and returns a `SiteDownloadPlan` with the
 optional `Referer` the site's CDN requires. It must not download images itself — the controller does
 that. Pages are `PlannedImage`s: a site with a single origin wraps its list with
 `PlannedImage::from_urls`; a site that knows a mirror origin or a published digest fills

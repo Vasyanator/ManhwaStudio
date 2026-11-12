@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/drawn_lines.rs
+File: crates/ms-text-render/src/drawn_lines.rs
 
 Purpose:
 Подготовка кастомных line-layout траекторий для typing render_next.

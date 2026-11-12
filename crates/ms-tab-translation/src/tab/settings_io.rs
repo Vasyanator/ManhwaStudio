@@ -18,6 +18,9 @@ Key functions:
 
 Notes:
 - The saver is started by `TranslationTabState::new` and joined by its `Drop` (`tab.rs`).
+- The write touches only the tab's four sections; `composition.method` (the bubble order) is
+  owned by the canvas settings writer. Retired `text_detector.params` keys
+  (`STALE_TEXT_DETECTOR_PARAM_KEYS`) are ignored on read and stripped on write.
 */
 
 use ms_project::{Bubble, BubbleOrderMode, ProjectData};

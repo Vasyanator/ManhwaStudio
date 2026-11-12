@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/effects/gradients.rs
+File: crates/ms-text-render/src/effects/gradients.rs
 
 Purpose:
 Градиентные post-effects нового рендера typing.

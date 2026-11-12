@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/viewport.rs
+File: crates/ms-tab-ps-editor/src/viewport.rs
 
 Purpose:
 Standalone pan/zoom viewport for the PS-like editor. This editor is intentionally NOT a

@@ -22,6 +22,16 @@ Notes:
 fns are `pub(super)` so panel.rs and its sibling submodules can call them. The
 local `normalize_angle_deg` is panel-scoped and independent of the same-named
 helper in tab/geometry.rs.
+
+Faux style controls (`draw_faux_style_controls`): «Утолщение» (`faux_bold_thicken_percent`) is SIGNED,
+range = the renderer's `FAUX_THICKEN_PERCENT_MIN..=FAUX_THICKEN_PERCENT_MAX` (`-5..=25`, negative THINS);
+the `WheelSlider` range, its wheel step and every app-side clamp (`create_apply`, `codec` decode +
+legacy normalizer, `inline_tags`) use that pair — narrowing one alone makes a value ping-pong. Faux
+controls serialize their seven `text_params` keys on every render-data rebuild; real-face bold / italic
+keep their legacy behaviour by default. The geometry is the renderer's (FAUX STYLE invariant in
+`crates/ms-text-render/src/MODULE_README.md`; geometry in its `vector.rs` / `pipeline/faux.rs`
+headers). `font_in_group` is the one owner of group membership and makes the ad-hoc custom entry a
+member of EVERY group.
 */
 
 use super::*;

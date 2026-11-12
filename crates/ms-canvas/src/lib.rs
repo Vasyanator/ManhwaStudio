@@ -26,7 +26,7 @@ Main types:
   world/content Y) plus the cache keys of the bubble set and the vertical page layout.
 - `OverlayUploadBudget`: per-frame clean-overlay upload budget used to keep GUI responsive.
 - `BubbleAction`: user actions emitted from bubble UI (`Translate`, `Delete`).
-- `BubbleClass`: per-bubble domain class (`Text`, `Image`).
+- `BubbleClass`: per-bubble domain class (`Text`, `Image`, `Hint`).
 - `BubbleType`: per-text-bubble stored display type (`Default`, `Aside`, `OnTop`); `Default` resolves
   through canvas editable/readonly settings before rendering.
 - `BubbleMode`: legacy persisted canvas mode retained for settings migration/compatibility.
@@ -85,7 +85,7 @@ Key constants:
 - `BUBBLE_HISTORY_LIMIT`: max undo/redo depth of the bubble `ms-actions` history.
 - `BUBBLE_ANCHOR_OUTSIDE_RECT_SPAN_MULT`: max anchor overshoot outside rect in multiples of rect span.
 
-Input (see `input.rs` and the MODULE_README "Input" section): `CanvasDrawParams` carries the
+Input (see the `input.rs` header and the MODULE_README "Input and touch" section): `CanvasDrawParams` carries the
 frame's `InputFrame` and the registry; `draw` holds the frame for the pass, reads the shared
 `view.*` set / its commands / its gestures from it (`apply_input_frame`), raises the capture
 area while a canvas-wide gesture is armed and `view.pan` is not held (`draw_capture_area`) and
@@ -106,6 +106,8 @@ CanvasHooks methods:
 - `readonly_aside_header_width_hint`: optional width hint for readonly aside header chrome.
 - `build_bubble_footer`: tab-owned bubble footer UI extension.
 - `on_bubble_action`: callback for bubble actions triggered from canvas.
+- `flush_bubble_text_drafts_before_merge`: the tab hands its still-debounced texts of the two
+  bubbles of a merge to the canvas right before the merge runs.
 - `page_menu_create_bubble_shortcut`: the binding text the page menu shows next to "Create
   bubble" (the tab owns the create-bubble command; `None` = none shown).
 - `draw_canvas_page_context_menu`: optional override для ПКМ-меню по странице
@@ -172,7 +174,7 @@ CanvasView method map:
   `note_focused_bubble_text_input`, `capture_clipboard_events`, `request_paste_from_clipboard`,
   `apply_paste_text`, `open_hangul_keyboard_session`, `apply_hangul_keyboard_insert`,
   `draw_hangul_keyboard_panel`, `sync_runtime_from_model_or_project`, `sync_overlays_from_model`,
-  `sync_runtime_from_bubbles`, `apply_deferred_remote_updates`, `upsert_runtime_from_bubble`,
+  `sync_runtime_from_project_bubbles`, `sync_runtime_from_bubbles`, `apply_deferred_remote_updates`, `upsert_runtime_from_bubble`,
   `apply_bubbles_history_snapshot`.
 - Settings persistence and visibility windows:
   `apply_canvas_snapshot`, `publish_canvas_settings`, `canvas_snapshot`,
@@ -235,6 +237,33 @@ Key CanvasView state groups (important fields):
   from one DPI-correct magnification notion (`device_pixels_per_source` / `pixel_inspection_recommended`,
   threshold `PIXEL_INSPECTION_MIN_DEVICE_PX`), so NEAREST sampling and the grid switch together. The
   grid is painted in a single late overlay pass (`draw_pixel_grid_overlay`), never in base layers.
+
+Class conversion (`set_bubble_class_for_bid`) owns the whole class-owned normalization (the
+bubbles side panel only calls it and mirrors the result): entering `Hint` or `Image` pins
+`bubble_type = Aside`; entering `Hint` seeds `hint_show_outside` from
+`CanvasState::hint_show_outside_default` and folds the two text fields into the single line (a blank
+`text` takes over `original_text`; a non-empty `text` LEAVES the original in place — no hint path
+reads it and converting back to `Text` restores it); leaving `Hint` clears the runtime flag (the
+flush then removes the `extra` key).
+
+Hangul keyboard panel (`draw_hangul_keyboard_panel`, after the scene pass): an `egui::Window` with a
+literal id, closed through `Window::open`; it publishes its rect into
+`scene.canvas_hangul_keyboard_rect` (a view-surface hole, else the wheel over it zooms the page) only
+on the keep-open path, because the router reads the surface the NEXT frame. Each frame it resolves
+the CURRENT valid target: valid = DRAWN this frame (present in `bubble_text_edit_ids`), since an
+undrawn field (on-top ORIGINAL after deselect, a bubble scrolled off) would splice at a stale caret.
+A truly gone target is evicted; a merely undrawn one stays sticky. The registry's id is the single
+source of `text_edit_id`. Without a valid target it draws the red
+`canvas.hangul_keyboard.no_target_warning` line and DROPS the insert, keeping the panel open. A
+successful Compose insert clears the widget latches (`HangulKeyboardState::clear`; the widget does
+not self-clear, so a dropped insert keeps the composition and a Direct-mode insert keeps the
+latches). It closes only by the user or on a project switch. The menu item
+(`BubbleMenuCommand::OpenHangulKeyboard(BubbleTextField)`, gated by `BubbleMenuContext::field`) is
+applied in `apply_bubble_menu_command`. State and insert: `bubble_runtime.rs` header.
+
+Scrollbar marks (`render_scrollbar_marks`, after the scene lays out the strip): marks are painted
+onto the native vertical bar with `widgets::paint_marks_on_bar`, then the handle is redrawn on top;
+`egui::ScrollArea::both` stays untouched.
 */
 
 #![warn(clippy::all)]
@@ -803,6 +832,15 @@ pub trait CanvasHooks {
     /// is not retried, so this is where the user learns why the click did nothing. The canvas has
     /// already logged it. Default: nothing.
     fn on_bubble_merge_refused(&mut self, _ctx: &egui::Context, _refusal: BubbleMergeRefusal) {}
+
+    /// A merge of `bubble_ids` (`[kept, absorbed]`) is about to run: the tab hands every text of
+    /// these bubbles it still holds back in its OWN debounce (typed outside the canvas, e.g. in a
+    /// panel) to `canvas` now, through `CanvasView::set_bubble_texts_from_panel`, and forgets the
+    /// draft. The merge then flushes them as their own undo entry and joins them, instead of the
+    /// draft overwriting the merged bubble once its debounce ends. Called right before the merge,
+    /// also when it is then refused (the texts are then written by the regular flush). Must only
+    /// touch those bubbles' runtime texts; it runs inside `CanvasView::draw`. Default: nothing.
+    fn flush_bubble_text_drafts_before_merge(&mut self, _canvas: &mut CanvasView, _project: &ProjectData, _bubble_ids: [i64; 2], _now_s: f64) {}
 
     fn draw_canvas_page_context_menu(
         &mut self,

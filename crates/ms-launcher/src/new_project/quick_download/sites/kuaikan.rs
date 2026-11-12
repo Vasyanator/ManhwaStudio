@@ -14,7 +14,7 @@ http(s) strings.
 */
 
 use super::super::html::collect_https_json_strings;
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{dedupe_preserve, looks_like_image_url};
 
@@ -23,9 +23,9 @@ use super::super::url_util::{dedupe_preserve, looks_like_image_url};
 /// # Errors
 /// Returns `QuickDownloadError` when a topic page exposes no chapter link, when a fetch
 /// fails, or when the chapter blob contains no image URLs.
-pub(crate) fn kuaikan_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn kuaikan_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let chapter_url = if url.contains("/web/topic/") {
-        let html = fetch_text(url, None)?;
+        let html = fetch_text(http, url, None)?;
         let mut chapters = collect_https_json_strings(&html);
         chapters.retain(|item| item.contains("/webs/comic-next/"));
         chapters.last().cloned().ok_or_else(|| QuickDownloadError {
@@ -35,7 +35,7 @@ pub(crate) fn kuaikan_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadE
     } else {
         url.to_string()
     };
-    let html = fetch_text(&chapter_url, None)?;
+    let html = fetch_text(http, &chapter_url, None)?;
     let mut image_urls = collect_https_json_strings(&html);
     image_urls.retain(|item| looks_like_image_url(item));
     image_urls = dedupe_preserve(image_urls);

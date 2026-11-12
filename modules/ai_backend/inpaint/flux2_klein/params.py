@@ -46,6 +46,22 @@ Pure Python: no torch. Filesystem access is limited to `Path.exists` in
 container sniff of `derived_format`
 (`runtime.tensor_container.container_kind`, torch-free), so importing this
 module costs nothing.
+- `whole_region` is the "no mask" mode and the flag is VERIFIED, not
+  trusted: the client still sends a solid mask (the request format does not
+  fork) and `region_imaging.require_solid_mask` refuses one with any empty
+  pixel. The mode is expressed entirely as normalized parameters
+  (`_whole_region_overrides`, which logs every override:
+  `text_attention_in_mask` -> `False`, since a solid mask would block nothing
+  and still cost its `S²` bytes); `_denoise` has no special case for it.
+- `RETIRED_FIELDS` are refused by name, never mapped: the former placement
+  wire (`placement`, `profile`, `low_cpu_mem_usage`, `vae_slicing`,
+  `unload_transformer_before_vae`, `unload_text_encoder_after_encode`) and the
+  former post-processing fields (`mask_dilate_px`, `mask_feather_px`,
+  `color_match`, `color_match_local_pct`, `color_match_scale_px`, now the
+  Rust host's). Migrating saved settings is the client's (`legacy_memory_steps`).
+- `text_encoder_path` is the ONE path not required: an empty path and one not
+  on disk mean the same (`components.text_encoder_available`); the absence is
+  an error only where an encode is unavoidable.
 - Weight-format ids are OPAQUE here: they come from the client (the Rust
   format list is their one owner) and only their shape is checked; this
   package lists no quantization names. A GGUF file's quantization is read

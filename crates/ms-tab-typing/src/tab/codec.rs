@@ -40,6 +40,35 @@ stored value dies on load.
 
 A stored `deform_mesh` decodes at its STORED density (any valid `cols, rows >= 2`): mesh density
 is an edit-mode property, resampled to the edit grid only on entering the layer's transform mode.
+
+More contracts:
+- `render_data.text_params.raster_transform` is the optional vector mesh warp
+  (`{cols, rows, src_width_px, src_height_px, points_norm}`, row-major, `len == cols * rows`; absent =>
+  no warp). It is authored on the canvas, NOT a panel parameter, so the panel carries it VERBATIM
+  (`TypingCreatePanelState.pending_raster_transform`, loaded on edit and re-emitted on every render_data
+  rebuild); `decode_vector_mesh_warp` decodes it for the renderer (malformed -> `None`, never panics);
+  `normalize_text_params_object` passes the key through unchanged.
+- Render-parameter enum string mappings are parsed both here and in `panel.rs`; keep them synchronized
+  when extending `TextRenderParams`. New code must keep the legacy READ normalization of `style/static`,
+  `transform_uv` and older render-data shapes.
+- The normalizer `normalize_text_params_object` (schema-1 entries only; a schema-2 payload passes
+  verbatim) rebuilds `text_params` key by key: a key missing from BOTH its `json!` literal and its
+  verbatim pass-through list is destroyed on load and the conversion writes the loss back; every frozen
+  schema-2 key must be in one half (`normalization_preserves_every_schema_two_key`, `tab/tests.rs`). It
+  carries the four legacy font keys through VERBATIM (only the conversion may remove them).
+- `upgrade_text_params_to_v2` folds the legacy `*_px` / `*_percent` pairs into their token key
+  LOSSLESSLY (`PxOrPercent::to_token_lossless`, the token then being the only copy) and materializes
+  every field whose schema-1 absent-meaning differs from the frozen default, so nothing re-renders
+  differently. `TypingTextOverlayLayer::convert_legacy_text_params_to_v2` (each frame, with the panel's
+  legacy resolver) applies it to resident overlays, writes the doc node and marks the layer dirty, so
+  the normal deferred save writes it; a schema-2 project writes nothing on open, and a conversion no doc
+  node accepted marks nothing (`route_to_doc_reporting`).
+- SAFETY RULES: an unresolvable legacy font leaves the payload untouched with its legacy keys (never
+  destroy the only record of the font). RULE D: resolution is BY NAME; each name of the chain is offered
+  to the resolver ALONE and in order (the panel's resolver gives a supplied path absolute priority); a
+  layer whose names all fail while its PATH resolves is NOT converted (that file may be a different font
+  today), keeps its keys and is reported once (`TextParamsUpgrade::PathOnlyFont`). Rendering resolves a
+  v1 layer by name too, so refusing loses nothing.
 */
 
 use super::*;

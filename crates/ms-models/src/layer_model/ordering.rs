@@ -35,6 +35,12 @@ to order its rows with the same rank.
 Notes:
 Ties at equal rank resolve by INPUT order (stable sort): callers pass rasters in stack order and
 texts in creation order (newest last = on top). The legacy page-Y tie-break is not reproduced.
+- `band_z` is uid-first: raster by uid; text by `PinnedText` uid, else `TextGroup` `layer_idx`; no
+  band => `bands.len()` (top of stack).
+- `composite_plan` omits an item that is not visible, sits in a hidden group, or whose effective
+  opacity (item x group, each clamped to [0, 1]) is `<= 0` or NaN; an unknown group folds as visible /
+  1.0; group nesting (`parent_uid`) is not folded.
+- Base layers (source page, clean) are not items: every consumer draws them first.
 */
 
 use super::layer_doc::{DocPage, NodeKind};

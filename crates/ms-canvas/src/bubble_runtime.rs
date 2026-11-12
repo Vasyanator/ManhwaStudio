@@ -20,7 +20,10 @@ Key functions:
 - flush_bubble_upserts_to_model(): the per-frame flush of pending upserts into `BubblesModel`
 - flush_all_bubble_edits_now(): the persistence-point flush (debounced text and focused bubbles too)
 - has_pending_bubble_edits(): whether an edit has not reached the model yet (close-time dirty check)
-- sync_runtime_from_model_or_project()
+- sync_runtime_from_model_or_project(): the pull, gated by the model revision; the model-less
+  fallback (`sync_runtime_from_project_bubbles`) alone skips an unchanged `bubbles_stamp`
+- patch_bubble_extra_fields(): an immediate `extra` patch over the MODEL's record
+- runtime_bubble_record(): the one runtime bubble -> model record serialization (flush + patch)
 - sync_shared_models_while_hidden(): the same pull for a canvas that is not drawn (inactive tab)
 - apply_pending_actions()
 - note_model_write(): the one way a direct model write of runtime state updates `runtime_fingerprints`
@@ -36,6 +39,90 @@ Notes:
 - This module intentionally excludes aside/on-top widget layout and scene drawing.
 - Heavy filesystem persistence still happens through `BubblesModel` saver threads; GUI thread
   only mutates runtime state and shared model snapshots.
+
+Undo / redo (`bubble_history: ActionHistory<BubbleSnapshotOp>`, op in `bubble_action.rs`):
+- Observer-style: the call site mutates the model directly, then history is recorded.
+  `capture_bubble_history_before_mutation` stages the pre-mutation snapshot + revision in
+  `pending_history_before`; the next capture (or an undo / redo) finalizes it via
+  `finalize_pending_history` with the then-current state as `after`. A staged snapshot whose
+  revision still equals the model's produced no mutation and records nothing, so one gesture is one
+  op. The engine enforces `BUBBLE_HISTORY_LIMIT` and truncates the redo branch on a fresh record.
+- `flush_bubble_upserts_to_model` debounces POSITIONAL writes while a continuous gesture is active
+  (`aside_drag_state` / `on_top_drag_state` / `active_rect_handle` / `active_area_handle`): the
+  runtime bubble follows the pointer, the model is written on release (one undo entry, one commit).
+  Gesture-end handlers re-insert the dragged id into `pending_upsert`. A widget that stops being
+  drawn mid-drag never gets `drag_stopped()`, so `lib.rs::commit_lingering_drag_gestures_on_pointer_up`
+  (after the scene pass, primary pointer up) is the data-loss guard: it routes aside / on-top drags
+  through `finish_*_drag` and mirrors the rect / area handle `drag_stopped` paths. A normally
+  finishing gesture already cleared its state, so each gesture commits exactly once.
+
+Fingerprints and caches:
+- `bubble_fingerprint_with_hasher` covers the domain class and every class-specific `extra` key the
+  canvas renders or edits (`bubble_class`, `text_areas`, `description`,
+  `hint_show_outside_translation`); a change invisible to it does not propagate to other tabs.
+- `remove_runtime_bubble` is the single full-removal path: it evicts the per-bubble image caches of
+  `CanvasView` (`image_bubble_meta_cache`, `image_bubble_preview_cache`) so a reused id never serves
+  a stale fingerprint / preview, and clears `hangul_target` when it points at the removed bubble.
+- `page_bubbles_bucketed(page)` buckets a page's runtime bubbles into the four `(side, type)`
+  columns in one pass; consumers read their column from that one result per page per pass.
+- `hook_bubbles_revision()` folds `BubblesModel::revision()` with the runtime-only set
+  (`runtime_bubbles` count + `next_bubble_id`), so a not-yet-flushed bubble bumps it; equality gate
+  between frames only, not an ordering.
+
+Hint bubbles (`BubbleClass::Hint`):
+- Owns one `extra` key, `hint_show_outside_translation` (bool, absent == false), mirrored onto
+  `RuntimeBubble::hint_show_outside` by `upsert_runtime_from_bubble` AND by
+  `patch_bubble_extra_fields` (patching advances the model revision, so the model -> runtime sync
+  would not re-apply it and the next positional flush would write the stale runtime value back).
+- Creation: `create_hint_bubble_at_pointer_shortcut` -> `create_bubble_at` -> `promote_bubble_to_hint`,
+  seeding the flag from `CanvasState::hint_show_outside_default`.
+- `flush_bubble_upserts_to_model` REMOVES the key whenever the class is not `Hint` (class-owned: a
+  hint -> text -> hint round trip re-seeds from the current default). Conversion itself is
+  `lib.rs::set_bubble_class_for_bid`.
+
+Hangul keyboard (panel drawn by `lib.rs::draw_hangul_keyboard_panel`):
+- Two independent pieces of state: `hangul_keyboard: Option<HangulKeyboardState>` = "the panel is
+  open" (widget latch / mode / placement only), and `hangul_target: Option<HangulInsertTarget>`
+  (bubble id, field, captured `TextEdit` id) = a STICKY pointer to the last focused insert-eligible
+  field. It is not rebuilt per frame (clicking a panel button steals focus); it changes when another
+  eligible field is focused, its bubble is removed, or the project changes.
+- `open_hangul_keyboard_session` opens the panel, seeds the target from the right-clicked field
+  (id from the per-frame `bubble_text_edit_ids`, falling back to `focused_text_input`; `None` plus
+  a warning when the field was not drawn this frame), and pre-latches the widget from the syllable
+  before the caret (`hangul_seed_at_caret`, char only).
+- `apply_hangul_keyboard_insert` reads the CURRENT caret each time (from `focused_text_input` when
+  it matches the target, else egui's stored cursor for `target.text_edit_id`, else end of text;
+  clamped) and turns it into the splice range via `hangul_insert_splice_range`: a non-empty
+  selection is replaced in both modes; a collapsed caret `p` with `replace_previous && p > 0`
+  targets `(p-1)..p`; else a plain insert at `p` (one `char`: syllables and compat jamo are single
+  scalars). The splice goes through `helpers::splice_char_range`; caret + focus are restored through
+  `target.text_edit_id`. The write uses `schedule_text_upsert` + `commit_text_upsert_now` (like
+  `apply_paste_text`) and ADDITIONALLY stages `capture_bubble_history_before_mutation`, so one
+  insert is one history entry. Ctrl+Z right after an insert goes to egui's `TextEdit` undoer (the
+  input router matches no chord while a text edit has focus); the bubble entry applies once the
+  field loses focus.
+- `note_focused_bubble_text_input` records per drawn field the widget `Id` into
+  `bubble_text_edit_ids` (always: a right-click does not focus a `TextEdit`) and, for the focused
+  field only, the caret into `focused_text_input` and the sticky `hangul_target`. The registry and
+  `focused_text_input` are cleared at the top of each `draw`; `hangul_target` is not. The id is
+  CAPTURED from `response.id`, never rebuilt from a salt (`on_top_text` uses a ui-scoped
+  `make_persistent_id` that cannot be reproduced outside its `Ui`).
+- Eviction points: `remove_runtime_bubble` (panel stays open, shows the warning) and
+  `close_hangul_session_on_project_change` (top of `sync_runtime_from_model_or_project`; clears panel
+  AND target). The second is required because bubble ids are per project: a resync into another
+  project updates colliding ids in place and never reaches `remove_runtime_bubble`. Its signal is
+  `project.paths.bubbles_file`, which changes exactly on a project switch.
+- KNOWN INCOMPLETE: the keyboard cannot type into an image bubble's per-area fields
+  (`bubble_aside_ui.rs` salts `aside_img_original` / `aside_img_description` /
+  `aside_img_translation`): they have no `context_menu` and never call
+  `note_focused_bubble_text_input`, so they never become a target. Because the target is sticky,
+  focusing such a field leaves the previous ordinary field as target, and an Insert splices into IT
+  if it is still drawn. A fix needs (1) an area / description dimension on `BubbleTextField`
+  (`types.rs`) and so on `bubble_text_edit_ids`, `FocusedBubbleTextInput`, `HangulInsertTarget`,
+  `BubbleMenuCommand::OpenHangulKeyboard`, with every match revisited; (2) the menu + focus
+  notification calls on the three fields; (3) a second write path, since area text lives in the
+  per-frame `area_drafts` committed by `apply_image_area_edits`. Never widen the sticky target's
+  validity instead: that misdirection is why it is validated against the per-frame registry.
 */
 
 use super::helpers::{
@@ -787,6 +874,18 @@ impl CanvasView {
         true
     }
 
+    /// Writes `patch` into the `extra` of bubble `bubble_id` in the model at once, as one undo
+    /// entry, together with the whole runtime bubble serialized as the flush does it (pending
+    /// text and image-area edits included, so they are written, not dropped). The base `extra` is
+    /// the model's record (the project copy only for a bubble the model has not seen yet); patched
+    /// keys the runtime mirrors (the image rect, a hint's visibility, an image bubble's area-0
+    /// description) are mirrored first, so neither this write nor a later flush writes the old
+    /// values back. The post-write model revision is adopted only when the canvas had pulled
+    /// every earlier change.
+    ///
+    /// Returns `true` when the patch is in the model (an empty patch, or one changing nothing,
+    /// included) and `false` when it could not be written: no model, no such runtime bubble, a
+    /// poisoned model lock at write time or a failed model write (both logged).
     pub fn patch_bubble_extra_fields(
         &mut self,
         project: &ProjectData,
@@ -802,22 +901,12 @@ impl CanvasView {
         let Some(rt) = self.bubble_runtime.runtime_bubbles.get(&bubble_id) else {
             return false;
         };
-        let rt_id = rt.id;
-        let rt_img_idx = rt.img_idx;
-        let rt_img_u = rt.img_u;
-        let rt_img_v = rt.img_v;
-        let rt_side = rt.side;
-        let rt_bubble_class = rt.bubble_class;
-        let rt_bubble_type = rt.bubble_type;
-        let rt_text = rt.text.clone();
-        let rt_original_text = rt.original_text.clone();
         let rt_rect_coords = rt.rect_coords;
-        let mut extra = project
-            .bubbles
-            .iter()
-            .find(|bubble| bubble.id == bubble_id)
-            .map(|bubble| bubble.extra.clone())
-            .unwrap_or_default();
+        // The base is the MODEL's `extra` (as in the flush): `project.bubbles` is the studio's
+        // frame-start copy, a frame behind, so an `extra` write of this or the previous frame
+        // (another patch, a merge, an undo) would be reverted by patching on top of it. The
+        // project copy is only the fallback for a bubble the model has not seen yet.
+        let mut extra = self.bubble_extra_from_model_or_project(project, bubble_id);
         upsert_rect_coords_into_extra(&mut extra, rt_rect_coords);
         let mut changed = false;
         for (key, value) in patch {
@@ -829,36 +918,63 @@ impl CanvasView {
         if !changed {
             return true;
         }
-        self.capture_bubble_history_before_mutation();
 
-        let rec = Bubble {
-            id: rt_id,
-            img_idx: rt_img_idx,
-            img_u: rt_img_u,
-            img_v: rt_img_v,
-            side: Some(side_to_string(rt_side)),
-            bubble_class: Some(rt_bubble_class.as_str().to_string()),
-            bubble_type: Some(rt_bubble_type.as_str().to_string()),
-            text: rt_text,
-            original_text: rt_original_text,
-            extra,
-        };
-
-        // When the patch changes the image-area rect (e.g. a Shift+Q crop selection sets `crop_rect`
-        // + `rect_coords`), the runtime rect must be updated too: this call advances the model
-        // revision, so the regular model→runtime sync would not re-apply it and the red area would
-        // keep its default size. Only react when the rect was actually patched, so unrelated footer
-        // patches do not revert a stale crop rect over a freshly resized runtime rect.
-        let patched_rect = if patch.contains_key("rect_coords") || patch.contains_key("crop_rect") {
-            if rt_bubble_class == BubbleClass::Image {
-                image_area_rect_from_bubble(&rec)
+        // The record is the RUNTIME bubble serialized exactly as the flush does it
+        // (`runtime_bubble_record`), so pending edits of the bubble (text, image areas) are
+        // written with the patch rather than dropped. The patched keys the runtime mirrors are
+        // applied to a working copy first, so the serialization does not write their old runtime
+        // values back over the patch; the copy replaces the runtime bubble only once the write
+        // succeeded.
+        let mut next = rt.clone();
+        // When the patch changes the image-area rect (e.g. a Shift+Q crop selection sets
+        // `crop_rect` + `rect_coords`), the runtime rect follows it: this call advances the model
+        // revision, so the regular model->runtime sync would not re-apply it. Only a patched rect
+        // reacts, so unrelated footer patches do not revert a stale crop rect over a freshly
+        // resized runtime rect.
+        if patch.contains_key("rect_coords") || patch.contains_key("crop_rect") {
+            let patched_record = Bubble {
+                id: next.id,
+                img_idx: next.img_idx,
+                img_u: next.img_u,
+                img_v: next.img_v,
+                side: Some(side_to_string(next.side)),
+                bubble_class: Some(next.bubble_class.as_str().to_string()),
+                bubble_type: Some(next.bubble_type.as_str().to_string()),
+                text: String::new(),
+                original_text: String::new(),
+                extra: extra.clone(),
+            };
+            let patched_rect = if next.bubble_class == BubbleClass::Image {
+                image_area_rect_from_bubble(&patched_record)
             } else {
-                rect_coords_from_bubble(&rec)
+                rect_coords_from_bubble(&patched_record)
+            };
+            if let Some(rect) = patched_rect {
+                let rect = rect.normalized();
+                next.rect_coords = rect;
+                if next.bubble_class == BubbleClass::Image {
+                    normalize_image_text_areas(&mut next.text_areas, rect);
+                }
+                // Height/anchor change with the new rect; re-measure on next layout.
+                next.mounted = false;
             }
-        } else {
-            None
-        };
+        }
+        // The runtime copy is what the visibility gate reads and what the serialization writes,
+        // so a footer toggle not mirrored here would be written back as its old value.
+        if patch.contains_key("hint_show_outside_translation") {
+            next.hint_show_outside = hint_show_outside_from_extra(patch);
+        }
+        // An image bubble's `extra.description` is the mirror of area 0's description, and the
+        // serialization writes the mirror FROM area 0.
+        if let Some(description) = patch.get("description").and_then(Value::as_str)
+            && next.bubble_class == BubbleClass::Image
+            && let Some(first) = next.text_areas.first_mut()
+        {
+            first.description = description.to_string();
+        }
+        let rec = runtime_bubble_record(&next, extra);
 
+        self.capture_bubble_history_before_mutation();
         let fingerprint = bubble_fingerprint(&rec);
         let Ok(mut locked) = model.lock() else {
             runtime_log::log_warn(format!(
@@ -866,33 +982,21 @@ impl CanvasView {
             ));
             return false;
         };
+        // As in the full flush: a canvas behind the model must still pull what it missed, so the
+        // post-write revision is adopted only when every earlier change was already pulled.
+        let in_sync_before = locked.revision() == self.bubble_runtime.synced_bubbles_revision;
         match locked.create_or_replace(rec) {
             Ok(()) => {
-                self.bubble_runtime.synced_bubbles_revision = locked.revision();
+                if in_sync_before {
+                    self.bubble_runtime.synced_bubbles_revision = locked.revision();
+                }
+                drop(locked);
                 self.bubble_runtime.note_model_write(bubble_id, fingerprint);
+                // The record carries the runtime's pending edits of this bubble: nothing is left
+                // for the flush.
                 self.bubble_runtime.pending_upsert.remove(&bubble_id);
                 self.bubble_runtime.pending_text_upsert.remove(&bubble_id);
-                if let Some(rect) = patched_rect
-                    && let Some(rt) = self.bubble_runtime.runtime_bubbles.get_mut(&bubble_id)
-                {
-                    let rect = rect.normalized();
-                    rt.rect_coords = rect;
-                    if rt.bubble_class == BubbleClass::Image {
-                        normalize_image_text_areas(&mut rt.text_areas, rect);
-                    }
-                    // Height/anchor change with the new rect; re-measure on next layout.
-                    rt.mounted = false;
-                }
-                // Same reason as the rect mirror above: this call advanced the model revision, so
-                // the model→runtime sync will not re-apply the patch. The runtime copy is what the
-                // visibility gate reads and what the next flush writes back, so a footer toggle
-                // that is not mirrored here would be silently reverted by the next positional
-                // upsert.
-                if patch.contains_key("hint_show_outside_translation")
-                    && let Some(rt) = self.bubble_runtime.runtime_bubbles.get_mut(&bubble_id)
-                {
-                    rt.hint_show_outside = hint_show_outside_from_extra(patch);
-                }
+                self.bubble_runtime.runtime_bubbles.insert(bubble_id, next);
                 true
             }
             Err(err) => {
@@ -1010,6 +1114,7 @@ impl CanvasView {
         self.bubble_runtime.pending_bubble_paste = None;
         self.bubble_runtime.move_active_bid = None;
         self.bubble_runtime.active_rect_handle = None;
+        self.bubble_runtime.active_area_handle = None;
         self.bubble_runtime.aside_drag_state = None;
         self.bubble_runtime.on_top_drag_state = None;
         self.bubble_runtime.canvas_context_menu_target = None;
@@ -1682,7 +1787,7 @@ impl CanvasView {
                     runtime_log::log_warn(
                         "[canvas::bubble_runtime] failed to lock BubblesModel during runtime sync; falling back to project bubbles",
                     );
-                    self.sync_runtime_from_bubbles(project.bubbles.as_slice());
+                    self.sync_runtime_from_project_bubbles(project);
                     return;
                 }
             }
@@ -1696,16 +1801,32 @@ impl CanvasView {
             }
             return;
         }
-        self.sync_runtime_from_bubbles(project.bubbles.as_slice());
+        self.sync_runtime_from_project_bubbles(project);
     }
 
-    fn sync_runtime_from_bubbles(&mut self, bubbles: &[Bubble]) {
-        let stamp = bubbles_stamp(bubbles);
-        if self.bubble_runtime.project_sync_stamp == stamp
+    /// The pull without a model: reconciles against `project.bubbles`, polled every frame, so an
+    /// unchanged list (same `bubbles_stamp` as the last reconcile) is skipped.
+    ///
+    /// The stamp gate is only valid here, where nothing but the project list can change it. The
+    /// model path is gated by the model revision instead and must not consult the stamp: a foreign
+    /// write that restores exactly the list this canvas last pulled (another canvas's undo past
+    /// this canvas's own flushed edit) has the old stamp but differs from the runtime.
+    fn sync_runtime_from_project_bubbles(&mut self, project: &ProjectData) {
+        let bubbles = project.bubbles.as_slice();
+        if self.bubble_runtime.project_sync_stamp == bubbles_stamp(bubbles)
             && !self.bubble_runtime.runtime_bubbles.is_empty()
         {
             return;
         }
+        self.sync_runtime_from_bubbles(bubbles);
+    }
+
+    /// Reconciles the runtime with `bubbles` bubble by bubble: a record whose fingerprint the
+    /// runtime already reflects is skipped, a locally locked bubble's change or removal is
+    /// deferred, everything else is upserted or removed. Records the list's stamp for
+    /// [`Self::sync_runtime_from_project_bubbles`].
+    fn sync_runtime_from_bubbles(&mut self, bubbles: &[Bubble]) {
+        let stamp = bubbles_stamp(bubbles);
         let mut seen = HashSet::with_capacity(bubbles.len());
         let mut next_bubble_id = 1;
         for bubble in bubbles {
@@ -2114,72 +2235,7 @@ impl CanvasView {
                     .find(|b| b.id == bid)
                     .map(|b| b.extra.clone())
             });
-            let mut extra = extra.unwrap_or_default();
-            upsert_rect_coords_into_extra(&mut extra, rt.rect_coords);
-            // For image bubbles persist all text areas; area 0's text is mirrored to the legacy
-            // record fields (and extra.description) so it stays the single canonical primary.
-            let (record_text, record_original) =
-                if rt.bubble_class == BubbleClass::Image && !rt.text_areas.is_empty() {
-                    extra.insert(
-                        "text_areas".to_string(),
-                        serialize_image_text_areas(&rt.text_areas),
-                    );
-                    // The image area rect (red) lives in `rect_coords`; for page-crop bubbles keep the
-                    // crop region equal to it so the loader/preview crop matches the canvas red rect.
-                    if extra
-                        .get("image_source_type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("external")
-                        == "page_crop"
-                    {
-                        let coords = rt.rect_coords.normalized();
-                        extra.insert(
-                            "crop_rect".to_string(),
-                            Value::Array(vec![
-                                Value::from(f64::from(coords.p1.x)),
-                                Value::from(f64::from(coords.p1.y)),
-                                Value::from(f64::from(coords.p2.x)),
-                                Value::from(f64::from(coords.p2.y)),
-                            ]),
-                        );
-                    }
-                    // SAFETY (index): this arm is only entered when `!rt.text_areas.is_empty()`
-                    // (the `if` guard above), so index 0 is always in bounds.
-                    let first = &rt.text_areas[0];
-                    extra.insert(
-                        "description".to_string(),
-                        Value::String(first.description.clone()),
-                    );
-                    (first.translation.clone(), first.original.clone())
-                } else {
-                    (rt.text.clone(), rt.original_text.clone())
-                };
-            // Hint bubbles own one extra key. Written into the EXISTING map (never a fresh one) so
-            // unknown keys of the record survive, exactly like the image branch above. The key is
-            // CLASS-OWNED, so it is dropped again as soon as the bubble stops being a hint: that
-            // keeps a hint -> text -> hint round trip deterministic (the second conversion re-seeds
-            // from the current default instead of resurrecting a stale per-bubble value) and stops
-            // a plain text bubble from carrying a meaningless flag through save/load.
-            if rt.bubble_class == BubbleClass::Hint {
-                extra.insert(
-                    "hint_show_outside_translation".to_string(),
-                    Value::Bool(rt.hint_show_outside),
-                );
-            } else {
-                extra.remove("hint_show_outside_translation");
-            }
-            let rec = Bubble {
-                id: rt.id,
-                img_idx: rt.img_idx,
-                img_u: rt.img_u,
-                img_v: rt.img_v,
-                side: Some(side_to_string(rt.side)),
-                bubble_class: Some(rt.bubble_class.as_str().to_string()),
-                bubble_type: Some(rt.bubble_type.as_str().to_string()),
-                text: record_text,
-                original_text: record_original,
-                extra,
-            };
+            let rec = runtime_bubble_record(rt, extra.unwrap_or_default());
             let fingerprint = bubble_fingerprint(&rec);
             match locked.create_or_replace(rec) {
                 Ok(()) => {
@@ -2498,6 +2554,16 @@ impl CanvasView {
         {
             self.bubble_runtime.active_rect_handle = None;
         }
+        // A handle left on a removed bubble would keep `positional_drag_gesture_active` true (every
+        // positional flush and merge of OTHER bubbles waits) until the pointer-up fallback, which
+        // would then queue an upsert for the dead id; same rule as the rect handle above.
+        if self
+            .bubble_runtime
+            .active_area_handle
+            .is_some_and(|(handle_bid, _, _)| handle_bid == bid)
+        {
+            self.bubble_runtime.active_area_handle = None;
+        }
         if self
             .bubble_runtime
             .aside_drag_state
@@ -2528,6 +2594,80 @@ impl CanvasView {
         // reused bubble id cannot serve a stale fingerprint/preview from the previous bubble.
         self.image_bubble_meta_cache.remove(&bid);
         self.image_bubble_preview_cache.remove(&bid);
+    }
+}
+
+/// The model record of runtime bubble `rt` over `extra` (the record's current `extra`, whose
+/// unknown keys survive): geometry, class, type and texts come from the runtime, `rect_coords`
+/// is written from it, an image bubble's areas are serialized with area 0 mirrored to the legacy
+/// text fields and `extra.description` (and a page crop's `crop_rect` set to the red rect), and a
+/// hint's class-owned key is written or dropped. The one serialization of a runtime bubble,
+/// shared by the flush and `CanvasView::patch_bubble_extra_fields`.
+fn runtime_bubble_record(rt: &RuntimeBubble, mut extra: Map<String, Value>) -> Bubble {
+    upsert_rect_coords_into_extra(&mut extra, rt.rect_coords);
+    // For image bubbles persist all text areas; area 0's text is mirrored to the legacy
+    // record fields (and extra.description) so it stays the single canonical primary.
+    let (record_text, record_original) =
+        if rt.bubble_class == BubbleClass::Image && !rt.text_areas.is_empty() {
+            extra.insert(
+                "text_areas".to_string(),
+                serialize_image_text_areas(&rt.text_areas),
+            );
+            // The image area rect (red) lives in `rect_coords`; for page-crop bubbles keep the
+            // crop region equal to it so the loader/preview crop matches the canvas red rect.
+            if extra
+                .get("image_source_type")
+                .and_then(Value::as_str)
+                .unwrap_or("external")
+                == "page_crop"
+            {
+                let coords = rt.rect_coords.normalized();
+                extra.insert(
+                    "crop_rect".to_string(),
+                    Value::Array(vec![
+                        Value::from(f64::from(coords.p1.x)),
+                        Value::from(f64::from(coords.p1.y)),
+                        Value::from(f64::from(coords.p2.x)),
+                        Value::from(f64::from(coords.p2.y)),
+                    ]),
+                );
+            }
+            // SAFETY (index): this arm is only entered when `!rt.text_areas.is_empty()`
+            // (the `if` guard above), so index 0 is always in bounds.
+            let first = &rt.text_areas[0];
+            extra.insert(
+                "description".to_string(),
+                Value::String(first.description.clone()),
+            );
+            (first.translation.clone(), first.original.clone())
+        } else {
+            (rt.text.clone(), rt.original_text.clone())
+        };
+    // Hint bubbles own one extra key. Written into the EXISTING map (never a fresh one) so
+    // unknown keys of the record survive, exactly like the image branch above. The key is
+    // CLASS-OWNED, so it is dropped again as soon as the bubble stops being a hint: that
+    // keeps a hint -> text -> hint round trip deterministic (the second conversion re-seeds
+    // from the current default instead of resurrecting a stale per-bubble value) and stops
+    // a plain text bubble from carrying a meaningless flag through save/load.
+    if rt.bubble_class == BubbleClass::Hint {
+        extra.insert(
+            "hint_show_outside_translation".to_string(),
+            Value::Bool(rt.hint_show_outside),
+        );
+    } else {
+        extra.remove("hint_show_outside_translation");
+    }
+    Bubble {
+        id: rt.id,
+        img_idx: rt.img_idx,
+        img_u: rt.img_u,
+        img_v: rt.img_v,
+        side: Some(side_to_string(rt.side)),
+        bubble_class: Some(rt.bubble_class.as_str().to_string()),
+        bubble_type: Some(rt.bubble_type.as_str().to_string()),
+        text: record_text,
+        original_text: record_original,
+        extra,
     }
 }
 
@@ -2855,7 +2995,6 @@ pub(super) mod tests {
     }
 
     use ms_project::{CanvasSettings, ProjectPaths};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Builds an empty in-memory `ProjectData` (no pages, no bubbles) for runtime tests.
     ///
@@ -2901,20 +3040,50 @@ pub(super) mod tests {
         }
     }
 
-    /// Builds a `BubblesModel` with isolated temporary save paths so the background saver does not
-    /// touch any real project and concurrent tests do not collide.
-    pub(crate) fn test_model(bubbles: Vec<Bubble>) -> Arc<Mutex<BubblesModel>> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let unsaved =
-            std::env::temp_dir().join(format!("manhwastudio_bubble_runtime_test_{n}.json"));
-        Arc::new(Mutex::new(BubblesModel::new(
+    /// A test `BubblesModel` shared as the canvas holds it, staged in its own temp directory.
+    ///
+    /// Derefs to the shared `Arc<Mutex<BubblesModel>>`. On drop it first joins the model's saver
+    /// (`shutdown_saver`) and only then removes the directory: the saver creates missing parent
+    /// directories, so a write landing after the removal would bring the directory back.
+    pub(crate) struct TestBubblesModel {
+        model: Arc<Mutex<BubblesModel>>,
+        /// Removed after `Drop::drop` joined the saver (fields drop after it).
+        _dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for TestBubblesModel {
+        type Target = Arc<Mutex<BubblesModel>>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.model
+        }
+    }
+
+    impl Drop for TestBubblesModel {
+        fn drop(&mut self) {
+            // A test that panicked while holding the lock poisoned it; the saver still has to stop.
+            let mut model = self.model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(err) = model.shutdown_saver() {
+                eprintln!("[canvas::bubble_runtime tests] bubbles saver shutdown failed; the temp dir may be recreated: {err}");
+            }
+        }
+    }
+
+    /// Builds a `BubblesModel` staged in a unique temp directory (removed with the returned
+    /// fixture), so the background saver never touches a real project and tests do not collide.
+    pub(crate) fn test_model(bubbles: Vec<Bubble>) -> TestBubblesModel {
+        let dir = tempfile::Builder::new()
+            .prefix("manhwastudio_bubble_runtime_test_")
+            .tempdir()
+            .unwrap_or_else(|err| panic!("test temp dir could not be created: {err}"));
+        let model = BubblesModel::new(
             bubbles,
-            unsaved.with_extension("saved.json"),
-            unsaved,
+            dir.path().join("bubbles.json"),
+            dir.path().join("unsaved_bubbles.json"),
             SharedCanvasSettings::default(),
             None,
-        )))
+        );
+        TestBubblesModel { model: Arc::new(Mutex::new(model)), _dir: dir }
     }
 
     /// Builds a persisted text `Bubble` record at the given page/anchor.
@@ -3098,7 +3267,7 @@ pub(super) mod tests {
     }
 
     /// A canvas bound to a model holding one text bubble with `text`, synced from it.
-    fn canvas_with_one_bubble(text: &str) -> (CanvasView, Arc<Mutex<BubblesModel>>, ProjectData) {
+    fn canvas_with_one_bubble(text: &str) -> (CanvasView, TestBubblesModel, ProjectData) {
         let project = empty_project();
         let mut record = text_bubble_record(1, 0, 0.30, 0.30, Side::Left);
         record.text = text.to_string();
@@ -3107,6 +3276,193 @@ pub(super) mod tests {
         canvas.set_bubbles_model(Arc::clone(&model));
         canvas.sync_runtime_from_model_or_project(&project);
         (canvas, model, project)
+    }
+
+    /// A foreign write that restores exactly the list this canvas last pulled (here: after the
+    /// canvas flushed its own edit) still reaches the runtime: the whole-list stamp of that list
+    /// equals the one of the last pull, so a stamp gate on the model path would skip it.
+    #[test]
+    fn a_foreign_write_restoring_the_last_pulled_list_reaches_the_runtime() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+        let pulled = model.lock().expect("lock model").snapshot();
+
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "typed".to_string();
+        canvas.commit_text_upsert_now(1);
+        canvas.flush_bubble_upserts_to_model(&project);
+        assert_eq!(model.lock().expect("lock model").with_bubble(1, |b| b.text.clone()).as_deref(), Some("typed"));
+
+        // Another canvas's undo (or any other writer) puts the pulled list back.
+        model.lock().expect("lock model").reset(pulled).expect("foreign reset");
+        canvas.sync_runtime_from_model_or_project(&project);
+        assert_eq!(runtime_text(&canvas), "pulled");
+    }
+
+    /// Without a model the pull follows `project.bubbles`, and an unchanged list is skipped
+    /// (the stamp gate), while a changed one is applied.
+    #[test]
+    fn the_model_less_pull_skips_only_an_unchanged_project_list() {
+        let mut project = empty_project();
+        let mut record = text_bubble_record(1, 0, 0.30, 0.30, Side::Left);
+        record.text = "first".to_string();
+        project.bubbles = Arc::new(vec![record.clone()]);
+        let mut canvas = CanvasView::default();
+        canvas.sync_runtime_from_model_or_project(&project);
+        assert_eq!(runtime_text(&canvas), "first");
+
+        // A local runtime edit is not reverted by re-pulling the same list.
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "local".to_string();
+        canvas.sync_runtime_from_model_or_project(&project);
+        assert_eq!(runtime_text(&canvas), "local");
+
+        record.text = "second".to_string();
+        project.bubbles = Arc::new(vec![record]);
+        canvas.sync_runtime_from_model_or_project(&project);
+        assert_eq!(runtime_text(&canvas), "second");
+    }
+
+    /// Removing a bubble ends an image text-area resize on it, as it ends a rect resize, so the
+    /// positional flush of the other bubbles does not wait for a gesture that cannot end.
+    #[test]
+    fn removing_a_bubble_clears_its_area_handle_only() {
+        let mut canvas = CanvasView::default();
+        insert_image_bubble_with_areas(&mut canvas, 1, 2);
+        insert_image_bubble_with_areas(&mut canvas, 2, 1);
+
+        canvas.bubble_runtime.active_area_handle = Some((2, 0, 3));
+        canvas.remove_runtime_bubble(1);
+        assert_eq!(canvas.bubble_runtime.active_area_handle, Some((2, 0, 3)), "another bubble's gesture stays");
+
+        canvas.remove_runtime_bubble(2);
+        assert!(canvas.bubble_runtime.active_area_handle.is_none());
+        assert!(!canvas.bubble_runtime.positional_drag_gesture_active());
+    }
+
+    /// An `extra` patch builds on the MODEL's record, not on the project copy a frame behind:
+    /// a key another writer just put into the model survives the patch.
+    #[test]
+    fn an_extra_patch_keeps_a_model_write_the_project_copy_does_not_show_yet() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+        let mut record = model.lock().expect("lock model").with_bubble(1, Bubble::clone).expect("bubble 1 exists");
+        record.extra.insert("character_name".to_string(), Value::String("Ann".to_string()));
+        model.lock().expect("lock model").create_or_replace(record).expect("model-side write");
+        assert!(project.bubbles.is_empty(), "the project copy does not show the write");
+
+        let mut patch = Map::new();
+        patch.insert("clarification".to_string(), Value::String("shouting".to_string()));
+        assert!(canvas.patch_bubble_extra_fields(&project, 1, &patch));
+
+        let extra = model.lock().expect("lock model").extra_of(1).cloned().expect("bubble 1 exists");
+        assert_eq!(extra.get("character_name").and_then(Value::as_str), Some("Ann"), "the model write survived");
+        assert_eq!(extra.get("clarification").and_then(Value::as_str), Some("shouting"));
+    }
+
+    /// A `description` patch of an image bubble reaches area 0, whose description the flush
+    /// writes back as `extra.description`: a later flush keeps the patched text.
+    #[test]
+    fn an_image_description_patch_survives_the_next_flush() {
+        let project = empty_project();
+        let mut record = text_bubble_record(1, 0, 0.30, 0.30, Side::Left);
+        record.bubble_class = Some(BubbleClass::Image.as_str().to_string());
+        record.extra.insert("description".to_string(), Value::String("old".to_string()));
+        let model = test_model(vec![record]);
+        let mut canvas = CanvasView::default();
+        canvas.set_bubbles_model(Arc::clone(&model));
+        canvas.sync_runtime_from_model_or_project(&project);
+        assert_eq!(canvas.bubble_runtime.runtime_bubbles[&1].text_areas[0].description, "old");
+
+        let mut patch = Map::new();
+        patch.insert("description".to_string(), Value::String("new".to_string()));
+        assert!(canvas.patch_bubble_extra_fields(&project, 1, &patch));
+        assert_eq!(canvas.bubble_runtime.runtime_bubbles[&1].text_areas[0].description, "new");
+
+        // Any later flush of the bubble (a drag, a text edit) writes the mirror from area 0.
+        canvas.bubble_runtime.pending_upsert.insert(1);
+        canvas.flush_bubble_upserts_to_model(&project);
+        let description = model.lock().expect("lock model").extra_of(1).and_then(|extra| extra.get("description").cloned());
+        assert_eq!(description, Some(Value::String("new".to_string())));
+    }
+
+    /// A canvas that is behind the model keeps its old synced revision across an `extra` patch,
+    /// so the next pull still brings in the change it missed (here: another bubble's text).
+    #[test]
+    fn an_extra_patch_of_a_canvas_behind_the_model_does_not_skip_the_missed_change() {
+        let project = empty_project();
+        let model = test_model(vec![text_bubble_record(1, 0, 0.30, 0.30, Side::Left), text_bubble_record(2, 0, 0.60, 0.60, Side::Left)]);
+        let mut canvas = CanvasView::default();
+        canvas.set_bubbles_model(Arc::clone(&model));
+        canvas.sync_runtime_from_model_or_project(&project);
+
+        let mut other = model.lock().expect("lock model").with_bubble(2, Bubble::clone).expect("bubble 2 exists");
+        other.text = "foreign".to_string();
+        model.lock().expect("lock model").create_or_replace(other).expect("foreign write");
+        let missed = model.lock().expect("lock model").revision();
+
+        let mut patch = Map::new();
+        patch.insert("clarification".to_string(), Value::String("shouting".to_string()));
+        assert!(canvas.patch_bubble_extra_fields(&project, 1, &patch));
+        assert!(canvas.bubble_runtime.synced_bubbles_revision < missed, "the missed revision is not adopted");
+
+        canvas.sync_runtime_from_model_or_project(&project);
+        assert_eq!(canvas.bubble_runtime.runtime_bubbles[&2].text, "foreign");
+        assert_eq!(canvas.bubble_runtime.synced_bubbles_revision, model.lock().expect("lock model").revision());
+    }
+
+    /// An `extra` patch of an image bubble writes the record the flush would write: area 0's
+    /// texts in the legacy fields and the runtime's areas (a pending area edit and a new area
+    /// included), so the pending edit is written rather than dropped with the pending upsert.
+    #[test]
+    fn an_image_patch_writes_the_pending_area_edits() {
+        let project = empty_project();
+        let mut record = text_bubble_record(1, 0, 0.30, 0.30, Side::Left);
+        record.bubble_class = Some(BubbleClass::Image.as_str().to_string());
+        let model = test_model(vec![record]);
+        let mut canvas = CanvasView::default();
+        canvas.set_bubbles_model(Arc::clone(&model));
+        canvas.sync_runtime_from_model_or_project(&project);
+        {
+            let rt = canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1");
+            rt.text_areas[0].translation = "pending translation".to_string();
+            let mut added = rt.text_areas[0].clone();
+            added.translation = "second area".to_string();
+            rt.text_areas.push(added);
+        }
+        canvas.bubble_runtime.pending_upsert.insert(1);
+
+        let mut patch = Map::new();
+        patch.insert("description".to_string(), Value::String("described".to_string()));
+        assert!(canvas.patch_bubble_extra_fields(&project, 1, &patch));
+        assert!(!canvas.bubble_runtime.pending_upsert.contains(&1), "nothing left for the flush");
+
+        let stored = model.lock().expect("lock model").with_bubble(1, Bubble::clone).expect("bubble 1 exists");
+        assert_eq!(stored.text, "pending translation");
+        let areas = parse_image_text_areas(&stored);
+        assert_eq!(areas.len(), 2);
+        assert_eq!(areas[1].translation, "second area");
+        assert_eq!(areas[0].description, "described");
+        assert_eq!(stored.extra.get("description").and_then(Value::as_str), Some("described"));
+    }
+
+    /// Applying an undo snapshot ends an image text-area resize, like every other gesture.
+    #[test]
+    fn an_undo_snapshot_clears_the_area_handle() {
+        let (mut canvas, model, _project) = canvas_with_one_bubble("pulled");
+        canvas.bubble_runtime.active_area_handle = Some((1, 0, 2));
+        let (bubbles, revision) = {
+            let locked = model.lock().expect("lock model");
+            (locked.snapshot(), locked.revision())
+        };
+        canvas.apply_bubbles_history_snapshot(&bubbles, revision);
+        assert!(canvas.bubble_runtime.active_area_handle.is_none());
+    }
+
+    /// The fixture removes its temp directory, and the joined saver cannot bring it back.
+    #[test]
+    fn the_test_model_fixture_leaves_no_directory_behind() {
+        let model = test_model(vec![text_bubble_record(1, 0, 0.30, 0.30, Side::Left)]);
+        let dir = model._dir.path().to_path_buf();
+        model.lock().expect("lock model").create_or_replace(text_bubble_record(2, 0, 0.5, 0.5, Side::Left)).expect("write");
+        drop(model);
+        assert!(!dir.exists());
     }
 
     /// The first edit after a pull: undo and redo reach the RUNTIME, and nothing is left for a

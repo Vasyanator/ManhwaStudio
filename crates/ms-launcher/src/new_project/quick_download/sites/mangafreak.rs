@@ -18,7 +18,7 @@ page image.
 */
 
 use super::super::html::{extract_html_tags, get_html_attr};
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{dedupe_preserve, normalize_network_url};
 
@@ -31,8 +31,8 @@ const CDN_HOST_PATH: &str = "images.mangafreak.me/mangas/";
 /// # Errors
 /// Returns `QuickDownloadError` when the chapter page cannot be fetched or read, or when it
 /// carries no image on the mangafreak CDN prefix.
-pub(crate) fn mangafreak_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
-    let html = fetch_text(url, None)?;
+pub(crate) fn mangafreak_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+    let html = fetch_text(http, url, None)?;
     let image_urls = parse_mangafreak_images(&html, url);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

@@ -13,6 +13,19 @@ Main responsibilities:
 Notes:
 Free fns are `pub(super)` so `panel.rs` and sibling submodules can use them
 unqualified. `use super::*;` pulls in the parent module's types and imports.
+
+Contracts:
+- `parse_faux_bold_value` MIRRORS the renderer's private `<b=...>` parser
+  (`ms_text_render::inline_styles::parse_faux_bold_value`) and builds `FauxBoldParams` by spreading
+  `..FauxBoldParams::default()`, so an omitted token means the same here (pinned by
+  `panel_faux_bold_mirror_matches_the_renderer_defaults`). Tags written here always carry the counter
+  token explicitly; a hand-typed `<b=8>` / `<b=default>` saved before the uniform-weight default means
+  whatever `FauxBoldParams::default()` means today (now `both`, formerly `out`; a tag has no version to
+  shim on).
+- No-break tags (`<no-break>` / `<nobr>` or machine `<m j>`) are editing / form controls: the renderer
+  strips them like other inline tags, and the advanced-form picker keeps protected ranges together.
+  Alignment tags (`<align=...>` or `<m a=...>`) are line-level spans: the line whose start offset is
+  inside the span uses that alignment; the tag itself is stripped from the rendered text.
 */
 
 use super::*;

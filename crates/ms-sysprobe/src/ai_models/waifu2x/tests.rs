@@ -4,7 +4,7 @@ File: crates/ms-sysprobe/src/ai_models/waifu2x/tests.rs
 Purpose:
 Tests of the waifu2x package over a temp root and the scripted fetcher: the pin table, the
 resumable download, the generation switch and its failure points, the probe, and the delete with
-its hook, busy key and link refusal.
+its hook, busy key, link refusal and the download staging it removes.
 
 Notes:
 - No network, no real package: `package_for` pins an in-memory zip, and no library is ever loaded.
@@ -319,7 +319,7 @@ fn extraction_honours_cancel() {
 }
 
 #[test]
-fn delete_takes_the_marker_then_only_this_generation() {
+fn delete_takes_the_marker_this_generation_and_the_staging_only() {
     let root = temp_root();
     let package = package_for(b"x", Some(NEW_SHA));
     install_by_hand(root.path(), &package);
@@ -333,13 +333,33 @@ fn delete_takes_the_marker_then_only_this_generation() {
     assert!(!root.path().join(ACTIVE_MARKER).exists());
     assert!(!root.path().join(generation_name(&package)).exists());
     assert!(root.path().join("gen-other").is_dir(), "only this generation");
-    assert!(root.path().join(".download/Lin.zip.part").is_file());
+    assert!(!root.path().join(".download").exists(), "the staged bytes go too");
     assert!(root.path().is_dir(), "never the root");
     assert!(store_revision::current() > before);
     assert!(!probe_package(root.path(), &package).is_available());
 
     // Idempotent.
     assert_eq!(delete_package(root.path(), &package, None).unwrap_or_else(|err| panic!("{err}")), Default::default());
+}
+
+#[test]
+fn a_stopped_download_alone_is_deleted_without_the_hook() {
+    fn never(_target: &DeleteTarget<'_>) -> Result<(), String> {
+        Err("nothing is installed, so nothing may be unloaded".to_owned())
+    }
+    let root = temp_root();
+    let package = package_for(b"x", Some(NEW_SHA));
+    fs::create_dir_all(root.path().join(".download")).unwrap_or_else(|err| panic!("{err}"));
+    fs::write(root.path().join(".download/Lin.zip.part"), b"resumable").unwrap_or_else(|err| panic!("{err}"));
+    fs::write(root.path().join(".download/Lin.zip.part.identity"), b"etag").unwrap_or_else(|err| panic!("{err}"));
+    let before = store_revision::current();
+
+    let report = delete_package(root.path(), &package, Some(never)).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(report, Default::default(), "no generation was there");
+    assert!(!root.path().join(".download").exists());
+    assert!(root.path().is_dir(), "never the root");
+    assert!(store_revision::current() > before);
+    assert_eq!(delete_package(root.path(), &package, Some(never)).unwrap_or_else(|err| panic!("{err}")), Default::default());
 }
 
 #[test]
@@ -351,10 +371,13 @@ fn a_hook_refusal_touches_nothing_and_the_hook_sees_the_target() {
     let root = temp_root();
     let package = package_for(b"x", Some(NEW_SHA));
     install_by_hand(root.path(), &package);
+    fs::create_dir_all(root.path().join(".download")).unwrap_or_else(|err| panic!("{err}"));
+    fs::write(root.path().join(".download/Lin.zip.part"), b"resumable").unwrap_or_else(|err| panic!("{err}"));
 
     let error = delete_package(root.path(), &package, Some(refuses));
     assert!(matches!(error, Err(DeleteError::Unload(_))), "{error:?}");
     assert!(probe_package(root.path(), &package).is_available());
+    assert!(root.path().join(".download/Lin.zip.part").is_file(), "nothing touched");
 }
 
 std::thread_local! {
@@ -417,6 +440,15 @@ fn a_linked_component_refuses_the_delete_and_its_target_survives() {
     assert!(matches!(refused, Err(DeleteError::Symlinked { .. })), "{refused:?}");
     assert!(root.join(ACTIVE_MARKER).is_file(), "nothing touched");
     assert!(outside.path().join(&generation).join("Lin/lib.so").is_file());
+
+    // A linked download staging is refused too, its target untouched.
+    fs::remove_file(root.join(&generation)).unwrap_or_else(|err| panic!("{err}"));
+    let staged = temp_root();
+    fs::write(staged.path().join("Lin.zip.part"), b"resumable").unwrap_or_else(|err| panic!("{err}"));
+    std::os::unix::fs::symlink(staged.path(), root.join(".download")).unwrap_or_else(|err| panic!("{err}"));
+    let refused = delete_package(&root, &package, None);
+    assert!(matches!(&refused, Err(DeleteError::Symlinked { path }) if *path == root.join(".download")), "{refused:?}");
+    assert!(staged.path().join("Lin.zip.part").is_file());
 
     // The root itself as a link is refused the same way.
     let linked_root = holder.path().join("linked");

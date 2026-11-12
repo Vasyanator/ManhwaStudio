@@ -194,7 +194,9 @@ forecast / caps / learned-floor half of «Память и скорость» is 
   An engine wakes its GUI per `SettingsSaver::wake_after` instead of repainting every frame.
   The value still owed at teardown is written synchronously by the studio teardown
   (`AiEngine::flush_settings_blocking` -> `SettingsSaver::flush_blocking`); every engine with a
-  saver implements that hook.
+  saver implements that hook and, before the flush, takes its settings load through the shared
+  `take_settings_load(rx, teardown_load_wait(dirty), ..)`, so an edit made before the load
+  landed is applied under the edit-wins rule and written rather than dropped.
 - **No engine draws or persists post-process values**: the host's «Постобработка» section
   follows `draw_parameters` in the same scrolled body; its body, defaults and ranges belong to
   `ms-region-postprocess`. Never copy a dial into an engine.

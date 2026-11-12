@@ -52,7 +52,8 @@ mapping are the shared `tools::backend_call`; nothing here re-implements them.
   a flat object `{ "<key>": u32 }`. A declared key that is absent or not a non-negative integer
   reads as its default; an out-of-range value is clamped (saturated to `u32` first). A foreign key
   is kept verbatim on disk and never sent. Only a document that is not a JSON object is damaged:
-  moved aside, or saving blocked when that fails (the shared rules). A test build writes nothing.
+  moved aside, or saving blocked when that fails (the shared rules). A test process neither reads
+  nor writes the real file (`user_data_suppressed_by_tests`).
 - **The user's edit outranks a load that lands after it**; nothing is written before the load
   landed or while the file is blocked; `poll` is the only writer (the shared `SettingsSaver`).
 - **The mask is mandatory** (`allows_empty_mask` is `false`), one layer, tinted with the

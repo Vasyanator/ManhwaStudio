@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/vector.rs
+File: crates/ms-text-render/src/vector.rs
 
 Purpose:
 Foundational vector-glyph layer for the text-renderer refactor
@@ -9,10 +9,18 @@ transformed outline to a coverage mask (zeno) with the preserved monochrome tint
 contract, and derives a `glyph_contour::GlyphContour` from an outline so on-path
 distance measurement no longer needs a rasterize-and-retrace round trip.
 
-This layer is consumed by the on-path / formula / custom-line composite pass
-(`formula/render/`), which rasterizes each glyph's outline instead of blitting
-its bitmap. The horizontal (`pipeline/`) and vertical (`layout/vertical.rs`)
-paths still use the `raster.rs` bitmap blit and are unaffected.
+This layer is consumed by all three draw paths — horizontal (`pipeline/`,
+including the inline-rotated variant), vertical (`layout/vertical.rs`) and the
+on-path / formula / custom-line composite pass (`formula/render/`) — through the
+shared `glyph_blit.rs` helpers. Only color-glyph fallbacks and bitmap
+measurement/bounds still use `raster.rs` bitmaps. Each draw path creates ONE
+`RasterScratch` next to its `OutlineCache::new()` and threads `&mut scratch` into
+every `rasterize_outline_into` call; the scratch resets per glyph WITHOUT freeing
+capacity and re-zeroes the coverage mask, so reuse is byte-identical to a fresh
+allocation. Each render also builds the anti-aliasing LUT once (`build_aa_lut`,
+`TextRenderParams.anti_aliasing`), applied inside `rasterize_outline_into` before the
+tint multiply; `AntiAliasingMode::Smooth` is the identity table and the color-glyph
+bitmap fallback does not go through it.
 
 Key structures:
 - FillRule: glyph fill winding rule (TrueType/CFF use non-zero).
@@ -55,6 +63,34 @@ so `Outline`/`GlyphContour` are y-down glyph-local pixels. A global y mirror doe
 not change which regions a non-zero (or even-odd) fill selects, so winding stays
 correct. Parity with swash's own bottom-left-origin bitmap is verified by
 `rasterizer_matches_swash_reference` in the tests below.
+
+Faux-bold geometry (FAUX BOLD / ITALIC contract in `MODULE_README.md`):
+- `offset_outline` moves the flattened outline by the SIGNED `d = thicken_percent/100 *
+  glyph em` (`thicken_percent` clamped to `types::FAUX_THICKEN_PERCENT_MIN..=_MAX`,
+  `-5..=25`; negative THINS). Outer-vs-hole is decided by the actual NonZero winding at
+  a point just inside each ring (convention-free across TrueType/CFF); outer contours
+  move AWAY from the ink (into it when `d < 0`), holes follow only when
+  `outward_only == false`; a ring narrower than `2*|d|` inverts and is dropped (a counter
+  fills in when thickening, a stem vanishes when thinning); miter limit ~4 or round
+  joins; self-intersections are absorbed by the NonZero fill. Every ring collapsed ->
+  `None`, and the draw paths then draw nothing (`glyph_blit::glyph_needs_bitmap_fallback`
+  separates that from an outline-less color/space glyph).
+- COUNTER COMPENSATION (`outward_only == true` only): an outer ring CONTAINING a
+  retained counter moves by `2*d`, so O is as heavy as H. Accepted cost: a hybrid letter
+  (Б, Я, Р) overshoots to `4*d` on its open-space stroke and a crossbar with counters on
+  both sides (В, Ф) is not reached; the default `outward_only == false` is uniform by
+  construction. The compensation is PER RING, while the flag the advance and bounds see
+  is PER GLYPH (`outline_has_counter`, memoized in `OutlineCache::glyph_has_counter`):
+  they disagree only as an over-report (Ы, Ю drawn as two rings: ink grows `3*d`, pen
+  `4*d`), which loosens spacing and enlarges the pre-trim canvas; an under-report would
+  crop ink.
+- Faux italic is a baseline shear `x' = x - tan(slant) * y` between scale and rotation in
+  `GlyphTransform` (advances unchanged), wired once through
+  `glyph_blit::glyph_outline_transform`.
+- `FauxOutlineParams` is 1/64 px SIGNED fixed point: bits 0..=28 magnitude, bit 29 sign,
+  bit 30 sharp, bit 31 out; `0` = plain, so plain geometry keys are untouched. It keys
+  `OutlineKey`, `OpticalContourCache` and the formula ink cache; the per-glyph counter
+  flag is NOT part of the key (it is a function of the glyph).
 */
 
 use super::glyph_contour::{ContourAffine, GlyphContour, PlacedContour};

@@ -73,6 +73,33 @@ Context replicas:
   template, character roster or term list (anything but "not found" / absent) is logged with its
   path and the prompt's failures reach the tab as ONE run-level `MtControllerEvent::ContextNotice`
   (one line each); the prompt is built without those blocks (`MtSystemPrompt`).
+
+ImageBubbles in AI API MT:
+- Attached only when ImageBubble inclusion is on and the model is not listed as text-only
+  (`ms_ai_api::image_input_support` != `NotSupported`), in ordered message parts at the chosen
+  visual detail; their answer needs `original_text` plus `translation`. A multi-area ImageBubble
+  is ONE item whose `MtImageInput.areas` lists every area (description, current original,
+  image-relative bbox); the answer `{id, areas:[{original_text, translation}, ...]}` is applied
+  only with exactly `area_count` areas (`CanvasView::apply_machine_translation_areas`).
+- Binary parts are sent only in the active request; the retained chat history stores a
+  text-only record of the batch, so image bytes never consume the context budget.
+
+Run contracts:
+- Events are accepted only for the active run id. A plain-MT Stop seen right after a provider
+  call returned ends the run with `RunCancelled` WITHOUT applying that call's results (with the
+  browser transport's batches of up to 20 texts that drops what the call received). A browser
+  tab needing the user arrives as `RateLimitWait` with reason `BrowserAttention`.
+- Progress events carry translated / error counts, approximate context usage and the number of
+  replicas pruned. Strict JSON is persisted as `machine_translation.ai_api.strict_json`
+  (default off).
+- `build_ai_mt_request_preview` assembles the first AI request (system prompt + first batch with
+  decoded inline images) without contacting the provider, reusing the run's exact item sort,
+  batch split and `build_ai_mt_user_parts` ordering.
+- Logging: every AI run writes `[MT][run <id>]` lines to `runtime_log` — a run-start summary
+  (service, model, batch and item counts, image bubbles, image detail, context budget), one line
+  per batch before the request and one after the response, the per-batch and final totals; raw
+  provider errors are logged before being wrapped into `RunFailed`. Never API keys or image
+  bytes.
 */
 
 // AI API machine translation runs over `genai` (reached through `ms_ai_api`, which also

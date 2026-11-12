@@ -49,6 +49,9 @@ Notes:
 - The title `settings.json` is read, probed and updated ONLY through `ms_docstore`
   (`read_value`, `signature`, serialized `update` that edits only
   `canvas.project_custom_spellcheck_words`); `.aff`/`.dic` files stay plain files.
+- A caller that needs a genuinely one-line value picks `singleline`, never
+  `multiline().desired_rows(1)` (`desired_rows` only sets a multiline field's
+  initial height).
 */
 
 use ms_text_util::language::{TextLanguage, text_language};

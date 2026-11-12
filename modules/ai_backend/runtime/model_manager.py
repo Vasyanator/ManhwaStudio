@@ -29,6 +29,33 @@ Notes:
   a load; a concurrent model switch can force a reload under a lease that found
   the key resident, and that reload must be registered too), `mark_load_failed()`
   only from the load scope, `release()` in a `finally`.
+- Why `mark_loaded()` is unconditional and under the service lock (STATE
+  S-058, pinned by `test_model_manager_race.py` and
+  `inpaint/test_lease_protocol.py::StaleLeaseReloadTests`): between the lease
+  and the service lock another request can switch or unload the model
+  (`mark_unloaded` keeps the entry, not resident, while a lease uses it), and
+  the service reloads it under a lease that said `needs_load=False`; gated,
+  that reload is never registered (outside the cap, never evictable). Called
+  outside the lock, the opposite race registers a model another thread
+  already dropped. `finish_load` is idempotent (a resident model only gets its
+  LRU time refreshed). Such a race reload bypasses the eviction before a
+  reserved load, so the cap can be exceeded by one until the next reserved
+  load evicts; evicting from `mark_loaded` would run foreign unload callbacks
+  under this service's lock (deadlock order).
+- `mark_load_failed()` reaches `abort_load` (clears `resident`, drops the
+  unload callback): called for a failure after a successful load it makes the
+  manager under-count residency and leaves a VRAM-holding model
+  non-evictable. Reference shape: the inpaint and watermark services;
+  `ocr/paddle_vl.py` and `ocr/baberu.py` follow it. The other `ocr/` services
+  and `detection/` wrap load and inference in one `try`, harmless only because
+  their `mark_loaded()` precedes the inference (a later `mark_load_failed()`
+  is a no-op).
+- A service never holds its lock across `begin_model_use` without holding a
+  lease of its own (the owner-rule premise, `residency/MODULE_README.md`;
+  SDXL's nested LaMa lease is the allowed shape).
+- With a `hint` (`residency.footprint.hint_from_files`) a load first reclaims
+  idle models of either pool until its bytes fit and is refused with
+  `ModelMemoryShortError` (a `RuntimeError`) otherwise.
 - `owner=` / `hint=` of `begin_model_use` are optional: without them a lease
   reserves no bytes (only the slot) and its owner is the key itself, which is
   exactly the pre-arbiter behaviour.

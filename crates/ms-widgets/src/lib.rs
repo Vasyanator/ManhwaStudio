@@ -67,7 +67,7 @@ FILE HEADER (crates/ms-widgets/src/lib.rs)
   - `panel_dock`: the dockable-panel system (`dev-docs/dockable_panels_plan.md`).
     Pure layer: `DockLayout` + `PanelNode` describe how panels and their tabs are
     arranged and anchored, and `solve()` resolves that graph into rects (gap
-    preservation, clamping into the host area, even shrinking). Widget layer:
+    preservation, clamping into the host area, responsibility-driven shrinking). Widget layer:
     `PanelTab` declares one tab per frame, `CollapsiblePanel` draws one panel, and
     the `PanelDock` frame driver (`begin` → `tab(..).show(..)` → `end`) queues the
     tab bodies and runs them in panel order, so two tabs can borrow `&mut` of two

@@ -66,6 +66,49 @@ Notes:
 - Symbols the test suite monkeypatches are reached through their defining
   module (`hardware._clear_torch_cache`, `prompt_library.serialize_tensor`,
   `attention.build_text_attention_mask`, ...).
+- `large_model_profiles` answer: the pipeline planned alone, the encoder
+  planned with that plan's reservation claimed, then the pipeline planned
+  again with the encoder's claimed (`LargeModelManager.profiles(
+  claimed_device_bytes=, claimed_host_bytes=)`); `selected` is the PIPELINE's
+  plan, `encoder` the encoder's `selected` (`null` when neither needed nor
+  resident), and the client sums them minus the one `forecast.host_baseline`
+  both carry (`paired.with_host_baseline`); an encoder that does not fit
+  refuses `selected`. A plan's reservation is its device peak and its host
+  peak above the baseline RSS (`paired.reservation_of`).
+- The warm-up belongs to a COLD load: when the pipeline handle held no byte at
+  the start of the run, `phase:"load"` steps 1-6 are reported (transformer,
+  tokenizer, VAE, scheduler, placement = the transition into the denoise
+  state, warm-up = one 64x64 VAE decode); a hot run reports steps 0 and 9
+  only. The first `LOAD_STEP_PREPARE` frame is emitted BEFORE the encoder
+  check and the pre-admission refusals, which touch the filesystem.
+- Denoise and decode are two manager phases: the pipeline is called with
+  `output_type="latent"` and the latents are kept on the host, so a decode
+  retry never repeats the denoise. The decode owns `torch.no_grad()` and runs
+  on the VAE's own device.
+- A failed COLD pipeline load drops only its own handle
+  (`LargeModelManager.unload_key` of the session's key); a warm handle of
+  another checkpoint or device under the same model name keeps its bytes.
+- A progress callback that raises aborts the run (the session still finishes
+  and returns its reservation, run lock and lease). The IPC forwarder never
+  raises, so a client disconnect does not cancel a run.
+- The encoder's between-runs state follows the RAM step (on the GPU under
+  «Максимум скорости» when it ran there, in RAM under «Держать модели в
+  памяти», dropped otherwise); the only explicit release is the prompt-cache
+  build's own (`_encode_prompts_locked(release=True)`).
+- The reported device is never a placeholder: `status`, `health` and the
+  answer take it from `_device_label()` (the loaded device, else the one
+  `_resolve_selected_backend_device("cuda")` WILL pick, the same call the
+  build makes); `loaded` / `ready` tell a fact from a plan.
+  `large_models.profiles` plans against the free VRAM of THAT accelerator.
+- `status` never blocks: a run holds `self._lock` for its whole length, so the
+  residency probe takes it with `acquire(blocking=False)` and answers
+  `components_busy: true` with `residency` / `actions` ABSENT when busy.
+  `component_action` takes the lock without waiting (busy refusal) and
+  re-checks the action against the current list BEFORE any session is
+  acquired (a session finished unused would itself move the model).
+- The Qwen tokenizer is constructed in one place
+  (`_ensure_tokenizer_locked`), cached by the discovered directory, shared by
+  the pipeline and every prompt encode, and dropped by `unload()`.
 - The memory cache (`runtime.prompt_cache_service.EmbeddingMemory`, count-capped
   by `PROMPT_EMBED_CACHE_ENTRIES`) is mutated only under the service lock; its
   provenance index is a copy-on-write `dict` that the lock-free `_prompt_plan`

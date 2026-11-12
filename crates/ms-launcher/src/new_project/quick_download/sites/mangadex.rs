@@ -19,7 +19,7 @@ the same path on the main upload origin as a fallback and its file-name digest â
 official reader does the same. Node success/failure reporting to MangaDex is not done.
 */
 
-use super::super::http::fetch_json_value;
+use super::super::http::{HttpSession, fetch_json_value};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan, sha256_from_hex};
 use super::super::url_util::path_segment_after;
 use serde_json::Value;
@@ -34,7 +34,7 @@ const MANGADEX_UPLOADS_ORIGIN: &str = "https://uploads.mangadex.org";
 /// Returns `QuickDownloadError` when the URL is neither a title nor a chapter, when the
 /// title has no chapters, when a request fails, or when the `at-home` response lacks
 /// `baseUrl`/`chapter` data (see `mangadex_plan_from_at_home`).
-pub(crate) fn mangadex_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn mangadex_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let chapter_id = if let Some(id) = path_segment_after(url, "chapter") {
         id
     } else {
@@ -42,11 +42,11 @@ pub(crate) fn mangadex_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownload
             user_message: t!("launcher.new_project.quick_dl.mangadex_bad_url_error").to_string(),
             log_message: format!("mangadex url '{url}' is neither title nor chapter"),
         })?;
-        pick_latest_mangadex_chapter(&manga_id)?
+        pick_latest_mangadex_chapter(http, &manga_id)?
     };
 
     let api_url = format!("https://api.mangadex.org/at-home/server/{chapter_id}");
-    let json = fetch_json_value(&api_url, None)?;
+    let json = fetch_json_value(http, &api_url, None)?;
     mangadex_plan_from_at_home(&api_url, &json)
 }
 
@@ -138,7 +138,7 @@ fn mangadex_page_sha256(file_name: &str) -> Option<[u8; 32]> {
 ///
 /// # Errors
 /// Returns `QuickDownloadError` when a feed request fails or both feeds are empty.
-fn pick_latest_mangadex_chapter(manga_id: &str) -> Result<String, QuickDownloadError> {
+fn pick_latest_mangadex_chapter(http: &HttpSession, manga_id: &str) -> Result<String, QuickDownloadError> {
     for language_filtered in [true, false] {
         let lang_param = if language_filtered {
             "&translatedLanguage[]=en"
@@ -149,7 +149,7 @@ fn pick_latest_mangadex_chapter(manga_id: &str) -> Result<String, QuickDownloadE
             "https://api.mangadex.org/manga/{manga_id}/feed?limit=1{lang_param}\
              &order[volume]=desc&order[chapter]=desc"
         );
-        let json = fetch_json_value(&api_url, None)?;
+        let json = fetch_json_value(http, &api_url, None)?;
         if let Some(id) = json
             .get("data")
             .and_then(Value::as_array)

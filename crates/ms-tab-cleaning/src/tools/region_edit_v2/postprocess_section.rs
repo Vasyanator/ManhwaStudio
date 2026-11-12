@@ -21,15 +21,19 @@ The body (dials, checkbox, ranges, texts) is `ms_region_postprocess::draw_postpr
 one owner; this file adds the chrome every region-editor section uses
 (`RegionEditToolBase::draw_region_editor_collapsible_section_with`, collapsed by default), the
 store's notice line, and the bottom placement (`ms_widgets::panel_dock::elastic::bottom_aligned`).
-WHETHER it is drawn is `RegionEditHost::postprocess_section_shown` (`host.rs`).
+WHETHER it is drawn is `RegionEditHost::postprocess_section_shown` (`host.rs`): the selected
+engine answers raw, or the shown variant is raw.
 
-Attention: the host arms `PostprocessAttention` when the first RAW variant of a generation lands
-and clears it with the variants (cancel, apply, deactivate; not on an engine switch, the section
-is the host's). Its clock starts on the first frame the section is actually DRAWN (a hidden dock
-tab or a collapsed dock panel leaves it armed), and that frame opens the section once
-(`CollapsingHeader::open(Some(true))` stores the state, so the user may close it again and is not
-fought); the scroll follows the opening, and two yellow pulses (`ms_theme::status::
-ATTENTION_FLASH_FILL`) are painted behind the section for `ATTENTION`. Repaints are
+Attention: the host arms `PostprocessAttention` (in `land_variant`) when the first RAW variant of a
+generation lands (a later variant of the same generation does not; final pixels never do) and
+clears it with the variants (`discard_results`: cancel, apply, deactivate; not on an engine switch,
+the section is the host's). Its clock starts on the first frame the section is actually DRAWN (a
+hidden dock tab or a collapsed dock panel leaves it armed; the dock panel is never forced open),
+and that frame opens the section once (`CollapsingHeader::open(Some(true))` stores the state, so
+the user may close it again and is not fought); the dock body scrolls the section's top into view
+while it opens plus one settle frame (the bottom-docked body lags its height by a frame) and stops
+for good once the user starts closing it, and two yellow pulses (`ms_theme::status::
+ATTENTION_FLASH_FILL`) are painted behind the section within `ATTENTION` (3 s). Repaints are
 requested only while it runs.
 */
 

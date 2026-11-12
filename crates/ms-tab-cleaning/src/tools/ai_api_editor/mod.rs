@@ -35,9 +35,6 @@ mod engine;
 mod settings;
 mod worker;
 
-#[cfg(any(test, feature = "test-support"))]
-pub use settings::suppress_settings_persistence_for_tests;
-
 use super::region_edit_v2::engine::AiEngine;
 use super::region_edit_v2::host::{HostSpec, RegionEditHost};
 use super::region_edit_v2::postprocess_store::PostprocessStoreSpec;

@@ -38,6 +38,12 @@ Key structures:
 Notes:
 - Stdlib only at import time; `safetensors.torch` is imported lazily by
   `serialize_tensor` / `load_tensor`, the two patch points the tests replace.
+- Container v2 (`CONTAINER_FORMAT`, version 2): one `prompt_embeds` tensor
+  and `__metadata__` = library, name, prompt, length, dtype, encoder `source` /
+  `format` / `fp8` / `id` / `label`, `created_at`, `origin` (`built` /
+  `imported` / `migrated_v1` / `migrated_v1_unverified`), plus a model's
+  informational extras (e.g. FLUX.2's `text_encoder_path`, `migrated_from`),
+  which are never compatibility inputs.
 - Files are the truth, the index is a cache: a lost, malformed, foreign or
   newer-version index is rebuilt from the files (logged), never repaired. Two
   backend processes writing one library can race on `index.json`; the next

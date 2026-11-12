@@ -32,6 +32,12 @@ build_plan (builder.rs)
 The planner order inside `build_plan` is part of the contract (temp-name
 numbering and `from`-path dedup in `PlanBuilder` depend on it).
 
+The per-operation rules live in the headers of their files: stitch rasters and
+archives in `artifacts.rs`, split semantics and routing in `split.rs`, crop
+semantics and survival in `crop.rs`, detection documents under every op in
+`detection.rs`; the JSON-level application (document merge, transformation
+layers, stored angles) in `../json_remap.rs`.
+
 ## Files and submodules
 - `placement.rs`: `PlacementMap` behaviour (validated construction with or
   without rotation, the per-space mappings `map_uv` / `map_point` /

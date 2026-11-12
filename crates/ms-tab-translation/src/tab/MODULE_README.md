@@ -83,9 +83,11 @@ wrapper that the studio root holds is `host.rs` (`TranslationTab`); the panels i
 - `footer_overrides` bridge a footer edit and its record in `project.bubbles`, nothing else: an
   entry exists only while the bubble's patch is queued (stored through
   `keep_footer_override_while_queued`) and on the frame its flush went to the model
-  (`footer_overrides_in_flight`, ended by `settle_footer_overrides` on the next frame, once the
+  (`footer_patches_in_flight`, ended by `settle_footer_overrides` on the next frame, once the
   studio's frame-start copy shows the write). So a queued edit beats a model change, and any model
   change reaches the panel, the canvas footer and the status rules otherwise.
+- The defaults of a new bubble (`characters.rs` `apply_defaults_for_new_bubble`) are merged into a
+  footer patch already queued for it, never replacing it: a queued key counts as set.
 - `project.bubbles` is a frame behind the model. A write on a frame without input gets its
   follow-up frame from the studio (`request_repaint_for_unsynced_bubbles`); the overlay hook keeps
   frames for a panel text flush, which reaches the model only on the canvas' next draw, until the

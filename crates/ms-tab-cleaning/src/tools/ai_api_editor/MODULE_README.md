@@ -96,10 +96,10 @@ host               RunCapture + «Постобработка» (inward feather, 
 - **Settings.** A user edit outranks a load that lands later; writes go through the shared
   `SettingsSaver` (`region_edit_v2::engine_settings_file`: nothing before the load landed, a
   700 ms quiet-time debounce, atomic replace, retry with backoff, the value still owed written
-  at teardown by `flush_settings_blocking`); unknown provider keys are skipped, never remapped; a test process
-  never writes the file: `save_api_edit_settings` refuses under `cfg!(test)` OR once the sticky
-  latch is armed by the test-only door `suppress_settings_persistence_for_tests` (re-exported at
-  the crate root behind the `test-support` feature for other crates' tests that build the tab).
+  at teardown by `flush_settings_blocking`, which first awaits a load still in flight while an
+  edit is owed); unknown provider keys are skipped, never remapped; a test process neither reads
+  nor writes the file (the crate's one test-process latch,
+  `engine_settings_file::user_data_suppressed_by_tests`).
   The tests never `poll` the engine, so they never touch the credential store either.
 - **Frozen values**: the spec's id salts and `PICKER_ID_SALT` / `PROMPT_ID_SALT` key stored egui
   state and must stay distinct from `ai_editor`'s.

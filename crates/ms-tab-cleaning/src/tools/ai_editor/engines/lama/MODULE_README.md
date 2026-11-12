@@ -47,7 +47,7 @@ status lines. Nothing here is behind a fold except the parameters, which open by
   feeds. Informational only — the picker always offers the full catalog.
 - `settings.rs`: `LamaSettings` (the selected model and every parameter of both methods), its
   clamping and its file IO (`save_lama_settings`: normalized, atomic through the shared
-  `write_settings_json`, nothing in a test build). When it is written is the shared
+  `write_settings_json`; a test process neither reads nor writes the real file). When it is written is the shared
   `SettingsSaver`'s decision (`../../../region_edit_v2/engine_settings_file.rs`).
 - `wire.rs`: `effective_refine`, `lama_run_header`, `run_lama`, `unload_lama` (the PNGs come
   from `tools/region_png.rs`; the request-blob packing, the plain call and unload, the strict
@@ -61,6 +61,9 @@ status lines. Nothing here is behind a fold except the parameters, which open by
   inverse of FLUX.2 klein's ("you MAY change what is under it"), the two engines share one frame
   and one brush, and that is why the single layer carries the inpaint YELLOW of the
   mask-inpaint editor (`../../../base.rs`) and why the panel body states the meaning in words.
+- **Marks travel only composited onto the region**: the engine keeps the trait default
+  `MarksSupport` `OVERLAY_ONLY` (the pipeline has no reference input), so its run requests never
+  carry separate marks.
 - **A catalog entry's method and refine support are CONSTANTS, never re-derived.** The backend
   refuses its refine pass on a TorchScript `.pt` outright, so `supports_refine` is a field of the
   entry rather than a suffix test at a call site — a second copy of that rule is a copy that

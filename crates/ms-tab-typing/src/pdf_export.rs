@@ -37,6 +37,11 @@ Notes:
 Object numbering is owned entirely by the builder (catalog = 1, page tree = 2, then three
 consecutive ids per page). `pdf_writer::Pdf::finish` PANICS when one indirect id is written
 twice, so no id may ever come from outside this module.
+
+Page box: 1 px = 1 pt, scaled down by ONE shared factor when a side would exceed the 14400 pt limit
+(the pixels are kept; the sheet is physically smaller). Lossless on purpose: JPEG ringing around
+stroked / glowing text is a visible defect in typesetting output. Alpha is composited over WHITE (a
+PDF page has no transparency backdrop).
 */
 
 use std::io::Write;

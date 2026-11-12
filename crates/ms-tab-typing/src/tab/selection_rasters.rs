@@ -26,6 +26,71 @@ submodules of `tab` can use them. `use super::*;` pulls in the parent module's
 types and imports. Struct/enum definitions and the rest of the big
 `impl TypingTextOverlayLayer` block remain in `tab.rs`; these methods reach the
 private items that stay there as descendants of module `tab`.
+
+Contracts:
+- The raster selection is `selected_raster_idx` PLUS `selected_raster_page`, set together in
+  `select_raster` and cleared together everywhere: the same bare index exists on every page, so the
+  once-per-frame selection commands (`tab/input.rs`) act on the page `selected_layer_page` names and the
+  per-page interaction pass guards on `selected_raster_page == Some(page_idx)`. One selection at a time
+  across the two kinds (`selected_raster_idx` vs `selected_overlay_idx`), funnelled through
+  `select_raster`, which also SETTLES an open move session.
+- Every raster geometry write is DEFERRED off the GUI thread: wheel rotation, keyboard scale, the
+  image-panel transform fields and a settled move go through `persist_raster_transform_deferred`; a
+  settled move of a DEFORMED raster, perspective-mode entry / reset and the corner-handle drag end
+  through `persist_raster_deform_deferred`. Both route the geometry to the doc live, then
+  `doc.enqueue_page_save` inline, so the saver and its later barriers cover the edit.
+- Rasters have no vector rotation: their wheel rotation (`rotate_selected_raster_by_wheel`) always
+  rotates `transform.rotation`, ignoring `RotationCtrlWheelMode`; text-overlay wheel rotation consults it.
+  Scale is the `typing.layer.scale_*` commands (`scale_selected_layer`).
+- A selected raster opens the SAME right-side edit panel image overlays use (scale + rotation + effects,
+  no text params): `selected_item_for_edit` builds an `Image`-kind `TypingSelectedOverlayForEdit` with a
+  `TypingEditTarget::Raster { page, uid }`, and `queue_selected_overlay_edit_request` routes
+  `ImageTransform` / `ImageEffects` to `apply_raster_transform_edit` / `apply_raster_effects_edit`.
+- Raster context menu (RMB): `raster_context_menu` returns `RasterMenuActions`, folded per frame and
+  applied after the pass by `apply_raster_menu_actions`. The SELECTED raster's response is created
+  every frame unconditionally (id `("typing_raster", page, sel)`), so its menu stays open when the
+  cursor leaves the layer and closes only on a click outside; non-selected rasters use a topmost
+  hit-test (`topmost_raster_target`, which SKIPS the selected idx to avoid a duplicate egui Id), so a
+  first right-click both selects and opens the menu. When an overlay claimed the pointer
+  (`primary_pointer_targets_overlay_this_frame`) the selected raster's response + menu are still
+  created but its click/drag handling is skipped. Items: «Войти в режим трансформации» (perspective
+  DEFORM mode: `ensure_raster_deform_mesh` seeds an identity grid from the affine transform when absent
+  and never resamples a stored mesh; `transform_mode_raster_idx` gates the drag of its 4 corner handles
+  via the shared `apply_perspective_corner_drag`), «Выйти» / «Сбросить трансформацию»
+  (`doc.set_deform(None)`); «Включить/Выключить обрезание маской» (raster mask clip, DEFAULT OFF,
+  `NodeBody::Raster.mask_clip` <-> `LayerRec.mask_clip`; `set_raster_mask_clip` bumps generation so
+  `create_upload::prepare_raster_mask_clips` re-clips); «Отключить / Включить искривление» for a raster
+  bound to a transformation layer (`transform_layer::toggle_layer_warp`; «Войти в режим трансформации»
+  is disabled while it warps); «Порядок» ▲▼ (`move_raster_in_unified_z`); «Удалить слой»
+  (`remove_raster` -> `doc.remove_node` + `enqueue_page_save_dropping_raster`, enqueued eagerly; its
+  `removed_uids` survive saver coalescing, so the raster does not resurrect on disk).
+- Unified click hit-test (text vs raster): the raster interaction runs after the overlay pass and egui
+  awards a click to the later-registered widget, so before it the topmost overlay and topmost raster
+  UNDER THE POINTER (only items the composite plan keeps) are resolved by band Z
+  (`topmost_overlay_at` / `topmost_raster_target` + `raster_band_z`) and
+  `unified_topmost_pointer_target` picks the winner (overlay wins ties). Overlay wins: the raster pass
+  is gated out and the overlay is selected directly on a primary click. Raster wins (text below a
+  raster): the raster takes it.
+- DESELECT has ONE decision (`empty_click_deselects` + `deselect_by_empty_click`): triggered by
+  `CanvasHooks::on_page_click` (a `canvas.page.click` that reached the page row) and by a select click
+  that landed on a layer widget's rect but on no part of the layer (overlay and raster passes). Gates:
+  mask / layout editor / eyedropper / a layer claimed the pointer / a popup was open. A finger tap
+  deselects through `touch_layers.rs`.
+- TEXT-LAYER DUPLICATION IS A CREATE, NOT A CLONE (`duplicate_overlay`; menu and `typing.layer.duplicate`,
+  default Ctrl/Cmd+D). Text overlays only (image overlays and rasters -> `None`). The copy is APPENDED,
+  goes through the single insertion point `insert_runtime_overlay`, and mints a FRESH uid and
+  `file_name` (a shared uid would reconcile two runtimes onto one doc node and collide the
+  `(page, uid)` tables; a shared `file_name` would share one `_layout.png`). Pixels / render data are
+  copied verbatim — no re-render, no PNG copy (the doc flush writes the copy's own uid-keyed PNG since
+  its node is `pixels_dirty`); only the `CustomRasterLines` `_layout.png` sibling is copied. Geometry is
+  offset `DUPLICATE_OVERLAY_OFFSET_PAGE_PX` DOWN through the clamped move math, a deform mesh translated
+  by the same delta (absolute page px). The copy takes the selection and its band Z goes DIRECTLY ABOVE
+  its source (`doc_layers::place_node_directly_above_in_unified_z`, after a whole-page save enqueued
+  through `persist_current_page_rasters`); the saver runs the page's jobs FIFO with the band order
+  after the raster and text parts. The save is STRUCTURAL and eager (`dispatch_structural_placement_save`).
+- `resize_selected_overlay_width` (the on-canvas width-guide drag): edits `text_params.width_px` and
+  re-renders through the SAME `dispatch_vector_rerender` tail as Ctrl+wheel rotation (latest-wins
+  re-render + render_data write-back + placement save), so canvas and edit panel stay in sync.
 */
 
 use super::*;

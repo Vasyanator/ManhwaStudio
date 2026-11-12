@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/wrap/mod.rs
+File: crates/ms-text-render/src/wrap/mod.rs
 
 Purpose:
 Каркас подсистемы переноса строк нового рендера typing.

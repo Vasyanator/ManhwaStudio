@@ -25,10 +25,6 @@ reads are handled correctly. Errors are human-readable strings, consistent with
 the rest of `backend_ipc`.
 */
 
-// `Frame::new` is part of the published codec surface for Phase 3 call sites that
-// will construct frames directly; unused in Phase 2.
-#![allow(dead_code)]
-
 use std::io::{Read, Write};
 
 use serde_json::Value;

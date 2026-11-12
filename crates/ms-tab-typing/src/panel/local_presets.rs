@@ -32,6 +32,47 @@ Notes:
 because `TypingCreatePanelState` lives in `panel.rs`. NOTHING here may read or write
 `fonts_data.fonts.<identity>.profile` or `font_profiles_by_identity` — in local-preset
 mode the font owns nothing (plan §5).
+
+More contracts:
+- THE DISPATCH (`store_current_params_snapshot`), mode x global preset applied:
+  `Font` / no -> session profile memory + the font's persisted default (`UpdateFontDefault`);
+  `Font` / yes -> session memory only (`PresetOnly`); `LocalPreset` / no -> the selected local preset
+  AND the document-level DEFAULT set (debounced); `LocalPreset` / yes -> the selected local preset only
+  (reaches disk when the global preset is saved). With NO local preset selected the edit is stored
+  nowhere (scratch pad). The mode is persisted per panel in `user_config.TextTab.param_identity_mode`
+  (`presets_io::load_text_tab_param_identity_mode`; unknown -> `Font`).
+- THE INDEX IS THE CURSOR, THE ID IS THE IDENTITY: `selected_local_preset` indexes the list ON SCREEN,
+  validated wherever read or decoded; deleting the selected preset clears the selection (the parameters
+  stay, owned by nobody), deleting one before it shifts it back. `LocalPreset::id` is a UUID minted
+  once, persisted, carried through rename, edit, save / load, parking / restore and global-preset apply,
+  and the ONLY key the cross-instance merge uses. A new preset gets a RANDOM v4 id (two instances mint
+  concurrently); a row from a document written before ids existed gets a DETERMINISTIC v5 id over a
+  frozen namespace + position + verbatim name + snapshot (`panel::legacy_local_preset_id`), so every
+  instance mints the same one; a non-UUID stored id costs that row a re-mint (warning), a duplicate id
+  in one array is broken by a fresh v4.
+- LIVE-SET INVARIANT details: applying ANY global preset installs THAT preset's set (a font-mode
+  preset's EMPTY set included) and parks the default set in `default_local_set` (called before
+  `selected_preset_name` becomes `Some`, from `apply_preset_by_name` and `save_current_preset`).
+  Deselecting («Нет» -> `deselect_global_preset`) restores ENTRIES AND SELECTION (validated) from the
+  parked copy in both modes; in `LocalPreset` mode the restored preset's snapshot is applied too (the
+  true inverse of the park), in `Font` mode nothing on screen changes. Nothing is marked dirty (the set
+  comes back as parked). With no global preset `default_local_set` is neither read nor kept in sync; the
+  write snapshot is derived on demand, so marking dirty copies nothing (it runs every slider frame).
+- A local preset carries its profile hash: `LocalPreset.profile` is private, read through `profile()`,
+  replaced only through `set_profile()`, which recomputes `profile_hash`
+  (`panel::local_preset_profile_hash`), the preview cache key — the key changes exactly when the pixels
+  would.
+- NEVER STORED WITHOUT A SNAPSHOT: under `missing_font` `store_current_local_preset_snapshot` refuses,
+  and `create_local_preset` refuses the creation with a status line instead of persisting
+  `"profile": null`.
+- The default set is written through the same `presets.json` writer as the global presets, after
+  `LOCAL_PRESETS_SAVE_DEBOUNCE`, closed by `tick_local_presets_save` (`facade::begin_frame`); structural
+  operations (create, delete) write immediately. CLEAN / DIRTY: `local_presets_generation` counts
+  changes, `local_presets_saved_generation` holds the highest generation a `PresetStoreEvent::Saved`
+  reported, `default_local_set_is_unsaved()` compares them. `SaveFailed` re-arms the debounce
+  (`rearm_default_local_set_after_failed_save`) except for a failure `PresetsStoreError::is_retryable`
+  calls permanent and past `LOCAL_PRESETS_SAVE_MAX_RETRIES` consecutive attempts (no write-and-log
+  loop); the set stays dirty either way, so the next edit or the teardown flush still writes it.
 */
 
 use super::*;

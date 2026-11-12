@@ -514,6 +514,7 @@
     {
       "id": "flux2-klein-9b/black-forest-labs/FLUX.2-klein-9B",
       "kind": "hf_repo",
+      "gated": true,
       "repo": "black-forest-labs/FLUX.2-klein-9B",
       "revision": "92196c8e11f7b6cf2b7493e037d8c5345c559216",
       "paths": [
@@ -542,7 +543,7 @@
         "text_encoder/model-00004-of-00004.safetensors",
         "text_encoder/model.safetensors.index.json"
       ],
-      "note": "ms_sysprobe external_catalog FLUX2_KLEIN_9B_BASE + _TEXT_ENCODER_CONFIG (text_encoder/config.json + generation_config.json) + _TRANSFORMER_BF16 (BFL single file) + _TRANSFORMER_BF16_DIFFUSERS (adopt-only legacy shards) + _TEXT_ENCODER_BF16. GATED repository: reading it needs a Hugging Face token (HF_TOKEN) of an account that accepted the model's terms; compute_pins.py sends no token yet, so this row fails until it does (the current pins were read from the tree API with a token)"
+      "note": "ms_sysprobe external_catalog FLUX2_KLEIN_9B_BASE + _TEXT_ENCODER_CONFIG (text_encoder/config.json + generation_config.json) + _TRANSFORMER_BF16 (BFL single file) + _TRANSFORMER_BF16_DIFFUSERS (adopt-only legacy shards) + _TEXT_ENCODER_BF16. GATED repository (\"gated\": true): run compute_pins.py with HF_TOKEN set to a token of an account that accepted the model's terms; without it the row is refused up front"
     },
     {
       "id": "flux2-klein-9b/unsloth/FLUX.2-klein-9B-GGUF",
@@ -573,6 +574,7 @@
     {
       "id": "flux2-klein-9b/ponpoke/flux2-klein-9b-uncensored-text-encoder",
       "kind": "hf_repo",
+      "gated": true,
       "repo": "ponpoke/flux2-klein-9b-uncensored-text-encoder",
       "revision": "fba36e796aac081246708dd30392a401ba44922e",
       "paths": [
@@ -583,11 +585,12 @@
         "flux2-klein-9b-uncensored-q6_k.gguf",
         "flux2-klein-9b-uncensored-q4_k_m.gguf"
       ],
-      "note": "ms_sysprobe external_catalog FLUX2_KLEIN_9B_TEXT_ENCODER_UNCENSORED_BF16 (F16 weights + the two configs; no tokenizer, the official one is used) + _UNCENSORED_GGUF_* (the publisher ships no Q5_K_M, ms_config::Flux2WeightFormat::offered_for). GATED repository: reading it needs a Hugging Face token (HF_TOKEN) of an account that accepted the model's terms; compute_pins.py sends no token yet, so this row fails until it does (the current pins were read from the tree API with a token)"
+      "note": "ms_sysprobe external_catalog FLUX2_KLEIN_9B_TEXT_ENCODER_UNCENSORED_BF16 (F16 weights + the two configs; no tokenizer, the official one is used) + _UNCENSORED_GGUF_* (the publisher ships no Q5_K_M, ms_config::Flux2WeightFormat::offered_for). GATED repository (\"gated\": true): run compute_pins.py with HF_TOKEN set to a token of an account that accepted the model's terms; without it the row is refused up front"
     },
     {
       "id": "flux3-klein/black-forest-labs/flux-3-image-klein",
       "kind": "hf_repo",
+      "gated": true,
       "repo": "black-forest-labs/flux-3-image-klein",
       "revision": "337337621b8526e120f2275d250242f4a6bedd75",
       "paths": [
@@ -617,7 +620,7 @@
         "text_encoder/model-00002-of-00002.safetensors",
         "text_encoder/model.safetensors.index.json"
       ],
-      "note": "ms_sysprobe external_catalog FLUX3_KLEIN_BASE + _DIT_CONFIG + _DIT_BF16 + _DIT_FP8R + _DIT_NVFP4 + _TEXT_ENCODER_BF16 (the repository layout the FLUX.3 klein engine loads; the diffusers transformer/ + vae/ folders and the READMEs are not used). GATED repository: reading it needs a Hugging Face token (HF_TOKEN) of an account that accepted the model's terms; compute_pins.py sends no token yet, so this row fails until it does (the current pins were read from the tree API with a token)"
+      "note": "ms_sysprobe external_catalog FLUX3_KLEIN_BASE + _DIT_CONFIG + _DIT_BF16 + _DIT_FP8R + _DIT_NVFP4 + _TEXT_ENCODER_BF16 (the repository layout the FLUX.3 klein engine loads; the diffusers transformer/ + vae/ folders and the READMEs are not used). GATED repository (\"gated\": true): run compute_pins.py with HF_TOKEN set to a token of an account that accepted the model's terms; without it the row is refused up front"
     },
     {
       "id": "flux3-klein/unsloth/flux-3-image-klein-GGUF",

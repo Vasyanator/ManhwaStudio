@@ -15,6 +15,23 @@ Key functions:
 
 Notes:
 Every text layer is its own band; order changes only through these moves.
+`build_unified_order` (over `tree::unified_band_order`) turns the panel's row order into a
+contiguous band order (a grouping edit's members pulled to their group's lowest row, every text its
+own `PinnedText` band); `move_band_one` (pure core `band_order_after_move`) / `move_group_block` swap
+a band / a whole group block.
+`apply_structural_edit` is the single funnel of band / grouping / pin writes (used by
+`move_band_one`, `move_group_block`, `persist_grouping`): inside ONE `edit_doc_node` doc edit it
+enqueues `enqueue_page_band_order` / `enqueue_page_grouping`, mirrors the model change onto the doc
+in memory and pushes the resulting pin meta (`set_text_pin_meta`, computed by `text_pin_meta_after`).
+The mirror: group create / assign / ungroup / delete via `add_group` / `set_group` / `remove_group`, a
+single-band intra-group move via `reorder_node_one`, a group-block move via `reorder_group_block`,
+anything wider (ungrouped block hop, grouping reorder, pin / unpin) via `set_z_order` over
+`expand_order_to_node_uids`. The saver applies a structural job after the page's earlier raster,
+text and effects parts (FIFO), so a `persist_current_page` before it is enough: no synchronous
+`flush_page`, no disk re-read. Without a doc (or with the page not resident) it falls back to the
+synchronous `persist::save_page_band_order` / `save_page_grouping`; a saver-less doc falls back inside
+the enqueue. The group-contiguity invariant is enforced at write time in
+`persist::save_page_grouping`. None of these edits records an undo step (no `ZOrder` from this tab).
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */

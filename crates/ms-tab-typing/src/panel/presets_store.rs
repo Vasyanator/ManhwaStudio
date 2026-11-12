@@ -84,6 +84,33 @@ row per conflicting save the way the old (name, profile) key did.
 PRESET NAMES ARE USER DATA AND ARE STORED VERBATIM. Nothing here trims, folds or otherwise
 edits a name: `" Рао-кун "` and `"Рао-кун"` are two different presets, and silently
 collapsing them (which trimming did) destroyed one of them without a word.
+
+More contracts:
+- Durability is `ContentsAndDirectory` (directory fsynced before `save` returns), because the caller
+  deletes `TextTab.create_presets` from `user_config.json` right afterwards. One `with_lock` section per
+  save; `set_baseline` and the persistence block take it too. A failure is logged AND pushed as
+  `PresetStoreEvent::SaveFailed` (status line). A quarantine `Failed` disables saving for the session
+  (`PresetsStoreError::PersistenceDisabled`).
+- Concurrency: a document changed since this process read it is parsed, MERGED (additive) and retried
+  ONCE; what was merged comes back as `PresetStoreEvent::MergedFromDisk` and is adopted by the panel (or
+  its next snapshot would drop it); a second conflict in a row is reported, not fought. Default local set
+  (`merge_default_local_set`, by `LocalPreset::id`): same id -> ours wins; disk-only id -> appended;
+  our order kept. Not by name (repeats, empty) nor index (the screen cursor); comparing (name, profile)
+  appended one historical version per conflicting save. A row the other instance deleted can come back
+  (no tombstone, accepted); the set is bounded by the number of logical rows.
+- Shape: `font` + `profiles` (font mode) vs `local_presets` + `selected_local_preset` (local-preset
+  mode) are DISJOINT payloads; top-level `local_presets` / `selected_local_preset` are the document's
+  DEFAULT local set; unset fields and empty maps omitted; names and profile keys are `BTreeMap`s, so the
+  file is byte-stable. Only a completely empty preset name is dropped; a migrated name clash keeps both
+  (`"{name} (N)"`, warning).
+- `drop_migrated_user_config_keys` (after a successful write) deletes `TextTab.create_presets`, the dead
+  `TextTab.use_system_fonts`, and `TextTab.imported_system_fonts` only once `fonts_data.json`
+  DEMONSTRABLY CONTAINS the legacy list: every legacy path must be the `last_path` of some
+  `system_fonts` entry (`legacy_imports_are_taken_over`). Mere EXISTENCE of `fonts_data.json` is not
+  proof (a valid EMPTY document is `Loaded`, so the legacy list was never consumed and deleting the key
+  would wipe the imports from both stores). Accepted false negative: a user who removed every import
+  keeps the key forever (harmless). `imported_system_fonts` is absent from
+  `config::user_config_defaults()` for the same reason. Nothing is rewritten when no key is present.
 */
 
 use super::*;

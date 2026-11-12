@@ -21,7 +21,7 @@ FILE HEADER (cleaning/tools/base.rs)
     показа отдельного окна редактора (its own `ms_input` view: the shared `view.*` zoom aims at it,
     `apply_editor_window_zoom`) и вставки результата обратно в overlay.
   - `RegionMaskInpaintToolBase`: база для mask-inpaint инструментов поверх region-edit:
-    маска удаления (жёлтый полупрозрачный overlay), кисть `MaskBrush` из `src/tools/mask_brush.rs`,
+    маска удаления (жёлтый полупрозрачный overlay), кисть `ms_tools::MaskBrush`,
     кнопки `Сгенерировать маску/Обработать/Переделать/Вернуть/Отмена/Применить`, run-пайплайн для наследника и optional
     custom-UI callback внутри окна редактора (для инструмент-специфичных параметров). Для отдельных
     инструментов есть расширенный режим второй маски (например, маска области примера).
@@ -96,6 +96,56 @@ FILE HEADER (cleaning/tools/base.rs)
     a desired final colour over the original page at an alpha of at least the dab coverage. It is
     re-exported here from `ms_tools::overlay_pixel`, which is where the maths itself lives so
     that the host-neutral patch core's store step can reach it too.
+  `scene_pos_to_source_xy` is the rounding, non-`Option` variant that takes an explicit page rect
+  and source size instead of resolving them from the canvas.
+- Contracts (English):
+  - `CleaningTool` extension hooks, all additive and defaulted: `set_session_capabilities`
+    (pushed every frame BEFORE `canvas.draw`, because the dock bodies that hide a feature run
+    inside it), `set_panel_rects` (pushed after `canvas.draw`, before `draw_overlay_ui`, so a tool
+    can cut the dock panels out of its viewport), and two visibility/body PAIRS —
+    `wants_main_panel` / `draw_main_panel` («Редактор области») and `wants_library_panel` /
+    `draw_library_panel` («Библиотека знаков»). They are separate pairs because the tabs carry
+    different captions and a tool may want either, both or neither; a second tab is never squeezed
+    into the first pair. Both bodies run inside `CanvasView::draw` and may mutate only the tool (a
+    button raises a flag consumed by the next `draw_overlay_ui`, the `CleaningDockOut` rule at tool
+    scope). Each `wants_*` answer is the tool's OWN single source of truth, re-asked every frame;
+    the tab never caches it.
+  - Selection gesture: `cleaning.region.select_rect`, with ONE exception — while a tool has armed a
+    diversion the base publishes `cleaning.region.armed` and a plain drag
+    (`cleaning.region.select_rect_armed`) selects too (arming is the explicit intent the selection
+    mode otherwise stands for, and a plain drag is inert on a region tool, so nothing is taken from
+    another gesture). `input_contexts` and `selection_hint` must move together: the hint names the
+    gesture accepted IN THAT STATE, from the current bindings. While a window is open the base
+    publishes `cleaning.editor_window`: no canvas selection, no Esc cancel (Esc never wipes a
+    painted mask), the clean-overlay undo off — which is why an on-canvas tool must never publish
+    it. A finger selects without the selection mode (user decision); painting tools have no touch
+    alternative, so a long-press drag pans and never paints.
+  - A finished drag that produces NO rectangle is REFUSED WITH A REASON, never dropped (`load_error`
+    for `draw_ui_hint`, `take_selection_refusal` for a diverting tool); so is a selection the size
+    limits refuse. Those limits (`min_selection_px`, `max_selection_area_px2`,
+    `max_selection_aspect`, enforced by `check_selection_limits`) have NO setter: `new` leaves them
+    unset and only the in-module tests assign them; a tool that needs one must add a setter.
+  - No size contract is guaranteed by this base: `snap_selection_end` clamps to the page edge AFTER
+    snapping to the multiple, and `build_composited_region_image` re-derives the crop by ratio from
+    the DECODED page, whose size may differ from the overlay's. A consumer with a hard size contract
+    re-validates the loaded region on its run path (`region_edit_v2::host::hand_region_to_engine`
+    and every engine's `start`).
+  - The region LOADER is shared, never copied: `spawn_region_loader_thread` + `RegionLoadRequest` /
+    `RegionLoadResult` are `pub(super)`; an owner MUST send `None` and join the handle on drop, or
+    the thread and its decoded page outlive the tool.
+  - An open editor window is a VIEW of its own: it publishes a `ViewSurface` (its window layer as
+    capture layer), so the shared `view.*` zoom keys, Ctrl+wheel and the zoom drag aim at it while
+    the pointer is over it (`apply_editor_window_zoom`: the canvas' laws per axis sample source,
+    `ms_canvas::input::zoom_axis_factor`, the shared `ZoomDrag`); the canvas keeps its zoom
+    elsewhere. The window's brush takes the shared `brush.*` actions once per frame
+    (`RegionMaskInpaintToolBase::apply_input`).
+  - Stroke-preview retirement (`STATE.md` S-096): a preview replacing a page's overlay is released
+    only at the TOP of a frame, before the tab takes the suppression set, never at the commit
+    (otherwise one frame paints neither the overlay nor the preview, then stale tiles). A new stroke
+    on the same page replaces it (`drop_retiring_preview_of_page`: two previews would composite the
+    stroke twice); `deactivate` drops it. Committed overlay bytes never depend on it. Known limit:
+    when a Zamazka segment leaves its scratch rect the stroke paints straight into the overlay,
+    which releases the preview over tiles not uploaded yet, so the blink can remain on that path.
 */
 use ms_canvas::{CanvasView, OverlayRectPx};
 use ms_models::SessionCapabilities;

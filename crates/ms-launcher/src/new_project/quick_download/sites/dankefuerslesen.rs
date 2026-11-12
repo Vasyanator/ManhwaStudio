@@ -19,7 +19,7 @@ A chapter may be released by several groups; each list is complete on its own, s
 lowest group id is picked to keep the result deterministic.
 */
 
-use super::super::http::fetch_json_value;
+use super::super::http::{HttpSession, fetch_json_value};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::path_segments;
 use serde_json::{Map, Value};
@@ -32,13 +32,13 @@ const DANKE_ORIGIN: &str = "https://danke.moe";
 /// # Errors
 /// Returns `QuickDownloadError` when the URL is not a reader URL, when the series request
 /// fails, or when the series document holds no pages for that chapter.
-pub(crate) fn dankefuerslesen_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn dankefuerslesen_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let (slug, chapter_key) = danke_chapter_ref(url).ok_or_else(|| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.invalid_url_error").to_string(),
         log_message: format!("danke.moe url '{url}' is not '/read/manga/<slug>/<chapter>'"),
     })?;
     let api_url = format!("{DANKE_ORIGIN}/api/series/{slug}/");
-    let json = fetch_json_value(&api_url, None)?;
+    let json = fetch_json_value(http, &api_url, None)?;
     let image_urls = parse_danke_images(&json, &slug, &chapter_key);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

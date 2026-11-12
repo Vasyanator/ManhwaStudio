@@ -7,7 +7,8 @@ Everything the FLUX.2 klein engine persists to its VARIANT's settings file
 the dtype vocabulary, the two memory steps («Видеопамять» / «Оперативная память»), the
 source mode that decides whether the three model paths are typed by hand or derived from
 the download directory, the one-time migration of the retired memory placement, and the
-load/save pair that moves the whole struct through a worker thread.
+load/save pair that moves the whole struct through a worker thread (a test process neither
+reads nor writes the real file: `user_data_suppressed_by_tests`).
 
 Main responsibilities:
 - own `Flux2KleinSettings`, its defaults, its clamping (`normalized`) and the JSON
@@ -1018,8 +1019,16 @@ impl Flux2SettingsLoad {
 
 /// Reads `variant`'s settings file. Runs on a worker thread.
 ///
-/// See [`load_flux2_settings_from`]; the aside name is stamped with the current Unix time.
+/// See [`load_flux2_settings_from`]; the aside name is stamped with the current Unix time. A
+/// test process reads nothing (and so never moves a damaged file aside) and gets the first-run
+/// answer: the defaults for `variant`, nothing migrated, no problem
+/// (`user_data_suppressed_by_tests`: the path is the user's real data directory).
 pub(super) fn load_flux2_settings(variant: Flux2Variant) -> Flux2SettingsLoad {
+    if user_data_suppressed_by_tests() {
+        // The same stamp `load_flux2_settings_from` puts over a missing file's defaults.
+        let settings = Flux2KleinSettings { variant: variant.wire().to_string(), ..Flux2KleinSettings::default() };
+        return Flux2SettingsLoad { settings, migrated: false, problem: None };
+    }
     load_flux2_settings_from(&config::flux2_klein_settings_path(variant), variant, unix_now_secs())
 }
 
@@ -1116,18 +1125,16 @@ pub(super) fn settings_from_json(value: &Value) -> Result<Flux2LoadedDocument, s
 /// Returns a user-facing message when the data directory cannot be created, when the
 /// settings cannot be serialized, or when the write fails.
 ///
-/// A test build of this crate writes NOTHING and answers `Ok(())`: the path is the user's real
-/// data directory, and the shared saver's teardown flush can reach this function from any test
-/// that leaves a loaded, dirty engine behind. `Ok` rather than an error because the saver reads
-/// `Ok` as "nothing is owed any more"; an error would show a failure and retry with backoff
-/// for a write that must never happen. `cfg!(test)` alone is enough here (no runtime latch as
-/// in `ms-tab-typing`'s `persistence_suppressed_by_tests`): this function is private to
-/// `ms-tab-cleaning`, the engines are built only by this crate's `engines/mod.rs`, and every
-/// test that reaches them is one of this crate's own. Tests of real writing use an injected
-/// writer or `write_settings_json` on a temp path.
+/// A test process writes NOTHING and answers `Ok(())` (`user_data_suppressed_by_tests`:
+/// this crate's tests, and another crate's test that armed the latch before building the
+/// cleaning tab): the path is the user's real data directory, and the shared saver's teardown
+/// flush can reach this function from any test that leaves a loaded, dirty engine behind. `Ok`
+/// rather than an error because the saver reads `Ok` as "nothing is owed any more"; an error
+/// would show a failure and retry with backoff for a write that must never happen. Tests of
+/// real writing use an injected writer or `write_settings_json` on a temp path.
 pub(super) fn save_flux2_settings(settings: &Flux2KleinSettings) -> Result<(), String> {
-    if cfg!(test) {
-        ms_log::runtime_log::log_info(format!("[cleaning] {FLUX2_LOG_LABEL} settings not written: a test build never writes the user's settings file"));
+    if user_data_suppressed_by_tests() {
+        ms_log::runtime_log::log_info(format!("[cleaning] {FLUX2_LOG_LABEL} settings not written: a test process never writes the user's settings file"));
         return Ok(());
     }
     write_settings_json(&config::flux2_klein_settings_path(settings.variant()), settings).map_err(|err| match err {

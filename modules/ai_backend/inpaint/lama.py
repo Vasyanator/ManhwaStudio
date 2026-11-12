@@ -26,6 +26,16 @@ Notes:
   not by import. Both the module file and its `saicinpainting` bundle are
   siblings of THIS file, so their locations are derived from `__file__` here;
   see `_resolve_inpainter_source_path` / `_prepare_runtime_paths`.
+  Deriving them from the package's own location (never the program root)
+  moves the whole chain as one unit. `_load_inpainter_class_locked` executes
+  the file under the module name `mf_lama_inpainter_v2_runtime`, cached in
+  `sys.modules`; `_prepare_runtime_paths` also puts the program root on
+  `sys.path` so the standalone module's `from config import LAMA_DIR`
+  resolves. Static analysis cannot see this chain: a mistake shows only as a
+  `FileNotFoundError` on the first LaMa V2 run, so verify a change by loading
+  the class, not by reading the code.
+- `sdxl.py` uses this service as a building block (`four_channel` prefill), so
+  `server.py` shares ONE instance between the two.
 """
 
 from __future__ import annotations

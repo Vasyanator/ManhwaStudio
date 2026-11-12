@@ -36,6 +36,9 @@ Notes:
   metadata is only checked against `<directory>/config.json`. The file holds no
   vision tower; the VL build over a GGUF takes it from an mmproj,
   `qwen3vl_mmproj.py`, which builds on this module.
+- `forward_raw_last_layer` runs the one layer and collects nothing (pixels
+  optional); `RawLastLayer` is the input of the language model's final
+  `norm`, because `hidden_states[-1]` is already normed.
 - Why every `init_empty_weights` passes `include_buffers=False`: see `build_meta`.
 """
 

@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/selection.rs
+File: crates/ms-tab-ps-editor/src/selection.rs
 
 Purpose:
 Image-space selection mask for the PS-like editor. A selection constrains painting to the marked

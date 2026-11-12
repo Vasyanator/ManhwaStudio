@@ -30,9 +30,30 @@ Key functions:
 - optical_pair_gap()
 
 Notes:
-Shared by the horizontal and vertical optical kerning accumulation. Both callers
-gate the use of these helpers strictly on `KerningMode::Optical`; every other
-mode never touches this module.
+Shared by the horizontal and vertical optical kerning accumulation and by the on-path
+`MinimumPreviousDistance` mode (`formula/render/`), which normalizes a line onto
+`median_of_gaps` of its STRAIGHT-REFERENCE pairs (so the spacing does not follow the
+curve's geometry) and clamps each pair through `optical_delta`. The horizontal and
+vertical callers gate the use of these helpers strictly on `KerningMode::Optical`; every
+other mode never touches this module. KNOWN EXCEPTION, kept on purpose (the user
+declined unifying it): the formula SEED advances under `KerningMode::Optical`
+(`formula::render::seeds::assign_formula_seed_advances`) use their own ink-profile
+heuristic, `optical_horizontal_pair_adjustment`, not this module.
+
+Why routing the two world axes through `GapAxis` cost them nothing, EXACTLY: on
+`GapAxis::HORIZONTAL`/`VERTICAL` every projection is a dot product with a unit world
+axis, i.e. the vertex coordinate itself, and `cross_extent` reproduces the AABB extents
+the per-axis code read off `PlacedContour` — band, sample count, sample offsets and
+per-scanline gap are the same numbers. The adapter's tests do NOT prove that: they are
+five rectangle cases asserted to `1e-3`, a behavioural check.
+
+Precision: optical spacing is exact on the measured layout but sub-pixel-approximate on
+the rendered pixels — the provisional measurement pen's `SubpixelBin` can differ from the
+accumulated draw pen by up to ~0.75 px per axis. The "final gap >= 0.5 px" / "gaps
+converge to the median" contracts hold on the measured layout (the delta is applied along
+the axis the gap is measured on). The horizontal path shares the draw passes' `OutlineCache` plus a per-render ink
+contour cache (`OpticalContourCache`). Horizontal MVP limitation: pairs are considered only
+WITHIN a cosmic-text layout run (pairs straddling a run boundary keep the shaped advance).
 */
 
 use super::glyph_contour::{GlyphContour, PlacedContour};

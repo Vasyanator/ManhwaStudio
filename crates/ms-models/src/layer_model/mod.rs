@@ -6,13 +6,19 @@ Home of the unified layer model shared between the PS editor and the typing tab.
 notion of "layer" for both tabs: a normal raster layer and a text layer are the same node type,
 differing only in metadata and in which operations they permit.
 
-Two layer kinds (plus groups), per the agreed design:
+Layer kinds:
 - Normal (raster): pixels from any source — pasted, cut out of another layer, or rasterized text.
   Can be painted, deformed, cut, merged, transformed, and run through the effects render.
 - Text: re-renderable from its text params (render type 1) and editable as text. Can be deformed,
   transformed, and run through the effects render. Cannot be painted / cut / merged without first
   rasterizing, because the next text render would discard those edits.
-- Group: a folder of layers (future).
+- Group: a folder of layers (`GroupRec`, referenced by `LayerRec.group_uid`); a PS-editor group may
+  mix raster AND text nodes and is orthogonal to a text node's `layer_idx` (the typing tab's
+  «Группа текста N» axis).
+- Transformation layer (surface): a node with a Z that renders nothing but warps the layers bound
+  to it (schema v5, `surface/`).
+Per-kind capability gating (paint / clip / merge / text-render) is done by the tabs against
+`LayerKind`.
 
 Two render types:
 1. Text render — regenerates a text layer's base image from its parameters (Text only).
@@ -22,12 +28,8 @@ Two render types:
 Rasterizing a text layer freezes its current render into a normal raster base, drops the text
 params (no more render type 1), and keeps the effects chain and deform (render type 2 still works).
 
-Phasing:
-- Phase 1 (current): on-disk persistence of the PS editor's raster layers via `manifest` +
-  `persist`. The capability rules already live on `manifest::LayerKindRec`. Text geometry stays in
-  `text_images/text_info.json`; this model only references it.
-- Phase 2+: a concrete in-memory `LayerNode` tree (groups, effects, text payloads), migrating the
-  PS editor and typing tabs onto it. Until then `manifest` is the single source of truth for shape.
+The in-memory document is `LayerDoc` (`layer_doc.rs`), the sole writer of text and rasters for both
+tabs; `text_info.json` is read-only legacy input. Module map: `MODULE_README.md`.
 */
 
 pub mod compat;

@@ -78,6 +78,28 @@ the OS reason (once per path and operation, since the resolve is retried on ever
 render), and a poisoned cache mutex is recovered and logged once instead of dropping
 the cache and re-reading the file on every resolve. Only an UNKNOWN name resolves to
 `None` without a log — it is not an error at this layer.
+
+More contracts:
+- Key order (FIRST-wins, deterministic): `identity_name` PRIMARY, then the READ-ONLY aliases — the
+  bundled legacy spelling, each font's own `%hash` form, the bare contested name (lowest content hash
+  wins), family name, file stem, display label; a display-name override is never a key.
+  `create_state::find_font_idx_by_name_forms` runs the SAME seven ordered whole-list passes, so a name
+  resolves to the same font in the combo and in the renderer (a pinning test asserts agreement per form).
+- The bundled entry is served from `ms_fonts::bytes` (the `'static` buffer shared with the egui UI and
+  the renderer's font base): never read twice, and `ms_text_render::font_base::resident_face_ids`
+  recognizes the buffer, so no duplicate face lands in a pooled `FontSystem`. Bundled bytes are never
+  revalidated.
+- Byte cache: keyed by `ByteCacheKey` (`File` vs `Bundled`: one path can be both); the size + mtime stamp
+  is taken BEFORE the read (otherwise old bytes would pair with a new stamp); unreadable metadata keeps
+  serving the last good bytes and is reported once.
+- Custom fonts: a saved identity resolves to the compiled face (`full_face_blocking`, may compile on the
+  render worker) with the font's own pairs; an ad-hoc render name resolves through the interner,
+  compiled over THIS provider's fonts; failures are reported once per name. As `SourceResolver`
+  (`create_state::source_resolver`) it serves real + bundled fonts only (`CustomNotAllowed` for any
+  custom name, decision D4), kept typed in `TypingCreatePanelState::source_provider` next to the `dyn`
+  render handle (both set by `install_font_provider`).
+- The renderer side of custom kerning (replace-not-add, same-face and single-char-cluster guards, fast
+  path, measurement paths) is the CUSTOM KERNING contract in `ms-text-render/src/MODULE_README.md`.
 */
 
 use super::*;

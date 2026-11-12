@@ -19,7 +19,7 @@ marker name and the comma splitting below are site-specific.
 */
 
 use super::super::html::find_js_string_literal;
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::normalize_network_url;
 
@@ -32,8 +32,8 @@ const KALISCAN_ROOT: &str = "https://kaliscan.me";
 /// # Errors
 /// Returns `QuickDownloadError` when the page fetch fails or the page carries no usable
 /// `var chapImages` string (which is also what a non-chapter URL looks like).
-pub(crate) fn kaliscan_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
-    let html = fetch_text(url, None)?;
+pub(crate) fn kaliscan_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+    let html = fetch_text(http, url, None)?;
     let image_urls = parse_kaliscan_images(&html);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

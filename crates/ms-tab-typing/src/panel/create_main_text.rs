@@ -53,6 +53,55 @@ Extracted verbatim from `panel.rs`. Methods are `pub(super)` so `panel.rs`
 and sibling submodules can call them. `use super::*;` pulls in the parent
 module's types and imports. Both call sites pass `stacked_columns = true`; the
 non-stacked ("wide") branch is DEAD CODE kept only so the file compiles.
+
+More contracts:
+- Parameter identity switch (`draw_param_identity_mode_checkboxes`): a labelled pair of mutually
+  exclusive checkboxes, `Идентичность: [ ] Шрифт  [x] Локальный пресет`; EXACTLY ONE is always checked
+  (only a box that became checked requests a switch, so clicking the checked one does nothing). Neither
+  carries an `id_salt`: `Checkbox` takes `Ui::next_auto_id`, not the localized label. In
+  `LocalPreset` mode the local-preset combo and the rename / delete row follow; the row is DISABLED while
+  nothing is selected. The font-group combo above stays a plain filter.
+- A local-preset combo row is a PICTURE (`draw_local_preset_image_row`), not a `selectable_label` (whose
+  opaque fill would cover the transparent render): flat grey backdrop, OUTLINE for the selected row.
+  The popup shows at most `LOCAL_PRESET_POPUP_MAX_ROWS` rows (`local_preset_popup_height` from the LIVE
+  row pitch; a cap only, via `ComboBox::height` -> `ScrollArea::max_height`; egui's
+  `Spacing::combo_height` is barely three rows). THE ROW COUNT IS PART OF THE `id_salt`
+  (`local_preset_popup_id_bucket`, clamped to `1..=LOCAL_PRESET_POPUP_MAX_ROWS`) and EVERY row is
+  `LOCAL_PRESET_ROW_HEIGHT_PT` tall (the `Pending` / `Failed` fallback is a button of that height): a
+  popup `Area` remembers its size under a fixed id, re-measures only for a new id and can only shrink,
+  and the first opening happens while previews are still `Pending`. The two text rows (empty selection,
+  «create») stay `selectable_label`s. The font-group combo uses the same id-bucket idiom.
+- The FACE combo is hidden when the font has one face or none (`draw_font_section`), but
+  `clamp_face_index` still runs on the hidden path.
+- Section look (`collapsing_param_section`): a faint full-width bar (`Visuals::faint_bg_color`) behind
+  the header row and an indented body with a faint vertical guide (`Visuals::weak_text_color`); the bar
+  uses the reserve-`Shape::Noop`-then-`painter().set()` trick (a `Frame` cannot wrap `show_header`,
+  `HeaderResponse::body` re-borrows the `ui`); egui's own indent vline is suppressed; a uniform
+  `PARAM_SECTION_GAP_PX` trailing space. The image-only edit panel is not sectioned (its heading stays
+  in `facade.rs`). Presets (create only) and the edit-only «Слой» width / scale / angle group use the
+  same helper.
+- Expansion state has TWO owners: LIVE in egui memory under `egui::Id::new((id_salt, preview_enabled))`
+  (wins within the session), DURABLE in the `typing.params` tab's `TabExtras` (persisted with the dock
+  arrangement in `user_config` `PanelLayout` by the same `PanelLayoutWriter`; this build has no eframe
+  `persistence`). The tab is declared with `PanelTab::show_with_extras` (`tab.rs`) and the extras are
+  threaded down `facade::draw_params_tab_body(ui, extras)` -> `create_presets::
+  draw_create_presets_section` / `create_sections::draw_params_section` / `create_edit::
+  draw_edit_params_section` -> `draw_main_text_params(.., gates: FontSectionGates)` ->
+  `collapsing_param_section(ui, ParamSectionId, title, default_open, summary, add_body)` and
+  `create_advanced::draw_advanced_text_params_section`. Build the id with `ParamSectionId::in_tab(id_salt,
+  preview_enabled, extras)` or `ParamSectionId::not_persisted(..)` (only the advanced-form window's
+  «Параметры поиска»); both DRAW identically, so a section in the params tab that picks `not_persisted`
+  loses its state silently. Key: `section_flag_key` = `"{id_salt}#create|#edit"`; the `id_salt` is a
+  literal persistence key (i18n exclusion), so state survives a UI-language switch. A section reads its
+  flag without side effects and writes back every frame; `TabExtras::set_flag` drops a flag equal to
+  `default_open` and reports a change only on a real move, so an untouched panel writes nothing. The
+  plain `egui::CollapsingHeader` «Дополнительные параметры» (`create_advanced.rs`) feeds the flag through
+  `.default_open(..)` and must read its state under `response.header_response.id` (its header runs in a
+  child `ui.vertical`, so `make_persistent_id` on the salt is a different id). Pinned in `tests.rs`
+  (`a_collapsing_header_stores_its_state_under_the_id_its_response_reports` and the seed / write-back
+  round trip via `egui::__run_test_ui`; the write-back tests pre-store the OPPOSITE state, the only shape
+  that fails without the write-back). Not persisted: «Параметры поиска», the Settings-pane effect
+  defaults, `draw_text_accordion` and the char-table folds (own struct fields).
 */
 
 use super::*;

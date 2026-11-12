@@ -52,8 +52,8 @@ subtree and it is one-directional.
   sampler list, a parameter range, or the preview width.
 - `settings.rs`: `SdxlMode` and its wire spelling, `SdxlSettings` (one full parameter set per mode)
   with the per-mode defaults, `SdxlPersisted` (the document), `SdxlRunConfig` (the worker snapshot),
-  the file IO (`save_sdxl_settings`: atomic through the shared `write_settings_json`, nothing in a
-  test build; when it is written is the shared `SettingsSaver`'s decision,
+  the file IO (`save_sdxl_settings`: atomic through the shared `write_settings_json`; a test
+  process neither reads nor writes the real file; when it is written is the shared `SettingsSaver`'s decision,
   `../../../region_edit_v2/engine_settings_file.rs`). Edit it to add, rename or re-default a persisted field.
 - `progress.rs`: `SdxlSharedProgress`, the poison-tolerant lock, the generation claim/retire/publish
   helpers, the bar fraction, `draw_sdxl_progress_bar` (drawn by `AiEngine::draw_progress`, pinned
@@ -78,6 +78,8 @@ subtree and it is one-directional.
   work. The host disables «Обработать» and draws no «работает без маски» hint. The single layer
   carries the shared removal-mask tint `ms_theme::canvas::MASK_TINT` (the mask-inpaint editor's
   yellow), the same colour `../lama/` uses, because the meaning is the inpainting hole in both.
+- **Marks travel only composited onto the region**: the trait default `OVERLAY_ONLY` (no reference
+  input in the pipeline), so a run request never carries separate marks.
 - **The wire is the backend's contract, not this engine's.** One `inpaint.sdxl` method,
   `image_len` / `mask_len` header ints, the top-level `sdxl_config_dir` string (EVERY request:
   the mode's config spec directory, verified installed only for a single file, the one source

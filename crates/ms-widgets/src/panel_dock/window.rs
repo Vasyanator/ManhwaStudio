@@ -460,7 +460,7 @@ pub fn sub_window_name(index: u32) -> String {
 /// backfills keys it LACKS (`crates/ms-config/src/locale_store.rs`, reconcile contract).
 ///
 /// Rebuilt from `index` on every frame the window is shown
-/// (`mod.rs::show_sub_windows`), so it follows a language switch and any change
+/// (`sub_windows.rs::show_sub_windows`), so it follows a language switch and any change
 /// of the window's identity without a separate invalidation path: eframe diffs
 /// the `ViewportBuilder` and emits `ViewportCommand::Title` for a title that
 /// differs from the one the window already carries

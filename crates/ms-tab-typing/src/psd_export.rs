@@ -33,6 +33,18 @@ FILE HEADER (tabs/typing/psd_export.rs)
 A text on a «Векторный» transformation layer is case B too (`psd_text_case`, the decision does
 not hang on the mesh alone): its visible raster layer is the page-vector product
 (`resolve_surface_vector`), its hidden text layer stays the stored geometry.
+
+KNOWN GAP (accepted, single-image-mode Phase 0): the writer lists EVERY text overlay snapshot as a plain
+visible layer — a hidden text node or a text in a hidden / dimmed PS group is not written as a hidden /
+dimmed PSD layer, so the PSD's layer list disagrees with its flattened composite image. Fix: set the
+layer's hidden flag (and opacity) from a one-item `ordering::composite_plan`, as `topmost_overlay_at`
+does.
+The ambiguity warning path: `AmbiguousExportFont` -> `TypingExportResult.warnings` ->
+`TypingExportUiStatus::Success.warnings`, deduplicated per PostScript name across pages and logged with
+the page, the identity, the written name and the claimant count. PNG export produces no warnings.
+Layer names written here (and the built-in formula-preset names of `panel/presets_io.rs`) are stable
+Russian DATA literals, not UI chrome (`dev-docs/i18n_exclusions.md` §A5): the export format must not
+depend on the interface language.
 */
 
 use ag_psd::psd::{

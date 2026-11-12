@@ -106,7 +106,9 @@ impl Flux2SessionState {
 
     /// Abandons the run in flight: its answer is discarded, its progress generation is
     /// retired so it can neither move nor stop the bar of whatever runs next, and the
-    /// backend is told to stop instead of finishing a generation nobody will see.
+    /// backend is sent a cancel. FLUX.2 has no mid-run cancel: the backend checks the flag
+    /// only before and after the service call, so a run already generating finishes and its
+    /// answer is dropped; only a run that has not started yet is stopped.
     /// Returns `true` when there was a run to abandon.
     ///
     /// The receiver moves into `abandoned` first, so a result that lands meanwhile is never
@@ -118,8 +120,9 @@ impl Flux2SessionState {
         let Some(rx) = self.run_rx.take() else {
             return false;
         };
-        // The answer is never read, but the worker is waited for: the backend stops at its next
-        // check, and a run started meanwhile would queue behind this one.
+        // The answer is never read, but the worker is waited for: a generation already running
+        // on the backend finishes (no mid-run cancel), and a run started meanwhile would queue
+        // behind this one.
         self.abandoned.push(rx);
         retire_progress_generation(progress, FLUX2_LOG_LABEL);
         true

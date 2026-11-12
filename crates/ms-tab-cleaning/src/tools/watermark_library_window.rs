@@ -64,7 +64,7 @@ Notes:
 - «+ новый» CREATES an empty entry and opens it; it arms nothing. There is no draft screen and
   no two-crops-upfront rule on that path — the separability rule belongs to FITTING a model,
   and an entry with no samples is a state the store already expresses.
-- The card icon is the mark itself composited on white (`render_mark_on_white`), not the
+- The card icon is the mark itself composited on white (`render_mark_on_white_in`), not the
   first sample and not the raw template: it is the only view that shows the MARK rather than
   the page it was cut from. An entry with no model has nothing to composite, and then the
   stored `template.png` stands in — unless there is none either, which is an EMPTY entry, and
@@ -107,6 +107,34 @@ Notes:
 - The panel owns ONE worker channel, so an intake that arrives while a listing or an icon
   batch is in flight is QUEUED (`deferred`), never refused: a canvas capture is a selection
   the user already made, and dropping it would take the selection and leak the file.
+- Boundary with the tool: the body may not touch the chapter catalog or the canvas. The tool
+  hands it a read-only `LibraryPanelContext` (measurement settings, which entries the chapter is
+  hunting, the live canvas reservation) and the body answers with at most one
+  `LibraryPanelRequest`, consumed by `draw_overlay_ui` in the SAME frame. `is_open` is the single
+  source of truth behind the dock tab's `.visible(..)`. A card's three-way chapter state is
+  `entry_membership`; «+ новый» goes `EntryAction::CreateEmpty` -> `empty_entry_request` ->
+  `LibraryEvent::Created` and opens the new entry's screen.
+- Two contracts live here rather than in the drawing: `entry_verdict_line` is pure and refuses to
+  describe an entry resting on a hand-stated background as measured, and it matches
+  `ModelConditioning` EXHAUSTIVELY (its fallback means "a stored tag this build cannot map");
+  `pending_ready` refuses to commit a captured crop whose level the user has not actually stated
+  (the colour control's starting value is not an answer). The first rule binds the region
+  editor too: `watermark_removal::describe_conditioning` takes the same assertion flag (read off
+  `ModelProvenance::manual_backgrounds`) and switches to the same `_asserted` wording.
+- Row lifecycle names: a row leaves through `committing` / `drop_committed_pending`; a refused
+  intake writes its reason through `mark_committing_refused`; an early refusal of the capture lane
+  arrives through `reject_capture` as a `CaptureRefusal` row plus a `log_warn` (a lane that logs
+  nothing makes the failure undiagnosable from a user's log). `refusal_advice` turns `TooSmall` /
+  `Misaligned` / `Background` into the sentence naming the drag that would have worked.
+  `request_repaint_if_dirty` is drained at the END of the tool's `draw_overlay_ui`: the body runs
+  inside `CanvasView::draw`, and after a finished drag there may be no next input event at all.
+- Card icons are cached per entry AND per `EntrySummary::updated_unix`, so an entry whose model
+  changed gets a fresh icon. An EMPTY entry answers `icon_plan` -> `IconPlan::Empty` (the card
+  says «знака ещё нет») and its «Выбрать» control is disabled: there is no template to correlate
+  a chapter against.
+- Jobs run through `LibraryRoot` (the installation's library resolved on the worker; a private
+  temp root in tests, so no test writes into the real library or the working tree). The scratch
+  crop of a committed or discarded row is removed by `remove_scratch_crop`.
 */
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -120,13 +148,14 @@ use ms_widgets::ViewportColorSelector;
 
 use super::watermark_entry::{
     CropMargins, EntryWarnings, FootprintTrimOutcome, ReferenceIntakeRequest, ReferenceRefusal,
-    drop_entry_sample, empty_entry_request, entry_warnings, render_mark_on_white,
+    drop_entry_sample, empty_entry_request, entry_warnings, render_mark_on_white_in,
     run_reference_intake, trim_entry_footprint,
 };
 use super::watermark_library::{
-    ENTRY_ARCHIVE_EXTENSION, EntrySummary, StoredSampleBackground, StoredSampleOrigin,
-    delete_entry, export_entry_dir, export_entry_zip, import_entry, list_entries, load_entry,
-    load_entry_template, rename_entry, save_entry,
+    ENTRY_ARCHIVE_EXTENSION, EntrySummary, LibraryRoot, StoredSampleBackground,
+    StoredSampleOrigin, delete_entry_in, export_entry_dir_in, export_entry_zip_in,
+    import_entry_in, list_entries_in, load_entry_in, load_entry_template_in, rename_entry_in,
+    save_entry_in,
 };
 use crate::watermark_chapter::{ModelConditioning, SampleParams};
 
@@ -526,6 +555,9 @@ pub(super) struct WatermarkLibraryWindow {
     /// Set whenever something the panel SHOWS changed outside the draw — a status, a refusal
     /// row, a mode walk. Drained by `request_repaint_if_dirty`.
     dirty: bool,
+    /// The library every job of this panel reads and writes, resolved on the job's worker: the
+    /// installation's own in the product, a private temporary root in this module's tests.
+    library_root: LibraryRoot,
 }
 
 impl WatermarkLibraryWindow {
@@ -701,8 +733,10 @@ impl WatermarkLibraryWindow {
     /// Reloads the entry list from disk.
     fn request_list(&mut self) {
         self.listed = true;
-        self.start_job(|tx| {
-            let _ = tx.send(LibraryEvent::List(list_entries()));
+        let root = self.library_root.clone();
+        self.start_job(move |tx| {
+            let root = root.resolve();
+            let _ = tx.send(LibraryEvent::List(list_entries_in(&root)));
         });
     }
 
@@ -724,10 +758,12 @@ impl WatermarkLibraryWindow {
         for (id, revision, _) in &wanted {
             self.icons_tried.insert(id.clone(), *revision);
         }
+        let root = self.library_root.clone();
         self.start_job(move |tx| {
+            let root = root.resolve();
             let renders = wanted
                 .into_iter()
-                .map(|(id, revision, has_template)| render_entry_icon(id, revision, has_template))
+                .map(|(id, revision, has_template)| render_entry_icon(&root, id, revision, has_template))
                 .collect();
             let _ = tx.send(LibraryEvent::Icons(renders));
         });
@@ -737,8 +773,10 @@ impl WatermarkLibraryWindow {
     fn request_samples(&mut self, entry_id: &str, revision: u64) {
         self.samples_tried = Some((entry_id.to_string(), revision));
         let entry_id = entry_id.to_string();
+        let root = self.library_root.clone();
         self.start_job(move |tx| {
-            let event = match load_entry(&entry_id) {
+            let root = root.resolve();
+            let event = match load_entry_in(&root, &entry_id) {
                 Ok(entry) => {
                     let rows = entry
                         .samples
@@ -991,8 +1029,10 @@ impl WatermarkLibraryWindow {
                     mismatch(&purpose);
                     return;
                 };
+                let root = self.library_root.clone();
                 self.start_job(move |tx| {
-                    let _ = tx.send(match import_entry(&source) {
+                    let root = root.resolve();
+                    let _ = tx.send(match import_entry_in(&root, &source) {
                         Ok(entry_id) => LibraryEvent::Changed(tf!(
                             "cleaning.tools.watermark.chapter.library_imported_status",
                             id = entry_id
@@ -1006,9 +1046,11 @@ impl WatermarkLibraryWindow {
                     mismatch(&PickerPurpose::ExportArchive(entry_id));
                     return;
                 };
+                let root = self.library_root.clone();
                 self.start_job(move |tx| {
+                    let root = root.resolve();
                     // Write the whole archive, THEN publish it (a blocking stream on Android).
-                    let result = export_entry_zip(&entry_id, target.write_path()).and_then(|()| {
+                    let result = export_entry_zip_in(&root, &entry_id, target.write_path()).and_then(|()| {
                         let name = target.display_name().to_owned();
                         target.commit().map(|()| name).map_err(|err| err.user_message())
                     });
@@ -1026,11 +1068,13 @@ impl WatermarkLibraryWindow {
                     mismatch(&PickerPurpose::ExportFolder(entry_id));
                     return;
                 };
+                let root = self.library_root.clone();
                 self.start_job(move |tx| {
+                    let root = root.resolve();
                     // Copy the entry folder into the destination, THEN publish it (Android: a
                     // blocking copy into the document tree). The status names the copy relative
                     // to the folder the user chose, which is all the user ever saw of it.
-                    let result = export_entry_dir(&entry_id, target.write_dir()).and_then(|written| {
+                    let result = export_entry_dir_in(&root, &entry_id, target.write_dir()).and_then(|written| {
                         let shown = Path::new(target.display_name()).join(written.file_name().unwrap_or(written.as_os_str()));
                         target.commit().map(|()| shown).map_err(|err| err.user_message())
                     });
@@ -1105,9 +1149,11 @@ impl WatermarkLibraryWindow {
             max_side,
             scratch,
         } = request;
+        let root = self.library_root.clone();
         self.start_job(move |tx| {
+            let root = root.resolve();
             // Loading the base entry is I/O and belongs on this thread, not on the GUI one.
-            let base = match target.as_deref().map(load_entry) {
+            let base = match target.as_deref().map(|entry_id| load_entry_in(&root, entry_id)) {
                 Some(Ok(entry)) => Some(entry),
                 Some(Err(err)) => {
                     let _ = tx.send(LibraryEvent::failed(err));
@@ -1140,7 +1186,7 @@ impl WatermarkLibraryWindow {
                 // `save_entry` fails for I/O reasons, which no crop geometry can fix: it
                 // becomes an UNTAGGED refusal, and the row therefore carries the reason with
                 // no advice under it.
-                save_entry(&outcome.request).map_err(Into::into).map(|entry_id| {
+                save_entry_in(&root, &outcome.request).map_err(Into::into).map(|entry_id| {
                     let saved = tf!(
                         "cleaning.tools.watermark.chapter.reference_saved_status",
                         id = entry_id,
@@ -2246,9 +2292,11 @@ impl WatermarkLibraryWindow {
                 // entry has to exist before anything can be typed into it, and the rename
                 // control is already there. It is stored verbatim like any other name.
                 let name = t!("cleaning.tools.watermark.chapter.library_new_entry_name").to_string();
+                let root = self.library_root.clone();
                 self.start_job(move |tx| {
+                    let root = root.resolve();
                     let request = empty_entry_request(name);
-                    let _ = tx.send(match save_entry(&request) {
+                    let _ = tx.send(match save_entry_in(&root, &request) {
                         Ok(entry_id) => LibraryEvent::Created {
                             status: tf!(
                                 "cleaning.tools.watermark.chapter.library_created_status",
@@ -2276,8 +2324,10 @@ impl WatermarkLibraryWindow {
                 self.confirm_delete = Some(entry_id);
             }
             EntryAction::Rename(entry_id, name) => {
+                let root = self.library_root.clone();
                 self.start_job(move |tx| {
-                    let _ = tx.send(match rename_entry(&entry_id, &name) {
+                    let root = root.resolve();
+                    let _ = tx.send(match rename_entry_in(&root, &entry_id, &name) {
                         Ok(()) => LibraryEvent::Changed(tf!(
                             "cleaning.tools.watermark.chapter.library_renamed_status",
                             name = name
@@ -2290,8 +2340,10 @@ impl WatermarkLibraryWindow {
                 self.confirm_delete = None;
                 // The entry is about to stop existing, so its own screen must not stay up.
                 self.mode = LibraryPanelMode::List;
+                let root = self.library_root.clone();
                 self.start_job(move |tx| {
-                    let _ = tx.send(match delete_entry(&entry_id) {
+                    let root = root.resolve();
+                    let _ = tx.send(match delete_entry_in(&root, &entry_id) {
                         Ok(()) => LibraryEvent::Changed(tf!(
                             "cleaning.tools.watermark.chapter.library_deleted_status",
                             id = entry_id
@@ -2307,12 +2359,14 @@ impl WatermarkLibraryWindow {
                 self.confirm_delete_sample = None;
                 // Everything here is worker work: a decode per remaining crop, a rayon fit and
                 // a full directory rewrite. None of it may touch the GUI thread.
+                let root = self.library_root.clone();
                 self.start_job(move |tx| {
-                    let written = load_entry(&entry_id)
+                    let root = root.resolve();
+                    let written = load_entry_in(&root, &entry_id)
                         .and_then(|entry| drop_entry_sample(entry, index))
                         .and_then(|request| {
                             let remaining = request.samples.len();
-                            save_entry(&request).map(|id| (id, remaining))
+                            save_entry_in(&root, &request).map(|id| (id, remaining))
                         });
                     let _ = tx.send(match written {
                         Ok((id, remaining)) => LibraryEvent::Changed(tf!(
@@ -2333,8 +2387,10 @@ impl WatermarkLibraryWindow {
             EntryAction::TrimFootprint(entry_id) => {
                 // A decode per stored crop, two rayon fits and a full directory rewrite: worker
                 // work from end to end, exactly like dropping a sample.
+                let root = self.library_root.clone();
                 self.start_job(move |tx| {
-                    let outcome = load_entry(&entry_id).and_then(|entry| {
+                    let root = root.resolve();
+                    let outcome = load_entry_in(&root, &entry_id).and_then(|entry| {
                         trim_entry_footprint(entry).and_then(|outcome| match outcome {
                             FootprintTrimOutcome::NoMark => Ok(t!(
                                 "cleaning.tools.watermark.chapter.library_trim_no_mark_status"
@@ -2350,7 +2406,7 @@ impl WatermarkLibraryWindow {
                                 before,
                                 after,
                                 offset,
-                            } => save_entry(&request).map(|_| {
+                            } => save_entry_in(&root, &request).map(|_| {
                                 ms_log::runtime_log::log_info(format!(
                                     "[cleaning] watermark library: entry {entry_id} footprint \
                                      trimmed from {}x{} to {}x{} at offset ({}, {}); anchors \
@@ -2815,13 +2871,13 @@ fn draw_entry_report(ui: &mut egui::Ui, entry: &EntrySummary) {
 ///
 /// The icon is the MARK composited on white. An entry with no model has nothing to
 /// composite, and only then does the stored `template.png` stand in — no icon is invented.
-fn render_entry_icon(id: String, revision: u64, has_template: bool) -> IconRender {
+fn render_entry_icon(root: &Path, id: String, revision: u64, has_template: bool) -> IconRender {
     // An entry with no template has no planes either — `validate_entry_dir` refuses any other
     // combination — so reading them back would be an I/O round trip whose only possible answer
     // is `Ok(None)`. Skipping it is also what keeps the EMPTY case from being reported as a
     // failure on the one frame the listing is older than the disk.
     let rendered = if has_template {
-        render_mark_on_white(&id)
+        render_mark_on_white_in(root, &id)
     } else {
         Ok(None)
     };
@@ -2840,7 +2896,7 @@ fn render_entry_icon(id: String, revision: u64, has_template: bool) -> IconRende
             image: None,
             error: None,
         },
-        IconPlan::Template => match load_entry_template(&id) {
+        IconPlan::Template => match load_entry_template_in(root, &id) {
             // `Ok(None)` cannot reach here — `icon_plan` sent a template-less entry down the
             // `Empty` arm — but the listing it was decided from is a frame old, so an entry
             // whose template vanished in between reports nothing rather than inventing one.
@@ -3014,6 +3070,39 @@ mod tests {
         }
     }
 
+    /// A unique library root under the OS temp dir, removed (if a job created it) on drop.
+    ///
+    /// Every panel job of these tests runs against one, never against the installation's
+    /// library: a job's worker writes there (or, in a repository build, into the working tree).
+    struct PrivateLibrary(PathBuf);
+
+    impl PrivateLibrary {
+        fn new() -> Self {
+            static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!("manhwastudio-wm-ui-library-{}-{serial}", std::process::id())))
+        }
+    }
+
+    impl Drop for PrivateLibrary {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("could not remove the test library {}: {err}", self.0.display());
+            }
+        }
+    }
+
+    /// A fresh panel whose jobs use a [`PrivateLibrary`]. Keep the guard alive for the whole
+    /// test, and join any job that WRITES before the test ends: an orphaned writer could
+    /// recreate the root after the guard removed it.
+    fn private_window() -> (WatermarkLibraryWindow, PrivateLibrary) {
+        let library = PrivateLibrary::new();
+        let window = WatermarkLibraryWindow { library_root: LibraryRoot::at(library.0.clone()), ..WatermarkLibraryWindow::default() };
+        (window, library)
+    }
+
     /// Pins the active catalog to English for the duration of a wording test.
     ///
     /// The catalog is a process-global `ArcSwap` and other tests in this crate switch it, so a
@@ -3055,7 +3144,7 @@ mod tests {
     /// listing refresh that still carries the entry does NOT throw the user out of it.
     #[test]
     fn the_edit_screen_survives_a_refresh_and_the_way_back_restores_the_list() {
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a"), summary("b")]);
         assert_eq!(window.mode, LibraryPanelMode::List);
 
@@ -3078,7 +3167,7 @@ mod tests {
     /// also drop the arm, or the second click would delete a different crop.
     #[test]
     fn an_armed_crop_delete_never_outlives_the_row_list_it_points_into() {
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a"), summary("b")]);
         window.run_entry_action(EntryAction::Edit("a".to_string()));
 
@@ -3104,7 +3193,7 @@ mod tests {
     /// entry no longer has, so they are re-read, and an index into the old list is dropped.
     #[test]
     fn a_write_invalidates_the_sample_list_and_the_arm() {
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a")]);
         window.run_entry_action(EntryAction::Edit("a".to_string()));
         window.run_entry_action(EntryAction::ArmDeleteSample("a".to_string(), 0));
@@ -3127,7 +3216,7 @@ mod tests {
     /// would have a name editor and a sample list for something that no longer exists.
     #[test]
     fn a_deleted_entry_sends_the_panel_back_to_the_list() {
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a"), summary("b")]);
         window.run_entry_action(EntryAction::Edit("a".to_string()));
         window.fold_listing(vec![summary("b")]);
@@ -3143,7 +3232,7 @@ mod tests {
     #[test]
     fn a_measured_crop_commits_at_once_and_an_unmeasured_one_waits_for_a_level() {
         let params = SampleParams::default();
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a")]);
 
         window.accept_captured_crop(
@@ -3263,7 +3352,7 @@ mod tests {
     /// now creates an entry instead of reserving a selection for a nameless draft.
     #[test]
     fn a_reservation_dies_with_the_screen_that_can_cancel_it() {
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a"), summary("b")]);
 
         // (a) A hidden panel draws no cancel, so no reservation survives it.
@@ -3306,7 +3395,7 @@ mod tests {
             (ReferenceRefusal::Other, "the page could not be decoded"),
         ];
         for (tag, message) in cases {
-            let mut window = WatermarkLibraryWindow::default();
+            let (mut window, _library) = private_window();
             window.fold_listing(vec![summary("a")]);
             window.toggle();
             window.reject_capture("a", &LibraryCaptureRefusal::tagged(message.to_string(), tag));
@@ -3335,7 +3424,7 @@ mod tests {
     /// fixes a page that will not decode.
     #[test]
     fn an_untagged_capture_refusal_is_a_row_without_advice() {
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a")]);
         window.reject_capture("a", &LibraryCaptureRefusal::untagged("boom".to_string()));
         assert_eq!(window.capture_refusal_reasons("a"), vec!["boom"]);
@@ -3353,35 +3442,40 @@ mod tests {
     /// making a new mark demands a drag first — which is the whole complaint it answers.
     #[test]
     fn the_new_entry_button_creates_an_entry_and_opens_it() {
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, library) = private_window();
         window.toggle();
         window.run_entry_action(EntryAction::CreateEmpty);
-        assert!(
-            window.rx.is_some(),
-            "creating the entry is disk work and runs on the worker"
-        );
         assert!(
             !window.arm_survives("wm-new"),
             "nothing is armed: the list screen draws no cancel button at all"
         );
-        // The worker answers the way `save_entry` would have.
-        fold_event(
-            &mut window,
-            LibraryEvent::Created {
-                entry_id: "wm-new".to_string(),
-                status: "created".to_string(),
-            },
+        // The REAL worker's answer, against the private library: waiting for it also keeps the
+        // writer from outliving the library guard.
+        let event = window
+            .rx
+            .as_ref()
+            .expect("creating the entry is disk work and runs on the worker")
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the worker answers");
+        let LibraryEvent::Created { entry_id, .. } = &event else {
+            panic!("an empty entry must be created in a writable private library");
+        };
+        let entry_id = entry_id.clone();
+        assert!(
+            library.0.join(&entry_id).join("entry.json").is_file(),
+            "the entry was written to the panel's own library root"
         );
+        fold_event(&mut window, event);
         assert_eq!(
             window.mode,
-            LibraryPanelMode::Entry("wm-new".to_string()),
+            LibraryPanelMode::Entry(entry_id.clone()),
             "and the user lands on the screen that takes samples"
         );
         assert!(!window.listed, "the listing is stale and reloads");
         assert!(window.changed, "and the chapter mode's own copy is stale too");
         // Only once it is on screen does arming the canvas mean anything.
-        window.fold_listing(vec![summary("wm-new")]);
-        assert!(window.arm_survives("wm-new"));
+        window.fold_listing(vec![summary(&entry_id)]);
+        assert!(window.arm_survives(&entry_id));
     }
 
     /// An EMPTY entry renders on both screens without a model and without a template.
@@ -3402,7 +3496,7 @@ mod tests {
 
         // The card: no picture, and explicitly not a failure to report.
         assert_eq!(icon_plan(&Ok(None), empty.has_template), IconPlan::Empty);
-        let render = render_entry_icon("wm-empty".to_string(), 0, false);
+        let render = render_entry_icon(&PrivateLibrary::new().0, "wm-empty".to_string(), 0, false);
         assert!(render.image.is_none() && render.error.is_none());
 
         // The report: the entry's own wording, and the verdict it really has.
@@ -3417,7 +3511,7 @@ mod tests {
         );
 
         // The edit screen reaches it: the mode is legal and the panel does not bounce out.
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![empty.clone()]);
         window.run_entry_action(EntryAction::Edit("wm-empty".to_string()));
         assert_eq!(window.mode, LibraryPanelMode::Entry("wm-empty".to_string()));
@@ -3434,7 +3528,7 @@ mod tests {
     #[test]
     fn a_refused_intake_leaves_its_crops_where_the_user_can_fix_them() {
         let params = SampleParams::default();
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a")]);
         window.accept_captured_crop(
             captured("refused", None),
@@ -3505,7 +3599,7 @@ mod tests {
                 "cleaning.tools.watermark.chapter.library_refused_background_advice",
             ),
         ] {
-            let mut window = WatermarkLibraryWindow::default();
+            let (mut window, _library) = private_window();
             window.fold_listing(vec![summary("a")]);
             // A crop on flat white: measured, aimed at an existing entry — the fast path.
             window.accept_captured_crop(
@@ -3563,7 +3657,7 @@ mod tests {
     #[test]
     fn a_rename_does_not_consume_the_pending_crops() {
         let params = SampleParams::default();
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a")]);
         window.accept_captured_crop(
             captured("kept", None),
@@ -3583,7 +3677,7 @@ mod tests {
     fn a_capture_that_arrives_during_another_job_is_written_when_the_channel_frees() {
         let params = SampleParams::default();
         let ctx = egui::Context::default();
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a")]);
         // A listing is in flight, exactly as it would be after «Обновить список».
         window.request_list();
@@ -3785,7 +3879,7 @@ mod tests {
     /// again instead of showing the mark it used to have.
     #[test]
     fn a_changed_entry_is_rendered_again() {
-        let mut window = WatermarkLibraryWindow::default();
+        let (mut window, _library) = private_window();
         window.fold_listing(vec![summary("a")]);
         window.icons_tried.insert("a".to_string(), 100);
         window.request_icons();

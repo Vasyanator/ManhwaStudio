@@ -34,6 +34,77 @@ A layer bound to a transformation layer moves in that layer's flat space instead
 The pure math lives in `mesh_geometry.rs`; this file only decides WHEN and to WHAT it applies.
 `use super::*;` pulls in the parent module's types and imports; methods are `pub(super)` so
 `tab.rs` and the sibling `tab/` submodules can drive them.
+
+Contract details (one primitive, two input sources, two layer kinds):
+- Nothing else may move a layer: rotation, deform-handle, brush and vector-warp drags are NOT moves
+  and keep their own drag states and settle blocks. At most one session is open.
+- The base is the layer's geometry snapshotted at gesture start (the deform grid when the layer has
+  one — both kinds render from the mesh when present — else the affine centre). A pointer frame
+  RECOMPUTES the total delta from the press position, a key press ADDS its step; meshes move RIGIDLY
+  (`translate_rigid`). That makes the gesture idempotent: a held arrow at the page bound cannot
+  squash a mesh, and a move out to the bound and back returns the exact original geometry. A layer
+  may hang off the page (`clamp_page_point` at ±0.9 page) and is clipped there.
+- The whole-pixel snap of the base runs on the FIRST real displacement, not on the press: a click
+  that never moves changes no geometry and does not mark the project edited (`has_changes` gates the
+  settle).
+- End of a gesture: a `Touch` session ends by its drag's end (`touch_layers.rs` settles on `Released`,
+  drops and restores on `Cancelled`, settles as a lift when a frame reports no drag;
+  `layer_move_settles` never settles it). A `Keyboard` session settles on the first frame where no key
+  bound to a nudge command is held (`input::nudge_keys_held`, from the registry's current bindings;
+  level-triggered, so OS key-repeat gaps do not split one hold, and egui's focus-loss clearing of
+  `keys_down` ends a session left open by an alt-tab). A `Pointer` session settles when the button
+  that started its gesture (`layer_gesture_button`, recorded from the gesture's binding) is up.
+  `wants_repaint()` includes `move_session.is_some()`, or the release frame might never be drawn.
+- Exactly ONE settle site per frame: `drive_layer_move_settle(ctx, registry)` from `TypingTabState::draw`
+  after `canvas.draw`, before `drive_placement_save_debounce`. Settling elsewhere only at the
+  interruptions that would drop the write: `clear_selection`, `select_raster`, `remove_overlay`,
+  `remove_raster`, and — load-bearing — `flush_text_layers`, which settles FIRST (before
+  `sync_overlay_state_into_doc` and before the doc flush), because `StudioApp`'s page operations and
+  save-to-project call it DIRECTLY and a raster move lives only in this tab's projection until it
+  settles (a page op would reload over it, a save would merge without it). `flush_text_layers_if_dirty`
+  keeps its own settle, since it decides via `has_pending_placement_save` before calling the flush.
+  `has_pending_text_edits` counts an open session with changes (`has_unsettled_layer_move`), because
+  `draw` stops the moment the tab is left. The in-session flush points (selection / page change / idle
+  debounce) must NOT settle (the pointer or arrow may still be down). DISCARD
+  (`discard_pending_placement_save`) DROPS the session.
+- Per frame the primitive invalidates the moved layer's mask clip (overlay: geometry-changed mark;
+  raster: `clipped_image = None`, no doc round trip) and re-runs the overlay visibility limit. On settle
+  an overlay re-binds its centering frame, flushes a stale texture, pushes its settled geometry into
+  the doc synchronously (`commit_overlay_geometry`) and marks the deferred save; a raster dispatches
+  exactly one `persist_raster_transform_deferred` / `persist_raster_deform_deferred` (through
+  `persist_raster_geometry_recorded`). Either records ONE `Geometry` undo step. No move writes
+  `layers.json` on the GUI thread.
+- `RasterPersistDispatch`: the settle retires the gesture, so it may not read an unscheduled write as
+  success. Both checks are load-bearing: `route_to_doc`'s result (`false` = no document, page not
+  resident, node gone) and the enqueue's result (`enqueue_page_save` returns `Ok(())` even for a page
+  the doc does not hold). `NotEnqueued` carries `RasterPersistFailure`: `NotWired` (no layers dir / no
+  document / poisoned lock / rejected) is logged and NOT retried (it would loop); `WriteFailed` (the
+  enqueue's sync `flush_page` fallback failed — locked file, antivirus hold, momentary permission
+  error) joins `raster_save_retry_pages`, is surfaced (`typing.status.raster_geometry_save_failed`,
+  parked in `pending_status_error`, published by the next `drive_layer_move_settle`, which has a
+  `Context`) and retried by `retry_failed_raster_page_saves` at FLUSH POINTS only, never per frame. A
+  queue that can never drain (the tab is no longer wired to a chapter) is dropped loudly.
+- Nudge guards: keyboard focus needs none (the router never matches a chord while a text field has
+  focus, nor fires a command while a popup is open). A text overlay in VECTOR transform mode (moving it
+  would invalidate the normalized warp points) and a raster in perspective mode are not nudged; each
+  kind mirrors its mouse rule, which is why a text overlay in RASTER transform mode is still nudged. The
+  router consumes the key either way.
+- A layer NEVER changes page by being dragged: dragging past a page boundary clamps within its page.
+- Bookkeeping: `sync_from_doc` remaps a raster session by uid across a reproject, the per-page bounds
+  checks drop a session whose layer is gone, and the raster interaction treats an open session as an
+  active gesture (it neither loses the topmost-by-Z gate nor reads as a click on empty canvas).
+- A reprojection RE-APPLIES an open session (`reapply_layer_move_after_reproject`, last step of
+  `sync_from_doc`): gesture geometry reaches the doc only on settle, so a rebuild restores the
+  pre-gesture state, which a keyboard session would never self-heal and the settle would persist.
+  Re-applying `base + delta` is idempotent; the visibility limit is not re-run there (no `PageView` at
+  a doc sync), the next interaction frame covers it.
+- Known boundary behaviour of `translate_rigid` (shared with the centering reconciliation, whose
+  one-step convergence proof depends on it): ZERO translation on an axis where the mesh's control-point
+  box is already wider than the allowed span (2.8 page sides). Reading a raster's stored `DeformRec` as
+  a move base NORMALIZES its points into that band (every mesh made here already satisfies it,
+  `TypingOverlayDeformMesh::new` being the only constructor), and the first move of a mesh authored
+  elsewhere persists that normalization. Under strict pixel movement the snap runs AFTER the page clamp,
+  so a layer driven into the bound rests on the grid except exactly at the (fractional) bound.
 */
 
 use super::*;

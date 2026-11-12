@@ -26,6 +26,13 @@ Notes:
 Extracted verbatim from panel.rs. Methods are pub(super) because
 TypingCreatePanelState is used only inside panel.rs. use super::* pulls in
 the parent module's types and imports.
+
+The per-render fallback report (`ms_text_render::types::FontFallbackReport`,
+`RenderedTextImage.font_fallbacks`) is kept in `TypingCreatePanelState::preview_font_fallbacks`, replaced
+with the preview texture on success and cleared on a render error, so it never outlives the pixels it
+explains; only the create panel (`preview_enabled`) shows it. The rows are drawn under the preview status
+row, not on the font combo: they describe one render of one text, the combo colours one font against
+one language.
 */
 
 use super::*;

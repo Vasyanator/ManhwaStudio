@@ -1,11 +1,11 @@
 /*
-File: src/tabs/typing/render_next/glyph_blit.rs
+File: crates/ms-text-render/src/glyph_blit.rs
 
 Purpose:
-Shared outline-blit helpers for the vector-glyph render paths. Both the
-horizontal renderer (`pipeline/`) and the on-path / formula / custom-line
-composite pass (`formula/render/`) resolve a glyph's true font outline and
-place it with the same pen-relative pivot, so a glyph rasterized from its
+Shared outline-blit helpers for the vector-glyph render paths. The horizontal
+renderer (`pipeline/`), the vertical path (`layout/vertical.rs`) and the on-path /
+formula / custom-line composite pass (`formula/render/`) resolve a glyph's true
+font outline and place it with the same pen-relative pivot, so a glyph rasterized from its
 outline lands on exactly the pixels the old bitmap blit would have drawn.
 
 Key structures:
@@ -38,6 +38,13 @@ These helpers were lifted out of `formula/render/` so the horizontal path can
 share them instead of duplicating the pivot math. The extraction em is the
 glyph's shaped `font_size` (the exact ppem the bitmap path feeds to swash);
 per-glyph scale is applied later as a transform, never baked into the outline.
+
+FAKE-ITALIC SEAM: `raster_physical` is the only `.physical(` caller in the crate
+(source-guarded). It clears `FAKE_ITALIC`, which cosmic-text sets on any upright
+face under italic attrs (`shape.rs:616-626`), fallback glyphs of a real-italic run
+included: the swash bitmap would be skewed 14 degrees and, since its box pins the
+outline pivot, move the ink. The only slant is the renderer's faux italic; such
+fallback glyphs render upright.
 */
 
 use super::pipeline::GlyphScaleSettings;

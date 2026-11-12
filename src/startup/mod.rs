@@ -33,7 +33,8 @@ table-tested) -> match on the `RunMode`:
   "Update" request runs the update window after the main window has closed.
 
 Key items: `run_native`, `init_minimal`, `run_main`, `HOST_VERSION`, `launcher_host` and the
-one session-log init (`init_startup_logging_best_effort`, before the mode split).
+one file-log init (`init_startup_logging_best_effort`, right after the mode decision: rotation in
+the main run only, appending in the other service modes, nothing for the helper and the worker).
 
 Submodules: `mode` (the run-mode decision), `routing` (where the main window starts, update
 routing), `service_flags` (usage-error report, the registration helper, `--check-venv`),
@@ -54,7 +55,7 @@ mod services;
 use os_integration::install_linux_desktop_integration_async;
 use os_integration::spawn_stale_scratch_sweep;
 use routing::{installed_copy_management_available, resolve_start, run_launcher_requested_update, update_check_enabled};
-use mode::{MainMode, MainRun, PlatformFacts, RunMode, ServiceMode, UpdatePrelude, decide};
+use mode::{MainMode, MainRun, PlatformFacts, RunMode, ServiceMode, StartupLogging, UpdatePrelude, decide, startup_logging};
 use service_flags::{exit_with_usage_error, report_self_update_refused, run_check_venv_flow, run_system_registration_helper};
 use services::{ProcessServices, init_full};
 
@@ -97,20 +98,23 @@ fn launcher_host(ignore_installed: bool) -> launcher::state::LauncherHost {
 /// window, unreadable user settings, or a main-window failure.
 pub(crate) fn run_native() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    // The elevated system-registration helper never opens the session log: initializing it
-    // rotates `last.log` -> `previous.log`, and the helper runs while the launcher that
-    // started it still writes `last.log` (on Windows it also holds the file open). The helper
-    // reports every outcome in its result file and the launcher logs them, so it runs without
-    // a file log (`runtime_log` lines are dropped before init). The CLI is therefore parsed
-    // before the log init; a clap usage error exits there without touching the logs. The skip
-    // is keyed on the flag itself, so a usage error that includes the helper flag also runs
-    // without the file log.
-    // The sd.cpp worker (`--sdcpp-worker`) skips it for the same reason: it runs next to the
-    // app that started it, and its diagnostics reach the app's log through its stderr.
-    if cli.system_registration_apply.is_none() && !cli.sdcpp_worker {
-        init_startup_logging_best_effort();
-    }
-    match decide(&cli, PlatformFacts::current()) {
+    let mode = decide(&cli, PlatformFacts::current());
+    // The file logs are opened once, right after the (pure) mode decision, per
+    // `mode::startup_logging`:
+    // - The elevated system-registration helper never opens a file log: it runs while the
+    //   launcher that started it still writes `last.log` (on Windows it also holds the file
+    //   open). It reports every outcome in its result file and the launcher logs them
+    //   (`runtime_log` lines are dropped before init). The sd.cpp worker (`--sdcpp-worker`)
+    //   skips it for the same reason: it runs next to the app that started it, and its
+    //   diagnostics reach the app's log through its stderr. The skip is keyed on the flags
+    //   themselves, so a usage error that includes one also runs without the file log.
+    // - Every other service mode APPENDS to the current `last.log` and rotates nothing: it is
+    //   no session of its own, and a rotation would push the previous session's `last.log` /
+    //   `memory-last.log` away (run-dev runs `--check-venv` before every start).
+    // - Only the main run (update preludes, test launcher, main window) rotates.
+    // The CLI is parsed before this; a clap usage error exits there without touching the logs.
+    init_startup_logging_best_effort(startup_logging(&cli, &mode));
+    match mode {
         // Decided FIRST (top of the precedence): several service flags below (Start Menu
         // shortcut, uninstall, update continuation) act on an installed copy immediately, so an
         // impossible combination must be rejected before any of them can run.
@@ -355,26 +359,45 @@ fn wait_for_settings_writes_after_window() {
     ms_settings_ui::pending_config_writes::wait_for_pending_config_writes(SETTINGS_WRITES_EXIT_WAIT);
 }
 
-/// Opens the session log (rotating `last.log` -> `previous.log`) and the memory log (rotating
-/// `memory-last.log` -> `memory-previous.log`), and logs where their files are. Called ONCE per
-/// process, by `run_native` before the mode split (every mode except the elevated registration
-/// helper), so no later window re-opens or re-announces them. A session-log failure is printed
-/// to stderr and startup continues without any file log (the memory log is then not opened
-/// either); a memory-log failure is a WARN in `last.log` and only the memory entries are lost.
-fn init_startup_logging_best_effort() {
-    let log_dir = config::data_dir();
-    if let Err(err) = runtime_log::init_session_logs(&log_dir) {
-        eprintln!("[runtime-log] failed to initialize logging: {err}");
-        return;
+/// Opens the file logs as `logging` says ([`StartupLogging`], decided by
+/// `mode::startup_logging`), and logs where their files are. Called ONCE per process, by
+/// `run_native` right after the mode decision, so no later window re-opens or re-announces them.
+/// - `Rotate` (main run): the session log (`last.log` -> `previous.log`) and the memory log
+///   (`memory-last.log` -> `memory-previous.log`).
+/// - `Append` (other service modes): only the session log, appended to the current `last.log`;
+///   the memory log stays closed (no service mode runs a large model) and untouched.
+/// - `Skip`: nothing, and the runtime root is not resolved here either.
+///
+/// A session-log failure is printed to stderr and startup continues without any file log (the
+/// memory log is then not opened either); a memory-log failure is a WARN in `last.log` and only
+/// the memory entries are lost.
+fn init_startup_logging_best_effort(logging: StartupLogging) {
+    match logging {
+        StartupLogging::Skip => {}
+        StartupLogging::Append => {
+            let log_dir = config::data_dir();
+            if let Err(err) = runtime_log::init_session_logs_appending(&log_dir) {
+                eprintln!("[runtime-log] failed to initialize logging: {err}");
+                return;
+            }
+            runtime_log::log_info(format!("session log file (service run, appending, no rotation): last='{}'", log_dir.join("last.log").display()));
+        }
+        StartupLogging::Rotate => {
+            let log_dir = config::data_dir();
+            if let Err(err) = runtime_log::init_session_logs(&log_dir) {
+                eprintln!("[runtime-log] failed to initialize logging: {err}");
+                return;
+            }
+            if let Err(err) = ms_log::memory_log::init_memory_log(&log_dir) {
+                runtime_log::log_warn(format!("[startup] memory log unavailable, memory forecast entries are dropped this session: {err}"));
+            }
+            runtime_log::log_info(format!(
+                "session log files: last='{}', previous='{}', memory last='{}', memory previous='{}'",
+                log_dir.join("last.log").display(),
+                log_dir.join("previous.log").display(),
+                log_dir.join("memory-last.log").display(),
+                log_dir.join("memory-previous.log").display()
+            ));
+        }
     }
-    if let Err(err) = ms_log::memory_log::init_memory_log(&log_dir) {
-        runtime_log::log_warn(format!("[startup] memory log unavailable, memory forecast entries are dropped this session: {err}"));
-    }
-    runtime_log::log_info(format!(
-        "session log files: last='{}', previous='{}', memory last='{}', memory previous='{}'",
-        log_dir.join("last.log").display(),
-        log_dir.join("previous.log").display(),
-        log_dir.join("memory-last.log").display(),
-        log_dir.join("memory-previous.log").display()
-    ));
 }

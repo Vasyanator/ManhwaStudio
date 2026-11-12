@@ -998,7 +998,6 @@ fn send_snapshot_to_bubbles_saver(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// World lengths become persisted px exactly as the canvas writer rounds them, and every
     /// out-of-range input lands on a defined value instead of an unchecked cast.
@@ -1045,12 +1044,61 @@ mod tests {
         assert_eq!(SharedCanvasSettings::default().layout(), BASE_BUILTIN.factory());
     }
 
-    /// Builds a unique temporary staging path so the background saver of each test model
-    /// writes to its own file and tests do not collide.
-    fn unique_unsaved_path() -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("manhwastudio_bubbles_model_test_{n}.json"))
+    /// A unique temp directory for one test's documents, removed when it drops.
+    fn unique_test_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("manhwastudio_bubbles_model_test_")
+            .tempdir()
+            .unwrap_or_else(|err| panic!("test temp dir could not be created: {err}"))
+    }
+
+    /// A test model staged in its own temp directory; derefs to the model.
+    ///
+    /// On drop it joins the saver first (unless the test already shut it down) and only then
+    /// removes the directory: the saver creates missing parent directories, so a write landing
+    /// after the removal would bring the directory back.
+    struct TestModel {
+        model: BubblesModel,
+        /// Removed after `Drop::drop` joined the saver (fields drop after it).
+        _dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for TestModel {
+        type Target = BubblesModel;
+
+        fn deref(&self) -> &BubblesModel {
+            &self.model
+        }
+    }
+
+    impl std::ops::DerefMut for TestModel {
+        fn deref_mut(&mut self) -> &mut BubblesModel {
+            &mut self.model
+        }
+    }
+
+    impl Drop for TestModel {
+        fn drop(&mut self) {
+            if self.model.saver_thread.is_some()
+                && let Err(err) = self.model.shutdown_saver()
+            {
+                eprintln!("[bubbles_model tests] saver shutdown failed; the temp dir may be recreated: {err}");
+            }
+        }
+    }
+
+    /// Builds a test model over `bubbles` with staging in a fresh temp directory and the given
+    /// autosave gate.
+    fn test_model(bubbles: Vec<Bubble>, autosave_gate: Option<Arc<AutosaveGate>>) -> TestModel {
+        let dir = unique_test_dir();
+        let model = BubblesModel::new(
+            bubbles,
+            dir.path().join("bubbles.json"),
+            dir.path().join("unsaved_bubbles.json"),
+            SharedCanvasSettings::default(),
+            autosave_gate,
+        );
+        TestModel { model, _dir: dir }
     }
 
     /// Creates a bubble whose `extra` map carries a single string entry under `key`.
@@ -1071,16 +1119,9 @@ mod tests {
         }
     }
 
-    /// Builds a model from `bubbles` with isolated temporary save paths.
-    fn model_with(bubbles: Vec<Bubble>) -> BubblesModel {
-        let unsaved = unique_unsaved_path();
-        BubblesModel::new(
-            bubbles,
-            unsaved.with_extension("saved.json"),
-            unsaved,
-            SharedCanvasSettings::default(),
-            None,
-        )
+    /// Builds a model from `bubbles` with isolated temporary save paths (immediate saver).
+    fn model_with(bubbles: Vec<Bubble>) -> TestModel {
+        test_model(bubbles, None)
     }
 
     #[test]
@@ -1207,9 +1248,10 @@ mod tests {
         model.mark_saved_to_project_as_of(saved_revision, false);
         assert!(model.has_unsaved_changes(), "the revision moved: the edit is not in the merge");
 
-        model.mark_saved_to_project_as_of(model.revision(), false);
+        let current_revision = model.revision();
+        model.mark_saved_to_project_as_of(current_revision, false);
         assert!(!model.has_unsaved_changes(), "nothing since the save and no staging: clean");
-        model.mark_saved_to_project_as_of(model.revision(), true);
+        model.mark_saved_to_project_as_of(current_revision, true);
         assert!(model.has_unsaved_changes(), "a re-created staging keeps it unsaved");
 
         drop(hold);
@@ -1248,11 +1290,9 @@ mod tests {
     /// Pausing for discard drops an already-held snapshot and cannot recreate deleted staging.
     #[test]
     fn paused_saver_shutdown_does_not_recreate_staging() {
-        let staging_dir = unique_unsaved_path().with_extension("staging");
+        let root = unique_test_dir();
+        let staging_dir = root.path().join("staging");
         let staging_path = staging_dir.join("translation_bubbles.json");
-        if staging_dir.exists() {
-            assert!(std::fs::remove_dir_all(&staging_dir).is_ok());
-        }
         let mut model = BubblesModel::new(
             Vec::new(),
             staging_dir.join("committed.json"),
@@ -1324,15 +1364,9 @@ mod tests {
 
     // ---- Autosave gate ------------------------------------------------------------------------
 
-    fn gated_model(interval: std::time::Duration, action_threshold: u32) -> BubblesModel {
+    fn gated_model(interval: std::time::Duration, action_threshold: u32) -> TestModel {
         let gate = Arc::new(AutosaveGate::with_policy_fn(move || ms_config::autosave_policy::AutosavePolicy { interval, action_threshold }));
-        let unsaved = unique_unsaved_path();
-        // The path is unique per process only; a file left by an earlier aborted run must not read
-        // as "written by this test".
-        if unsaved.exists() {
-            assert!(std::fs::remove_file(&unsaved).is_ok(), "stale test staging file could not be removed");
-        }
-        BubblesModel::new(Vec::new(), unsaved.with_extension("saved.json"), unsaved, SharedCanvasSettings::default(), Some(gate))
+        test_model(Vec::new(), Some(gate))
     }
 
     fn saved_ids(path: &Path) -> Option<Vec<i64>> {

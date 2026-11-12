@@ -18,6 +18,24 @@ Notes:
 Extracted verbatim from `tab.rs`. Free fns are `pub(super)` so `tab.rs` and
 sibling submodules of `tab` can use them. `use super::*;` pulls in the parent
 module's types and imports.
+
+Contracts:
+- A created overlay's `file_name` is `typing_overlay_p{page+1:04}_{uid}.png`
+  (`created_overlay_file_name`), minted from the overlay's own fresh v4 uid, so uniqueness is
+  STRUCTURAL (no filesystem probe, no clock). It is a RUNTIME handle only: the doc owns the persisted
+  name, and a reloaded overlay's handle is rebuilt from the uid by `text_runtime_from_doc_node`. The
+  `typing_overlay_p{page:04}_` prefix stays because `page_ops` documents it as the typing overlay PNG
+  shape in `text_images/`; nothing parses what follows it.
+- `save_drawn_lines_layout_image_if_needed` writes the `CustomRasterLines` `_layout.png`, whose disk
+  copy is its SOLE store (the renderer reads it back); it derives from `file_name` + dimensions only,
+  so it is the only disk artifact keyed to a created overlay's `file_name`.
+- `BubbleClass::Hint` bubbles are never a text source: a hint's single line lives in `Bubble.text`
+  (the field a replica's translation uses) and `BubbleClass::from_str` falls back to `Text`, so the class
+  must be checked explicitly. `pick_bubble_text_for_selection` filters hints out of the create-drag
+  seed candidates, and `bubble_offers_create_text_header` (body of `CanvasHooks::has_bubble_header`)
+  withholds «Создать текст» — load-bearing, because a hint with
+  `extra["hint_show_outside_translation"] == true` IS drawn here. Any new bubble -> text path adds the
+  same check.
 */
 
 use super::*;

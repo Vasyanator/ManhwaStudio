@@ -18,7 +18,21 @@ Notes:
 The surface has NO holes: every dock panel and popup over the canvas is an `Area` above
 `Order::Background`, and the router never claims a touch under such a layer. The patch tool's
 outline is a bare layer painter without an `Area`, invisible to `Context::layer_id_at`, so a finger
-over it is claimed like bare canvas (see `MODULE_README.md` «Finger input»).
+over it is claimed like bare canvas (pinned by the `ms_input::touch` test
+`bare_layer_painter_does_not_block_a_claim`). A future tool that opens a real `Area` over the canvas
+must register it through `ms_input::touch::publish_capture_layer` under `owner_id` to keep the finger
+panning there.
+
+A claimed finger never reaches egui's pointer, so no mouse path (tools, wheel, pan, occlusion gate)
+sees it. `draw_canvas`, every frame a page is resident: applies `TouchOutput::navigation` after the
+mouse camera input and before `viewport.transform`; routes `TouchOutput::selection` to
+`PsTool::touch_selection` INSTEAD of `interact` while `PsTool::accepts_touch_selection` (the finger's
+button is held but invisible, so `interact` would abort the outline) — on the Cancelled frame both
+run, cancel first, outcomes merged with `ToolOutcome::merged`, so the mouse / pen press that cancelled
+it starts its own drag; the surface's `long_press_selection` is that same answer, so under any other
+tool a long-press drag pans. `TouchOutput::long_press_at` opens the copy / cut menu through
+`ms_input::touch::context_menu_popup` (the one open path for secondary click and long-press), and
+`long_press_armed_at` draws the marker.
 */
 
 use eframe::egui;

@@ -4,9 +4,9 @@
 The behaviour half of the «Текст» (typing) tab: every method group and free-function slab of
 `TypingTabState` / `TypingTextOverlayLayer`. The data model, the public facade and the
 `CanvasHooks` impl live in the module root `../tab.rs`; this directory holds what those types DO.
-The tab's architecture, terminology, input set and its contracts (deferred-save policy, one move
-primitive, composite order, residency, export pipelines) are owned by the crate readme
-`../MODULE_README.md`; this file is the map of the directory only.
+The tab's architecture, terminology and its cross-module contracts (deferred-save policy, whole-chapter
+gating, font identity) are stated in the crate readme `../MODULE_README.md`; each file's own contracts
+live in its header (the table below says where). This file is the map of the directory.
 
 ## Architecture
 ```text
@@ -66,8 +66,15 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
 - `tests.rs`, `composite_characterization_tests.rs`: unit and characterization tests (test-only).
 
 ## Contracts and invariants
-- The contracts named in Purpose are stated once, in `../MODULE_README.md` ("Contracts and
-  invariants", "Input"); do not restate them here.
+- Where each contract lives: dock, repaint, export gate, per-frame order -> `../tab.rs` header;
+  deferred-save mechanics and quiescence -> `persist.rs`; the move session -> `move_layer.rs`;
+  projection, «Слои» order, reconcile-before-reproject, page preloader -> `doc_layers.rs`; chapter
+  loader, image import as raster, raster effects -> `render_jobs.rs`; raster selection / menu /
+  hit-test, deselect, duplication -> `selection_rasters.rs`; centering assist -> `draw_page.rs`;
+  recorded vs not recorded undo -> `undo.rs`; the action set -> `input.rs`; render PNG ownership,
+  image-overlay effects -> `render_store.rs`; export snapshots, клин fallback, straight alpha, routes ->
+  `export.rs`; mesh density, editor font naming -> `create_upload.rs`; vector warp placement ->
+  `vector_transform.rs`; schema-1 conversion safety rules -> `codec.rs`. Do not restate them here.
 - No file here decides composite order or visibility: `ms_models::layer_model::ordering` does;
   `doc_layers.rs` is the one mapping onto it, shared by the canvas and the export flatten.
 - No file here owns layer geometry: `ms_models::layer_model::geometry` owns the footprint quad, the
@@ -94,9 +101,9 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
   `transform_layer::vector` (`vector_route` + the render's fallback); the canvas fill pass
   (`draw_page.rs`), the PNG / PDF flatten (`export.rs`) and the PSD (`crate::psd_export`) ask it
   through `surface_vector_draw` / `TypingExportOverlaySnapshot::surface_vector`.
-- When an edit is written to disk: `persist.rs` (deferred-save policy in `../MODULE_README.md`).
+- When an edit is written to disk: `persist.rs` (policy: `../MODULE_README.md`, "Deferred text writes").
 - A new layer edit: record it through `undo.rs` right after it reached the doc (an unrecorded edit
-  of a recorded kind breaks the shared history; rules in `../MODULE_README.md` "Undo").
+  of a recorded kind breaks the shared history; rules in the `undo.rs` header).
 - A new stored text parameter: `codec.rs` plus the schema owner `../panel/text_params_schema.rs`.
 - Export format or route: `export.rs` (+ `../psd_export.rs`, `../pdf_export.rs`).
 - How a layer's quad / mesh is derived or sampled: `ms_models::layer_model::geometry` first.

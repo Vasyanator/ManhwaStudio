@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/text_layers.rs
+File: crates/ms-tab-ps-editor/src/text_layers.rs
 
 Purpose:
 Read-only display of the typing tab's text/image overlays inside the PS editor, as "text layers".
@@ -13,6 +13,11 @@ Why separate from `LayerStack`:
 These layers are owned by the typing tab; here they are display-only. Keeping them out of
 `LayerStack` means the raster invariants and tools (paint/cut/merge/reorder/stash) are untouched.
 Model edits from the PS side route through the shared doc (`doc_sync.rs`, `history.rs`), never through this module.
+
+Rendering mirrors the typing tab: an overlay with a mesh draws its textured `cols`×`rows` mesh
+(absolute page-pixel control points mapped through the viewport), otherwise a plain affine quad.
+The Transform tool's text drag (`selection_ops.rs`) routes the new placement through the doc and
+the doc's inline text flush (`flush_text_page`); an overlay with its OWN mesh is not dragged here.
 
 Notes:
 An overlay's GPU handle is stored together with the `TextureOptions` it was uploaded with, so the

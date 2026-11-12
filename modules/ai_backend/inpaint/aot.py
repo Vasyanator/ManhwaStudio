@@ -8,12 +8,22 @@ Main responsibilities:
 - load AOT inpainting runtime lazily;
 - synchronize runtime device with backend AI device settings;
 - run inpainting requests and expose health/unload hooks.
+
+Notes:
+- The working-size fit (`resize_keepasp`: INTER_LINEAR image, INTER_NEAREST
+  mask), the per-axis reflect pad to at least 128 px and the inside-mask
+  composite in `_inpaint_locked` are this service's own; they are NOT
+  `mask_region.py`'s geometry (INTER_AREA fit, coverage mask, square
+  multiple-of-`mod` pad), so routing through it would change AOT's pixels.
+  `test_aot_geometry.py` pins them.
+- Decoding tries cv2 first; a `cv2.error` is logged and the PIL fallback decides.
 """
 
 from __future__ import annotations
 
 import functools
 import io
+import logging
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -32,6 +42,8 @@ try:
     from config import AOT_DIR
 except Exception:
     AOT_DIR = str(program_root() / "ManhwaStudio_AI_Models" / "Torch" / "AOT")
+
+log = logging.getLogger(__name__)
 
 
 # ============================================================================
@@ -641,8 +653,9 @@ class AotInpaintService:
                         return np.ascontiguousarray(cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB))
                     if decoded.ndim == 3 and decoded.shape[2] == 4:
                         return np.ascontiguousarray(cv2.cvtColor(decoded, cv2.COLOR_BGRA2RGB))
-            except Exception:
-                pass
+            except cv2.error as exc:
+                # cv2 refuses some inputs PIL can still read; the PIL fallback below decides.
+                log.warning("AOT: cv2 could not decode the image (%d bytes), trying PIL: %s", len(image_bytes), exc)
 
         from PIL import Image
 
@@ -697,8 +710,9 @@ def _decode_image_any(image_bytes: bytes) -> np.ndarray:
             decoded = cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED)
             if decoded is not None:
                 return decoded
-        except Exception:
-            pass
+        except cv2.error as exc:
+            # cv2 refuses some inputs PIL can still read; the PIL fallback below decides.
+            log.warning("AOT: cv2 could not decode the mask (%d bytes), trying PIL: %s", len(image_bytes), exc)
 
     from PIL import Image
 

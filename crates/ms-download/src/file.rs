@@ -39,7 +39,7 @@ use sha2::Digest;
 
 use crate::busy::{BusyGuard, dest_key};
 use crate::error::DownloadError;
-use crate::resumable::{CHUNK, FetchError, FetchResponse, PartRequest, RangeFetcher, RemoteIdentity, ResumableFetch, StreamEvent, chunk_len};
+use crate::resumable::{AbortHandle, CHUNK, FetchError, FetchResponse, PartRequest, RangeFetcher, RemoteIdentity, ResumableFetch, StreamEvent, chunk_len};
 
 /// What the downloaded (or unpacked) content must match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +302,10 @@ impl RangeFetcher for IdentityBinder<'_> {
             *self.bound.borrow_mut() = response.identity.clone();
         }
         Ok(response)
+    }
+
+    fn abort_handle(&self) -> Option<AbortHandle> {
+        self.inner.abort_handle()
     }
 }
 

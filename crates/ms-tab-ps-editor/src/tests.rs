@@ -3574,3 +3574,257 @@ fn effects_on_a_bound_raster_rematerialize_and_keep_the_binding() {
     assert!(!deform_eq(&node.deform, &Some(materialized)), "the mesh changed with the size");
     assert_eq!([node.transform.cx, node.transform.cy, node.transform.rotation, node.transform.scale], [transform.cx, transform.cy, transform.rotation, transform.scale], "the binding's placement, not a re-centre");
 }
+
+// ---------------------------------------------------------------------------------------
+// As-drawn sampling of the CPU composite readers (`composite_rect`: selection copy / cut and the
+// patch tool; `sample_as_drawn`: the eyedropper) — the same `PageSampler` merge-down uses.
+// ---------------------------------------------------------------------------------------
+
+use crate::composite::PageSampler;
+
+/// A `size` image whose every pixel differs from its neighbours (premultiplied, alpha `alpha`), so
+/// a read from the wrong place cannot pass by accident.
+fn pattern(size: [usize; 2], alpha: u8, seed: u8) -> ColorImage {
+    let mut image = ColorImage::filled(size, Color32::TRANSPARENT);
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            // Wrapping test arithmetic on small indices; any byte value is a valid channel.
+            let c = |k: usize| u8::try_from((x * 37 + y * 11 + k * 53 + usize::from(seed)) % usize::from(alpha.max(1))).unwrap_or(0);
+            image.pixels[y * size[0] + x] = Color32::from_rgba_premultiplied(c(0), c(1), c(2), alpha);
+        }
+    }
+    image
+}
+
+/// A 16x16 stack (opaque patterned `Исходник`, half-transparent patterned `Клин`) with one user
+/// raster carrying `image` at `transform`; returns the stack and the raster's id.
+fn stack_with_raster(image: ColorImage, transform: LayerTransform) -> (LayerStack, LayerId) {
+    let page = [16, 16];
+    let mut stack = LayerStack::new(0, page, pattern(page, 255, 1), pattern(page, 128, 2));
+    let id = stack.add_raster_layer_image("r".into(), image, transform);
+    (stack, id)
+}
+
+/// A curved 3x3 own mesh over roughly `[8, 13] x [4, 9]` — far from the raster's affine footprint.
+fn curved_mesh() -> DeformRec {
+    DeformRec {
+        cols: 3,
+        rows: 3,
+        points_px: vec![[8.0, 4.0], [10.5, 3.6], [13.0, 4.0], [8.3, 6.5], [10.5, 6.9], [12.7, 6.5], [8.0, 9.0], [10.5, 9.4], [13.0, 9.0]],
+    }
+}
+
+/// Pins the undeformed path bit for bit: for layers without a mesh `composite_rect` is exactly the
+/// per-pixel affine formula it used before the as-drawn sampler (rotated, scaled, partial layer,
+/// fractional opacity, a selection mask and a rectangle overhanging the page).
+#[test]
+fn composite_rect_of_unmeshed_layers_is_the_affine_formula_bit_for_bit() {
+    let transform = LayerTransform { center: Vec2::new(7.3, 6.1), rotation: 0.37, scale: 1.7 };
+    let (stack, id) = stack_with_raster(pattern([5, 4], 255, 3), transform);
+    let mut mask = Selection::empty(16, 16);
+    mask.set_rect(2, 1, 14, 13);
+    let layers: Vec<CompositeLayer<'_>> = stack.layers().iter().map(|l| (l, if l.id == id { 0.6 } else { 1.0 })).collect();
+    for (rect, mask) in [(OverlayRectPx { x: 0, y: 0, w: 16, h: 16 }, None), (OverlayRectPx { x: 3, y: 2, w: 9, h: 7 }, Some(&mask)), (OverlayRectPx { x: 10, y: 11, w: 9, h: 8 }, None)] {
+        let out = composite_rect(&layers, rect, mask);
+        for row in 0..rect.h {
+            for col in 0..rect.w {
+                let (x, y) = (rect.x + col, rect.y + row);
+                let mut expected = Color32::TRANSPARENT;
+                if !mask.is_some_and(|m| !m.contains(x, y)) {
+                    for (layer, opacity) in &layers {
+                        expected = over(scale_premultiplied(sample_layer_world(layer, x, y), *opacity), expected);
+                    }
+                }
+                assert_eq!(out.pixels[row * rect.w + col], expected, "pixel ({x}, {y}) of {rect:?}");
+            }
+        }
+    }
+}
+
+/// A raster with its OWN mesh is read through that mesh by `composite_rect` (the patch / copy
+/// composite), pixel-identical to merge-down's whole-page composite in every crop — including crops
+/// that cut the mesh — and not at its affine footprint.
+#[test]
+fn composite_rect_reads_a_meshed_layer_as_merge_down_does() {
+    let (mut stack, id) = stack_with_raster(pattern([4, 4], 255, 4), LayerTransform { center: Vec2::new(2.0, 2.0), rotation: 0.0, scale: 1.0 });
+    stack.layer_mut(id).expect("raster resident").deform = Some(curved_mesh());
+    let page = stack.size();
+    let refs: Vec<&Layer> = stack.layers().iter().collect();
+    let whole = composite_to_page(&refs, page);
+    let layers: Vec<CompositeLayer<'_>> = refs.iter().map(|l| (*l, 1.0)).collect();
+    for rect in [OverlayRectPx { x: 0, y: 0, w: 16, h: 16 }, OverlayRectPx { x: 6, y: 2, w: 5, h: 4 }, OverlayRectPx { x: 10, y: 6, w: 1, h: 1 }] {
+        let out = composite_rect(&layers, rect, None);
+        for row in 0..rect.h {
+            for col in 0..rect.w {
+                let (x, y) = (rect.x + col, rect.y + row);
+                assert_eq!(out.pixels[row * rect.w + col], whole.pixels[y * page[0] + x], "pixel ({x}, {y}) of {rect:?}");
+            }
+        }
+    }
+    let raster = stack.layer(id).expect("raster resident");
+    assert_ne!(PageSampler::of(raster, page).at(10, 6), Color32::TRANSPARENT, "the mesh covers (10, 6)");
+    assert_eq!(PageSampler::of(raster, page).at(1, 1), Color32::TRANSPARENT, "nothing at the affine footprint");
+    assert_ne!(sample_layer_world(raster, 1, 1), Color32::TRANSPARENT, "where the affine read would have looked");
+}
+
+/// Selection COPY of a meshed raster lifts the pixels the canvas shows inside the selection.
+#[test]
+fn copy_of_a_meshed_layer_lifts_its_drawn_pixels() {
+    let (mut stack, id) = stack_with_raster(pattern([4, 4], 255, 5), LayerTransform { center: Vec2::new(2.0, 2.0), rotation: 0.0, scale: 1.0 });
+    stack.layer_mut(id).expect("raster resident").deform = Some(curved_mesh());
+    let page = stack.size();
+    let drawn = PageSampler::of(stack.layer(id).expect("raster resident"), page);
+    let expected: Vec<Color32> = (4..9).flat_map(|y| (8..13).map(move |x| (x, y))).map(|(x, y)| drawn.at(x, y)).collect();
+    drop(drawn);
+    let mut sel = Selection::empty(16, 16);
+    sel.set_rect(8, 4, 13, 9);
+
+    clip_into_new_layer(&mut stack, &sel, ClipMode::Copy, &[id]).expect("a non-empty selection");
+
+    let top = stack.layers().last().expect("the copy is on top");
+    assert_eq!(top.image.size, [5, 5]);
+    assert_eq!(top.image.pixels, expected, "the copy is the layer as drawn");
+    assert!(top.image.pixels.iter().any(|p| p.a() > 0), "and not the empty affine read");
+}
+
+/// The eyedropper reads a raster BOUND to a transformation layer through its materialized warp and
+/// a raster with its OWN mesh through that mesh; selection copy of the bound raster does too.
+#[test]
+fn the_eyedropper_and_copy_read_bound_and_meshed_rasters_as_drawn() {
+    let dir = ScratchDir::new("surface_sample");
+    let project = project_in(&dir);
+    let (mut ps, doc) = ps_on_doc_page(&project, false);
+    let page = [16, 16];
+    ps.stack = Some(LayerStack::new(0, page, filled(page, Color32::TRANSPARENT), filled(page, Color32::TRANSPARENT)));
+    ps.sync_view_from_doc(0);
+    add_test_surface(&mut ps, &doc);
+    // R1 (red 2x2) bound, flat scale 1: drawn over page [-1, 3]², while its affine stops at 1.
+    bind_node(&mut ps, &doc, R1);
+    {
+        let mut guard = doc.lock().expect("doc lock");
+        let bound = find_node(&guard, R1).and_then(|n| n.surface_binding.clone()).expect("R1 is bound");
+        guard.set_layer_placement(0, R1, PlacementIntent::Uv { u: bound.u, v: bound.v, rotation: bound.rotation, scale: 1.0 }).expect("flat scale 1");
+    }
+    // R2 (green, above R1) with its own mesh over [8, 12] x [4, 8], affine footprint [0, 2]².
+    let green = solid(2, 2, Color32::GREEN);
+    {
+        let mut guard = doc.lock().expect("doc lock");
+        guard.set_raster_pixels(0, R2, green.clone(), green, Vec::new(), true);
+        let own = DeformRec { cols: 2, rows: 2, points_px: vec![[8.0, 4.0], [12.0, 4.0], [8.0, 8.0], [12.0, 8.0]] };
+        let transform = find_node(&guard, R2).map(|n| n.transform).expect("R2 is resident");
+        guard.set_layer_placement(0, R2, PlacementIntent::Affine { transform, deform: Some(own) }).expect("placeable");
+    }
+    ps.sync_view_from_doc(0);
+    let r1 = stack_raster_id(&ps, R1);
+    let r1_affine = ps.stack.as_ref().and_then(|s| s.layer(r1)).map(|l| sample_layer_world(l, 2, 2));
+    assert_eq!(r1_affine, Some(Color32::TRANSPARENT), "the affine read misses (2, 2)");
+
+    let red = Some(Color32::from_rgb(255, 0, 0));
+    assert_eq!(ps.sample_visible_composite(2, 2), red, "the bound warp");
+    assert_eq!(ps.sample_visible_composite(1, 1), red, "R2's affine footprint shows R1, not R2");
+    assert_eq!(ps.sample_visible_composite(11, 7), Some(Color32::from_rgb(0, 255, 0)), "R2's own mesh");
+    assert_eq!(ps.sample_visible_composite(12, 8), None, "past both meshes");
+
+    let mut sel = Selection::empty(16, 16);
+    sel.set_rect(0, 0, 3, 3);
+    let stack = ps.stack.as_mut().expect("stack resident");
+    clip_into_new_layer(stack, &sel, ClipMode::Copy, &[r1]).expect("a non-empty selection");
+    let top = stack.layers().last().expect("the copy is on top");
+    assert_eq!(top.image.size, [3, 3]);
+    assert!(top.image.pixels.iter().all(|p| *p == Color32::RED), "the whole warped 3x3 corner is red");
+}
+
+/// A CUT of a meshed raster clears every image pixel its copy lifted (both come from the one
+/// triangle walk), leaves nothing visible inside the selection, and keeps the rest of the layer.
+#[test]
+fn cut_of_a_meshed_layer_clears_every_lifted_pixel() {
+    // Every pixel of the 4x4 pattern has a distinct colour, so a lifted colour names its pixel.
+    let image = pattern([4, 4], 255, 6);
+    let (mut stack, id) = stack_with_raster(image.clone(), LayerTransform { center: Vec2::new(2.0, 2.0), rotation: 0.0, scale: 1.0 });
+    stack.layer_mut(id).expect("raster resident").deform = Some(curved_mesh());
+    // Cuts the mesh: part of the layer stays outside the selection.
+    let mut sel = Selection::empty(16, 16);
+    sel.set_rect(9, 5, 12, 8);
+
+    clip_into_new_layer(&mut stack, &sel, ClipMode::Cut, &[id]).expect("a non-empty selection");
+
+    let lifted: BTreeSet<usize> = stack
+        .layers()
+        .last()
+        .expect("the cut is on top")
+        .image
+        .pixels
+        .iter()
+        .filter(|p| p.a() > 0)
+        .map(|p| image.pixels.iter().position(|q| q == p).expect("a lifted pixel is a layer pixel"))
+        .collect();
+    let after = &stack.layer(id).expect("raster resident").image.pixels;
+    let cleared: BTreeSet<usize> = (0..after.len()).filter(|&i| after[i] != image.pixels[i]).collect();
+    assert!(!lifted.is_empty(), "the selection covers part of the mesh");
+    assert!(lifted.is_subset(&cleared), "lift ⊆ clear");
+    assert!(cleared.iter().all(|&i| after[i] == Color32::TRANSPARENT), "cleared means transparent");
+    assert!(cleared.len() < image.pixels.len(), "pixels outside the selection stay");
+    let drawn = PageSampler::of(stack.layer(id).expect("raster resident"), stack.size());
+    for y in 5..8 {
+        for x in 9..12 {
+            assert_eq!(drawn.at(x, y), Color32::TRANSPARENT, "nothing of the cut stays visible at ({x}, {y})");
+        }
+    }
+}
+
+/// A MINIFYING mesh (an 8x8 image drawn over 4x4 page px) shows one image pixel per page pixel,
+/// but four map into each: the cut clears all of them, as the affine clear would, so the layer
+/// shows nothing inside the selection afterwards — and still shows its pixels outside it.
+#[test]
+fn cut_of_a_minifying_mesh_leaves_nothing_visible_in_the_selection() {
+    let image = pattern([8, 8], 255, 8);
+    let (mut stack, id) = stack_with_raster(image, LayerTransform { center: Vec2::new(4.0, 4.0), rotation: 0.0, scale: 1.0 });
+    stack.layer_mut(id).expect("raster resident").deform = Some(DeformRec { cols: 2, rows: 2, points_px: vec![[8.0, 4.0], [12.0, 4.0], [8.0, 8.0], [12.0, 8.0]] });
+    let mut sel = Selection::empty(16, 16);
+    sel.set_rect(9, 5, 11, 7);
+
+    clip_into_new_layer(&mut stack, &sel, ClipMode::Cut, &[id]).expect("a non-empty selection");
+
+    let layer = stack.layer(id).expect("raster resident");
+    let cleared = layer.image.pixels.iter().filter(|p| **p == Color32::TRANSPARENT).count();
+    assert_eq!(cleared, 16, "the 2x2 page px selection covers 4x4 image pixels");
+    let drawn = PageSampler::of(layer, stack.size());
+    for y in 4..8 {
+        for x in 8..12 {
+            let selected = (9..11).contains(&x) && (5..7).contains(&y);
+            assert_eq!(drawn.at(x, y) == Color32::TRANSPARENT, selected, "page pixel ({x}, {y})");
+        }
+    }
+}
+
+/// The copy / cut layer list offers a meshed layer by where it is DRAWN: offered when its mesh
+/// meets the selection although its affine footprint does not, not offered at its affine footprint.
+#[test]
+fn the_clip_layer_list_offers_a_meshed_layer_where_it_is_drawn() {
+    let (mut stack, id) = stack_with_raster(pattern([4, 4], 255, 9), LayerTransform { center: Vec2::new(2.0, 2.0), rotation: 0.0, scale: 1.0 });
+    stack.layer_mut(id).expect("raster resident").deform = Some(curved_mesh());
+    let layer = stack.layer(id).expect("raster resident");
+    let mut at_mesh = Selection::empty(16, 16);
+    at_mesh.set_rect(9, 5, 12, 8);
+    let mut at_affine = Selection::empty(16, 16);
+    at_affine.set_rect(0, 0, 3, 3);
+    assert!(layer_touches_selection(layer, &at_mesh, at_mesh.bounds().expect("non-empty")), "the mesh meets it");
+    assert!(!layer_touches_selection(layer, &at_affine, at_affine.bounds().expect("non-empty")), "the affine footprint is not drawn");
+    // Unmeshed: the affine read as before.
+    stack.layer_mut(id).expect("raster resident").deform = None;
+    let layer = stack.layer(id).expect("raster resident");
+    assert!(layer_touches_selection(layer, &at_affine, at_affine.bounds().expect("non-empty")));
+    assert!(!layer_touches_selection(layer, &at_mesh, at_mesh.bounds().expect("non-empty")));
+}
+
+/// Layers without a valid mesh keep the affine clear unchanged: the mesh query declines them.
+#[test]
+fn the_cut_clear_of_an_unmeshed_layer_keeps_the_affine_rule() {
+    let transform = LayerTransform { center: Vec2::new(7.3, 6.1), rotation: 0.37, scale: 1.7 };
+    let (mut stack, id) = stack_with_raster(pattern([5, 4], 255, 7), transform);
+    let all = [0, 0, 16, 16];
+    assert!(cut_clear_pixels(stack.layer(id).expect("raster resident"), all, |_, _| true).is_none(), "no mesh");
+    // A 1-column grid is not a valid mesh; it is drawn — and cleared — affinely.
+    stack.layer_mut(id).expect("raster resident").deform = Some(DeformRec { cols: 1, rows: 2, points_px: vec![[0.0, 0.0], [0.0, 4.0]] });
+    assert!(cut_clear_pixels(stack.layer(id).expect("raster resident"), all, |_, _| true).is_none(), "invalid mesh");
+}

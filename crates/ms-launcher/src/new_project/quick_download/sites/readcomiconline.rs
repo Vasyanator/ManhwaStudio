@@ -18,7 +18,7 @@ to test against.
 
 use super::super::base64::base64_decode;
 use super::super::html::collect_anchor_hrefs_containing;
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{path_segment_count, path_segments};
 
@@ -27,7 +27,7 @@ use super::super::url_util::{path_segment_count, path_segments};
 /// # Errors
 /// Returns `QuickDownloadError` when a comic URL has too few path segments, when the comic
 /// page lists no issues, when a fetch fails, or when the issue page has no `lstImages`.
-pub(crate) fn readcomiconline_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn readcomiconline_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let chapter_url = if path_segment_count(url) <= 2 {
         let comic_id = path_segments(url)
             .get(1)
@@ -37,7 +37,7 @@ pub(crate) fn readcomiconline_plan(url: &str) -> Result<SiteDownloadPlan, QuickD
                 log_message: format!("readcomiconline url '{url}' has not enough segments"),
             })?;
         let list_url = format!("https://readcomiconline.li/Comic/{comic_id}");
-        let html = fetch_text(&list_url, None)?;
+        let html = fetch_text(http, &list_url, None)?;
         let chapters = collect_anchor_hrefs_containing(&html, &list_url, "/Comic/");
         chapters.last().cloned().ok_or_else(|| QuickDownloadError {
             user_message: t!("launcher.new_project.quick_dl.comic_no_chapters_error").to_string(),
@@ -47,7 +47,7 @@ pub(crate) fn readcomiconline_plan(url: &str) -> Result<SiteDownloadPlan, QuickD
         url.to_string()
     };
 
-    let html = fetch_text(&chapter_url, None)?;
+    let html = fetch_text(http, &chapter_url, None)?;
     let mut image_urls = Vec::new();
     let mut start = 0usize;
     while let Some(index) = html[start..].find("lstImages.push(") {

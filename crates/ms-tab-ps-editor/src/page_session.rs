@@ -16,6 +16,50 @@ Key functions:
 
 Notes:
 `set_selection` keeps the page selection `Some` only while it selects at least one pixel.
+
+Page load: the worker decodes the base layers AND the page's user-layer payload
+(`LayerDoc::decode_page_payload`, pure, holding no doc `Arc`, only the dirs and the full chapter
+page-size map); `poll_loader` takes the doc lock only to `insert_decoded_page` (a move, never a
+decode), so the raster PNGs are decoded exactly once and never under the lock. `request_page` passes
+the legacy `text_images/` dir only while `migrate::manifest_has_inline_text(layers_dir)` is false
+(computed once per chapter, cached in `doc_legacy_text_dir_cache` keyed by the committed layers
+dir, so the GUI thread never re-parses `layers.json` on a page switch): a never-migrated chapter
+shows its text (the doc is this tab's only text source), a migrated one cannot resurrect a deleted
+overlay from a stale `text_info.json`. A worker decode failure leaves the page un-inserted; it still
+opens with its two base layers. Texture creation, `render_cache` and `node_generations` resets stay
+on the GUI thread.
+
+Persistence: user rasters are written when leaving a page (`persist_current_page`, from
+`request_page`), on save and before a page op (`flush_layers`, also while the tab is not drawn).
+When the doc holds the page, the page is persisted FROM THE DOC (`persist_page_from_doc`:
+`enqueue_page_save`, or one `enqueue_page_save_dropping_raster` per uid in `deleted_raster_uids`),
+never from the stack: the doc also holds typing-tab edits and undo results this tab has not
+projected yet, so a stack write would restore stale placement / pixels or resurrect a dropped
+raster. The stack-sourced job (owned `saver::PageSaveJob` with the explicit removed set, sync
+`save_page_rasters` without a saver, then `mark_rasters_persisted`) remains only for a page the doc
+does not hold. An open brush stroke is committed (one undo step) at the top of
+`persist_current_page` and `flush_layers_if_dirty`, so the doc holds it first. `layers_dirty` means
+"an edit not yet enqueued" (set by a deferred `edit_doc_node`, cleared by any enqueue / flush); the
+studio's tab-switch `flush_layers` runs only when it is set, and `has_deferred_layer_edits` reports
+it (and an open stroke) as unsaved work to the image-set session. Base layers are never part of
+layer persistence (`LayerKind::Raster` filter): `Клин` persists through the clean-overlay model.
+
+Tool lifecycle: `set_active_tool` resets the outgoing tool and `reset_active_tool` the active one
+(page switch, next to the selection and gesture-snapshot clear; Esc while panning). Both, and
+`request_page`, first run `commit_brush_stroke_before_abandon`: `PsTool::reset` means "abandon", and
+a brush's pixels are already in `layer.image`, so abandoning uncommitted would leave visible pixels
+with no undo entry and a `Клин` stroke with no write-back. It goes through the tool's own one-shot
+latch, so Esc under another tool commits nothing and no stroke commits twice. In `request_page` the
+order is load-bearing: the commit runs first, before `persist_current_page` and the stroke-union
+clear, because it reads the resident stack and `active_page_idx`.
+
+Canvas view sync (from `studio.rs` on tab transitions): `sync_view_from_canvas` mirrors the canvas'
+page, zoom and page-local camera centre (each side clamps zoom to its own limits) and parks the
+camera in `pending_camera` until the target page's async load finished (the load refits the
+camera); `current_page` / `camera` feed the canvas on exit. It also reloads the page (rasters kept)
+when `CleanOverlaysModel::revision` differs from `last_overlay_revision`, so `Клин` shows other
+tabs' edits; the tab-to-model direction is `write_clean_region_to_model` (`history.rs`). This tab
+is excluded from the studio's source-page residency window and manages its residency itself.
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */

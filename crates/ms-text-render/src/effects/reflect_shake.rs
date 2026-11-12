@@ -1,11 +1,12 @@
 /*
-File: src/tabs/typing/render_next/effects/reflect_shake.rs
+File: crates/ms-text-render/src/effects/reflect_shake.rs
 
 Purpose:
 Reflect/shake post-effects нового рендера typing.
 
 Main responsibilities:
-- зеркалить растровый результат по оси X или Y;
+- mirror the raster result about the X or Y axis together with every coordinate
+  the render reports in final-image pixels (`warp_anchor`, the `extra` centres);
 - строить shake-trail с optional autogrow и blur;
 - использовать общий image helper-слой для многократного blit/composite.
 */
@@ -50,14 +51,20 @@ pub(crate) fn apply_reflect_effect(image: &mut RenderedTextImage, axis: ReflectA
         });
 
     image.rgba = out;
-    // The mirror moves content without advancing `content_origin`, so the
-    // vector-warp placement anchor is mirrored here: pixel `i` maps to
-    // `size - 1 - i`, i.e. the continuous coordinate `c` maps to `size - c`.
+    // The mirror moves content without advancing `content_origin`, so every
+    // final-image coordinate the render reports is mirrored with it — the
+    // vector-warp placement anchor and the centring-assist centres (`extra`):
+    // pixel `i` maps to `size - 1 - i`, i.e. the continuous coordinate `c` maps
+    // to `size - c`.
     if let Some(anchor) = image.warp_anchor.as_mut() {
         match axis {
             ReflectAxis::X => anchor[1] = image.height as f32 - anchor[1],
             ReflectAxis::Y => anchor[0] = image.width as f32 - anchor[0],
         }
+    }
+    match axis {
+        ReflectAxis::X => image.extra.mirror_y(image.height as f32),
+        ReflectAxis::Y => image.extra.mirror_x(image.width as f32),
     }
     // A mirror is not a translation: the layout->image map can no longer be
     // described by `layout_origin` (the page render refuses a mirrored text).
@@ -297,6 +304,27 @@ mod tests {
         apply_reflect_effect(&mut image, ReflectAxis::X);
         assert_eq!(image.warp_anchor, Some([10.0, 6.5]), "X mirrors y about the height (9)");
     }
+
+    /// The centring-assist centres describe where the glyphs ARE in the final
+    /// image, so the mirror must move them exactly like the warp anchor.
+    #[test]
+    fn reflect_mirrors_the_extra_centres() {
+        let mut image = sample_image();
+        image.extra.mean_center = Some([3.0, 2.5]);
+        image.extra.median_center = Some([4.5, 1.0]);
+        apply_reflect_effect(&mut image, ReflectAxis::Y);
+        assert_eq!(image.extra.mean_center, Some([10.0, 2.5]), "Y mirrors x about the width (13)");
+        assert_eq!(image.extra.median_center, Some([8.5, 1.0]));
+        apply_reflect_effect(&mut image, ReflectAxis::X);
+        assert_eq!(image.extra.mean_center, Some([10.0, 6.5]), "X mirrors y about the height (9)");
+        assert_eq!(image.extra.median_center, Some([8.5, 8.0]));
+
+        // Unrequested metrics stay unrequested.
+        let mut without = sample_image();
+        apply_reflect_effect(&mut without, ReflectAxis::X);
+        assert_eq!((without.extra.mean_center, without.extra.median_center), (None, None));
+    }
+
     #[test]
     fn reflect_x_parallel_matches_sequential() {
         let mut parallel = sample_image();

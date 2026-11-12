@@ -528,6 +528,9 @@ mod tests {
         let typing = TypingTabState::default();
         let ps_editor = PsEditorTabState::default();
         let translation_canvas = CanvasView::default();
+        // A test process: the cleaning tab's engines must neither read (nor quarantine) nor write
+        // the user's settings files, so the latch is armed before the tab starts their loads.
+        ms_tab_cleaning::suppress_settings_persistence_for_tests();
         let cleaning = CleaningTabState::default();
         assert!(!canvas_bubble_edits_pending(&translation_canvas, &cleaning, &typing), "fresh canvases hold no bubble edit");
         assert!(!mode.has_unsaved_changes(&writers, &typing, &ps_editor, &translation_canvas, &cleaning), "no staging dir: nothing unsaved");
@@ -569,6 +572,9 @@ mod tests {
         let mut typing = TypingTabState::default();
         let ps_editor = PsEditorTabState::default();
         let translation_canvas = CanvasView::default();
+        // A test process: the cleaning tab's engines must neither read (nor quarantine) nor write
+        // the user's settings files, so the latch is armed before the tab starts their loads.
+        ms_tab_cleaning::suppress_settings_persistence_for_tests();
         let cleaning = CleaningTabState::default();
         assert!(!mode.has_unsaved_changes(&writers, &typing, &ps_editor, &translation_canvas, &cleaning), "a freshly opened image is clean");
         mode.note_unsaved();

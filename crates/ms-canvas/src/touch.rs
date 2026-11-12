@@ -38,7 +38,42 @@ reaches it through `context_menu_open_pos` and the same target code as a seconda
 The canvas itself has no selection target: every selection drag lives in a tab crate (Translation
 OCR / crop rectangles, Typing create rectangle, Cleaning strokes and region tools) as a declared
 `Touch(LongPressDrag)` binding the router claims; without one a drag after an armed long-press
-pans. See `MODULE_README.md` "Touch gestures".
+pans.
+
+Contracts:
+- The canvas never reads `Event::Touch` or `multi_touch()` itself. Owner id =
+  `Id::new(("ms_canvas.touch_surface", scroll_area_id_salt))`, content-named and distinct per tab
+  canvas; tabs pass it to `ms_input::touch::publish_capture_layer` for their capture overlays.
+- Surface (published last in `draw`): `scroll_inner_rect`; holes = on-top hit rects, aside card hit
+  rects (`scene.aside_card_hit_rects`), the scrollbar rects, the bottom-hint rect and the small
+  bubble handles (`scene.handle_hit_rects`: rect / image-area resize handles and movable anchors,
+  each grown by egui's `interact_radius`, collected through `note_touch_handle_hole`). Windows and
+  dock panels need no hole (non-background layers are never claimed). The large image-bubble rects
+  and text areas are NOT holes: a finger there pans.
+- Navigation (`apply_input_frame`, after the zoom paths): `take_touch_output_for_frame` runs every
+  frame (it also schedules the long-press repaint). `apply_touch_navigation` captures
+  `capture_pending_view_anchor(prev_centroid, centroid)` at the OLD zoom, then multiplies the zoom
+  (clamped to `CANVAS_ZOOM_MIN..=CANVAS_ZOOM_MAX`); under a claim lock only the pan applies. A zoom
+  anchor already recorded this frame wins and that frame's finger delta is dropped (pinned by
+  `zoom_anchor_capture_matches_frozen_characterization`). The router's axis lock and the fling after
+  a locked lift arrive as ordinary navigation frames (a fling frame has `touches == 0` and asks for
+  the next frame), so the canvas keeps no kinetic state.
+- Tap: `touch_tap()` is valid from `draw`'s input step on. The canvas acts on no tap; a tab may use
+  it only where a mouse click OUTSIDE something dismisses / commits it (Typing create editor) and to
+  select its own layers (Typing). Bubble placement, aside selection, Translation line presses and
+  Cleaning / PS tools stay mouse-only.
+- Long-press menu: `scene.touch_long_press_at` reaches `handle_canvas_page_interactions`; the menu
+  is drawn with `ms_input::touch::context_menu_popup(response, long_press)`, never
+  `response.context_menu` (it anchors at a hover position a finger does not have), behind the same
+  gates as a secondary click (`zoom_drag_active`, `suppress_canvas_page_context_menu`). The armed
+  long-press draws a ring while held.
+- Tab object menus: a tab opening its own object's menu answers `suppress_canvas_page_context_menu`
+  for that press (the page menu runs BEFORE the top-left hook, so it decides from the armed point
+  of earlier frames; Typing: `tab/touch_layers.rs`) and opens it with
+  `context_menu_popup(response, Some(point))`.
+- Drag regions (`add_touch_drag_region`, one frame, drained into `TouchSurface::drag_regions`) and
+  their drag (`touch_region_drag`) are a channel of their own, never a long-press claim; the canvas
+  does nothing with either.
 */
 
 use super::{CANVAS_ZOOM_MAX, CANVAS_ZOOM_MIN, CanvasView};

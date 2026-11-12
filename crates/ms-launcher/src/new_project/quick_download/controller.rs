@@ -7,8 +7,9 @@ download per URL, streams progress back to the launcher window, and converts the
 images into ribbon pages.
 
 Main responsibilities:
-- own the worker channel and its cancel flag and expose a non-blocking `begin_download` /
-  `poll` / `cancel` set (a new download, `cancel` and drop all stop the running worker);
+- own the worker channel, its cancel flag and its `HttpSession` and expose a non-blocking
+  `begin_download` / `poll` / `cancel` set (a new download, `cancel` and drop all stop the
+  running worker and abort its requests in flight);
 - run URL normalization, plan building and image download off the GUI thread;
 - download images in parallel while preserving the plan order;
 - fetch each page through its candidate URLs with retry, hedged fallback and verification.
@@ -32,11 +33,11 @@ Notes:
 Nothing here knows about a specific site; host handling lives in `plan.rs` and `sites/`.
 The retry policy follows the project "Network downloads" rule. Each run owns one cancel flag,
 checked before every page, before every attempt, inside the backoff wait and inside the hedge
-waits; an HTTP request already in flight is not interrupted (`ureq` has no cancel) and ends
-within the socket timeouts, its result dropped.
+waits, and one `HttpSession` that cancel shuts down, so a request in flight (plan pages,
+images, hedged lanes) fails at once instead of running into its socket timeout.
 */
 
-use super::http::{FetchFailureKind, ImageFetchFailure, fetch_image_bytes, install_on_download_pool};
+use super::http::{FetchFailureKind, HttpSession, ImageFetchFailure, fetch_image_bytes, install_on_download_pool};
 use super::plan::{
     PlannedImage, QuickDownloadError, SiteDownloadPlan, build_site_download_plan, digest_hex,
 };
@@ -173,12 +174,14 @@ impl DeadHosts {
     }
 }
 
-/// Handle of the single in-flight download: the receiving end of the worker channel and the
-/// run's cancel flag (shared with the worker, its page tasks and their hedge threads).
+/// Handle of the single in-flight download: the receiving end of the worker channel, the
+/// run's cancel flag (shared with the worker, its page tasks and their hedge threads) and a
+/// clone of the run's `HttpSession`, shut down on cancel.
 #[derive(Debug)]
 struct PendingQuickDownload {
     rx: Receiver<QuickDownloadWorkerEvent>,
     cancel: Arc<AtomicBool>,
+    http: HttpSession,
 }
 
 /// Launcher-side state of the quick downloader. Holds at most one running download and
@@ -186,8 +189,8 @@ struct PendingQuickDownload {
 ///
 /// Every channel belongs to one run, so events of a cancelled or replaced run can never reach
 /// a later run's receiver. Starting a new download, `cancel`, and dropping the controller set
-/// the running worker's cancel flag; that worker then stops at its next cancel check and
-/// delivers nothing.
+/// the running worker's cancel flag and shut its `HttpSession` down; that worker then stops at
+/// its next cancel check (a request it was blocked on fails at once) and delivers nothing.
 pub struct QuickDownloadController {
     pending: Option<PendingQuickDownload>,
 }
@@ -246,34 +249,39 @@ impl QuickDownloadController {
     /// stops and its events are dropped with its channel).
     pub fn begin_download(&mut self, url: String) {
         let label = url.clone();
-        self.begin_with(label, move |progress_tx, cancel| load_quick_download(&url, progress_tx, cancel));
+        self.begin_with(label, move |progress_tx, cancel, http| load_quick_download(&url, http, progress_tx, cancel));
     }
 
     /// Cancels the running download, if any, and forgets it; returns `true` when one was
-    /// running. The worker notices the flag within `CANCEL_POLL_INTERVAL` while waiting, or
-    /// once its in-flight requests end (bounded by the socket timeouts); it delivers no event.
+    /// running. Sets the run's cancel flag, then shuts its `HttpSession` down (non-blocking),
+    /// so the worker stops within `CANCEL_POLL_INTERVAL` while waiting and at once while a
+    /// request of the run is waiting on the server; it delivers no event. The flag is set
+    /// first so the worker reads the failures the shutdown causes as the cancel they are.
     pub fn cancel(&mut self) -> bool {
         let Some(pending) = self.pending.take() else {
             return false;
         };
         pending.cancel.store(true, Ordering::Relaxed);
+        pending.http.shutdown();
         ms_log::runtime_log::log_info("[new-project] quick download cancel requested");
         true
     }
 
-    /// Cancels any running download, then starts `job` on a new worker with a fresh channel
-    /// and cancel flag. `label` names the run in logs (the URL in production). Production
-    /// passes `load_quick_download`; tests pass scripted jobs.
+    /// Cancels any running download, then starts `job` on a new worker with a fresh channel,
+    /// cancel flag and `HttpSession` (every request of the run must go through that session,
+    /// or cancel cannot abort it). `label` names the run in logs (the URL in production).
+    /// Production passes `load_quick_download`; tests pass scripted jobs.
     fn begin_with<J>(&mut self, label: String, job: J)
     where
-        J: FnOnce(&Sender<QuickDownloadWorkerEvent>, &Arc<AtomicBool>) -> Result<LoadedQuickDownload, QuickDownloadAbort>
+        J: FnOnce(&Sender<QuickDownloadWorkerEvent>, &Arc<AtomicBool>, &HttpSession) -> Result<LoadedQuickDownload, QuickDownloadAbort>
             + Send
             + 'static,
     {
         self.cancel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let rx = spawn_quick_download(label, Arc::clone(&cancel), job);
-        self.pending = Some(PendingQuickDownload { rx, cancel });
+        let http = HttpSession::new();
+        let rx = spawn_quick_download(label, Arc::clone(&cancel), http.clone(), job);
+        self.pending = Some(PendingQuickDownload { rx, cancel, http });
     }
 
     /// Drains the worker channel without blocking; returns the terminal event, or the
@@ -337,9 +345,9 @@ impl Drop for QuickDownloadController {
 /// A run that ends `QuickDownloadAbort::Cancelled` is logged at info level and sends nothing
 /// (its receiver is already gone); a result that cannot be delivered because the run was
 /// cancelled meanwhile is logged at info level too, any other undeliverable result as a warning.
-fn spawn_quick_download<J>(url: String, cancel: Arc<AtomicBool>, job: J) -> Receiver<QuickDownloadWorkerEvent>
+fn spawn_quick_download<J>(url: String, cancel: Arc<AtomicBool>, http: HttpSession, job: J) -> Receiver<QuickDownloadWorkerEvent>
 where
-    J: FnOnce(&Sender<QuickDownloadWorkerEvent>, &Arc<AtomicBool>) -> Result<LoadedQuickDownload, QuickDownloadAbort>
+    J: FnOnce(&Sender<QuickDownloadWorkerEvent>, &Arc<AtomicBool>, &HttpSession) -> Result<LoadedQuickDownload, QuickDownloadAbort>
         + Send
         + 'static,
 {
@@ -349,7 +357,7 @@ where
     match thread::Builder::new()
         .name("new-project-quick-download".to_string())
         .spawn(move || {
-            let result = match job(&tx_worker, &cancel) {
+            let result = match job(&tx_worker, &cancel, &http) {
                 Ok(loaded) => Ok(loaded),
                 Err(QuickDownloadAbort::Failed(err)) => Err(err),
                 Err(QuickDownloadAbort::Cancelled) => {
@@ -398,8 +406,9 @@ where
 }
 
 /// Worker body: normalizes the URL, resolves the site plan, downloads every image and
-/// builds ribbon pages. `cancel` is checked after the plan was resolved, throughout the image
-/// download, and before the ribbon is built.
+/// builds ribbon pages, every request through `http` (the run's session, shut down by cancel).
+/// `cancel` is checked after the plan was resolved, throughout the image download, and before
+/// the ribbon is built.
 ///
 /// # Errors
 /// Returns `QuickDownloadAbort::Failed` for an invalid URL, an unsupported/failed site plan,
@@ -407,6 +416,7 @@ where
 /// when `cancel` was set (no partial pages are returned).
 fn load_quick_download(
     url: &str,
+    http: &HttpSession,
     progress_tx: &Sender<QuickDownloadWorkerEvent>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<LoadedQuickDownload, QuickDownloadAbort> {
@@ -414,9 +424,9 @@ fn load_quick_download(
         user_message: t!("launcher.new_project.quick_dl.invalid_url_error").to_string(),
         log_message: format!("invalid quick download url '{url}': {err}"),
     })?;
-    let plan = build_site_download_plan(&normalized)?;
-    // Resolving the plan is network work of its own (site pages, APIs) that is not
-    // cancellable from inside; a cancel that arrived meanwhile stops the run here.
+    // A cancel shuts `http` down under the plan's requests, so their failure is the cancel's
+    // doing (`abort_unless_cancelled`); a cancel that arrived after them stops the run here.
+    let plan = build_site_download_plan(http, &normalized).map_err(|err| abort_unless_cancelled(err, cancel))?;
     if cancel.load(Ordering::Relaxed) {
         return Err(QuickDownloadAbort::Cancelled);
     }
@@ -427,7 +437,9 @@ fn load_quick_download(
         }
         .into());
     }
-    let images = download_images_ordered(&plan, progress_tx, fetch_image_bytes, cancellable_sleep, HEDGE_DELAY, cancel)?;
+    let image_http = http.clone();
+    let fetch = move |url: &str, referer: Option<&str>| fetch_image_bytes(&image_http, url, referer);
+    let images = download_images_ordered(&plan, progress_tx, fetch, cancellable_sleep, HEDGE_DELAY, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(QuickDownloadAbort::Cancelled);
     }
@@ -437,6 +449,21 @@ fn load_quick_download(
         downloaded_images: pages.len(),
         pages,
     })
+}
+
+/// The abort for a step that failed with `error`: `Cancelled` when the run's `cancel` flag is
+/// set (the failure may be the cancel's own doing: it shuts the run's session down under the
+/// request), otherwise `Failed(error)`.
+fn abort_unless_cancelled(error: QuickDownloadError, cancel: &AtomicBool) -> QuickDownloadAbort {
+    if cancel.load(Ordering::Relaxed) {
+        ms_log::runtime_log::log_info(format!(
+            "[new-project] quick download step failed after the run was cancelled: {}",
+            error.log_message
+        ));
+        QuickDownloadAbort::Cancelled
+    } else {
+        QuickDownloadAbort::Failed(error)
+    }
 }
 
 /// Downloads every image of `plan` in parallel and returns them in plan order.
@@ -450,7 +477,8 @@ fn load_quick_download(
 /// Each page goes through `fetch_page_with_fallbacks` (retries, hedged fallback URLs, digest
 /// check), so a page fails only after all of its candidate URLs did. All pages of this run
 /// share one `PageFetcher`, and with it one `DeadHosts`. `fetch`, `sleep` and `hedge_delay`
-/// are injected (production: `fetch_image_bytes`, `cancellable_sleep`, `HEDGE_DELAY`); `sleep`
+/// are injected (production: `fetch_image_bytes` over the run's `HttpSession`,
+/// `cancellable_sleep`, `HEDGE_DELAY`); `sleep`
 /// gets the run's `cancel` flag and must return `Cancelled` once it sees it set. `cancel` is
 /// checked before each page starts, before each attempt and during every wait.
 ///
@@ -497,6 +525,9 @@ where
                 }
                 let image = fetch_page_with_fallbacks(index, page, &fetcher)?;
                 let current = downloaded.fetch_add(1, Ordering::Relaxed) + 1;
+                // A refused send means the controller already dropped this run's receiver (the
+                // run was cancelled or replaced): progress has no reader and the run stops at
+                // its next cancel check, so there is nothing to report or recover.
                 let _ = progress_tx.send(QuickDownloadWorkerEvent::Progress {
                     stage: "download",
                     current,
@@ -569,7 +600,7 @@ enum HedgedAttempt {
     /// outcome, which already covers every later candidate URL.
     Raced(Result<DynamicImage, ChainFailure>),
     /// The run was cancelled while waiting for the attempt or the race; the lanes are
-    /// abandoned (they stop at their own cancel checks, results dropped).
+    /// abandoned (their requests fail with the run's shut-down session, results dropped).
     Cancelled,
 }
 
@@ -737,9 +768,11 @@ where
     ///
     /// The lanes run on dedicated short-lived threads, never on the download pool: the pool
     /// is fixed-size and its workers block right here waiting for the lanes, so lanes queued
-    /// behind them could never run. A losing lane is not cancelled (`ureq` has no cancel); it
+    /// behind them could never run. A losing lane of a page that already has its image is not
+    /// interrupted (its request shares the run's session with the pages still running); it
     /// finishes on its own within the socket timeouts and its result is dropped — a losing
-    /// failure of the current URL still counts against its host in `DeadHosts`. If a thread
+    /// failure of the current URL still counts against its host in `DeadHosts`. A cancel of
+    /// the run shuts that session down, which ends every lane's request at once. If a thread
     /// cannot be spawned the attempt or walk runs inline on this thread instead, unhedged.
     fn hedged_attempt(
         self: &Arc<Self>,
@@ -970,14 +1003,15 @@ mod tests {
         ATTEMPTS_ON_LAST_URL, CANCEL_POLL_INTERVAL, Cancelled, DEAD_HOST_PAGE_THRESHOLD, DeadHosts,
         FetchFailureKind, ImageFetchFailure, LoadedQuickDownload, PageFetcher, QuickDownloadAbort,
         QuickDownloadController, QuickDownloadError, QuickDownloadEvent, QuickDownloadWorkerEvent,
-        RETRY_BACKOFF_BASE, cancellable_sleep, download_images_ordered, fetch_page_with_fallbacks,
-        retry_backoff,
+        RETRY_BACKOFF_BASE, abort_unless_cancelled, cancellable_sleep, download_images_ordered,
+        fetch_page_with_fallbacks, retry_backoff,
     };
+    use crate::new_project::quick_download::http::fetch_image_bytes;
     use crate::new_project::quick_download::plan::{PlannedImage, SiteDownloadPlan};
     use image::{DynamicImage, GenericImageView, ImageFormat};
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
-    use std::io::Cursor;
+    use std::io::{Cursor, Read, Write};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
@@ -1507,7 +1541,7 @@ mod tests {
         let mut controller = QuickDownloadController::new();
         let (started_tx, started_rx) = mpsc::channel();
         let (stopped_tx, stopped_rx) = mpsc::channel();
-        controller.begin_with("old".to_string(), move |tx, cancel| {
+        controller.begin_with("old".to_string(), move |tx, cancel, _http| {
             let plan = SiteDownloadPlan {
                 images: PlannedImage::from_urls(vec![PRIMARY.to_string()]),
                 referer: None,
@@ -1535,7 +1569,7 @@ mod tests {
         });
         started_rx.recv_timeout(PROMPT).expect("the first download started");
         let replaced_at = Instant::now();
-        controller.begin_with("new".to_string(), |tx, _cancel| {
+        controller.begin_with("new".to_string(), |tx, _cancel, _http| {
             tx.send(QuickDownloadWorkerEvent::Progress { stage: "new-run", current: 0, total: 1 })
                 .expect("the controller holds the new receiver");
             Ok(LoadedQuickDownload {
@@ -1564,7 +1598,7 @@ mod tests {
         for drop_it in [true, false] {
             let mut controller = QuickDownloadController::new();
             let (stopped_tx, stopped_rx) = mpsc::channel();
-            controller.begin_with("held".to_string(), move |_tx, cancel| {
+            controller.begin_with("held".to_string(), move |_tx, cancel, _http| {
                 let outcome = cancellable_sleep(Duration::from_secs(60), cancel);
                 stopped_tx.send(outcome).expect("the test waits for the stop");
                 Err(QuickDownloadAbort::Cancelled)
@@ -1578,6 +1612,70 @@ mod tests {
             }
             let outcome = stopped_rx.recv_timeout(PROMPT).expect("the worker stopped promptly");
             assert_eq!(outcome, Err(Cancelled));
+        }
+    }
+
+    #[test]
+    fn a_failed_step_of_a_cancelled_run_is_the_cancel() {
+        let error = || QuickDownloadError { user_message: "user".to_string(), log_message: "connection aborted".to_string() };
+        assert!(matches!(abort_unless_cancelled(error(), &AtomicBool::new(true)), QuickDownloadAbort::Cancelled));
+        let QuickDownloadAbort::Failed(kept) = abort_unless_cancelled(error(), &AtomicBool::new(false)) else {
+            panic!("a failure of a live run stays a failure");
+        };
+        assert_eq!(kept.log_message, "connection aborted");
+    }
+
+    /// Serves one response head announcing a 1000-byte body plus 10 bytes of it, then holds
+    /// the connection open (a stalled transfer) until the returned sender is used or dropped.
+    /// The receiver fires once the stalled part was written.
+    fn serve_stalled_body() -> (String, Receiver<()>, Sender<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let address = listener.local_addr().expect("loopback listener has an address");
+        let (stalled_tx, stalled_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the test client connects");
+            let mut request = [0_u8; 1024];
+            // Only consume the request; its content is irrelevant to the test.
+            let _read = stream.read(&mut request).expect("read the request");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789")
+                .expect("write the stalled response start");
+            stalled_tx.send(()).expect("the test waits for the stall");
+            // Holds the connection open: `Err` (sender dropped) is the release as well.
+            let _released = release_rx.recv_timeout(Duration::from_secs(60));
+        });
+        (format!("http://{address}/page.png"), stalled_rx, release_tx)
+    }
+
+    /// A worker blocked in an image body read of a stalled server stops promptly when the
+    /// controller is cancelled or dropped: the run's `HttpSession` is shut down under the read,
+    /// instead of the worker sitting out the 20 s per-read timeout.
+    #[test]
+    fn cancel_interrupts_a_stalled_transfer_of_the_run() {
+        for drop_it in [true, false] {
+            let (url, stalled_rx, release_tx) = serve_stalled_body();
+            let mut controller = QuickDownloadController::new();
+            let (stopped_tx, stopped_rx) = mpsc::channel();
+            controller.begin_with("stalled".to_string(), move |_tx, _cancel, http| {
+                let outcome = fetch_image_bytes(http, &url, None);
+                stopped_tx.send(outcome.is_err()).expect("the test waits for the stop");
+                Err(QuickDownloadAbort::Cancelled)
+            });
+            stalled_rx.recv_timeout(PROMPT).expect("the server reached the stall");
+            // Gives the worker time to block in the body read after the 10 bytes it got.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(stopped_rx.try_recv().is_err(), "the worker must still be blocked on the stalled body");
+            let cancelled_at = Instant::now();
+            if drop_it {
+                drop(controller);
+            } else {
+                assert!(controller.cancel());
+            }
+            let failed = stopped_rx.recv_timeout(Duration::from_secs(2)).expect("the worker stopped promptly");
+            assert!(failed, "an aborted transfer cannot deliver the whole body");
+            assert!(cancelled_at.elapsed() < Duration::from_secs(2), "took {:?}", cancelled_at.elapsed());
+            drop(release_tx);
         }
     }
 }

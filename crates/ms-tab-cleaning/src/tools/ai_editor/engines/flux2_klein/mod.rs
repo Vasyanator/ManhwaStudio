@@ -179,7 +179,9 @@ IPC (`backend_ipc::protocol`):
   trip, not the original bytes), validated by STRICT equality before use (`image_len` is REQUIRED; an answer
   without it is refused). Progress frames carry `phase` (`load`/`generate`), `step`,
   `total`, `label` and no preview blob. The request goes out through `begin_call`, so
-  its id is known and a cancel can stop it with `CallHandle::cancel`.
+  its id is known and a cancel reaches the backend with `CallHandle::cancel`. FLUX.2 has no
+  mid-run cancel: the backend checks the flag only before and after the service call, so a
+  cancel that arrives during generation lets the run finish and its answer is discarded.
 - The backend may RECOVER from an out-of-memory failure (the decode retried with VAE
   tiling, or the run degraded to a more economical step pair). Of `applied` this side reads
   ONLY `vae_tiling` (tolerant of the five-flag v13 and the one-flag v14 object) and writes

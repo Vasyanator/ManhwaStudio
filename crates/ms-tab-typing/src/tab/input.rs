@@ -34,6 +34,59 @@ Notes:
   while a rotatable layer is selected and the pointer is on the canvas; Ctrl+= / Z+wheel / Ctrl+drag
   keep zooming. `typing.font_size` (Tab) takes over Shift+wheel from egui's horizontal scroll while
   it has a target, and yields to the mask brush (`brush.size`, Sub) while the mask is edited.
+
+Action set (ids are persistence keys; full declarations in this file):
+- Tab (`Scope::Tab(Typing)`): `typing.toggle_clean` (C) and `typing.toggle_centering_assist` (H)
+  outside the layout editor; `typing.undo` (Ctrl+Z) / `typing.redo` (Ctrl+Shift+Z, Ctrl+Y) outside the
+  layout editor and the mask; mode `typing.create_mode` (Shift) and the canvas-wide gesture
+  `typing.create_rect` on `view.surface` ([create_mode]+LMB drag, or a finger long-press drag; needs
+  `typing.create_available`); axis `typing.font_size` (Shift+wheel, Shift+horizontal wheel; needs
+  `typing.font_size_target` and the pointer on the canvas); the layer gestures on the layer targets, by
+  priority `centering_corner` 95 > `width_tick` 90 > `deform_handle` 85 > `brush` 80 > `rotate_handle`
+  75 > `body` 60: `typing.layer.{select (LMB click), menu (RMB click), move, resize_centering,
+  set_width, deform, deform_brush, rotate_drag}` (LMB drags), shared by overlays, rasters and the
+  vector-transform pass; `typing.page.menu` (RMB click on `typing.page`, 5; not with the mask or the
+  layout editor's Editing): the empty-page menu.
+- Sub `typing.layer_selected` (+ `.text` for an overlay, `.rotatable` outside transform modes):
+  `typing.layer.{autotype V, delete Del, duplicate Ctrl+D}` (overlay), `typing.layer.{scale_up
+  (= / Shift+= / +), scale_down (-), scale_reset (0)}`, `typing.layer.nudge_{left,right,up,down}`
+  (arrows, auto-repeat, 1 px) and `nudge_fast_*` (Shift+arrows, 5 px), axis `typing.layer.rotate`
+  (Ctrl+wheel, pointer on the canvas), which shadows ONLY the Ctrl alternative of `view.zoom` — the
+  tab never blocks canvas zoom.
+- Sub `typing.layout_editor.editing`: `typing.layout.delete_point` (Del), mode
+  `typing.layout.extend_mode` (Shift), gestures `add_point` (click in the frame, empty line),
+  `append_point` ([extend]+click / drag on the last point), `move_point`, `resize_frame`; targets
+  `typing.layout.{handle 90, last_point 75, point 70, frame 20}`.
+- Sub `typing.mask_edit` (+ the shared `brush.active`): mode `typing.mask.erase_mode` (Shift),
+  gestures `typing.mask.{paint (LMB drag), erase (RMB drag / [erase]+LMB drag), fill (LMB click)}` on
+  `typing.mask.page`. The brush senses drags only (a press paints a dot), fill mode clicks only; a
+  stroke paints or erases as decided at its press.
+- Sub `typing.transform_layers` (edit mode of transformation layers, outside the mask and the layout
+  editor; the layer tools stay live): gestures `typing.transform_layer.{select (LMB click), menu (RMB
+  click), move (LMB drag: the grid)}` on `typing.transform_layer.body` (55), `move_source` on
+  `typing.transform_layer.source` (57), `drag` (grid corner, source vertex or source box corner) and
+  `vertex_menu` on `typing.transform_layer.handle` (88), `add_vertex` (LMB double-click on a source
+  edge) on `typing.transform_layer.edge` (58). Their targets live on ONE page widget created UNDER the
+  layer widgets (over the canvas' page row) and on handle widgets over them
+  (`tab/transform_layer/editor.rs`); egui picks a press's click target from the previous frame, so that
+  widget takes every click of the bare page, resolves the canvas' `canvas.page.click` and hands it back;
+  `draw_canvas_overlay_on_page` runs the one deselect decision (`on_page_click`) after the layer pass.
+  Its sense adds drags only while the pointer's last position is over a transformation layer.
+- Contexts: `StudioTab::input_contexts` = the canvas's + `contexts_for(input_state)` + the brush
+  context while the mask is open. The layer contexts hold only while no mask is edited and no layout
+  editor is open; the exclusive groups `[layer_selected, layout_editing, brush.active]` and
+  `[layer_selected, layout_editing, mask_edit]` rely on that.
+- Dispatch (`run_input_frame`, before `canvas.draw`): commands and axes act once per frame on the
+  selected layer, on the page `selected_layer_page` names as the canvas drew it last frame (nothing
+  happens while that page is not drawn); no per-page key handler exists; structural commands (delete /
+  duplicate) run last.
+- Hints: `TypingInputLabelCache` is pushed to the panel, the layer menus and the mask tab.
+- Raw reads that remain, and why: the layer gesture button level (`layer_gesture_button_down`: drag
+  continuation / pointer settle by the button the gesture's binding named); the sticky-frame click
+  (`draw_page.rs`) and the text-vs-raster topmost gate (`interact_page_rasters`) read egui's primary
+  click (hit-test glue assuming `typing.layer.select` stays on the left button); widget-owned: the
+  create editor's focus restore, the horizontal param strips' wheel (`panel/ui_helpers.rs`), every
+  TextEdit / Wheel widget.
 */
 
 use ms_canvas::{CanvasHintHelp, CanvasHintRow};

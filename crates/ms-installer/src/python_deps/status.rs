@@ -10,10 +10,10 @@ Main responsibilities:
 - the per-spec verdict (`evaluate_spec` -> `SpecStatus`), the one owner of "is this spec
   satisfied": marker, absent, installed outside the spec's version pin (read through
   `pip_spec`), or unverifiable (fail-open toward installing);
-- the strict "missing" view used by installation (`missing_dependency_specs`) and the softer
-  readiness view (`missing_specs_for_readiness`, which additionally accepts an interchangeable
-  distribution of the same module, `ONNXRUNTIME_DISTRIBUTIONS` / `OPENCV_DISTRIBUTIONS`, for an
-  unpinned spec), both filters over `evaluate_spec`;
+- the "missing" view used by readiness AND by every install into an existing environment
+  (`missing_specs_for_readiness`: the strict `SpecStatus::is_missing_strict` rule, softened to
+  accept an interchangeable distribution of the same module, `ONNXRUNTIME_DISTRIBUTIONS` /
+  `OPENCV_DISTRIBUTIONS`, for an unpinned spec), a filter over `evaluate_spec`;
 - decide which `cv2` distributions collide with a required one
   (`conflicting_module_distributions`) and apply that decision to a snapshot around an
   injected uninstall (`remove_conflicting_module_distributions`).
@@ -96,9 +96,8 @@ fn parse_pip_freeze_line(line: &str) -> Option<(String, String)> {
 
 /// Verdict of one embedded dependency spec against a `pip freeze` snapshot.
 ///
-/// The ONE owner of "is this spec satisfied": the strict installation view
-/// ([`missing_dependency_specs`]), the readiness view ([`missing_specs_for_readiness`]) and the
-/// launcher's per-row report (`report.rs`) are all filters over [`evaluate_spec`].
+/// The ONE owner of "is this spec satisfied": the "missing" view ([`missing_specs_for_readiness`])
+/// and the launcher's per-row report (`report.rs`) are both filters over [`evaluate_spec`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SpecStatus {
     /// The spec's environment marker does not apply to this platform; nothing is required.
@@ -139,8 +138,10 @@ pub enum UnverifiableReason {
 }
 
 impl SpecStatus {
-    /// The strict (installation) rule: the spec must be installed. True for `Missing` (with or
-    /// without `provided_by`), `OutOfSpec` and `Unverifiable`.
+    /// The strict rule: this exact distribution is not installed within its pin. True for
+    /// `Missing` (with or without `provided_by`), `OutOfSpec` and `Unverifiable`. The base of
+    /// [`Self::is_missing_for_readiness`]; never used alone to install (that would put a second
+    /// build of a module beside an interchangeable one).
     #[must_use]
     pub fn is_missing_strict(&self) -> bool {
         match self {
@@ -206,32 +207,6 @@ pub(crate) fn evaluate_spec(dep: &str, installed: &HashMap<String, String>) -> S
     }
 }
 
-/// Returns the subset of `required` that still has to be installed: every spec whose
-/// [`evaluate_spec`] verdict [`SpecStatus::is_missing_strict`].
-///
-/// A spec is skipped when its environment marker does not apply to the current
-/// platform (e.g. `onnxruntime-directml; platform_system == "Windows"` off
-/// Windows). Otherwise it is missing when its package — name normalized the same way
-/// as `pip freeze` output — is not a key of `installed`, OR when the installed version
-/// does not satisfy the spec's version specifier (`transformers>=4.57.1,<4.58` with
-/// 5.20.1 installed). Installing the returned spec then brings that package to the pin,
-/// so the readiness check and the repair / update workers share one notion of
-/// "the environment has what this build needs".
-///
-/// Fail-open toward installing: a spec this module cannot parse, or an installed version
-/// that is not PEP 440, counts as missing (logged), never as satisfied.
-#[must_use]
-pub(crate) fn missing_dependency_specs<'a>(
-    required: &[&'a str],
-    installed: &HashMap<String, String>,
-) -> Vec<&'a str> {
-    required
-        .iter()
-        .copied()
-        .filter(|dep| evaluate_spec(dep, installed).is_missing_strict())
-        .collect()
-}
-
 /// PyPI distributions that all ship the same importable `onnxruntime` module.
 ///
 /// Mirrors the distribution list probed by `ms_sysprobe::ai_install_probe`, plus the WebGPU
@@ -265,12 +240,12 @@ const EQUIVALENT_DISTRIBUTION_FAMILIES: &[&[&str]] = &[ONNXRUNTIME_DISTRIBUTIONS
 /// Returns the interchangeable distributions of `normalized_name`, if it belongs to a
 /// family where several distributions provide the same Python module.
 ///
-/// This table is READINESS-ONLY and intentionally softer than installation. Installing
-/// must pick ONE concrete distribution (`BASE_DEPENDENCIES` names `onnxruntime` off
-/// Windows and `onnxruntime-directml` on Windows); checking only has to answer "will
-/// the runtime find this module?", and a user or a GPU-specific setup may legitimately
-/// have chosen a different build of the same thing. Treating those as missing would
-/// offer a repair on every launch of a perfectly working environment.
+/// A FRESH install picks ONE concrete distribution (`BASE_DEPENDENCIES` names `onnxruntime`
+/// off Windows and `onnxruntime-directml` on Windows); an existing environment only has to
+/// answer "will the runtime find this module?", and a user or a GPU-specific setup may
+/// legitimately have chosen a different build of the same thing. Treating those as missing
+/// would offer a repair on every launch of a perfectly working environment, and installing
+/// the named build beside them would put two builds of one module into it.
 fn equivalent_distributions(normalized_name: &str) -> Option<&'static [&'static str]> {
     EQUIVALENT_DISTRIBUTION_FAMILIES.iter().copied().find(|family| {
         family
@@ -291,13 +266,23 @@ fn installed_equivalent(normalized_name: &str, installed: &HashMap<String, Strin
     })
 }
 
-/// Returns the specs from `required` that a READINESS check must report as missing.
+/// Returns the specs from `required` that the environment `installed` describes does not
+/// provide: the [`SpecStatus::is_missing_for_readiness`] filter over [`evaluate_spec`], in
+/// `required` order.
 ///
-/// Same as [`missing_dependency_specs`], except that a spec is also considered
-/// satisfied when an interchangeable distribution of it is installed (see
-/// [`equivalent_distributions`]): the [`SpecStatus::is_missing_for_readiness`] filter over
-/// [`evaluate_spec`]. Installation deliberately keeps the strict rule:
-/// this softer view only decides whether to bother the user with a repair.
+/// THE "missing" view of an existing environment, shared by the readiness check
+/// (`--check-venv`) and every install into such an environment
+/// (`install_steps::install_missing_static_dependencies`: environment repair, update
+/// continuation, launcher repair), so "ready" and "nothing left to install" cannot drift.
+///
+/// A spec is skipped when its environment marker does not apply to this platform
+/// (`onnxruntime-directml; platform_system == "Windows"` off Windows). It is missing when its
+/// package (name normalized like `pip freeze` output) is absent, OR installed at a version the
+/// specifier rejects (`transformers>=4.57.1,<4.58` with 5.20.1 installed), so installing the
+/// returned spec brings the package to the pin. An absent UNPINNED spec counts as provided when
+/// an interchangeable distribution of its module is installed (see
+/// [`equivalent_distributions`]). Fail-open toward installing: a spec this module cannot parse,
+/// or an installed version that is not PEP 440, counts as missing (logged).
 #[must_use]
 pub fn missing_specs_for_readiness<'a>(
     required: &[&'a str],
@@ -326,7 +311,7 @@ pub fn missing_specs_for_readiness<'a>(
 #[must_use]
 fn conflicting_module_distributions(required: &[&str], installed: &HashMap<String, String>) -> Vec<String> {
     let family: Vec<String> = OPENCV_DISTRIBUTIONS.iter().map(|name| normalize_package_name(name)).collect();
-    // An unparsable spec is left to `missing_dependency_specs`, which logs it and installs it.
+    // An unparsable spec is left to `missing_specs_for_readiness`, which logs it and installs it.
     let wanted = required
         .iter()
         .filter(|dep| dependency_marker_matches_current_platform(dep))
@@ -380,7 +365,7 @@ fn normalize_package_name(name: &str) -> String {
 mod tests {
     use super::{
         ONNXRUNTIME_DISTRIBUTIONS, OPENCV_DISTRIBUTIONS, ProvidedBy, SpecStatus, UnverifiableReason,
-        conflicting_module_distributions, evaluate_spec, missing_dependency_specs, missing_specs_for_readiness,
+        conflicting_module_distributions, evaluate_spec, missing_specs_for_readiness,
         normalize_package_name, parse_pip_freeze_packages, remove_conflicting_module_distributions,
     };
     use crate::pip_spec::Requirement;
@@ -396,8 +381,14 @@ mod tests {
             .collect()
     }
 
+    /// The specs of `required` that [`SpecStatus::is_missing_strict`] reports: the strict rule
+    /// the "missing" view softens, exercised directly.
+    fn missing_dependency_specs<'a>(required: &[&'a str], installed: &HashMap<String, String>) -> Vec<&'a str> {
+        required.iter().copied().filter(|dep| evaluate_spec(dep, installed).is_missing_strict()).collect()
+    }
+
     /// The readiness view accepts any interchangeable onnxruntime distribution, while
-    /// the strict (installation) view keeps requiring the exact one.
+    /// the strict rule keeps requiring the exact one.
     #[test]
     fn readiness_accepts_every_onnxruntime_distribution() {
         let required = [
@@ -431,12 +422,12 @@ mod tests {
             1,
             "with no onnxruntime distribution installed the platform's spec stays missing"
         );
-        // Installation is unaffected by the readiness leniency.
+        // The strict rule is unaffected by the readiness leniency.
         let installed_variant = installed_map(&[("onnxruntime-webgpu", "1.27.0")]);
         assert_eq!(
             missing_dependency_specs(&required, &installed_variant).len(),
             1,
-            "the strict install view must keep requiring its exact distribution"
+            "the strict rule must keep requiring its exact distribution"
         );
     }
 
@@ -647,7 +638,7 @@ mod tests {
                 provided_by: Some(ProvidedBy { distribution: "onnxruntime-gpu".to_string(), version: "1.27.0".to_string() })
             }
         );
-        assert!(status.is_missing_strict(), "installation keeps requiring the exact distribution");
+        assert!(status.is_missing_strict(), "the strict rule keeps requiring the exact distribution");
         assert!(!status.is_missing_for_readiness(), "readiness accepts the interchangeable build");
         // A pin is never softened, neither by a family member nor otherwise.
         assert_eq!(evaluate_spec("onnxruntime==1.27.0", &installed), SpecStatus::Missing { provided_by: None });

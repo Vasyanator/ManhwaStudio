@@ -16,6 +16,8 @@ Notes:
   background poll, exit-only setting, debounced store or committed-tree view.
 - Its hotkeys stay outside the trait: `handle_hotkeys` runs from the root's draw arm (an
   ordered per-frame step, not an order-free hook).
+- `default_dock_layout` returns the same `fn` item `ensure_default_layout` gets; this file's test
+  owns the dock-builder identity and the `TabId` coverage assertion.
 */
 
 use ms_studio_tab::StudioTab;

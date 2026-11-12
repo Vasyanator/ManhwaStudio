@@ -8,7 +8,7 @@ staging payload. Covers background save-job polling, save requests/spawning,
 per-page and whole-doc text flushes, pixel-rounding of overlay positions, and the
 DEFERRED-save policy that decides WHEN an edit is written.
 
-Deferred-save policy (see `MODULE_README.md` "Contracts and invariants"):
+Deferred-save policy (crate `MODULE_README.md`, "Deferred text writes"):
 an EDIT calls `mark_placement_save_dirty` and writes nothing; the write happens at a
 flush point — selection change, page change, tab leave, idle debounce, or app exit.
 STRUCTURAL changes (deletions) bypass this and write eagerly.
@@ -33,6 +33,53 @@ Extracted verbatim from `tab.rs`. Methods keep their original visibility
 the parent module's types and imports. Struct/enum definitions and the rest of the
 big `impl TypingTextOverlayLayer` block remain in `tab.rs`; these methods reach the
 private items that stay there as descendants of module `tab`.
+
+Deferred-save details (the policy itself is stated in the crate `MODULE_README.md`):
+- Persistence is OFF-THREAD: the placement autosave, `flush_text_layers` and per-page text saves call
+  `doc.enqueue_pages_text_save` / `enqueue_page_text_save` (the doc's coalescing background saver;
+  a multi-page flush sends ONE batch sharing one manifest commit; sync-flush fallback when there is no
+  saver). Every typing `layers.json` write is a saver job while a doc + saver exist, and no typing
+  code re-reads staging to refresh in-memory state after a page load (the doc is the only source).
+- `flush_text_layers` enqueues EVERY resident page on purpose (the doc has no complete per-page
+  text-dirty signal); skipping unchanged pages is the saver's job, decided against the manifest on
+  disk (one commit per pass, unchanged pages elided). On success it returns the OWNED page set: only a
+  page in `LayerDoc::resident_pages()` is flushed and owned, which makes the unsaved -> committed merge
+  authoritative for it (v3-complete inline text incl. deletions); an unvisited or decode-failed page's
+  committed text is preserved verbatim. It settles an open move session FIRST (see `move_layer.rs`).
+- The deferral exists so a drag does not spawn a save worker per frame (worst offender:
+  `vector_transform::dispatch_vector_rerender`, reached per drag frame through
+  `resize_selected_overlay_width`). Durability never came from the individual writes: it comes from
+  the saver barriers (ARCHITECTURE.md "Staging and autosave").
+- Flush points in detail: SELECTION CHANGE (`flush_edit_save_on_selection_change`,
+  `tab/selection_rasters.rs`) observes BOTH axes (overlay AND raster `(page, idx)`), so an overlay ->
+  raster switch counts; the first selection of a session only seeds the trackers. PAGE CHANGE
+  (`flush_placement_save_on_page_change`, per frame off `canvas.current_page_idx()`) fires per page
+  crossed on the scroll strip; `last_page_idx` starts / resets to `None` so a freshly loaded chapter
+  seeds instead of flushing. IDLE DEBOUNCE (`drive_placement_save_debounce`,
+  `PLACEMENT_SAVE_IDLE_DEBOUNCE_SECS` = 1.5 s): its `ctx.request_repaint_after` is LOAD-BEARING (egui
+  draws nothing while idle), and it must run at the END of `draw`, after `canvas.draw`, because nearly
+  every `mark_placement_save_dirty` happens inside `canvas.draw`'s callees — an earlier tick strands
+  the write when the marking frame is the last one drawn and otherwise doubles the delay. TAB LEAVE /
+  EXIT (`flush_text_layers_if_dirty`, called by `studio.rs`; the tab sees neither event).
+- `has_pending_placement_save` covers THREE axes: `placement_save_dirty`, `edit_render_data_dirty` and
+  `save_requested_while_busy` (a flush that could only PARK behind an in-flight render has not written
+  yet). `clear_placement_save_dirty` retires the first two only: the parked flag is the sole record of
+  a re-fire owned by `poll_save_jobs` / `poll_edit_overlay_jobs`. Clearing before the dispatch made a
+  failed one look saved forever (no repaint armed, no retry at tab-leave / exit).
+- `NoLayersDir` / `NoLayerDoc` mean the store was never wired: `ensure_loader_started` wires it on the
+  tab's FIRST DRAW, so a session that never opened the Text tab gets `Err` from a tab that owes nothing
+  — which is why `studio.rs`'s page-op gate treats those variants as "quiesced unless an edit is
+  actually pending" instead of aborting on any `Err`.
+- Eager, deliberately not deferred: `remove_overlay` / `remove_raster` (anti-resurrection, through
+  `dispatch_structural_placement_save`), the internal `save_requested_while_busy` re-fire, the
+  band-order save job, `exit_layout_editor` (leaving the editor IS a focus loss).
+- Quiescence: the detached `spawn_overlay_placement_save` writer has no quiescence handle and cannot be
+  joined by a page operation; the layer-saver barrier covers only what is in the saver's FIFO. That is
+  why the tab-leave / exit flush routes through `flush_text_layers`, which enqueues INLINE on the calling
+  thread (before the barrier, so covered by it), and why the exit flush must run BEFORE `on_exit`'s
+  layer-saver barrier.
+- Placement saves push the overlay's centering frame into the doc node next to `mask_clip`
+  (`sync_overlay_state_into_doc`; see "Centering assist" in `tab/draw_page.rs`).
 */
 
 use super::*;

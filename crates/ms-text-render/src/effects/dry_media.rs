@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/effects/dry_media.rs
+File: crates/ms-text-render/src/effects/dry_media.rs
 
 Purpose:
 Dry-media post-effects нового рендера typing.

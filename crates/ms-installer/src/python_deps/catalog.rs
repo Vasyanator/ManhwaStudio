@@ -27,7 +27,7 @@ use ms_config as config;
 // spec; `tests::requirements_files_mirror_installer_lists` fails on drift.
 //
 // A version specifier is a REQUIREMENT on existing environments too: a package installed at a
-// version outside it counts as missing (`missing_dependency_specs`) and is reinstalled at the
+// version outside it counts as missing (`missing_specs_for_readiness`) and is reinstalled at the
 // spec. Every spec must parse with `pip_spec::Requirement` (guarded by a test) and use only the
 // markers `dependency_marker_matches_current_platform` understands.
 pub(crate) const BASE_DEPENDENCIES: &[&str] = &[
@@ -69,8 +69,10 @@ pub(crate) const TORCH_DEPENDENCIES: &[&str] = &[
     // version change needs the catalog (`ms_sysprobe::ai_models`) changed together.
     "easyocr==1.7.2",
     "einops",
-    // GGUF checkpoint loading of FLUX Fill (`GGUFQuantizationConfig`; diffusers imports it lazily).
-    "gguf",
+    // GGUF checkpoint loading of FLUX Fill and the FLUX.2 / FLUX.3 klein GGUF weights
+    // (`GGUFQuantizationConfig`, `gguf.quants`; diffusers imports it lazily). >=0.17 for the
+    // QWEN3 tensor-name map the klein text-encoder GGUF path reads (tested with 0.17.1).
+    "gguf>=0.17",
     "kornia",
     "manga-ocr",
     "omegaconf",
@@ -105,7 +107,7 @@ pub(crate) const TORCH_DEPENDENCIES: &[&str] = &[
 /// environment must also consult [`crate::torch::installed_torch_is_current`].
 ///
 /// The returned specs are raw dependency strings (they may carry version pins and
-/// environment markers); filter them with [`super::missing_dependency_specs`].
+/// environment markers); filter them with [`super::missing_specs_for_readiness`].
 #[must_use]
 pub fn required_dependency_specs(
     install_type: config::AiInstallType,
@@ -148,7 +150,7 @@ pub(super) fn dependency_marker_matches_current_platform(dep: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{BASE_DEPENDENCIES, TORCH_DEPENDENCIES, required_dependency_specs};
-    use crate::pip_spec::Requirement;
+    use crate::pip_spec::{Pep440Version, Requirement};
     use ms_config::AiInstallType;
 
     #[test]
@@ -179,6 +181,19 @@ mod tests {
         for dep in &base {
             assert!(full.contains(dep), "Full must be a superset of Base ({dep})");
         }
+    }
+
+    /// S-099: the FLUX.2 / FLUX.3 klein GGUF path needs `gguf`'s QWEN3 tensor-name map, so an
+    /// older `gguf` in an existing environment must count as out of spec (and be upgraded).
+    #[test]
+    fn gguf_has_the_qwen3_tensor_map_floor() {
+        let spec = TORCH_DEPENDENCIES.iter().copied().find(|dep| dep.starts_with("gguf")).expect("gguf is a torch extra");
+        let requirement = Requirement::parse(spec).expect("the gguf spec parses");
+        let accepts = |version: &str| {
+            requirement.specifier.is_satisfied_by(&Pep440Version::parse(version).expect("a valid test version"))
+        };
+        assert!(!accepts("0.16.3"), "a gguf without the QWEN3 map must be out of spec");
+        assert!(accepts("0.17.0") && accepts("0.17.1"), "the tested line must satisfy the floor");
     }
 
     #[test]

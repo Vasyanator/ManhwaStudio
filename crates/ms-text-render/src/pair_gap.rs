@@ -30,6 +30,25 @@ Notes:
   `PlacedContour` vertices are already world-space with the rotation baked in
   (`glyph_contour.rs`), so the metric needs no axis-aligned geometry.
 - Pure `[f32; 2]` math, no font/layout/egui types: directly unit-testable.
+- Consumers: the horizontal and vertical optical paths through `optical.rs`'s adapter
+  (`OpticalAxis` + `optical_pair_gap`: horizontal = shared vertical band,
+  `cur_left - prev_right`; vertical = shared horizontal band, `cur_top - prev_bottom`),
+  and on-path `MinimumPreviousDistance` (`formula/render/`), which measures on the CHORD
+  between the two glyphs' ink placement centres (`pair_chord_axis` -> `on_path_pair_gap`)
+  — the chord, not either tangent, so the measure is symmetric under swapping the pair;
+  it consumes the metric once per line in the straight reference (median target) and
+  once per candidate position while solving for it.
+- Degenerate results the callers rely on: `f32::INFINITY` ("not kernable", yields
+  `optical_delta == 0.0`) when either contour has no components, has components but no
+  vertices, the projected bands do not overlap (a zero-width touching band counts as NO
+  overlap), or no sampled scanline crosses ink on both sides. Otherwise the result is
+  SIGNED, NEGATIVE where the inks overlap on some scanline, never clamped at zero. That
+  one min gap is both the median-normalization target and the collision floor.
+- `glyph_contour::min_placed_distance` (omnidirectional, clamped at `0.0`) is only the
+  on-path advance search's clearance floor — it sees an overhang reaching a neighbour on
+  scanlines that neighbour has no ink on — never a pair gap. The directional projection
+  is what removes the sign inversion a diagonal min-distance produced on slanted /
+  overhanging pairs (e.g. Cyrillic "ст" / "кс").
 */
 
 use crate::glyph_contour::PlacedContour;

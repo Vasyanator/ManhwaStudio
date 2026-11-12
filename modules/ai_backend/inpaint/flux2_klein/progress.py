@@ -19,6 +19,18 @@ Key declarations:
   read, without moving `step` / `total`.
 
 Notes:
+Every component read from disk reports its bytes as the SECOND level
+(`file_step` / `file_total` = the whole component, `file_label` = the file
+name, or the folder name for a diffusers / transformers folder,
+`file_component` = `FILE_COMPONENT_*`) on the CURRENT step frame: a load rides
+on its own step (the transformer on `LOAD_STEP_TRANSFORMER`, the text encoder
+— run, cache build, «load» action — on `LOAD_STEP_TEXT_ENCODER`); a read the
+manager makes inside a phase (a DISK-tier component, a degrade retry's reload)
+rides on the step current then (the encode step, or a `generate` frame during
+the denoise). The VAE reports no bytes. `LoadFrames` must never move
+`LOAD_STEP_*` / `LOAD_PHASE_STEPS`, which stay strictly increasing along the
+order the user sees.
+
 This module deliberately depends on nothing else in the package: the step
 numbers are a wire contract shared by `service.py`, `pipeline.py` and the Rust
 client, so they must not drag a loader import behind them.

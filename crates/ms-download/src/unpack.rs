@@ -19,6 +19,9 @@ Key items:
 - `zip_entry_name()` / `ZipEntryName`: the decoded name of a zip entry and its enclosed output
   path, the shared path-safety rule of extractors that derive output paths from entry names
   (installer, waifu2x package).
+- `TAR_EXTENSION_MAX_BYTES`, `TarExtensionTooLarge`: the cap on tar extension headers
+  (`unpack/tar_guard.rs`), surfaced as `UnpackError::TarEntry` and read back with
+  `UnpackError::tar_extension_too_large`.
 - `UnpackError`, `ListError`: the typed failures of `stage_members` / `list_members` (each variant names its operation so a
   consumer can map it onto its own localized text).
 
@@ -43,6 +46,9 @@ Notes:
   integrity data, so the rest of the stream is read afterwards (`finish_xz`): for an unpinned
   archive that check is the only proof that the members are intact. `lzma-rs` is not used: it
   holds a whole xz block (usually the whole tar) in memory, without a limit.
+- Every tar kind reads through `TarExtensionGuard`: the `tar` crate reads a GNU long-name /
+  long-link or PAX extension body into memory whole, so a header announcing more than
+  `TAR_EXTENSION_MAX_BYTES` is refused before its body is read.
 - Member paths never become output paths here: `stage_members` writes only the destinations
   its caller chose. A consumer that DERIVES a destination from a listed name is the one place
   where a hostile name could escape, so `list_members` refuses an archive holding an unsafe
@@ -61,6 +67,11 @@ use tar::Archive as TarArchive;
 use zip::ZipArchive;
 
 use crate::busy::{BusyGuard, dest_key};
+
+mod tar_guard;
+
+pub use tar_guard::{TAR_EXTENSION_MAX_BYTES, TarExtensionKind, TarExtensionTooLarge};
+use tar_guard::TarExtensionGuard;
 use crate::error::DownloadError;
 use crate::file::{Expected, file_len, hash_file, hex_lower, io_error, publish_replace, remove_file_if_exists};
 use crate::resumable::{CHUNK, chunk_len};
@@ -257,7 +268,8 @@ pub enum UnpackError {
     /// The tar entry list could not be read.
     #[error("cannot read the tar archive: {source}")]
     TarRead { source: std::io::Error },
-    /// A tar entry header could not be read.
+    /// A tar entry header could not be read; this includes an extension header refused by the
+    /// [`TAR_EXTENSION_MAX_BYTES`] cap ([`UnpackError::tar_extension_too_large`]).
     #[error("cannot read a tar entry: {source}")]
     TarEntry { source: std::io::Error },
     /// A tar entry path is not valid.
@@ -279,6 +291,28 @@ pub enum UnpackError {
     /// A wanted member is not in the archive (the first missing one in `wanted` order).
     #[error("member '{member}' is not in the archive")]
     MemberMissing { member: String },
+}
+
+impl UnpackError {
+    /// The refused tar extension header when this failure is the [`TAR_EXTENSION_MAX_BYTES`] cap
+    /// (carried inside the `TarEntry` / `TarRead` I/O error), else `None`. A permanent property of
+    /// the archive: retrying the same bytes cannot succeed.
+    #[must_use]
+    pub fn tar_extension_too_large(&self) -> Option<&TarExtensionTooLarge> {
+        match self {
+            Self::TarEntry { source } | Self::TarRead { source } => source.get_ref().and_then(|inner| inner.downcast_ref::<TarExtensionTooLarge>()),
+            Self::OpenArchive { .. }
+            | Self::ZipRead { .. }
+            | Self::ZipEntry { .. }
+            | Self::ZstdOpen { .. }
+            | Self::TarInvalidPath { .. }
+            | Self::CreateDir { .. }
+            | Self::CreateFile { .. }
+            | Self::CopyMember { .. }
+            | Self::SyncFile { .. }
+            | Self::MemberMissing { .. } => None,
+        }
+    }
 }
 
 /// Failure of [`list_members`]: everything [`stage_members`] can meet while reading an archive,
@@ -417,7 +451,7 @@ fn list_tar_xz(file: File, memory_limit_kb: u32) -> Result<Vec<(String, u64)>, L
 
 /// The regular files of a tar stream `reader`; see [`list_members`].
 fn list_tar_members<R: Read>(reader: R) -> Result<Vec<(String, u64)>, ListError> {
-    let mut archive = TarArchive::new(reader);
+    let mut archive = TarArchive::new(TarExtensionGuard::new(reader, TAR_EXTENSION_MAX_BYTES));
     let entries = archive.entries().map_err(|source| UnpackError::TarRead { source })?;
     let mut members = Vec::new();
     for entry in entries {
@@ -523,7 +557,7 @@ fn normalized_tar_key(path: &Path) -> String {
 /// Directory and symlink entries are skipped, so only the real library files land in the
 /// destination directory (a versioned `.so` / `.dylib` file, not its symlinks).
 fn stage_tar_members<R: Read>(reader: R, wanted: &HashMap<&str, &Path>, found: &mut HashMap<String, (u64, String)>) -> Result<(), UnpackError> {
-    let mut archive = TarArchive::new(reader);
+    let mut archive = TarArchive::new(TarExtensionGuard::new(reader, TAR_EXTENSION_MAX_BYTES));
     let entries = archive.entries().map_err(|source| UnpackError::TarRead { source })?;
     for entry in entries {
         let mut entry = entry.map_err(|source| UnpackError::TarEntry { source })?;

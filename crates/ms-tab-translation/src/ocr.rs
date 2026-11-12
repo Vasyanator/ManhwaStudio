@@ -63,6 +63,32 @@
 //   `ocr_route_availability` checks it against the process's `LocalAiAvailability`
 //   (`--no-ai` / platform) through the one rule `AiRouteKind::availability`. The worker reads
 //   the runtime through `local_ai::effective_ai_runtime` (`read_ocr_route_inputs`).
+// - Native route (`ocr_route`, pure): with the native runtime and a non-`Suspect`
+//   provider-scope load guard (scope `native_runtime::native_load_scope_key()`,
+//   `{build}:{provider}[:{device}]@{version}`, so the pre-check matches what will load),
+//   MangaOCR with an ONNX export (`base_onnx` / `2025_onnx`; `base_torch` has none) ->
+//   `NativeManga`, PaddleOCR (any language) -> `NativePaddle`, Baberu -> `NativeBaberu`;
+//   everything else -> backend. The worker decodes the crop to RGBA and joins lines with the
+//   backend's rules. `warmup_ocr_engine` skips the backend readiness check on a native route,
+//   so the controller reaches `Ready` with the backend offline. A native error is always
+//   logged; the recognize falls back to the backend ONLY when it is up, otherwise the real
+//   native error is surfaced (`try_native_ocr` -> `NativeOcrOutcome`,
+//   `native_failure_should_surface`). Compiled out on wasm.
+// - Cancellation: `cancel_generation(run_id)` carries the clicked generation snapshot, so a
+//   stale click never stops a later queued request. Dropping the controller closes its
+//   tracker before joining the worker: the AI API request in flight is aborted, queued AI API
+//   requests return before their keyring read, queued non-AI requests still run. Each Load /
+//   Recognize gets its own model-download cancel token (`command_cancel`; a newer command
+//   cancels the previous, the drop the newest); `ensure_*` progress is forwarded as
+//   `ModelDownloadProgress` (state `DownloadingModel`) and a cancelled download ends as
+//   `RecognizeCancelled` (a load: `StateChanged(NotLoaded)` + `RecognizeCancelled`), never as
+//   an error. PaddleOCR detector-only downloads only the detection files; full PaddleOCR also
+//   the selected recognition language.
+// - AI API keys are read / written only through `ms_ai_api::keys` (OS credential store), never
+//   persisted to settings; a compatible service is addressed at the panel's base URL
+//   (`ms_ai_api::AiApiTarget`) and a missing key is an error only when `requires_key()`.
+// - PaddleOCR-VL variant: `OcrRuntimeOptions::paddle_vl_model`, persisted per title as
+//   `OCR.params.paddle_vl.model` (missing / unknown -> `official_1_6`).
 // ============================================================================
 use ms_backend_ipc::{self as backend_ipc, CallError, CallHandle};
 use ms_local_ai::backend_health::ai_backend_offline_error;

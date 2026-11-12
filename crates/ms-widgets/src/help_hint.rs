@@ -32,6 +32,11 @@ FILE HEADER (widgets/help_hint.rs)
   immediately and drops the old texture.
 - Drawing invariant: the icon allocates exactly one `Sense::hover()` rect;
   the circle and "?" glyph are painter-only.
+- Action mode depends on an egui 0.36 rule: an `on_hover_ui` tooltip is
+  interactable only when it contained interactive widgets last frame
+  (`egui-0.36.2/src/containers/tooltip.rs:135-140`). The button makes it so, and
+  the tooltip then stays open while the pointer moves onto the button. Plain
+  `show` still draws the button but discards its click.
 */
 
 use eframe::egui;

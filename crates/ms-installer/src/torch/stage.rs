@@ -38,7 +38,7 @@ use crate::python_deps::{
     install_torch_python_dependencies, resolve_runtime_pip_runner, run_pip_install_with_retry,
     run_pip_uninstall_with_retry,
 };
-use crate::utils::{send_console_line, send_progress};
+use crate::utils::{send_console_line, send_progress, send_step};
 
 /// Replaces the PyTorch of the environment in `root_dir` with `torch_selection`, then, when
 /// `install_full_dependencies`, installs the torch-dependent extras constrained to the
@@ -62,9 +62,7 @@ pub fn run_torch_upgrade_worker(
     // while the page shows its progress), so its command retries see a flag that never sets.
     let never_cancelled = AtomicBool::new(false);
     let cancel = &never_cancelled;
-    let _ = tx.send(InstallEvent::Step(
-        t!("installer.utils.preparing_pytorch_env_status").to_string(),
-    ));
+    send_step(tx, t!("installer.utils.preparing_pytorch_env_status"));
     let python_exe = python_manager::resolve_python_executable(&root_dir)
         .map_err(|err| tf!("installer.utils.find_python_for_pytorch_error", err = err))?;
     let pip_runner = resolve_runtime_pip_runner(&root_dir, &python_exe);
@@ -156,14 +154,14 @@ pub(crate) fn install_torch_stage(
         ),
     };
 
-    let _ = tx.send(InstallEvent::Step(step_text));
+    send_step(tx, step_text);
     send_progress(tx, 0.0, stage_label, overall_start, t!("installer.utils.stage_install_pytorch"));
 
     let before = freeze_installed_packages(pip_runner, python_exe, root_dir, None)?;
     let to_remove = amd_packages_to_remove(&before, &record);
     if !to_remove.is_empty() {
         send_console_line(tx, format!("[PyTorch] removing AMD packages that do not match {record:?}: {}", to_remove.join(", ")));
-        let _ = tx.send(InstallEvent::Step(t!("installer.torch.removing_amd_packages_status").to_string()));
+        send_step(tx, t!("installer.torch.removing_amd_packages_status"));
     }
     run_pip_uninstall_with_retry(
         pip_runner,

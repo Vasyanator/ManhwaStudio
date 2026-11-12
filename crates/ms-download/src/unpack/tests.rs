@@ -15,7 +15,9 @@ ones included), `None` for rooted, drive-prefixed and parent-escaping ones; zip 
 are not staged.
 tar.xz: staging and
 listing, a truncated or corrupt stream refused after the tar end marker, the decoder memory
-limit.
+limit. The tar extension-header cap: an oversized GNU long-name / long-link / PAX header refused
+for every tar kind before its body, a body at the cap and real long names accepted, the guard
+kept in step past a PAX `size` override and a GNU sparse extension block.
 
 Notes:
 - Archives are written with `zip::ZipWriter` / `tar::Builder` / `lzma_rust2::XzWriter` into
@@ -567,4 +569,178 @@ fn an_unsafe_tar_member_refuses_the_listing() {
         let expected = String::from_utf8_lossy(name).into_owned();
         assert!(matches!(&err, Some(ListError::UnsafeMemberPath { member }) if *member == expected), "{err:?}");
     }
+}
+
+// The size cap on tar extension headers (`tar_guard.rs`).
+
+/// A tar block holding a header of `entry_type` announcing `size` body bytes (GNU format, so
+/// the `tar` crate recognizes extension headers), checksum set.
+fn raw_header(entry_type: tar::EntryType, name: &str, size: u64) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_path(name).unwrap_or_else(|err| panic!("set_path: {err}"));
+    header.set_entry_type(entry_type);
+    header.set_size(size);
+    header.set_mode(0o644);
+    header.set_cksum();
+    header.as_bytes().to_vec()
+}
+
+/// `body` padded with zeros to a whole number of tar blocks.
+fn padded(body: &[u8]) -> Vec<u8> {
+    let mut out = body.to_vec();
+    out.resize(body.len().div_ceil(512) * 512, 0);
+    out
+}
+
+/// A tar stream: a regular `first.txt`, then an `entry_type` header announcing `announced` bytes
+/// with only `body` actually following it, then the member it describes (`last.txt` by its own
+/// header) and the end marker.
+fn tar_with_extension(entry_type: tar::EntryType, announced: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = raw_header(tar::EntryType::Regular, "first.txt", 5);
+    out.extend(padded(b"first"));
+    out.extend(raw_header(entry_type, "@LongLink", announced));
+    out.extend(padded(body));
+    out.extend(raw_header(tar::EntryType::Regular, "last.txt", 4));
+    out.extend(padded(b"last"));
+    out.extend([0_u8; 1024]);
+    out
+}
+
+/// Every archive kind's bytes of the tar stream `plain`, with the file name to store them under.
+fn every_tar_kind(plain: &[u8]) -> Vec<(ArchiveKind, &'static str, Vec<u8>)> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(plain).unwrap_or_else(|err| panic!("gz: {err}"));
+    let gz = gz.finish().unwrap_or_else(|err| panic!("gz finish: {err}"));
+    let zst = zstd::stream::encode_all(plain, 1).unwrap_or_else(|err| panic!("zstd: {err}"));
+    vec![(ArchiveKind::TarGz, "pkg.tar.gz", gz), (ArchiveKind::TarZst, "pkg.tar.zst", zst), (ArchiveKind::TarXz, "pkg.tar.xz", xz_bytes(plain))]
+}
+
+#[test]
+fn an_oversized_tar_extension_header_is_refused_for_every_tar_kind() {
+    let root = temp_root("ms-download-tarcap-");
+    let over = TAR_EXTENSION_MAX_BYTES + 1;
+    for (entry_type, kind) in [(tar::EntryType::GNULongName, TarExtensionKind::GnuLongName), (tar::EntryType::GNULongLink, TarExtensionKind::GnuLongLink), (tar::EntryType::XHeader, TarExtensionKind::PaxLocal)] {
+        // Only the header is there: the refusal must come before any of the body is read.
+        let plain = tar_with_extension(entry_type, over, b"");
+        for (archive_kind, name, bytes) in every_tar_kind(&plain) {
+            let archive = root.path().join(name);
+            write(&archive, &bytes);
+            let expected = TarExtensionTooLarge { kind, size: over, limit: TAR_EXTENSION_MAX_BYTES };
+            let listed = list_members(&archive, archive_kind).err();
+            assert!(matches!(&listed, Some(ListError::Read(error)) if error.tar_extension_too_large() == Some(&expected)), "{archive_kind:?} {kind:?}: {listed:?}");
+            let out = root.path().join("out");
+            let pairs = [("last.txt", out.join("last.txt"))];
+            let staged = stage_members(&archive, archive_kind, &wanted(&pairs)).err();
+            assert!(matches!(&staged, Some(error @ UnpackError::TarEntry { .. }) if error.tar_extension_too_large() == Some(&expected)), "{archive_kind:?} {kind:?}: {staged:?}");
+            assert_no_staging(&out);
+        }
+    }
+}
+
+#[test]
+fn an_extension_header_at_the_cap_and_real_long_names_pass() {
+    let root = temp_root("ms-download-tarcap-");
+    // A GNU long name exactly at the cap: allowed, and the member after it is listed under it.
+    let mut long_name = vec![b'n'; usize::try_from(TAR_EXTENSION_MAX_BYTES).unwrap_or(1) - 1];
+    long_name.push(0);
+    let plain = tar_with_extension(tar::EntryType::GNULongName, TAR_EXTENSION_MAX_BYTES, &long_name);
+    let archive = root.path().join("cap.tar.gz");
+    let (_, _, gz) = every_tar_kind(&plain).swap_remove(0);
+    write(&archive, &gz);
+    let listed = list_members(&archive, ArchiveKind::TarGz).unwrap_or_else(|err| panic!("list: {err}"));
+    let expected_name = String::from_utf8_lossy(&long_name[..long_name.len() - 1]).into_owned();
+    assert_eq!(listed, vec![("first.txt".to_owned(), 5), (expected_name, 4)]);
+
+    // `tar::Builder` writes a GNU long-name entry for a path over 100 bytes.
+    let deep = format!("{}/lib.so", "d".repeat(150));
+    let lib = content(3_000, 21);
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(len_u64(&lib));
+    header.set_mode(0o644);
+    builder.append_data(&mut header, &deep, lib.as_slice()).unwrap_or_else(|err| panic!("entry: {err}"));
+    let plain = builder.into_inner().unwrap_or_else(|err| panic!("finish tar: {err}"));
+    for (archive_kind, name, bytes) in every_tar_kind(&plain) {
+        let archive = root.path().join(name);
+        write(&archive, &bytes);
+        assert_eq!(list_members(&archive, archive_kind).ok(), Some(vec![(deep.clone(), len_u64(&lib))]), "{archive_kind:?}");
+        let out = root.path().join("out");
+        let pairs = [(deep.as_str(), out.join("lib.so"))];
+        let staged = stage_members(&archive, archive_kind, &wanted(&pairs)).unwrap_or_else(|err| panic!("{archive_kind:?}: {err}"));
+        assert_eq!(staged[0].sha256, sha256_hex(&lib));
+    }
+}
+
+/// The guard must stay in step with the `tar` crate past a PAX `size` override and a GNU sparse
+/// member with an extension block: an oversized long name AFTER them is still caught, which it
+/// would not be if the guard had lost its place in the stream.
+#[test]
+fn the_guard_follows_pax_sizes_and_sparse_extension_blocks() {
+    let over = TAR_EXTENSION_MAX_BYTES + 7;
+
+    // PAX `x` whose `size=600` overrides the next member's header size of 0.
+    let record = b"12 size=600\n";
+    let mut pax = raw_header(tar::EntryType::XHeader, "pax", len_u64(record));
+    pax.extend(padded(record));
+    pax.extend(raw_header(tar::EntryType::Regular, "big.bin", 0));
+    pax.extend(padded(&content(600, 3)));
+
+    // GNU sparse member: 512 stored bytes at offset 0, one (empty, last) extension block.
+    let mut header = tar::Header::new_gnu();
+    header.set_path("sparse.bin").unwrap_or_else(|err| panic!("set_path: {err}"));
+    header.set_entry_type(tar::EntryType::GNUSparse);
+    header.set_size(512);
+    header.set_mode(0o644);
+    let gnu = header.as_gnu_mut().unwrap_or_else(|| panic!("a new_gnu header is GNU"));
+    gnu.sparse[0].set_offset(0);
+    gnu.sparse[0].set_length(512);
+    gnu.set_real_size(512);
+    gnu.set_is_extended(true);
+    header.set_cksum();
+    let mut sparse = header.as_bytes().to_vec();
+    sparse.extend(tar::GnuExtSparseHeader::new().as_bytes());
+    sparse.extend(content(512, 4));
+
+    for (label, prefix) in [("pax", pax), ("sparse", sparse)] {
+        let mut plain = prefix.clone();
+        plain.extend(tar_with_extension(tar::EntryType::GNULongName, over, b""));
+        let mut archive = TarArchive::new(TarExtensionGuard::new(plain.as_slice(), TAR_EXTENSION_MAX_BYTES));
+        let mut entries = archive.entries().unwrap_or_else(|err| panic!("{label}: {err}"));
+        let first = entries.next().unwrap_or_else(|| panic!("{label}: no member")).unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(first.size(), if label == "pax" { 600 } else { 512 }, "{label}: the tar crate read the same member");
+        drop(first);
+        let second = entries.next().unwrap_or_else(|| panic!("{label}: no second member")).unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(second.path().unwrap_or_else(|err| panic!("{err}")).to_string_lossy(), "first.txt", "{label}");
+        drop(second);
+        let refused = entries.next().unwrap_or_else(|| panic!("{label}: the stream ended early"));
+        let error = refused.err().unwrap_or_else(|| panic!("{label}: the oversized long name passed"));
+        let refusal = error.get_ref().and_then(|inner| inner.downcast_ref::<TarExtensionTooLarge>());
+        assert_eq!(refusal, Some(&TarExtensionTooLarge { kind: TarExtensionKind::GnuLongName, size: over, limit: TAR_EXTENSION_MAX_BYTES }), "{label}");
+
+        // The same prefix without the oversized header reads to the end with the guard in place.
+        let mut plain = prefix;
+        plain.extend([0_u8; 1024]);
+        let mut archive = TarArchive::new(TarExtensionGuard::new(plain.as_slice(), TAR_EXTENSION_MAX_BYTES));
+        let count = archive.entries().unwrap_or_else(|err| panic!("{err}")).inspect(|entry| {
+            if let Err(err) = entry {
+                panic!("{label}: {err}");
+            }
+        }).count();
+        assert_eq!(count, 1, "{label}");
+    }
+}
+
+#[test]
+fn a_small_guard_limit_refuses_a_builder_long_name() {
+    let deep = format!("{}/lib.so", "d".repeat(150));
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(1);
+    header.set_mode(0o644);
+    builder.append_data(&mut header, &deep, b"x".as_slice()).unwrap_or_else(|err| panic!("entry: {err}"));
+    let plain = builder.into_inner().unwrap_or_else(|err| panic!("finish tar: {err}"));
+    let mut archive = TarArchive::new(TarExtensionGuard::new(plain.as_slice(), 100));
+    let error = archive.entries().unwrap_or_else(|err| panic!("{err}")).next().and_then(Result::err).unwrap_or_else(|| panic!("a 158-byte long name passed a 100-byte limit"));
+    let refusal = error.get_ref().and_then(|inner| inner.downcast_ref::<TarExtensionTooLarge>());
+    assert!(matches!(refusal, Some(TarExtensionTooLarge { kind: TarExtensionKind::GnuLongName, limit: 100, .. })), "{error}");
 }

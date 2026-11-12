@@ -31,6 +31,41 @@ Notes:
 Extracted verbatim from `panel.rs`. Methods are `pub(super)` so sibling child
 modules under `panel/` can call them. `use super::*;` pulls in the parent
 module's types and imports.
+
+More contracts:
+- THE FONT LIST IS LOADED IN THE BACKGROUND, ALWAYS: `new` starts with an EMPTY list (plus the
+  synthetic entries, whose bytes are `'static`), an empty group list and the "loading" status line;
+  `TypingTopPanelState::default` starts ONE load for both panels (`spawn_shared_font_reload`, one
+  `FontReloadResult` cloned under each panel's token, so a later per-panel reload still supersedes it
+  for that panel). The empty list is a supported state everywhere; `poll_font_reload_results` makes the
+  INITIAL selection (the first of the user's OWN fonts, the bundled entry only when there is none; never
+  a synthetic entry, `FontEntry::is_panel_synthetic`) because `active_font_identity` is `None` until then
+  ("nothing to restore", not a missing font). The FIRST list only SEEDS the profile memory
+  (`sync_current_font_profile_memory`), it does not apply the font's persisted default (opening a panel
+  is not re-selecting a font). Under `#[cfg(test)]` the reloads spawn nothing and the fonts dir is
+  INJECTED per thread (`set_test_fonts_dir`, default a non-existent path); tests wanting real fonts copy
+  fixtures into a temp dir (`constructing_a_panel_reads_no_font_file` pins that `new` reads none).
+- SELECTION KEY: `current_font_identity` / `font_identity_name_by_idx` return the identity;
+  `active_font_identity` stores it; `find_font_idx_by_identity` (identity only, case-insensitive) resolves
+  it. After a reload the selection is restored BY IDENTITY; a gone identity enters `missing_font` (never a
+  positional guess). A FAILED RESTORE KEEPS LOOKING: `active_font_identity` is re-anchored only when the
+  reload FOUND it, so the reload after the user puts the font back restores it; the profile memory is
+  touched only on a successful restore, which also clears `missing_font`.
+- ONE LEGACY DOOR, A NAME ALWAYS BEATS A PATH: `match_font_by_legacy_reference(path, names)` is the ONLY
+  routine a file path may enter (`ui_helpers::font_matches_path` is reachable from nowhere else); it
+  tries every stored NAME first and reports `LegacyFontMatch::ByName` or `PathOnly`. SELECTION accepts
+  `ByName` only (`create_apply::select_font_by_legacy_reference`, whose names come from
+  `text_params_schema::legacy_font_name_candidates`, and `create_presets::apply_preset_by_name`): a
+  path-only match becomes `missing_font` plus a warning naming the font now at that path (the selection
+  half of the codec's safety rule D). RE-KEYING may accept `PathOnly`, ranked last (a legacy profile key
+  WAS a path and has no name to compete with).
+- PROFILE-KEY CONVERSION IS DETERMINISTIC (`font_profiles_keyed_by_identity`): several keys naming one
+  font are ranked by key FORM — exact identity, identity up to case, legacy NAME, legacy PATH — with a
+  lexicographic tie-break, the displaced profile logged; every resolving key is rewritten to the
+  identity's own spelling; an unresolved key is kept verbatim. A preset's profile map is re-keyed IN
+  MEMORY on load.
+- For an identity in the reserved custom namespace `find_font_idx_by_name_forms` stops after the
+  identity pass, so a layer naming an unavailable custom font is `missing_font`, never a user font.
 */
 
 use super::*;

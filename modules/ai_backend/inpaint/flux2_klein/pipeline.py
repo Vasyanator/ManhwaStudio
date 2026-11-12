@@ -26,6 +26,23 @@ Main responsibilities:
   engage at all (`_vae_tiling_engages`, `_emergency_tile_latent_size`).
 
 Notes:
+- Residency comes from the large pool's ledger parts of the pipeline and
+  encoder handles: `not_loaded` / `ram` / `gpu` / `mixed` (a juggled
+  component parked in part, reported, never rounded); `offloaded` stays in the
+  vocabulary but is never answered.
+- `_component_actions` is the AUTHORITY on the buttons and exists only here:
+  the text encoder offers `load` / `unload` only (where it runs is the steps'
+  decision); transformer and VAE (one handle) both offer `load` / `unload`;
+  the transformer offers `to_ram` on the device and `to_gpu` in RAM, never on
+  a `mixed` one; the VAE offers `warmup` on the device and no move. What an
+  action DOES is a manager session in `service._component_action_locked`:
+  `load` loads, places and warms up (steps 0-6) and ends in the steps'
+  between-runs state (the encoder's `load` replaces steps that would drop it
+  at once by (PHASE, KEEP)); `unload` drops the idle handles; `to_ram` is a
+  (PHASE, KEEP) session; `to_gpu` a (MAX, KEEP) session calling
+  `Session.settle()` (the VAE moves with the transformer); `warmup` one 64x64
+  decode. The wire contract is `dev-docs/flux2_component_residency.md` and
+  `ipc/PROTOCOL.md` §5.4.
 - An out-of-memory decode is NOT recovered here: the exception reaches the
   manager's `Session.run_phase`, whose ladder re-plans (spec fallbacks
   `large_model.FALLBACK_VAE_TILING` / `FALLBACK_VAE_TILE_LOWERED`, then the next

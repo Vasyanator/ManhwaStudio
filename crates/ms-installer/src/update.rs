@@ -224,6 +224,7 @@ impl UpdateApp {
                         update_available: is_remote_newer(&local_version, &remote_version),
                         remote_version,
                     });
+                // `Err`: the window that polls this channel is closed; the check result is moot.
                 let _ = tx.send(result);
             })
         {

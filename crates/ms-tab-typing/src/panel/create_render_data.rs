@@ -18,6 +18,21 @@ Main responsibilities:
 Notes:
 `use super::*;` pulls in the parent module's types and imports. Methods are
 `pub(super)` because `TypingCreatePanelState` is used only inside `panel.rs`.
+
+More contracts:
+- THE OWNERSHIP SPLIT (font-mode layer rule) lives at ONE place, `store_current_font_profile_by_idx`,
+  which passes a `panel::DefaultProfileWrite` to `FontProfileMemory::insert`: while a global preset is
+  applied (`selected_preset_name.is_some()`) an edit updates the SESSION map only (the preset's working
+  set, reaching disk when the preset is saved); without a preset it also updates the font's persisted
+  default (`fonts_data.fonts.<identity>.profile`). Deselecting ("Без пресета") ends the preset context.
+  Applying a PRESET replaces the session map only. For the ad-hoc custom entry it is a no-op (no session
+  profile, never a persisted profile under its shared identity).
+- `sync_current_font_profile_memory` is a legacy-named alias of `local_presets::store_current_params_snapshot`
+  and carries its own removal condition.
+- Writes the schema-2 payload (`build_render_data_json_with_font_recipe`): the font once, by identity,
+  under `font` (+ `font_recipe` for the ad-hoc entry); `resolve_legacy_font_identity` (the legacy door)
+  and `font_post_script_names` (the `identity -> PostScript name per face` snapshot the PSD export job
+  carries; real fonts only — custom faces are named by the export's own pass) serve the tab side.
 */
 
 use super::*;

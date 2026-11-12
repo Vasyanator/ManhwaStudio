@@ -30,6 +30,28 @@ Notes:
 This module is the SINGLE owner of the persisted field names: the writer and the reader
 (startup seed) both go through `to_config_value` / `from_config_value`, so the two can
 never drift. `ms-config` only PLACES the resulting object under `TextTab`. It is GUI-free — the controls live in `create_advanced.rs`.
+
+More contracts:
+- The knobs: `evenness`, `aspect_max`, `hyphen_ratio`, `hyphen_relax_slack`, `quality_floor`,
+  `per_bucket`, `narrow_slots`, `filters_prune`, each with `*_MIN` / `*_MAX` / `*_DEFAULT`.
+  `clamp_to_supported_range` runs at every entry (setter, config decode) and inside `to_search_params`;
+  `NaN` falls back to the field's default.
+- Runtime value: `OnceLock<RwLock<AdvancedFormParams>>` (eight fields do not fit an atomic; the
+  `aspect_max` default is a division), read once per frame while the window is open, written only by
+  the parameter section and the startup seed; a POISONED lock degrades to the defaults and logs once.
+- Persistence: `TextTab.advanced_form_search`, ONE object (`config::TEXT_TAB_ADVANCED_FORM_SEARCH_KEY`),
+  written through `config::update_user_config_file` (takes the document lock itself, reports a malformed
+  `user_config.json` instead of replacing it, wasm-portable). A PARTIAL object is supported (missing or
+  invalid fields keep defaults); the key is absent from `config::user_config_defaults()`.
+- `to_search_params(line_height_units, line_range, width_range)`: `evenness` (`k`) rescales EVERY level
+  of `forms::default_corridor_ladder()` by one law towards / away from the ideal width `T_L`:
+  `interior_lo -> 1 - (1 - lo)*k`, `interior_hi -> 1 + (hi - 1)*k`, `head_lo -> 1 - (1 - head_lo)*k`,
+  `tail_lo` likewise; bit-exact at `k = 1.0` by short-circuit (`1.0 - (1.0 - x)` is not the identity in
+  f32). The multiplicative edge mapping (`head_lo*k`) was measured and rejected (it loosened the edge
+  floors when the user asked for more evenness). `hyphen_ratio` = `HyphenBudget::ratio_strict`;
+  `hyphen_relax_slack` = its `slack_hi`, raised to `slack_lo` when below it (`slack_hi <= slack_lo`
+  means "no relaxation"). The line / width ranges are SEARCH ranges only while `filters_prune` is on.
+  Quality weights and node budgets come from `FormSearchParams::default()`.
 */
 
 use ms_log::runtime_log;

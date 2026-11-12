@@ -14,6 +14,47 @@ Key functions:
 
 Notes:
 A child of `plan.rs`; pure like its parent (no filesystem access).
+
+Split semantics (`PageOpKind::Split`, one page -> N parts along parallel cuts):
+- Part `k` (0 = topmost / leftmost) is a crop of the source page at `[x_k, y_k, w_k, h_k]`
+  becoming a page of exactly that size: a `PlacementMap` with `scale = 1`, `dx = dy = 0`, so the
+  cut rasters (page image re-encoded as PNG, clean overlay, typing mask, trustworthy detection
+  mask) are bit-exact copies; the originals go to the trash. `order[k]` is part `k`'s position
+  among ALL parts, `deleted[k]` drops it. The SURVIVING parts, ranked by `order`, take the
+  consecutive indices `page_idx ..`; every later page shifts by `kept - 1`;
+  `old_to_new[page_idx]` is the first surviving part. Keeping one part is legal (geometrically a
+  crop). Deleting every part, or a `deleted` of the wrong length, is `InvalidOp` (emptying a
+  chapter stays the `Delete` planner's rule). `split_permutation` and `resolve_split_parts`
+  share `validate_split_routing`, so they cannot disagree.
+- A DELETED part is a `Delete` of that part: `part_new_idx` returns `None`, the engine-wide
+  signal "nothing of this part becomes a page" — no raster staged, no detection document, its
+  bubbles / `text_info` entries / layer records archived (overlay PNGs and `*_layout.png`
+  companions, PNGs only they reference: trashed), a page-crop link into it removed; the plan
+  warns what was dropped. Nothing routed to a deleted part is re-homed; every fallback points
+  at `first_kept_part` / `first_kept_new_idx`, never part 0 or the source index.
+- Every LAYER moves WHOLE (never cut) to ONE part, mapped through it, and may hang off the new
+  page's edge. Exact-area rule: the part holding the largest share of the on-page AREA wins; an
+  exact tie goes to the top (horizontal cuts) or left (vertical) part. The footprint is a real
+  polygon clipped by the cut half-planes (`clip_half_plane`, shoelace `polygon_area`): a `deform`
+  mesh when present (it overrides the transform), measured CELL BY CELL (a folded mesh's
+  self-intersecting ring would cancel in the signed sum), else the four `local_to_world`
+  corners. A TEXT node's size is probed from `rendered_file` at scan time; a failed probe falls
+  back to the transform centre with a warning.
+- Layer PNGs route per tree by `uid -> part` / `file -> new page index` (the 1 -> N fan-out the
+  embedded `ps_p{page:04}_` index cannot express). An unclaimed PNG follows the first surviving
+  part with a warning; one claimed only by deleted-part records is trashed; a surviving claim
+  outranks a deleted one. ONE file claimed by records on DIFFERENT surviving parts is
+  `InvalidOp` (a file moves to one prefix, and `prune_orphan_pngs` prunes by prefix).
+- Manifest: one page entry per part that holds a layer; `z` re-ranked densely per part; a
+  `GroupRec` / `TextGroupRec` spanning parts is DUPLICATED into each (group uids are
+  page-scoped), omitted where no member lands; `layer_idx` is NOT re-based.
+- Bubbles go to the part holding their ANCHOR (a user-fixed rule, image bubbles included). A
+  page-crop bubble whose `crop_page_idx` is the split page keeps its link: remapped to the part
+  holding the majority of `crop_rect`, renormalized and clamped into `[0, 1]` (a real trim is
+  warned); a crop of a deleted part loses the link.
+- Legacy `text_info.json` routes by its deform mesh's cell area, else its decoded centre (the
+  document does not record the overlay's extent; in a v3 chapter the authoritative `layers.json`
+  node is judged by the exact-area rule). Detection: see `plan/detection.rs`.
 */
 
 use super::{PlacementMap, SplitGeometry, SplitTreeRouting};

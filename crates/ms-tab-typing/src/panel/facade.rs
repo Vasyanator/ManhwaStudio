@@ -23,6 +23,29 @@ Method visibility was escalated one level because the impl moved a directory
 deeper: the former `pub(super)` methods are now `pub(crate)` so
 the sibling `tab.rs` can still call them, and the former private methods are now
 `pub(super)`. `use super::*;` pulls in the parent module's types and imports.
+
+More contracts:
+- Coverage cache invalidation: `begin_frame` stores the typesetting language the cached
+  `FontEntry.coverage` was built against in `coverage_language` and, when `text_language()` differs,
+  calls `spawn_font_reload` on both panels (self-healing for any caller of `set_text_language`, the
+  settings selector included).
+- Settings deep link: the font-group combo's `HelpHint` "?" "Перейти" sets
+  `TypingCreatePanelState::pending_settings_link_request` (`ms_config::settings_deep_link::SettingsDeepLink`);
+  `create_state::take_settings_link_request` -> `end_frame` drains both sub-panels into
+  `pending_settings_link` -> `take_settings_link` -> `TypingTabState::take_settings_navigation_request`,
+  which `studio.rs` polls after `typing.draw` (`SettingsTabState::navigate_to`, switch to Settings). The
+  typing side never touches settings state.
+- The edit panel warns when the selected text overlay names a font that is not loaded: it shows the
+  missing name, keeps only the font / group / face selectors enabled and `emit_edit_request` sends
+  nothing until an available font is picked (no silent re-render with a substitute). It also sends
+  nothing for an unconfigured ad-hoc selection.
+- Re-pagination warning expiry (`expire_repaginate_pages_warning`, from `begin_frame`): the section reports
+  whether it drew the block (`TypingRightSectionActions::repaginate_block_drawn`) and a warning the previous
+  frame did not draw is dropped — otherwise selecting a layer (panel -> `EditText`) hid the warning while
+  the flag survived and the next SINGLE click enabled re-pagination. `set_export_context(comic_type,
+  output_base_name)` is pushed every frame from `tab.rs` (like `set_export_default_dir`) and acts only on
+  a comic-type TRANSITION (a transition deliberately overrides a manual toggle).
+- Centering-assist controls of the «Действия» body: see "Centering assist" in `tab/draw_page.rs`.
 */
 
 use super::*;

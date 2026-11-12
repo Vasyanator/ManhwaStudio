@@ -1333,6 +1333,9 @@ mod tests {
         let model = BubblesModel::new_with_staging_probe(Vec::new(), model_dir.join("bubbles.json"), model_dir.join("unsaved_bubbles.json"), SharedCanvasSettings::default(), None, false);
         // No preset store: a test never writes the real `user_config`.
         let translation = TranslationTab::new(TranslationTabState::default(), Arc::new(Mutex::new(model)), &json!({}), None);
+        // A test process: the cleaning tab's engines must neither read (nor quarantine) nor write
+        // the user's settings files, so the latch is armed before the tab starts their loads.
+        ms_tab_cleaning::suppress_settings_persistence_for_tests();
         (translation, CleaningTabState::default())
     }
 

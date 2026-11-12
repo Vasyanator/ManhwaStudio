@@ -25,8 +25,8 @@ A failed probe (for example `pip freeze` not starting) is reported as NOT ready.
 must never claim readiness it could not verify.
 The package requirements come from this crate's `python_deps`, and the two decisions that could drift
 from the repair worker are shared with it as single predicates: `torch::torch_readiness` /
-`installed_torch_is_current` (PyTorch against the recorded choice, `torch/readiness.rs`) and `python_deps::missing_specs_for_readiness` (which softens the strict install
-rule only for interchangeable distributions of the same module).
+`installed_torch_is_current` (PyTorch against the recorded choice, `torch/readiness.rs`) and `python_deps::missing_specs_for_readiness` (the one "missing" view, which
+accepts interchangeable distributions of the same module; the repair installs exactly what it reports).
 */
 
 use std::path::Path;
@@ -168,9 +168,9 @@ pub fn check_environment(root_dir: &Path) -> EnvironmentReadiness {
     };
 
     let required = python_deps::required_dependency_specs(install_type);
-    // Readiness view of "missing": a spec is also satisfied by an interchangeable
-    // distribution of the same module (e.g. any onnxruntime build). Installation keeps
-    // the strict rule; only the question "must we bother the user?" is softened.
+    // The one "missing" view: a spec is also satisfied by an interchangeable distribution of
+    // the same module (e.g. any onnxruntime build). The repair worker installs through the same
+    // filter, so a "not ready" here always names what the repair will install.
     let missing = python_deps::missing_specs_for_readiness(&required, &installed);
     if !missing.is_empty() {
         return EnvironmentReadiness::NotReady(NotReadyReason::MissingPackages(

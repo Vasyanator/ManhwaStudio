@@ -54,6 +54,45 @@ the region — `R == N` here) would silently mis-apply the mask. The real guard 
 `Flux2Transformer2DModel` with this mask and asserts that the text reaches
 exactly the inside tokens.
 
+The mask contract (opt-in, default `False`):
+- ONE additive `(S, S)` mask per run, passed as the pipeline's
+  `attention_kwargs={"attention_mask": M}`; diffusers forwards it to every
+  double- and single-stream attention of the conditional AND the
+  unconditional pass.
+- "Inside" is the 16 px token grid of the latent (client-dilated) mask the
+  pipeline receives as `mask_image`; one token wider than the pipeline's own
+  bilinear latent mask, so the text reaches the partially masked band too.
+- Blocked: image queries outside the mask -> text keys, and text queries ->
+  outside image keys, for the noisy tokens, the clean copy AND a
+  region-aligned reference. A reference of another token grid stays fully
+  open to the text (one log line per run); the service accepts only
+  region-sized references, so a run always takes the aligned branch. Open:
+  text <-> text, text <-> inside tokens, every image <-> image pair. Every row
+  keeps an open key; the blocked value is `finfo(dtype).min`, not `-inf`, so
+  no row can turn into `NaN`.
+- `L` is read from the real `prompt_embeds`, padding included (the pipeline
+  never hands the tokenizer's mask to the transformer, and padding states
+  carry prompt content); `R` comes from the reference's own size. A negative
+  embedding of another length, or a mask with no inside token, is a
+  `ValueError`, never a silently unmasked or fully blocked run.
+- The mask lives for the denoise only: diffusers keeps
+  `pipe._attention_kwargs` after the call, so `service._denoise` clears it in
+  a `finally`; it never survives into the VAE decode, a failed denoise or an
+  idle pipeline.
+- It is in the transformer's dtype (SDPA wants an additive mask to match the
+  queries), on the transformer's compute device, and a `(S, S)` VIEW of a
+  buffer whose rows are padded to a multiple of 8: SDPA's memory-efficient
+  kernel otherwise copies an unaligned mask on EVERY attention call
+  (measured: 281 MB vs 136 MB extra peak at S = 8706). A mask also rules out
+  the flash kernel; attention runs ~1.5x slower.
+- Not removable: second-order leakage through image <-> image attention in
+  later layers; its pixels are discarded by the latent blend and the
+  composite anyway.
+- The effective value is answered as the top-level `text_attention_in_mask`,
+  deliberately NOT in `applied`: the client persists `applied` into the
+  user's settings, and a `whole_region` run must not switch the user's choice
+  off for good.
+
 numpy is needed by the planning helpers; torch is imported lazily inside
 `build_text_attention_mask` only, so planning and the memory arithmetic are
 importable (and testable) without torch.

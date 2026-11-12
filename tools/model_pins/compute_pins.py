@@ -30,6 +30,8 @@ Source kinds (``sources.json``, see ``MODULE_README.md`` for the schema):
                    the main-repository size manifest; downloads nothing. Optional ``paths`` /
                    ``allow_patterns`` select as for ``hf_repo``.
     ``url_manifest`` a Surya-style directory: ``<base>/manifest.json`` plus its ``files`` list.
+    ``"gated": true`` on an ``hf_repo`` / ``hf_tree_sizes`` source: the repository needs a Hugging
+                   Face token in the ``HF_TOKEN`` environment variable (refused up front without).
     GitHub release URLs are additionally cross-checked against the release API's asset
     ``size`` / ``digest`` (``digest`` is null for older assets; that is recorded, not an error).
 
@@ -47,6 +49,8 @@ Network contract (PROJECT_RULES "Network downloads"):
     ``416`` whose total disagrees). ``urllib`` has one socket timeout, used for connect and read.
 
 Security notes:
+    The ``HF_TOKEN`` value is never logged or written; it is sent only over https to exactly
+    ``huggingface.co`` and is not carried onto a redirect.
     Downloaded files are untrusted data: this tool only hashes them and reads zip member bytes.
     It never executes, imports or unpickles them. Remote-supplied relative paths (HF tree, Surya
     manifest) are validated so they cannot escape the scratch directory. The scratch directory
@@ -63,6 +67,7 @@ import hashlib
 import http.client
 import json
 import logging
+import os
 import re
 import socket
 import sys
@@ -71,7 +76,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -82,6 +87,10 @@ log = logging.getLogger("compute_pins")
 #: Repository root (this file lives at ``tools/model_pins/``).
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HF_ENDPOINT = "https://huggingface.co"
+#: The only host a Hugging Face token is ever sent to (over https).
+HF_TOKEN_HOST = "huggingface.co"
+#: Environment variable holding the Hugging Face token for gated repositories.
+HF_TOKEN_ENV = "HF_TOKEN"
 GITHUB_API = "https://api.github.com"
 DRIVE_URL = "https://drive.usercontent.google.com/download?id={file_id}&export=download"
 USER_AGENT = "ManhwaStudio-model-pins/1"
@@ -161,11 +170,16 @@ class RetryPolicy:
 
 @dataclass
 class Net:
-    """Injected network side: the opener, the sleep and the retry policy."""
+    """Injected network side: the opener, the sleep, the retry policy and the HF token.
+
+    ``hf_token`` (``None`` = none) is sent only to ``HF_TOKEN_HOST`` over https and never on a
+    redirect (``open_url``); it is excluded from ``repr`` so no log line can carry it.
+    """
 
     opener: Opener
     sleep: Callable[[float], None] = time.sleep
     policy: RetryPolicy = field(default_factory=RetryPolicy)
+    hf_token: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -200,9 +214,28 @@ def _retry_after(headers: Any) -> float | None:
         return None
 
 
+def is_hf_token_url(url: str) -> bool:
+    """True when ``url`` is an https URL on exactly ``HF_TOKEN_HOST`` (no other host, no subdomain)."""
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme == "https" and parts.hostname == HF_TOKEN_HOST
+
+
+def read_hf_token(environ: Mapping[str, str]) -> str | None:
+    """The token from ``environ[HF_TOKEN_ENV]``, stripped; ``None`` when unset or blank."""
+    value = environ.get(HF_TOKEN_ENV, "").strip()
+    return value or None
+
+
 def open_url(net: Net, url: str, headers: dict[str, str] | None = None) -> Response:
-    """Open ``url``, classifying failures into ``TransientError`` / ``HttpStatusError``."""
+    """Open ``url``, classifying failures into ``TransientError`` / ``HttpStatusError``.
+
+    ``net.hf_token`` is attached only for ``is_hf_token_url`` URLs, as an unredirected header:
+    ``urllib`` copies ordinary headers onto a redirect, and Hugging Face redirects file
+    downloads to CDN hosts (whose signed URLs need no token).
+    """
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    if net.hf_token is not None and is_hf_token_url(url):
+        request.add_unredirected_header("Authorization", f"Bearer {net.hf_token}")
     try:
         return net.opener(request, TIMEOUT_S)
     except urllib.error.HTTPError as exc:
@@ -638,7 +671,21 @@ def _listing_row(url: str, entry: dict[str, Any], lfs: dict[str, Any]) -> dict[s
     return {"path": entry["path"], "url": url, "size": size, "sha256": sha256, "checks": {"tree_lfs_sha256_match": "listing"}}
 
 
+def require_token_for_gated(ctx: Context, source: dict[str, Any]) -> None:
+    """Refuse a ``"gated": true`` source when no Hugging Face token is configured.
+
+    Without it every request of the source would fail with 401/403; the ``PinError`` says how
+    to provide the token instead.
+    """
+    if source.get("gated") is True and ctx.net.hf_token is None:
+        raise PinError(
+            f"{source['id']}: {source.get('repo')} is a gated Hugging Face repository; set {HF_TOKEN_ENV} "
+            "to a token of an account that accepted the model's terms"
+        )
+
+
 def _hf_source(ctx: Context, source: dict[str, Any]) -> dict[str, Any]:
+    require_token_for_gated(ctx, source)
     repo = source["repo"]
     revision = source.get("revision", "main")
     commit = _hf_commit(ctx, repo, revision)
@@ -675,6 +722,7 @@ def _hf_source(ctx: Context, source: dict[str, Any]) -> dict[str, Any]:
 
 def _hf_tree_sizes_source(ctx: Context, source: dict[str, Any]) -> dict[str, Any]:
     """``{path: size}`` of a repository at a resolved commit, from the listing alone."""
+    require_token_for_gated(ctx, source)
     repo = source["repo"]
     revision = source.get("revision", "main")
     commit = _hf_commit(ctx, repo, revision)
@@ -857,7 +905,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         sources = [s for s in sources if s["id"] in set(args.only)]
     scratch.mkdir(parents=True, exist_ok=True)
-    ctx = Context(net=Net(opener=default_opener()), scratch=scratch)
+    hf_token = read_hf_token(os.environ)
+    if hf_token is not None:
+        # The value itself is never logged.
+        log.info("%s is set; it is sent to %s only", HF_TOKEN_ENV, HF_TOKEN_HOST)
+    ctx = Context(net=Net(opener=default_opener(), hf_token=hf_token), scratch=scratch)
     results = run(sources, ctx, args.out, args.snippets)
     if args.snippets is None:
         sys.stdout.write(render_snippets(results))

@@ -3260,7 +3260,7 @@ fn export_overlay_snapshot_is_empty_before_residency_and_populated_after() {
     // EMPTY snapshot for the page → text silently dropped from PNG/PSD. After the residency pass /
     // whole-project preload materializes the page, the SAME snapshot builder includes its text. This
     // is the deterministic core of the fix; the async export dispatch itself (thread + egui ctx) is
-    // GUI-coupled and exercised only through the live drive point (documented in MODULE_README).
+    // GUI-coupled and exercised only through the live drive point (documented in the `tab/doc_layers.rs` header).
     use ms_models::layer_model::layer_doc::LayerDoc;
     use ms_models::layer_model::persist;
     use std::collections::HashMap;

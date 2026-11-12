@@ -273,8 +273,11 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
   bundle. Every refusal first, across all its specs: the busy guard of each spec and, in a `Shared`
   directory, the `external-member:<final path>` key of each of its zip-member files (one attempt
   each, a set, held to the end; `Busy` touches nothing); the link check; the before-delete hook, once
-  for the bundle (`Unload` touches nothing). Then per spec: tombstone; marker; staging; files in
-  reverse catalog order; with no failure the Exclusive tombstone, then empty directories by
+  for the bundle (`Unload` touches nothing). Then per spec: tombstone; in an Exclusive directory
+  the files an older pin recorded that the current list does not name (completion marker of any
+  pin, `previous_marker.json`, `abandoned_files.json`; never a path another spec lists; Shared:
+  none, a sibling may own them); marker and staging (kept when such a file failed, so its record
+  survives for `delete_leftovers` and a re-run); files in reverse catalog order; with no failure the Exclusive tombstone, then empty directories by
   `remove_dir` only. An I/O failure stops at that spec: the earlier ones stay deleted
   (`BundleDelete::report`), the later ones untouched, a re-run finishes. Never
   `remove_dir_all` of a model directory; only the spec's own staging goes that way. A failed file
@@ -335,8 +338,10 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
   directory, under a busy key per model shared with the download. A stopped download of a model
   that was never installed goes by the same call, naming the file it would have become.
 - waifu2x delete: the busy key shared with `install`, the link check (root included, down to the
-  model folder), the hook, the `active` marker, then `gen-<pin>/` only. Never the root, never
-  `.download/`, never another generation. `install` waits for that key, `delete` refuses it. The
+  model folder, and `.download/`), the hook (only when something is installed), the `active`
+  marker, then `gen-<pin>/`, last the package's download staging `.download/` (a stopped
+  download's `.part`: every store's delete removes its staged bytes). Never the root, never
+  another generation. `install` waits for that key, `delete` refuses it. The
   hook reaches the launcher's runtime through `ms-model-store`: a run refuses the delete, and an idle
   library is unloaded before the marker goes. A library that a run loaded after that, on Windows,
   comes back as `InUse`; the marker is already gone then, so the package reads missing and the same

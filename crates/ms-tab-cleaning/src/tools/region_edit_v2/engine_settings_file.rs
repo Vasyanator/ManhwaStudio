@@ -22,23 +22,42 @@ Main responsibilities:
   never while blocked, only after `SETTINGS_SAVE_DEBOUNCE` (700 ms) without a change (detected
   by value), a failed write restores `dirty` and retries after 2 s doubling to 60 s, and the
   GUI is woken per `wake_after` (`SettingsSaver`, `save_retry_delay`);
+- take an engine's settings-load answer (`take_settings_load`): non-blocking every frame, and at
+  teardown waiting (bounded, `teardown_load_wait`) for a load still in flight while an edit is
+  owed, so an edit made before the load landed goes through the engine's edit-wins rule and is
+  flushed instead of being dropped by a saver that refuses to write before the load (the wait is
+  at most 5 s; a load that does not answer leaves the edit unwritten, logged, because the file
+  was never read); the post-process store takes its load the same way;
 - flush the value still owed at teardown SYNCHRONOUSLY on the studio's teardown worker
-  (`SettingsSaver::flush_blocking`, reached through `AiEngine::flush_settings_blocking`), so an
+  (`SettingsSaver::flush_blocking`, reached through `AiEngine::flush_settings_blocking`,
+  `CleaningTool::flush_settings_blocking` and the tab's
+  `StudioTab::flush_debounced_stores_blocking`; it waits at most 5 s for a write in flight), so an
   edit of the last 0.7 s survives an immediate process exit;
+- own the ONE test-process latch of the cleaning crate's user data
+  (`user_data_suppressed_by_tests`: `cfg!(test)` OR the sticky latch armed by
+  `suppress_settings_files_for_tests`): a test process neither reads (nor quarantines) nor
+  writes the settings files, and the engines build no model-download controller (whose
+  automatic adoption would mark real model files). Every real-path settings loader and writer of
+  the crate asks it. The crate root re-exports the arming door as
+  `suppress_settings_persistence_for_tests` behind `test-support`; another crate's test that
+  builds `CleaningTabState` arms it first;
 - as a last resort, flush a value still owed when the saver is dropped without that call, on a
   detached worker that first waits for the write in flight (`impl Drop for SettingsSaver`).
 
 Key structures:
-- `SettingsProblem`, `SettingsFileRead`, `SettingsWriteError`, `SettingsSaver`, `SaveGate`
+- `SettingsProblem`, `SettingsFileRead`, `SettingsWriteError`, `SettingsSaver`, `SaveGate`,
+  `SettingsLoadAnswer`
 
 Key functions:
 - `read_settings_file()`, `malformed_aside_path()`, `write_settings_json()`, `unix_now_secs()`,
-  `save_retry_delay()`, `SettingsSaver::{poll, wake_after, flush_blocking}`
+  `save_retry_delay()`, `SettingsSaver::{poll, wake_after, flush_blocking}`,
+  `take_settings_load()`, `teardown_load_wait()`, `user_data_suppressed_by_tests()`,
+  `suppress_settings_files_for_tests()`
 
 Notes:
 Every function that touches the disk runs on a worker thread (`ms_thread::spawn` in the engine,
-in `SettingsSaver::poll` or in its `Drop`, or the studio teardown worker for `flush_blocking`);
-nothing here blocks the GUI thread. The save gate itself is
+in `SettingsSaver::poll` or in its `Drop`, or the studio teardown worker for `flush_blocking`
+and a waiting `take_settings_load`); nothing here blocks the GUI thread. The save gate itself is
 `region_edit_v2::engine_settings::settings_save_due`, shared by every hosted engine.
 */
 
@@ -48,6 +67,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use web_time::{Duration, Instant};
 
@@ -230,6 +250,104 @@ pub(in crate::tools) fn write_settings_json<T: Serialize>(path: &Path, document:
     let raw = serde_json::to_string_pretty(document).map_err(SettingsWriteError::Serialize)?;
     let options = ms_atomic_file::AtomicWriteOptions { unique_temp: true, ..ms_atomic_file::AtomicWriteOptions::new(ms_atomic_file::Durability::Contents) };
     ms_atomic_file::write_atomic_with(path, raw.as_bytes(), &options).map_err(|err| SettingsWriteError::Write(err.into()))
+}
+
+/// `true` once this process has been identified as a TEST process; never cleared.
+///
+/// Why a runtime latch and not `cfg!(test)` alone: `cfg!(test)` holds only while THIS crate is
+/// its own test target. Another crate's test binary that builds the cleaning tab (the app's:
+/// `CleaningTabState::default()` builds every hosted engine, and each starts its settings load)
+/// links this crate as a plain dependency, where `cfg!(test)` is false, and its loads would read
+/// — and quarantine, i.e. MOVE — the developer's real settings files and its saves write them. A
+/// `test-support` feature gate on the I/O itself would not do either (`cargo build
+/// --all-targets` unifies dev-dependency features into the runnable binary), so the feature only
+/// exposes the door ([`suppress_settings_files_for_tests`]) and the door arms this latch at
+/// runtime. The pattern of `ms-tab-typing/src/panel/font_settings_store.rs`.
+static TEST_PROCESS_LATCH: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as a test process: from now on no cleaning tool or region-edit engine
+/// reads or writes its settings file in the user's data directory. Sticky. For tests only:
+/// this crate's own and, through the `test-support` feature enabled from a `[dev-dependencies]`
+/// entry, any other crate's test that builds the cleaning tab (re-exported at the crate root as
+/// `suppress_settings_persistence_for_tests`). Call it before the tab is built: a load already
+/// started reads the real file.
+#[cfg(any(test, feature = "test-support"))]
+pub fn suppress_settings_files_for_tests() {
+    TEST_PROCESS_LATCH.store(true, Ordering::Release);
+}
+
+/// Whether this process runs tests, so the user's data the cleaning tab owns or touches must
+/// be left alone: `cfg!(test)` for this crate's own tests, the latch
+/// ([`suppress_settings_files_for_tests`]) for every other crate's.
+///
+/// The ONE answer this crate asks before touching user data from a test-reachable path. Every
+/// engine that downloads through the app's catalog builds NO `OcrModelDownloadController` when
+/// it holds (its automatic adoption would hash and mark the developer's real model files). Every
+/// real-path settings loader and writer asks it too: a loader then
+/// answers what a missing file answers (defaults, no problem, nothing owed) without touching
+/// the disk, and a writer writes nothing and returns `Ok` (the saver reads `Ok` as "nothing
+/// owed any more"). Functions that take an explicit path (`read_settings_file`,
+/// `write_settings_json`, the `*_from` loaders) never ask: tests drive them on temp paths.
+#[must_use]
+pub(in crate::tools) fn user_data_suppressed_by_tests() -> bool {
+    cfg!(test) || TEST_PROCESS_LATCH.load(Ordering::Acquire)
+}
+
+/// How long a teardown flush waits for a settings load still in flight
+/// ([`teardown_load_wait`]). A load reads one small JSON file and lands in milliseconds; the
+/// bound only keeps a hung disk from stalling the whole teardown.
+pub(in crate::tools) const SETTINGS_LOAD_TEARDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// The wait a teardown flush passes to [`take_settings_load`]: [`SETTINGS_LOAD_TEARDOWN_WAIT`]
+/// while an edit is owed (`dirty`), none otherwise.
+///
+/// Why the teardown must wait: the saver writes nothing before the load landed (it could
+/// overwrite a file whose contents, or whose damage, are not known yet), so an edit made before
+/// the load landed is lost at teardown unless the load is taken first. With nothing owed there
+/// is nothing to protect, and the teardown does not wait.
+#[must_use]
+pub(in crate::tools) fn teardown_load_wait(dirty: bool) -> Option<Duration> {
+    dirty.then_some(SETTINGS_LOAD_TEARDOWN_WAIT)
+}
+
+/// What a settings load channel answered when it was asked ([`take_settings_load`]).
+#[derive(Debug)]
+pub(in crate::tools) enum SettingsLoadAnswer<D> {
+    /// The load has not answered (yet, or within the wait): the caller keeps its channel.
+    Pending,
+    /// The load answered with this document.
+    Landed(D),
+    /// The loader ended without answering (it panicked or was dropped).
+    Lost,
+}
+
+/// Takes the answer of an engine's settings load from `rx`: without blocking when `wait` is
+/// `None` (every frame's poll), or blocking at most `wait` (the teardown flush, with
+/// [`teardown_load_wait`]; never on the GUI thread). A wait that ends without an answer is
+/// logged under `log_label` and answers [`SettingsLoadAnswer::Pending`]: the edit owed then
+/// stays unwritten, because the file it would replace was never read.
+///
+/// The ONE place that decides how a load is taken; what a landed document means (the
+/// edit-wins rule, a problem, a save block) stays with the engine that owns the document.
+pub(in crate::tools) fn take_settings_load<D>(rx: &Receiver<D>, wait: Option<Duration>, log_label: &str) -> SettingsLoadAnswer<D> {
+    match wait {
+        None => match rx.try_recv() {
+            Ok(document) => SettingsLoadAnswer::Landed(document),
+            Err(TryRecvError::Empty) => SettingsLoadAnswer::Pending,
+            Err(TryRecvError::Disconnected) => SettingsLoadAnswer::Lost,
+        },
+        Some(wait) => match rx.recv_timeout(wait) {
+            Ok(document) => SettingsLoadAnswer::Landed(document),
+            Err(RecvTimeoutError::Disconnected) => SettingsLoadAnswer::Lost,
+            Err(RecvTimeoutError::Timeout) => {
+                ms_log::runtime_log::log_warn(format!(
+                    "[cleaning] the {log_label} settings load did not answer within {} s at teardown; the unsaved edit is not written because the file it would replace was never read",
+                    wait.as_secs()
+                ));
+                SettingsLoadAnswer::Pending
+            }
+        },
+    }
 }
 
 /// How long to wait before retrying the settings write after `failures` consecutive
@@ -646,6 +764,56 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).expect("remove the scratch dir");
+    }
+
+    /// A frame's poll never blocks: nothing yet is `Pending`, an answer is `Landed`, a loader
+    /// that ended without answering is `Lost`.
+    #[test]
+    fn a_poll_takes_the_load_without_blocking() {
+        let (tx, rx) = mpsc::channel::<u32>();
+        assert!(matches!(take_settings_load(&rx, None, "test"), SettingsLoadAnswer::Pending));
+        tx.send(4).expect("the receiver is alive");
+        assert!(matches!(take_settings_load(&rx, None, "test"), SettingsLoadAnswer::Landed(4)));
+        drop(tx);
+        assert!(matches!(take_settings_load(&rx, None, "test"), SettingsLoadAnswer::Lost));
+    }
+
+    /// The teardown wait takes a load that lands AFTER the wait began; a load that never
+    /// answers within the bound stays `Pending` (the edit is then not written over an unread
+    /// file); a lost loader is `Lost` at once.
+    #[test]
+    fn the_teardown_wait_takes_a_late_load_and_is_bounded() {
+        let (tx, rx) = mpsc::channel::<u32>();
+        let late_loader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx.send(9).is_ok()
+        });
+        assert!(matches!(take_settings_load(&rx, teardown_load_wait(true), "test"), SettingsLoadAnswer::Landed(9)));
+        assert!(late_loader.join().expect("the late loader thread ran"));
+
+        let (hung_tx, hung_rx) = mpsc::channel::<u32>();
+        assert!(matches!(take_settings_load(&hung_rx, Some(Duration::from_millis(20)), "test"), SettingsLoadAnswer::Pending));
+        drop(hung_tx);
+        assert!(matches!(take_settings_load(&hung_rx, teardown_load_wait(true), "test"), SettingsLoadAnswer::Lost));
+    }
+
+    /// Only an owed edit makes the teardown wait for the load: with nothing owed there is
+    /// nothing a late load could protect.
+    #[test]
+    fn the_teardown_waits_only_while_an_edit_is_owed() {
+        assert_eq!(teardown_load_wait(true), Some(SETTINGS_LOAD_TEARDOWN_WAIT));
+        assert_eq!(teardown_load_wait(false), None);
+    }
+
+    /// This crate's own tests are a test process without the latch (`cfg!(test)`), and the
+    /// test-only door arms the sticky latch another crate's test binary relies on, where
+    /// `cfg!(test)` is false.
+    #[test]
+    fn a_test_process_never_touches_the_real_settings_files() {
+        assert!(user_data_suppressed_by_tests());
+        suppress_settings_files_for_tests();
+        assert!(TEST_PROCESS_LATCH.load(Ordering::Acquire));
+        assert!(user_data_suppressed_by_tests());
     }
 
     /// Polls `saver` at `now` until its write in flight answered (bounded).

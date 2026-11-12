@@ -17,7 +17,7 @@ chapter id and the page file names, and one page URL is `{node}/data/{id}/{name}
 URLs are rejected: resolving a chapter list is out of scope for the quick downloader.
 */
 
-use super::super::http::fetch_json_with_headers;
+use super::super::http::{HttpSession, fetch_json_with_headers};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::path_segment_after;
 use serde_json::Value;
@@ -32,7 +32,7 @@ const WEEBDEX_API_ORIGIN: &str = "https://api.weebdex.org";
 /// # Errors
 /// Returns `QuickDownloadError` when the URL carries no chapter id, when the API request
 /// fails, or when the chapter payload yields no page URLs.
-pub(crate) fn weebdex_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn weebdex_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let chapter_id = weebdex_chapter_id(url).ok_or_else(|| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.invalid_url_error").to_string(),
         log_message: format!("weebdex url '{url}' has no '/chapter/<id>' segment"),
@@ -40,6 +40,7 @@ pub(crate) fn weebdex_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadE
     let api_url = format!("{WEEBDEX_API_ORIGIN}/chapter/{chapter_id}");
     let referer = format!("{WEEBDEX_SITE_ORIGIN}/");
     let json = fetch_json_with_headers(
+        http,
         &api_url,
         &[
             ("Referer", referer.as_str()),

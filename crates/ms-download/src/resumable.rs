@@ -16,6 +16,11 @@ Key items:
   until the whole file is staged and fsynced; the caller verifies and publishes it.
 - `sleep_cancellable()` (crate-internal): the sliced, cancel-polling wait shared by the
   in-memory fetch and the busy wait.
+- `AbortHandle`, `RangeFetcher::abort_handle`, `with_cancel_watch()` (crate-internal): the
+  cancel watch of every entry point. A watcher thread polls the cancel flag every
+  `CANCEL_POLL` and aborts the fetcher's agent (`ureq::Agent::shutdown`), so a blocked header
+  or body read ends at once instead of after the 60 s read timeout; the engine then reports
+  `Cancelled` (a failure seen while the flag is set is never retried), keeping the `.part`.
 
 Notes:
 - Size rule: a pinned size (`PartRequest::expected_size`) is authoritative. Without one the
@@ -160,6 +165,89 @@ pub trait RangeFetcher {
     /// A classified [`FetchError`] for any transport or status failure;
     /// `RangeNotSatisfiable` only for `offset > 0`.
     fn fetch(&self, url: &str, offset: u64) -> Result<FetchResponse, FetchError>;
+
+    /// A handle that interrupts every request of this fetcher in flight, including a blocked
+    /// header or body read, and makes every later request fail. The engines' cancel watch
+    /// ([`with_cancel_watch`]) uses it, so a cancel ends a stalled read within
+    /// [`CANCEL_POLL`] instead of waiting out the read timeout. `None` (the default) means the
+    /// cancel is only seen between reads, which is enough for an in-memory fetcher. An adapter
+    /// that wraps another fetcher MUST forward its inner fetcher's handle.
+    fn abort_handle(&self) -> Option<AbortHandle> {
+        None
+    }
+}
+
+/// Interrupts the requests of one fetcher (see [`RangeFetcher::abort_handle`]). Final: the
+/// fetcher refuses every request afterwards, so a fetcher serves one job with one cancel flag.
+#[derive(Clone)]
+pub struct AbortHandle {
+    agent: ureq::Agent,
+}
+
+impl std::fmt::Debug for AbortHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AbortHandle")
+    }
+}
+
+impl AbortHandle {
+    /// Closes every connection of the fetcher's agent (`ureq::Agent::shutdown`): a blocked read
+    /// fails at once with an I/O error. A name lookup or TCP connect already running ends at its
+    /// own timeout. Non-blocking, idempotent.
+    pub fn abort(&self) {
+        self.agent.clone().shutdown();
+    }
+}
+
+/// How often the cancel watch polls the cancel flag.
+pub const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// Sets `done` and wakes the watcher thread when dropped, so the watch ends even if the
+/// watched work panics (the scope would otherwise wait for the watcher forever).
+struct WatchEnd<'a> {
+    done: &'a AtomicBool,
+    watcher: Option<std::thread::Thread>,
+}
+
+impl Drop for WatchEnd<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(watcher) = &self.watcher {
+            watcher.unpark();
+        }
+    }
+}
+
+/// Runs `work` (one download operation on `fetcher`) while a watcher thread polls `cancel`
+/// every [`CANCEL_POLL`] and, once it is set, aborts the fetcher's requests through its
+/// [`AbortHandle`], so a read blocked on a stalled server fails at once. The operation then sees
+/// the flag and returns `Cancelled` (its own rule: a failure while the flag is set is the cancel,
+/// never a transient one). Without a handle, `work` just runs. The watcher ends with `work`.
+/// If no thread can be started, that is logged and `work` runs with the between-reads cancel only.
+pub(crate) fn with_cancel_watch<T>(fetcher: &dyn RangeFetcher, cancel: &AtomicBool, work: impl FnOnce() -> T) -> T {
+    let Some(handle) = fetcher.abort_handle() else { return work() };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let done_ref = &done;
+        let spawned = std::thread::Builder::new().name("ms-download-cancel".to_owned()).spawn_scoped(scope, move || {
+            while !done_ref.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Relaxed) {
+                    handle.abort();
+                    return;
+                }
+                std::thread::park_timeout(CANCEL_POLL);
+            }
+        });
+        let watcher = match spawned {
+            Ok(watcher) => Some(watcher.thread().clone()),
+            Err(err) => {
+                ms_log::runtime_log::log_warn(format!("[download] cannot start the cancel watcher, cancel is seen between reads only: {err}"));
+                None
+            }
+        };
+        let _end = WatchEnd { done: &done, watcher };
+        work()
+    })
 }
 
 /// Retry schedule for transient failures, with the backoff sleep injected so tests never
@@ -261,7 +349,8 @@ pub struct ResumableFetch<'a> {
     pub fetcher: &'a dyn RangeFetcher,
     /// Schedule of transient-failure retries.
     pub retry: &'a RetryPolicy<'a>,
-    /// Polled before every request, after every read and every `wait_slice` of a backoff.
+    /// Polled before every request, after every read and every `wait_slice` of a backoff, and by
+    /// the cancel watch, which interrupts a blocked read (see [`with_cancel_watch`]).
     pub cancel: &'a AtomicBool,
     /// Log prefix, e.g. `[external-models]`.
     pub log_tag: &'a str,
@@ -323,6 +412,16 @@ impl ResumableFetch<'_> {
     pub fn fetch_part(
         &self,
         request: &PartRequest<'_>,
+        hasher: Option<&mut sha2::Sha256>,
+        progress: &mut dyn FnMut(StreamEvent),
+    ) -> Result<u64, StreamError> {
+        with_cancel_watch(self.fetcher, self.cancel, || self.fetch_part_watched(request, hasher, progress))
+    }
+
+    /// The body of [`Self::fetch_part`], run under the cancel watch.
+    fn fetch_part_watched(
+        &self,
+        request: &PartRequest<'_>,
         mut hasher: Option<&mut sha2::Sha256>,
         progress: &mut dyn FnMut(StreamEvent),
     ) -> Result<u64, StreamError> {
@@ -336,7 +435,16 @@ impl ResumableFetch<'_> {
         let mut failures = 0_u32;
         loop {
             let before = state.written;
-            let (detail, retry_after) = match self.attempt(request, &mut state, hasher.as_deref_mut(), progress) {
+            let outcome = self.attempt(request, &mut state, hasher.as_deref_mut(), progress);
+            // A request or read that failed while the flag is set was ended by the cancel watch
+            // (or merely raced it): that is the cancel, never a transient failure or a protocol
+            // error, and the `.part` is kept. ureq's shutdown may also wake a read with EOF: with
+            // a known size that is `EndedEarly`, without one the "no size announced" `Http`
+            // failure, so both are covered here; `Complete` needs every byte of the size.
+            if self.cancel.load(Ordering::Relaxed) && matches!(outcome, Ok(AttemptEnd::EndedEarly) | Err(AttemptError::Transient { .. } | AttemptError::Fatal(StreamError::Http { .. }))) {
+                return Err(StreamError::Cancelled);
+            }
+            let (detail, retry_after) = match outcome {
                 Ok(AttemptEnd::Complete) => return Ok(state.written),
                 Ok(AttemptEnd::Restarted) => continue,
                 Ok(AttemptEnd::EndedEarly) => {
@@ -640,6 +748,10 @@ const MAX_REDIRECTS: usize = 5;
 /// downgrade is a permanent, logged failure), `Authorization` only on the first request and on
 /// hops of the first request's own origin ([`bearer_allowed`]), every other header (`Range`,
 /// `Accept-Encoding`, the configured extras) on every hop.
+///
+/// Its [`AbortHandle`] shuts the agent down for good, so one fetcher serves one job under one
+/// cancel flag (every caller builds one per job); within the job, its requests share the
+/// agent's connection pool.
 pub struct UreqFetcher {
     agent: ureq::Agent,
     /// Access token (e.g. the Hugging Face token); sent as a bearer header to the first hop and
@@ -767,6 +879,10 @@ impl RangeFetcher for UreqFetcher {
             return Ok(FetchResponse { status, total_len, identity, content_type, body: Box::new(response.into_body().into_reader()) });
         }
         Err(FetchError::Permanent { detail: format!("more than {MAX_REDIRECTS} redirects"), status: None })
+    }
+
+    fn abort_handle(&self) -> Option<AbortHandle> {
+        Some(AbortHandle { agent: self.agent.clone() })
     }
 }
 

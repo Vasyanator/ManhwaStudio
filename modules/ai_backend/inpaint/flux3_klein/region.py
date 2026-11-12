@@ -24,6 +24,18 @@ Progress frames, disk-read frames and the cancel checks are defined in
 `edit_engine/region_host.py`. A raised `service.Flux3Canceled` ends the run (the
 service keeps whatever the manager's `finish` leaves, no unload).
 
+Byte level of a frame: each `LoadProgress` re-emits the `load` frame of the
+stage IN FORCE (the observer phase whose step performs the read; a degrade
+reload during the denoise is a `load` frame of stage `denoise`) plus
+`file_step` / `file_total` (bytes of this read of the component; a re-read
+counts only the units it brings back), `file_label` (the file name; the folder
+name for a component of several files) and `file_component` (`transformer` =
+DiT, `text_encoder` = encoder, `vae` = AE). The Rust bar
+(`engines/shared/stream_progress*`) draws it as the second bar with a
+client-side read speed. Step level: `phase:"load"` per observer phase begin
+(`step` = its index in `progress_stages()`, `total` = the last index, stable
+`stage` id), `phase:"generate"` per denoise step.
+
 Prompt library: the run passes the wire's prompt-library fields
 (`wire.Flux3WireParams.prompt_cache`) to `service.generate`; a served caption
 still reports the encoder stages (the service's `cached` ENCODER_LOAD).

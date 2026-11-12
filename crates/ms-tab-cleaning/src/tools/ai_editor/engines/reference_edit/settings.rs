@@ -31,7 +31,8 @@ Main responsibilities:
   the closest offered format, `ref_edit_closest_offered`, while the stored choice is kept); the
   per-engine sd.cpp options (`sdcpp`) are persisted here and never sent to the backend;
 - load and save the settings file on worker threads (`load_ref_edit_settings`,
-  `save_ref_edit_settings`).
+  `save_ref_edit_settings`); a test process does neither on the real path
+  (`user_data_suppressed_by_tests`).
 
 Key structures:
 - `RefEditSettings`, `RefEditSourceMode`, `RefEditFp8Compute`, `RefEditSettingsLoad`
@@ -525,8 +526,14 @@ impl RefEditSettingsLoad {
     }
 }
 
-/// Reads the settings file of `desc`. Runs on a worker thread.
+/// Reads the settings file of `desc`. Runs on a worker thread. A test process reads nothing
+/// (and so never moves a damaged file aside) and gets the first-run answer: the model's
+/// defaults, no problem (`user_data_suppressed_by_tests`: the path is the user's real data
+/// directory).
 pub(super) fn load_ref_edit_settings(desc: &EngineDescriptor) -> RefEditSettingsLoad {
+    if user_data_suppressed_by_tests() {
+        return RefEditSettingsLoad { settings: RefEditSettings::defaults_for(desc), problem: None };
+    }
     load_ref_edit_settings_from(desc, &(desc.settings_path)(), unix_now_secs())
 }
 
@@ -589,18 +596,16 @@ pub(super) fn settings_from_json(value: &Value, desc: &EngineDescriptor) -> Resu
 /// A user-facing message when the directory cannot be created, the settings cannot be
 /// serialized, or the write fails.
 ///
-/// A test build of this crate writes NOTHING and answers `Ok(())`: the path is the user's real
-/// data directory, and the shared saver's teardown flush can reach this function from any test
-/// that leaves a loaded, dirty engine behind. `Ok` rather than an error because the saver reads
-/// `Ok` as "nothing is owed any more"; an error would show a failure and retry with backoff
-/// for a write that must never happen. `cfg!(test)` alone is enough here (no runtime latch as
-/// in `ms-tab-typing`'s `persistence_suppressed_by_tests`): this function is private to
-/// `ms-tab-cleaning`, the engines are built only by this crate's `engines/mod.rs`, and every
-/// test that reaches them is one of this crate's own. Tests of real writing use an injected
-/// writer or `write_settings_json` on a temp path.
+/// A test process writes NOTHING and answers `Ok(())` (`user_data_suppressed_by_tests`:
+/// this crate's tests, and another crate's test that armed the latch before building the
+/// cleaning tab): the path is the user's real data directory, and the shared saver's teardown
+/// flush can reach this function from any test that leaves a loaded, dirty engine behind. `Ok`
+/// rather than an error because the saver reads `Ok` as "nothing is owed any more"; an error
+/// would show a failure and retry with backoff for a write that must never happen. Tests of
+/// real writing use an injected writer or `write_settings_json` on a temp path.
 pub(super) fn save_ref_edit_settings(desc: &EngineDescriptor, settings: &RefEditSettings) -> Result<(), String> {
-    if cfg!(test) {
-        ms_log::runtime_log::log_info(format!("[cleaning] {} settings not written: a test build never writes the user's settings file", desc.log_label));
+    if user_data_suppressed_by_tests() {
+        ms_log::runtime_log::log_info(format!("[cleaning] {} settings not written: a test process never writes the user's settings file", desc.log_label));
         return Ok(());
     }
     write_settings_json(&(desc.settings_path)(), settings).map_err(|err| match err {

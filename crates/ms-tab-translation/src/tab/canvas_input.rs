@@ -28,6 +28,12 @@ Notes:
   it. A press outside every page starts nothing.
 - Targeted gestures resolve with the chord and the hit of their PRESS point
   (`PointerState::press_origin`), so a drag that leaves its line keeps moving it.
+- Rects under 4x4 points are dropped; an OCR start on an unavailable route is refused with a
+  toast.
+- Line edits (move, resize, add, delete) reach the shared model's boxes once their drag ends: a
+  raw-mask page keeps its mask and takes the raw lines, a legacy page's display raster is
+  rebuilt, a hand-edited mask keeps unknown boxes. A batch result for a page drops a line
+  selection or drag on it.
 */
 
 use eframe::egui;

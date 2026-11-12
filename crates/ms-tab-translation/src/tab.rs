@@ -113,7 +113,7 @@ Key TranslationTabState field groups:
   `characters_file_signature`, `character_names_watch_last_check_s`,
   `pending_characters_refresh`, `footer_bootstrapped`,
   `footer_tracking_synced_key`, `footer_known_ids`,
-  `footer_overrides`, `footer_overrides_in_flight`, `pending_footer_patches`,
+  `footer_overrides`, `footer_patches_in_flight`, `pending_footer_patches`,
   `pending_footer_patch_changed_at`, `footer_character_autocomplete`,
   `last_*` defaults.
 - Settings persistence: dirty flags, `*_settings_loaded_for`, `settings_save_tx`,
@@ -589,11 +589,13 @@ pub struct TranslationTabState {
     /// Footer edits not yet visible in `project.bubbles`, by bubble id: an entry exists only
     /// while the bubble's patch is queued in `pending_footer_patches`
     /// (`keep_footer_override_while_queued`) or was flushed on this frame
-    /// (`footer_overrides_in_flight`), so a model change reaches every reader otherwise.
+    /// (`footer_patches_in_flight`), so a model change reaches every reader otherwise.
     footer_overrides: HashMap<i64, BubbleFooterState>,
-    /// Bubbles whose footer patch went to the model on the last flush; their overrides end on
-    /// the next frame (`settle_footer_overrides`), once the project copy caught up.
-    footer_overrides_in_flight: HashSet<i64>,
+    /// The footer patches that went to the model on the last flush, by bubble id. For the rest
+    /// of that frame they are what the bubbles panel reads before the record (the project copy
+    /// is a frame behind); they and their overrides end on the next frame
+    /// (`settle_footer_overrides`), once the project copy caught up.
+    footer_patches_in_flight: HashMap<i64, Map<String, Value>>,
     /// The one open «choose file» dialog of an external image bubble, started by the canvas
     /// footer or a bubbles-panel card and resolved by [`Self::poll_image_bubble_pick`].
     image_bubble_pick: Option<ImageBubbleFilePick>,
@@ -762,7 +764,7 @@ impl TranslationTabState {
             scrollbar_status_cache: scrollbar_marks::ScrollbarStatusCache::default(),
             footer_known_ids: HashSet::new(),
             footer_overrides: HashMap::new(),
-            footer_overrides_in_flight: HashSet::new(),
+            footer_patches_in_flight: HashMap::new(),
             image_bubble_pick: None,
             image_bubble_save: None,
             pending_footer_patches: HashMap::new(),

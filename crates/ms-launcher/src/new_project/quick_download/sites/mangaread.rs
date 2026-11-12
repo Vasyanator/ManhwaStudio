@@ -23,7 +23,7 @@ is the following `entry-header` block, not the first closing `div`.
 */
 
 use super::super::html::{extract_html_tags, get_html_attr, html_unescape};
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{dedupe_preserve, normalize_network_url, path_segments};
 
@@ -37,7 +37,7 @@ const MANGAREAD_CONTENT_END: &str = "entry-header";
 /// # Errors
 /// Returns `QuickDownloadError` when `url` is not a chapter URL, when the page fetch
 /// fails, or when the page container holds no `image-<n>` images.
-pub(crate) fn mangaread_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn mangaread_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     if !is_mangaread_chapter_url(url) {
         return Err(QuickDownloadError {
             user_message: t!("launcher.new_project.quick_dl.invalid_url_error").to_string(),
@@ -46,7 +46,7 @@ pub(crate) fn mangaread_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloa
             ),
         });
     }
-    let html = fetch_text(url, None)?;
+    let html = fetch_text(http, url, None)?;
     let image_urls = extract_mangaread_image_urls(&html, url);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

@@ -12,7 +12,14 @@ Key functions:
   `hotkeys_tab_contents()`: dock tab bodies.
 
 Notes:
-The frame order documented on `draw` is load-bearing; see its declaration comment.
+The frame order documented on `draw` is load-bearing; see its declaration comment. In full:
+`poll_loader` -> `poll_tools` (EVERY tool's worker channels, active or not, so a job dispatched
+before a tool switch still finishes; `true` raises the repaint that shows an off-thread result with
+no pointer movement) -> effects poll -> doc re-projection -> one `area_rect` (dock area AND canvas
+rect) -> `ensure_default_layout` -> visibility flags and the active tool's `wants_main_panel` ->
+`PsEditorDockCx` -> the seven tab declarations -> `dock.end` -> `PsTool::set_panel_rects` +
+`panel_rects` + the deferred `PanelActions` -> effects-editor window -> canvas LAST ->
+`apply_tool_actions`.
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */
@@ -30,7 +37,7 @@ impl PsEditorTabState {
     /// 1. one `area_rect` is resolved once and serves as BOTH the dock area and the canvas rect;
     /// 2. the panel-visibility flags are read off the dock state BEFORE the tabs are declared, so
     ///    a hidden panel never blinks into view for a frame;
-    /// 3. the five tabs are declared and drawn (every one of them on every frame — a hidden tab
+    /// 3. the seven tabs are declared and drawn (every one of them on every frame — a hidden tab
     ///    keeps its slot, a skipped declaration would lose it);
     /// 4. this frame's panel rects are stored and the deferred layer actions applied;
     /// 5. the canvas is drawn LAST, over the same rect. It still ends up UNDERNEATH: panels live

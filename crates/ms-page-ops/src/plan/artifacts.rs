@@ -14,6 +14,23 @@ Key functions:
 
 Notes:
 A child of `plan.rs`; pure like its parent (no filesystem access).
+
+Stitch (`PageOpKind::Stitch`, N pages -> one page at `primary = min(idx)`); pages it does not
+touch follow the ordinary rename rules:
+- `src/`: every source goes to the trash and ONE composed PNG (always PNG) is staged in their
+  place, painted in page order over the requested background.
+- Clean overlays and typing masks are page-sized rasters, composed the same way over a
+  transparent (clean) or opaque-black (mask) canvas; a page without one contributes nothing,
+  and no file is created when no source had one.
+- Layer PNGs (`layers/`, `ps_p{page:04}_...`) are only renamed onto the merged page's prefix;
+  two merged pages carrying the same layer uid would collide on one name, which is refused with
+  `InvalidOp`.
+- Documents (`json_remap.rs`): nothing is dropped; the manifest entries merge into one, bubbles
+  and `text_info` entries are mapped through their page's `PlacementMap`. Detection:
+  `plan/detection.rs`. `alt_vers/` gets a warning (an N -> 1 op shifts its positional pairing).
+Deleted pages (and a split's deleted parts, a crop's dropped entries) archive their removed JSON
+entries in the trash (`deleted_*.json`); `text_info` entries take their overlay PNGs and
+`*_layout.png` companions with them.
 */
 
 use super::builder::to_pretty;

@@ -28,6 +28,22 @@ Main responsibilities:
   `convert_v1_metadata`, `migrate_legacy_families` / `ensure_legacy_migrated`.
 
 Notes:
+- Libraries: `<program root>/prompt_cache/<library id>/`, ids `flux2_klein_9b`
+  / `flux2_klein_4b` (Rust `Flux2Variant::prompt_library_id`, directory
+  names, frozen); a non-FLUX.2 library is refused by `.import`.
+- Encoder identity (`text_encoder_fingerprint`): SHA-256 of `config.json` plus
+  the sorted `(file name, size)` of the weight files (a GGUF file: config +
+  `gguf` marker + name + size), salted with the RoPE base when the loader
+  normalizes it: metadata only, never a hash of the weights. An encoder that
+  exists but cannot be fingerprinted is a hard error.
+- The v1 migration runs once per process, triggered by `.list` / `.build` /
+  `.import` / a run that names a library, never by `.status` or the forecast.
+  v1 family directories (`<name>-<8 hex>`) are classified against every
+  locally findable encoder (the installed klein packages' `text_encoder*`
+  folders and GGUF files, the request's encoder, the recorded paths), salted
+  AND unsalted; a kept entry becomes a v2 entry of the library its tensor
+  width names (`LEGACY_LIBRARY_BY_WIDTH`); a float16, unknown-width or
+  unreadable file stays (`not_migrated`). A linked root migrates nothing.
 - `program_root` is the tests' patch point (through this module object).
 - v1 migration rules (user decisions, protocol 23): an entry proven made before
   the RoPE fix (its id is the UNSALTED identity of an encoder whose RoPE the

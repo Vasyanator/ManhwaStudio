@@ -52,7 +52,7 @@ use super::decisions::{RunGate, run_block_reason};
 use super::settings::{API_EDIT_LOG_LABEL, ApiEditSettings, load_api_edit_settings, save_api_edit_settings};
 use super::worker::{RunJob, WorkerEvent, spawn_run};
 use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MarksMode, MarksSupport, MaskLayerSpec, ParametersCtx, ParametersRequest, RawRegionResult, RunMarks, RunOptionsCtx, draw_variant_count, mask_for_run, region_size_refusal};
-use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsSaver};
+use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsLoadAnswer, SettingsSaver, take_settings_load, teardown_load_wait};
 use crate::tools::region_edit_v2::geometry::{FrameConstraints, upscale_factor_for};
 use crate::tools::region_edit_v2::variants::{DEFAULT_VARIANT_COUNT, normalize_variant_count};
 use ms_ai_api::image_edit::{CancelFlag, ImageEditKeyRunner, ImageEditKeySlot, ImageEditKeyState, ImageEditProvider, ImageEditSelection, ImageEditStage, draw_image_edit_picker, key_slot};
@@ -198,19 +198,25 @@ impl CloudEditEngine {
     /// wins and is what the next save writes). A lost loader unblocks saving with the
     /// in-memory state.
     fn poll_settings_load(&mut self) {
+        self.receive_settings_load(None);
+    }
+
+    /// [`Self::poll_settings_load`], blocking at most `wait` for a load still in flight (the
+    /// teardown flush passes `teardown_load_wait`; `None` never blocks). Same edit-wins rule.
+    fn receive_settings_load(&mut self, wait: Option<Duration>) {
         let Some(rx) = self.settings_rx.as_ref() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(settings) => {
+        match take_settings_load(rx, wait, API_EDIT_LOG_LABEL) {
+            SettingsLoadAnswer::Landed(settings) => {
                 if !self.dirty {
                     self.apply_settings(&settings);
                 }
                 self.settings_loaded = true;
                 self.settings_rx = None;
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
+            SettingsLoadAnswer::Pending => {}
+            SettingsLoadAnswer::Lost => {
                 ms_log::runtime_log::log_warn(format!("{LOG_TAG} the settings loader stopped without answering; keeping the defaults"));
                 self.settings_loaded = true;
                 self.settings_rx = None;
@@ -652,9 +658,11 @@ impl AiEngine for CloudEditEngine {
     }
 
     /// The value the settings saver still owes, written now on the teardown worker. A settings
-    /// load that landed meanwhile is applied first, so its gate is the real one.
+    /// load still in flight is awaited first while an edit is owed (bounded, the shared
+    /// `teardown_load_wait`) and applied under the edit-wins rule, so its gate is the real one
+    /// and an edit made before it landed is written instead of dropped.
     fn flush_settings_blocking(&mut self) {
-        self.poll_settings_load();
+        self.receive_settings_load(teardown_load_wait(self.dirty));
         let persisted = self.persisted();
         self.saver.flush_blocking(SaveGate { dirty: &mut self.dirty, loaded: self.settings_loaded, blocked: false }, &persisted);
     }
@@ -797,6 +805,36 @@ mod tests {
         // Asserted, not driven: driving the saver would spawn a worker (which writes nothing
         // in a test build, but the gate is the contract under test).
         assert!(crate::tools::region_edit_v2::engine_settings::settings_save_due(engine.dirty, engine.settings_loaded, engine.saver.rx.is_some()));
+    }
+
+    /// S-129: a teardown that begins before the settings load landed waits for it (bounded),
+    /// keeps the edit made before it (the edit wins) and WRITES that edit — not drops it because
+    /// the saver refuses to write before the load. The load lands only after the flush started.
+    #[test]
+    fn a_teardown_that_beats_the_load_still_writes_the_edit() {
+        static WRITES: std::sync::Mutex<Vec<ApiEditSettings>> = std::sync::Mutex::new(Vec::new());
+        fn record(settings: &ApiEditSettings) -> Result<(), String> {
+            WRITES.lock().map_err(|err| err.to_string())?.push(settings.clone());
+            Ok(())
+        }
+        let mut engine = CloudEditEngine::new();
+        let (tx, rx) = mpsc::channel();
+        engine.settings_rx = Some(rx);
+        engine.settings_loaded = false;
+        engine.saver = SettingsSaver::new(record, "test");
+        engine.prompt = "typed by the user".to_string();
+        engine.dirty = true;
+        let from_file = ApiEditSettings { prompt: "from the file".to_string(), ..ApiEditSettings::default() };
+        let late_loader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx.send(from_file).is_ok()
+        });
+        engine.flush_settings_blocking();
+        assert!(late_loader.join().expect("the late loader thread ran"), "the engine still listened for the load");
+        let writes = WRITES.lock().expect("the test log");
+        assert_eq!(writes.len(), 1, "the edit is written once, synchronously, at teardown");
+        assert_eq!(writes[0].prompt, "typed by the user", "the edit, not the file, is written");
+        assert!(engine.settings_loaded && !engine.dirty, "the load was taken and nothing is owed any more");
     }
 
     /// With nothing edited the load applies, and the key slot must be resolved again.

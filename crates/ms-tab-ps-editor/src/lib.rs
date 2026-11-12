@@ -46,7 +46,7 @@ Architecture:
   occlusion gate as its input: `overlay_pointer` hides it under a floating panel unless
   `PsTool::gesture_in_flight` says a gesture started on bare canvas is still running. The brush's
   cursor is a PIXEL-EXACT outline of the pixels its next stamp would affect, drawn with this
-  module's `walk_dash_runs`; see `tools/MODULE_README.md` for its contract and its fallbacks.
+  module's `walk_dash_runs`; see the `tools/brush.rs` header for its contract and its fallbacks.
   A finished brush stroke is committed by `commit_brush_stroke`, driven by the tool's own
   stroke-end latch and called OUTSIDE the routing gate — a pointer release performed while the
   canvas pans never reaches the gate, and a commit inside it would silently lose the stroke.
@@ -73,9 +73,10 @@ Architecture:
   selection copy/cut and the patch tool's destination composite and storage backdrop — so the two
   can never disagree about what a page rectangle looks like.
 - «Коррекция»: a VIEW-ONLY colour correction of the composited canvas (`correction/`). It is the
-  project's first GPU shader pass — an `egui_glow` paint callback inserted between `draw_composite`
-  and the pixel-grid pass — and it never touches layer pixels, the doc or the saved project. Its GL
-  objects are built lazily inside the callback and freed from `StudioApp::on_exit`.
+  project's first GPU shader pass — an `egui-shader-layers` `ShaderLayer` painted between
+  `draw_composite` and the pixel-grid pass — and it never touches layer pixels, the doc or the saved
+  project. This crate owns no GL objects: the main window installs the backend at creation and
+  destroys it in `AppShell::on_exit` (`src/shell/mod.rs`).
 
 - layer persistence: a page is read from disk ONCE (the page loader's decode, inserted into the
   shared `LayerDoc`); afterwards the doc is the only source, text pin meta included
@@ -148,7 +149,7 @@ pub use dock_panels::ps_editor_default_dock_layout;
 // the tests use is imported by the test module itself.
 use canvas_draw::ps_editor_common_hotkey_rows;
 use composite::{
-    composite_rect, composite_steps, composite_to_page, over, scale_premultiplied,
+    composite_rect, composite_steps, composite_to_page, cut_clear_pixels, over, sample_as_drawn, scale_premultiplied,
     stack_group_folds, stack_group_uids, visible_layers_bottom_to_top,
 };
 use dock_panels::{

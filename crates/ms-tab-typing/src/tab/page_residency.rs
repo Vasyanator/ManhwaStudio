@@ -35,6 +35,11 @@ Notes:
   again on its next draw. A result for a page that became resident meanwhile is discarded too.
 - If the worker cannot be spawned or dies, the error is logged and the tab falls back to the
   blocking load for the rest of the chapter (the behaviour before this loader existed).
+
+- User actions that need a page at once (raster creation, the export / flatten residency pass) keep the
+  blocking load. Every drop of a page projection calls `invalidate_pending_page_loads` (a chapter reload
+  `reset_page_residency_loader`). No page load touches an in-flight edit render. Until the apply, the
+  page draws without its layers (on a migrated chapter, without its text).
 */
 
 use super::*;

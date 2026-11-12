@@ -14,6 +14,22 @@ Key functions:
 - `draw_hotkey_rows_grid()`: two-column grid of localized hotkey rows.
 
 Notes:
+Default arrangement: two columns. Left: «PS редактор» on the viewport's left edge, «Инструменты»
+below it, «Выбранный инструмент» below that. Right: «Слои» on the right edge, «Горячие клавиши» under
+it, «Коррекция» under THAT — a chain, never two panels on one target: `solver::place_outside` does no
+occupancy check, so two panels sharing target, edge and align solve to the same rect and the second
+is buried (the solver's «THE SIBLING CONTRACT» test). No size is pinned there; each tab declares its
+own `min_size` / `initial_size`. The builder must name EVERY tab this program tab can declare:
+`panel_dock::persist` resolves stored tab keys against it.
+Visibility: five flags (default `true`) in the MAIN tab's `TabExtras` under `panels.tools` /
+`panels.active_tool` / `panels.hotkeys` / `panels.layers` / `panels.correction`, read before the
+tabs are declared (`PsEditorPanelVisibility::read`, else a hidden panel blinks for a frame) and
+written back from the main tab's body, the only one declared `show_with_extras` (that write raises
+`changed` -> `dirty` -> persistence). «PS редактор» is never in the menu (it holds the menu), nor is
+the tool panel: its visibility is `PsTool::wants_main_panel` (pure gate `tool_panel_visible`) and its
+caption the tool's own `PsTool::title`, so no `ps_editor.tab.*` key backs it.
+`draw_hotkey_rows_grid` deliberately duplicates the canvas' private `CanvasScene::draw_hint_rows_grid`
+(~10 lines): this tab is not a canvas tab, and lifting it would refactor another subsystem for no gain.
 The tab ids, panel-visibility flags, size constants and the `PsEditorDockCx` /
 `PsEditorPanelVisibility` types live in `lib.rs`; this file only consumes them.
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through

@@ -46,6 +46,27 @@ The SIZE the field draws at is not the panel's size either: the panel names a si
 SOURCE pixels, the field lives in screen pixels, so the field scales it by its own
 screen-per-source factor (`TypingCreateTextEditor::display_font_size_px`). Display only —
 the render keeps taking the panel's unscaled size.
+
+More contracts:
+- Mesh DENSITY is an edit-mode property: a stored mesh of any valid density (`cols, rows >= 2`) is
+  loaded, drawn, mask-clipped, flattened and exported at its stored density through the shared
+  `MeshGrid` sampler. Only entering a TEXT overlay's own transform mode (`ensure_overlay_deform_mesh`)
+  resamples it to the edit grid (`ms_models::layer_model::geometry::DEFORM_EDIT_GRID`, 13x13) via
+  `normalize_deform_mesh_resolution`; a raster's perspective mode edits its stored corners at the stored
+  density. Perspective, bend, frame, grid and brush tools all edit that one page-space mesh; none stores
+  its own persistent parameters.
+- Raster mask clip (`prepare_raster_mask_clips`, `mask_layer::clip_overlay_color_image_in_place`) clips
+  straight into the raster's previous clipped `ColorImage` (reused while its size holds; a move only
+  marks it `clip_stale`; no straight-RGBA round trip), because this path runs every frame a mask-clipped
+  raster moves; the same pass applies a bound raster's transformation-layer outline clip and re-uploads.
+- Overlay texture upload runs only on the GUI thread, within the per-frame count and byte budgets.
+- `draw_text_editor` offers the field's text to `ui_fonts::ensure_covers` (rare scripts would otherwise
+  render as tofu in the UI font chain).
+- `editor_font_family_name(identity, content id, face)` is a pure hash of its key: a project reload
+  rebuilds `StudioApp` inside the SAME `egui::Context`, and `Context::add_font` keeps the FIRST
+  registration of a name without comparing bytes, so a counter would re-issue a name the context
+  already holds foreign bytes for. `widgets::font_preview::combo_font_family_name` is the same pattern
+  for the panel combos (a distinct prefix: the two content discriminants are different quantities).
 */
 
 use super::*;

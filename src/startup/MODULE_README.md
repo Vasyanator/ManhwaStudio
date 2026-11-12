@@ -26,13 +26,14 @@ holds no state between calls: process-global services it starts (AI backend supe
 
 ## Files and submodules
 - `mode.rs`: the ONE run-mode decision, `decide(&Cli, PlatformFacts) -> RunMode` (pure,
-  table-tested; see "Run modes" below).
+  table-tested; see "Run modes" below), and `startup_logging` (skip / append / rotate the file
+  logs for that mode, table-tested).
 - `mod.rs`: `run_native` (parse -> decide -> match), `init_minimal` (the process-wide side
   effects every non-helper mode needs), `run_main` (update preludes, test launcher, main
   window), `HOST_VERSION` (the `ms_installer::HostVersion`, i.e.
-  `MS_APP_VERSION`, this package hands to the installer, launcher and IPC crates), `launcher_host`, the ONE session-log
-  init (`init_startup_logging_best_effort`, called once before the mode split; no later window
-  re-opens the log).
+  `MS_APP_VERSION`, this package hands to the installer, launcher and IPC crates), `launcher_host`, the ONE file-log
+  init (`init_startup_logging_best_effort`, called once right after `decide`, before the mode
+  arms; no later window re-opens the log).
 - `services.rs`: `init_full`, the ONE owner of the startup-order contract (its doc comment lists
   rules (a)-(f)), returning `ProcessServices` (user-settings snapshot, `LocalAiAvailability`,
   `LauncherHost`) and installing the same `LocalAiAvailability` process-wide
@@ -64,7 +65,9 @@ holds no state between calls: process-global services it starts (AI backend supe
 
 ## Run modes
 `mode::decide` picks exactly one mode right after parsing; first match wins. Columns: the
-process-wide side effects that run before the mode's own action (`log` = session-log init,
+process-wide side effects that run before the mode's own action (`log` = session-log init:
+APPENDING to the current `last.log` in service modes, rotating `last.log` and `memory-last.log`
+only in `Main`,
 `min` = `init_minimal`, `full` = `init_full`, `probe` = only the storage-mode probe of
 `install_early_diagnostic_locale`; `full` starts with the same probe).
 
@@ -92,11 +95,14 @@ localized stderr line). Each rule has named rows in
 ## Contracts and invariants
 Startup order in `run_native` (each step's position is load-bearing; the match arms run only
 the prefix their mode needs, see "Run modes"):
-1. CLI parse; session-log init (skipped for the system-registration helper: the init rotates
-   `last.log` while the launcher that started the helper still writes it; the helper's outcomes
-   reach the log through the launcher, which logs every result-file entry. Skipped for the
-   sd.cpp worker for the same reason: the app that started it owns the log, and the worker's
-   stderr reaches it through the client's drain thread).
+1. CLI parse, `decide`, then the file-log init per `mode::startup_logging` (skipped for the
+   system-registration helper: it runs while the launcher that started it still writes
+   `last.log`; the helper's outcomes reach the log through the launcher, which logs every
+   result-file entry. Skipped for the sd.cpp worker for the same reason: the app that started
+   it owns the log, and the worker's stderr reaches it through the client's drain thread. Every
+   other service mode appends to the current `last.log` without rotating and leaves the memory
+   log closed, so a service run never pushes the previous session's logs into `previous`; only
+   the main run rotates both).
 2. Usage error (`decide`'s first rule, reported by `exit_with_usage_error`): before any other
    action, because several service flags act on an installed copy immediately.
    `--ignore-installed` with a flag that manages an installed copy (`args::INSTALLED_COPY_FLAGS` — visible `--update` and the hidden

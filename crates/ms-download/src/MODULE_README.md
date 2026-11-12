@@ -82,6 +82,8 @@ zip / tar.gz / tar.zst / tar.xz members; plus a process-wide "one download per i
 - `unpack.rs` + `unpack/tests.rs`: atomic zip-member extraction, member listing and
   multi-member staging (zip / tar.gz / tar.zst / tar.xz; tar keys normalized: `\` -> `/`, a leading `./` stripped;
   directory and symlink entries skipped).
+- `unpack/tar_guard.rs`: the size cap on tar extension headers (`TarExtensionGuard`,
+  `TAR_EXTENSION_MAX_BYTES`, `TarExtensionTooLarge`).
 - `error.rs`: `DownloadError`.
 - `busy.rs`: the process-wide busy guard, its cancellable wait and `dest_key`.
 - `test_support.rs`: the scripted fetcher shared with dependents' tests.
@@ -94,6 +96,16 @@ zip / tar.gz / tar.zst / tar.xz members; plus a process-wide "one download per i
   honoured up to `retry_after_cap`). Everything else is permanent. `RetryPolicy::standard`:
   5 retries in a row without progress, 2, 4, 8, 16, 30 s; the counter resets after an
   attempt that staged new bytes; the wait sleeps in 100 ms slices and polls cancel.
+- Cancel during a read: `fetch_part` and `fetch_small` run under `with_cancel_watch`, a
+  watcher thread (only for a fetcher with an `AbortHandle`, i.e. `UreqFetcher`) that polls the
+  flag every `CANCEL_POLL` (100 ms) and shuts the fetcher's ureq agent down, so a blocked head
+  or body read fails at once instead of after the 60 s read timeout. A request or read failing
+  while the flag is set is `Cancelled`, never a transient retry, and keeps the `.part`. ureq's
+  shutdown can also wake a read with EOF, so with the flag set only a body that reached its
+  announced size counts as complete (a close-delimited body is then `Cancelled`). The
+  shutdown is final: a `UreqFetcher` serves one job under one cancel flag (its requests share
+  one connection pool); an adapter over a fetcher (`RejectHtml`, the identity binder,
+  consumers' own) forwards `RangeFetcher::abort_handle`.
 - Size rule: a pinned `PartRequest::expected_size` is authoritative; otherwise the size is
   the 200's `Content-Length` or the 206's `Content-Range` total, and a body whose size was
   never announced is refused (`StreamError::Http`, `.part` kept), never returned unverified.
@@ -118,10 +130,15 @@ zip / tar.gz / tar.zst / tar.xz members; plus a process-wide "one download per i
 - tar.xz is a stream: `lzma_rust2::XzReader` feeds `tar` directly, so no archive is buffered
   whole in memory or on disk; decoder memory is capped (`XZ_MEMORY_LIMIT_KB`, 256 MiB, the
   dictionary being chosen by the archive header). The xz integrity data follows the tar end
-  marker, so the stream is read to its end after the last entry (`finish_xz`). Known gap of
-  every tar kind: the `tar` crate reads a GNU long-name or PAX extension entry into memory
-  without a cap, so a hostile tar can still spend RAM there; a fix needs a raw pre-scan of the
-  entries (`Entries::raw`) that refuses oversized extension entries.
+  marker, so the stream is read to its end after the last entry (`finish_xz`).
+- Tar extension headers: the `tar` crate reads a GNU long-name / long-link or PAX extension
+  body into memory whole, so every tar kind reads through `unpack/tar_guard.rs`
+  (`TarExtensionGuard`), a pass-through reader that follows the block structure in lockstep with
+  the crate (PAX `size` overrides, GNU sparse extension blocks) and refuses a header announcing
+  more than `TAR_EXTENSION_MAX_BYTES` (4 MiB) before its body is read. The refusal is
+  `UnpackError::TarEntry` carrying `TarExtensionTooLarge` (`UnpackError::tar_extension_too_large`),
+  a permanent property of the archive. The lockstep rests on the `tar` crate's reading order
+  (0.4.x, non-raw entries, zeros not ignored); a `tar` upgrade re-runs the guard tests.
 - Member paths: `stage_members` writes only caller-chosen destinations, so an archive's names
   cannot steer it. `list_members` hands names to consumers that may derive a path from them,
   so one absolute or `..`-escaping regular-file name refuses the whole listing

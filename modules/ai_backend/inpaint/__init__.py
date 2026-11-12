@@ -2,8 +2,10 @@
 Package: modules/ai_backend/inpaint
 
 Inpainting service adapters for the Python AI backend: LaMa V2, LaMa MPE, AOT,
-SDXL and FLUX.1-Fill-dev. Each module owns one backend and is wired into
-`AppState` by `server.py`; the IPC surface lives in `ipc/handlers/`.
+ZITS, ZITS++, SDXL, FLUX.1-Fill-dev and the region editors (FLUX.2 klein,
+FLUX.3 klein, Fibo 2.0 Edit, Qwen Image 2.1). Each module or subpackage owns one
+backend and is wired into `AppState` by `server.py`; the IPC surface lives in
+`ipc/handlers/`.
 
 This file deliberately exposes NOTHING - no re-exports and no imports of its own
 submodules. The backends have wildly different dependency footprints (`sdxl` and

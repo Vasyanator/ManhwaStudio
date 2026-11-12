@@ -19,7 +19,7 @@ ordered `imageFile.urlList`. Both reader URL shapes are accepted: `/title/<slug>
 and `/comic/<comic id>/<slug>/<part>-i<id>`.
 */
 
-use super::super::http::post_json_value;
+use super::super::http::{HttpSession, post_json_value};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{normalize_network_url, path_segments};
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ const CHAPTER_QUERY: &str = "query Get_chapterNode($id: ID!) { \
 /// # Errors
 /// Returns `QuickDownloadError` when the URL carries no chapter id, when the GraphQL
 /// request fails, or when the response holds no page URLs.
-pub(crate) fn mangapark_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn mangapark_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let chapter_id = mangapark_chapter_id(url).ok_or_else(|| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.invalid_url_error").to_string(),
         log_message: format!("mangapark url '{url}' carries no chapter id"),
@@ -52,6 +52,7 @@ pub(crate) fn mangapark_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloa
         "operationName": CHAPTER_OPERATION,
     });
     let json = post_json_value(
+        http,
         &api_url,
         &body,
         &[

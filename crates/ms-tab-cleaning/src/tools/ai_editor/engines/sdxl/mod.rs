@@ -85,7 +85,7 @@ use super::lama::{
 use crate::tools::region_edit_v2::engine::region_size_refusal;
 // The debounced, atomic settings writer every hosted engine shares (save gate, quiet time,
 // retry backoff, teardown flush).
-use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsSaver, SettingsWriteError, write_settings_json};
+use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsLoadAnswer, SettingsSaver, SettingsWriteError, user_data_suppressed_by_tests, take_settings_load, teardown_load_wait, write_settings_json};
 use ms_backend_ipc as backend_ipc;
 use ms_canvas::OverlayRectPx;
 use ms_config as config;

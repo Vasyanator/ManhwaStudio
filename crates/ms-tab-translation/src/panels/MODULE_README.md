@@ -242,6 +242,12 @@ record shows it (`SentPanelTexts`: arrived, bubble gone, a newer write, or a sho
   state: keep them stable.
 - `bubbles.rs` must write bubble text through `CanvasView` APIs and footer fields through the
   parent tab patch queue; it must not mutate `ProjectData` directly.
+- A panel text draft is the user's newest edit until it is sent: a canvas merge takes the drafts of
+  its two bubbles first (`flush_text_updates_of`, through the tab's
+  `CanvasHooks::flush_bubble_text_drafts_before_merge`), since the panel draws after the merge.
+- The image controls show the user's newest value per key: the queued footer patch, else the patch
+  flushed on this frame (`footer_patches_in_flight`; the record is a frame behind), else the record
+  (`image_control_source`), and queue only a value that differs from what they showed.
 - A class switch in `bubbles.rs` seeds the target class's own `extra` keys through the footer patch
   queue, because `CanvasView::set_bubble_class_for_bid` only swaps the class (and pins the aside
   display type). `Image` seeds `image_source_type`/`description`; `Hint` seeds

@@ -5,6 +5,14 @@ Purpose:
 The `#[cfg(test)]` unit-test module for `panel.rs`, extracted verbatim from the
 inline `mod tests` block. `super` still resolves to the `panel` root, so no
 paths change.
+
+Never open a defect from a FILTERED run: reproduce it in a full `cargo test --workspace` first. Many
+tests assert on localized text and depend on the process-global `ms-i18n` catalog; the panel's own tests
+install it themselves (`ms_i18n::set_locale` under `ms_config::locale_store::GLOBAL_LOCALE_LOCK`, here and
+in `local_presets.rs`), so `cargo test -p ms-tab-typing panel::` is green on its own only while every new
+localized assertion brings its own catalog. A few font tests stay order-sensitive for the same reason
+(`font_settings_store::test_lock`, the system-font index build counter); a filtered run cannot make those
+honest.
 */
     use super::*;
 
@@ -620,7 +628,8 @@ paths change.
     /// stem must both stay in the list.
     #[test]
     fn two_unparsable_files_with_one_stem_are_both_listed() {
-        let dir = unique_temp_dir("broken_stems");
+        let dir_scratch = ScratchDir::new("broken_stems");
+        let dir = dir_scratch.path().to_path_buf();
         let group_a = dir.join("groups").join("a");
         let group_b = dir.join("groups").join("b");
         fs::create_dir_all(&group_a).expect("create temp dir");
@@ -638,7 +647,6 @@ paths change.
             entries.iter().all(|entry| entry.alt_paths.is_empty()),
             "nothing merged, so no entry may claim the other's file"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A merged cluster of byte-identical copies has exactly ONE display-name override slot
@@ -1309,7 +1317,8 @@ paths change.
     /// filled by the background load.
     #[test]
     fn constructing_a_panel_reads_no_font_file() {
-        let dir = unique_temp_dir("panel_ctor_no_font_io");
+        let dir_scratch = ScratchDir::new("panel_ctor_no_font_io");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp fonts dir");
         let fixture = advanced_form_fixture_font_path();
         let planted = dir.join("Никогда не читается.ttf");
@@ -1332,7 +1341,6 @@ paths change.
             state.font_groups.is_empty(),
             "font groups arrive with the same background load"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// TEST ISOLATION. A panel built in a unit test binds to an INJECTED fonts directory,
@@ -1356,12 +1364,12 @@ paths change.
         );
 
         // Injected: exactly what the test asked for.
-        let dir = unique_temp_dir("panel_ctor_injected_dir");
+        let dir_scratch = ScratchDir::new("panel_ctor_injected_dir");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp fonts dir");
         create_state::set_test_fonts_dir(Some(dir.clone()));
         assert_eq!(TypingCreatePanelState::new(false).fonts_dir, dir);
         create_state::set_test_fonts_dir(None);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// THE RACE. The one-shot legacy-preset migration must run against the AUTHORITATIVE
@@ -2593,15 +2601,62 @@ paths change.
         assert!(state.take_edit_request().is_none());
     }
 
-    /// Unique temp path for an imported-fonts test so parallel tests never collide and the
-    /// real user config / fonts folder are never touched.
-    fn unique_temp_dir(tag: &str) -> PathBuf {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!("ms_test_imported_fonts_{tag}_{nanos}"))
+    /// A scratch directory path of an imported-fonts test, removed (with everything the test put
+    /// in it) when the guard drops — also when the test panics — so no run leaves files in the
+    /// system temp directory, and the real user config / fonts folder are never touched.
+    ///
+    /// The name is unique per process, per call and per run (`tag`, process id, a process-wide
+    /// counter, wall-clock nanoseconds), so parallel tests and concurrent runs never share one.
+    /// The directory itself is NOT created: tests create it (or deliberately leave it missing).
+    #[derive(Debug)]
+    struct ScratchDir {
+        path: PathBuf,
+    }
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            // A clock before the epoch only loses the nanosecond part; pid + counter stay unique.
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let pid = std::process::id();
+            Self { path: std::env::temp_dir().join(format!("ms_test_imported_fonts_{tag}_{pid}_{seq}_{nanos}")) }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            match fs::remove_dir_all(&self.path) {
+                Ok(()) => {}
+                // Never created, or removed by the test itself.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                // A drop cannot fail the test (it may already be unwinding): report the leftover.
+                Err(err) => eprintln!("ScratchDir: could not remove {}: {err}", self.path.display()),
+            }
+        }
+    }
+
+    /// The scratch guard: distinct paths per call (same tag), the tree removed on drop, a
+    /// never-created directory dropped quietly.
+    #[test]
+    fn scratch_dir_is_unique_and_removed_on_drop() {
+        let first = ScratchDir::new("guard");
+        let second = ScratchDir::new("guard");
+        assert_ne!(first.path(), second.path(), "one tag must still give distinct directories");
+        let created = first.path().to_path_buf();
+        fs::create_dir_all(created.join("nested")).expect("create scratch tree");
+        fs::write(created.join("nested").join("file.ttf"), b"bytes").expect("write scratch file");
+        drop(first);
+        assert!(!created.exists(), "the guard removes its whole tree on drop");
+        let never_created = second.path().to_path_buf();
+        drop(second);
+        assert!(!never_created.exists());
     }
 
     /// Defect 2: an imported system font whose file is missing or unusable must still produce
@@ -2615,7 +2670,8 @@ paths change.
     fn unusable_imported_system_fonts_stay_visible_as_unavailable_rows() {
         let _lock = super::font_settings_store::test_lock();
         test_reset_system_font_index();
-        let dir = unique_temp_dir("skip");
+        let dir_scratch = ScratchDir::new("skip");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp dir");
         // A file that exists but is not a valid font, and a path that does not exist at all.
         let garbage = dir.join("not_a_font.ttf");
@@ -2661,7 +2717,6 @@ paths change.
                 .collect::<Vec<_>>(),
             vec!["Garbage-Regular", "Missing-Regular", "NoHint-Regular"]
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The duplicate merge walks CLUSTERS and must not be able to panic on an index while
@@ -2695,7 +2750,8 @@ paths change.
         let bytes = fs::read(&fixture).expect("the committed fixture must be readable");
         let other_bytes = fs::read(&other).expect("the second fixture must be readable");
 
-        let root = unique_temp_dir("renumber");
+        let root_scratch = ScratchDir::new("renumber");
+        let root = root_scratch.path().to_path_buf();
         let fonts_dir = root.join("fonts");
         let imported_a = root.join("a");
         let imported_b = root.join("b");
@@ -2723,7 +2779,6 @@ paths change.
             !fonts.iter().any(|font| font.path == first),
             "the byte-identical imported copy folds into the folder entry"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// Build a minimal selection context whose only meaningful field is `style`;
@@ -3346,7 +3401,8 @@ paths change.
         // directory scan, so this test has to hold the store lock: a sibling test seeding an
         // imported font would otherwise be observed here as a font "invented" for an empty dir.
         let _lock = super::font_settings_store::test_lock();
-        let dir = unique_temp_dir("empty");
+        let dir_scratch = ScratchDir::new("empty");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp dir");
         let via_load_fonts = load_fonts(&dir, &[]);
         let via_dir = folder_font_entries(&dir);
@@ -3370,7 +3426,6 @@ paths change.
                 .is_none_or(|idx| idx == 0),
             "when present, the built-in entry heads the list"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A folder font and an IMPORTED system font that are byte-identical copies of the
@@ -3393,8 +3448,10 @@ paths change.
             eprintln!("шрифт-фикстура репозитория недоступна, пропускаем тест");
             return;
         };
-        let dir = unique_temp_dir("combined_merge");
-        let system_dir = unique_temp_dir("combined_merge_system");
+        let dir_scratch = ScratchDir::new("combined_merge");
+        let dir = dir_scratch.path().to_path_buf();
+        let system_dir_scratch = ScratchDir::new("combined_merge_system");
+        let system_dir = system_dir_scratch.path().to_path_buf();
         let group_dir = dir.join("groups").join("Диалоги");
         fs::create_dir_all(&group_dir).expect("create temp dir");
         fs::create_dir_all(&system_dir).expect("create temp dir");
@@ -3460,8 +3517,6 @@ paths change.
             );
         }
 
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&system_dir);
     }
 
     // ---- Single-pass font-file parsing (`fonts::read_font_file`) ----------------------
@@ -3634,7 +3689,8 @@ paths change.
         let collection = synthesize_font_collection(&single_face, 2)
             .expect("the committed fixture must be a parsable sfnt");
 
-        let dir = unique_temp_dir("collection");
+        let dir_scratch = ScratchDir::new("collection");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("synthetic.ttc");
         fs::write(&path, &collection).expect("write the synthesized collection");
@@ -3666,14 +3722,14 @@ paths change.
             vec![1],
             "a collection is read once and parsed once, however many faces it holds"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A file that cannot be parsed is still LISTED (the user put it in the fonts
     /// folder) as a placeholder entry with no invented names.
     #[test]
     fn the_folder_pass_keeps_an_unparsable_file_as_a_placeholder_entry() {
-        let dir = unique_temp_dir("unparsable");
+        let dir_scratch = ScratchDir::new("unparsable");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp dir");
         let garbage = dir.join("broken.ttf");
         fs::write(&garbage, b"this is not a font").expect("write garbage file");
@@ -3692,7 +3748,6 @@ paths change.
         );
         assert_eq!(entry.faces.len(), 1, "exactly the placeholder face");
         assert!(entry.faces[0].post_script_name.is_empty());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Phase-0 contract: building a font list reads and parses each font FILE exactly
@@ -3704,7 +3759,8 @@ paths change.
             eprintln!("шрифт-фикстура репозитория недоступна, пропускаем тест");
             return;
         };
-        let dir = unique_temp_dir("single_parse");
+        let dir_scratch = ScratchDir::new("single_parse");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp dir");
         let alpha = dir.join("alpha.ttf");
         let beta = dir.join("beta.ttf");
@@ -3757,7 +3813,6 @@ paths change.
             "the imported load adds exactly one more read of the same file, itself a \
              single parse"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     // ---- Virtual font group injection (`fonts::apply_virtual_groups`) -----------------
@@ -3918,7 +3973,8 @@ paths change.
         let _lock = super::font_settings_store::test_lock();
         super::font_settings_store::test_reset();
 
-        let dir = unique_temp_dir("override_rename");
+        let dir_scratch = ScratchDir::new("override_rename");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp fonts dir");
         let fixture = advanced_form_fixture_font_path();
         let original = dir.join("Original.ttf");
@@ -3953,7 +4009,6 @@ paths change.
         );
 
         super::font_settings_store::test_reset();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// DEFECT 1, the scenario in full. A group member points at `groups/ВВД/Основа.ttf`, whose
@@ -3971,7 +4026,8 @@ paths change.
         let _lock = super::font_settings_store::test_lock();
         super::font_settings_store::test_reset();
 
-        let dir = unique_temp_dir("placeholder_migration");
+        let dir_scratch = ScratchDir::new("placeholder_migration");
+        let dir = dir_scratch.path().to_path_buf();
         let group_dir = dir.join("groups").join("ВВД");
         fs::create_dir_all(&group_dir).expect("create temp fonts dir");
         let member_file = group_dir.join("Основа.ttf");
@@ -4046,7 +4102,6 @@ paths change.
         );
 
         super::font_settings_store::test_reset();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// DEFECT 4. The settings font lists and the typing panel must speak the SAME identities.
@@ -4067,8 +4122,10 @@ paths change.
             return;
         };
         let bytes = fs::read(&fixture).expect("the committed fixture must be readable");
-        let dir = unique_temp_dir("settings_identity");
-        let system_dir = unique_temp_dir("settings_identity_system");
+        let dir_scratch = ScratchDir::new("settings_identity");
+        let dir = dir_scratch.path().to_path_buf();
+        let system_dir_scratch = ScratchDir::new("settings_identity_system");
+        let system_dir = system_dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp fonts dir");
         fs::create_dir_all(&system_dir).expect("create temp system dir");
         let folder_copy = dir.join("Folder.ttf");
@@ -4139,8 +4196,6 @@ paths change.
         );
 
         super::font_settings_store::test_reset();
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&system_dir);
     }
 
     /// The FOLDER-ONLY pass must never finalize the `fonts_data.json` v1 migration.
@@ -4164,8 +4219,10 @@ paths change.
             return;
         };
         let bytes = fs::read(&fixture).expect("the committed fixture must be readable");
-        let dir = unique_temp_dir("folder_only_migration");
-        let system_dir = unique_temp_dir("folder_only_migration_system");
+        let dir_scratch = ScratchDir::new("folder_only_migration");
+        let dir = dir_scratch.path().to_path_buf();
+        let system_dir_scratch = ScratchDir::new("folder_only_migration_system");
+        let system_dir = system_dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp fonts dir");
         fs::create_dir_all(&system_dir).expect("create temp system dir");
         let folder_copy = dir.join("Folder.ttf");
@@ -4258,8 +4315,6 @@ paths change.
         assert_eq!(groups[0].members[0].alias.as_deref(), Some("Осн"));
 
         super::font_settings_store::test_reset();
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&system_dir);
     }
 
     /// The POINT of phase 4: membership follows the FONT, not the file. Renaming (or moving)
@@ -5375,7 +5430,8 @@ paths change.
         super::font_settings_store::test_reset();
         test_reset_system_font_index();
 
-        let dir = unique_temp_dir("hint_hit");
+        let dir_scratch = ScratchDir::new("hint_hit");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp dir");
         let file = dir.join("Imported.ttf");
         fs::copy(advanced_form_fixture_font_path(), &file).expect("copy fixture");
@@ -5401,7 +5457,6 @@ paths change.
 
         super::font_settings_store::test_reset();
         test_reset_system_font_index();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// STEP 2, the point of phase 6: the system font was MOVED (a package update, a different
@@ -5414,7 +5469,8 @@ paths change.
         super::font_settings_store::test_reset();
         test_reset_system_font_index();
 
-        let dir = unique_temp_dir("relocate");
+        let dir_scratch = ScratchDir::new("relocate");
+        let dir = dir_scratch.path().to_path_buf();
         let old_dir = dir.join("old");
         let new_dir = dir.join("new");
         fs::create_dir_all(&old_dir).expect("create temp dir");
@@ -5457,7 +5513,6 @@ paths change.
 
         super::font_settings_store::test_reset();
         test_reset_system_font_index();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// STEP 3: a font that is installed NOWHERE under its recorded name must not be dropped.
@@ -5469,7 +5524,8 @@ paths change.
         super::font_settings_store::test_reset();
         test_reset_system_font_index();
 
-        let dir = unique_temp_dir("vanished");
+        let dir_scratch = ScratchDir::new("vanished");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp dir");
         let gone = dir.join("Gone.ttf");
         seed_one_imported_font("Vanished-Regular", Some(gone.clone()));
@@ -5500,7 +5556,6 @@ paths change.
 
         super::font_settings_store::test_reset();
         test_reset_system_font_index();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Several installed FILES can declare one PostScript name. The choice among them must be
@@ -5513,7 +5568,8 @@ paths change.
         super::font_settings_store::test_reset();
         test_reset_system_font_index();
 
-        let dir = unique_temp_dir("name_collision");
+        let dir_scratch = ScratchDir::new("name_collision");
+        let dir = dir_scratch.path().to_path_buf();
         fs::create_dir_all(&dir).expect("create temp dir");
         let bytes = fs::read(advanced_form_fixture_font_path()).expect("read the fixture font");
         // Trailing bytes past the last table change the CONTENT without touching any table,
@@ -5567,7 +5623,6 @@ paths change.
 
         super::font_settings_store::test_reset();
         test_reset_system_font_index();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The index is PROCESS-global: the whole-OS scan behind it happens once, off the GUI

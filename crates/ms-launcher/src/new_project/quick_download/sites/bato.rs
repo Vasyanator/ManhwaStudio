@@ -21,7 +21,7 @@ scanner requires an assignment gap. Only the bracket matching is shared
 */
 
 use super::super::html::{extract_html_tags, find_array_literal_end, get_html_attr, html_unescape};
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use serde_json::Value;
 
@@ -30,8 +30,8 @@ use serde_json::Value;
 ///
 /// # Errors
 /// Returns `QuickDownloadError` when the page fetch fails or neither payload yields images.
-pub(crate) fn bato_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
-    let html = fetch_text(url, None)?;
+pub(crate) fn bato_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+    let html = fetch_text(http, url, None)?;
     let mut image_urls = extract_bato_astro_image_urls(&html);
     if image_urls.is_empty() {
         image_urls = extract_bato_script_image_urls(&html);

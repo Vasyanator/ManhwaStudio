@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/correction/model.rs
+File: crates/ms-tab-ps-editor/src/correction/model.rs
 
 Purpose:
 The data model and ALL the maths of the PS editor's VIEW-ONLY «Коррекция». Deliberately free of

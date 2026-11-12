@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/page_loader.rs
+File: crates/ms-tab-ps-editor/src/page_loader.rs
 
 Purpose:
 Background loader for the PS-like editor. Decodes the source page and reads the shared clean

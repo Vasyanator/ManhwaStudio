@@ -15,6 +15,23 @@ Key functions:
 
 Notes:
 Every method here is an inherent method of `PsEditorTabState` (defined in `lib.rs`).
+
+Cross-tab sync: this tab and the typing tab hold the same in-memory `LayerDoc` (created in
+`studio.rs`), the source of truth of a page's layer MODEL. Raster / text model edits route through it
+(`route_to_doc` / `edit_doc_node`); structural edits mirror onto it (`grouping.rs`). Either way the
+page's `LayerDoc::page_revision` advances, with no disk round trip. Each frame
+`refresh_view_if_doc_version_changed` (`history.rs`) re-projects the active page —
+`materialize_text_runtime_from_doc` first, so a text node created in typing has a runtime, then
+`sync_view_from_doc` — when `(active page, its revision)` differs from `last_projected_revision`; an
+edit of another page never re-projects it. The edit funnels call `mark_page_changed(page)` only
+when the edit did not already advance that page's revision, so one edit is one step. Limitation:
+editing is tab-switch-driven; one node is not edited live in both tabs at once.
+The projection adopts the doc for every layer and leaves it locally clean, except the target of an
+OPEN brush stroke (`brush_stroke_dirty`), whose pixels reach the doc at the stroke's release. It
+builds `self.bands` with `ordering::doc_page_bands`, projects Surface nodes into `surfaces`
+(`tree::PsSurfaceRow`), and ends with `normalize_panel_primary`. PS reads no `text_info.json` and no
+`layers.json` text meta: text runtimes take pin / pinned_by_group / text-group `layer_idx` from the
+doc (`PsTextLayer::meta_from_node`).
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */

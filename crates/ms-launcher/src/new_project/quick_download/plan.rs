@@ -21,6 +21,7 @@ This file owns the ONLY host-name switch in the module. Every arm delegates to o
 `sites::SUPPORTED_SITE_HOSTS`, which a test checks against this table).
 */
 
+use super::http::HttpSession;
 use super::sites;
 use super::url_util::extract_host;
 
@@ -95,18 +96,20 @@ pub(crate) fn digest_hex(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Entry point of one site module: builds the plan for a normalized URL of that site.
-type SitePlanFn = fn(&str) -> Result<SiteDownloadPlan, QuickDownloadError>;
+/// Entry point of one site module: builds the plan for a normalized URL of that site, sending
+/// every request through the run's `HttpSession`.
+type SitePlanFn = fn(&HttpSession, &str) -> Result<SiteDownloadPlan, QuickDownloadError>;
 
-/// Dispatches a normalized chapter/series URL to the matching site module.
+/// Dispatches a normalized chapter/series URL to the matching site module; its requests go
+/// through `http`, the run's session, so a cancel aborts them too.
 ///
 /// # Errors
 /// Returns `QuickDownloadError` if the host is not supported, or whatever error the
 /// selected site module produced while resolving the chapter.
-pub(crate) fn build_site_download_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn build_site_download_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let host = extract_host(url).unwrap_or_default();
     if let Some(site_plan) = site_plan_for_host(&host) {
-        return site_plan(url);
+        return site_plan(http, url);
     }
     Err(QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.site_unsupported_error").to_string(),

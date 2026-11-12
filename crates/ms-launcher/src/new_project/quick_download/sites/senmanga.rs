@@ -22,7 +22,7 @@ Chapter URLs have the shape `/<series>/<chapter>`; anything shorter is rejected.
 */
 
 use super::super::html::{extract_html_tags, get_html_attr, html_unescape};
-use super::super::http::fetch_text_with_headers;
+use super::super::http::{HttpSession, fetch_text_with_headers};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{dedupe_preserve, normalize_network_url, path_segment_count};
 
@@ -36,7 +36,7 @@ const SENMANGA_PAGE_IMAGE_CLASS: &str = "picture";
 /// # Errors
 /// Returns `QuickDownloadError` when `url` is not a `/<series>/<chapter>` URL, when the
 /// page fetch fails, or when the page holds no `picture` images.
-pub(crate) fn senmanga_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn senmanga_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     // Both the series and the chapter segment are required; the viewer only exists there.
     if path_segment_count(url) < 2 {
         return Err(QuickDownloadError {
@@ -46,7 +46,7 @@ pub(crate) fn senmanga_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownload
             ),
         });
     }
-    let html = fetch_text_with_headers(url, &senmanga_request_headers(url))?;
+    let html = fetch_text_with_headers(http, url, &senmanga_request_headers(url))?;
     let image_urls = extract_senmanga_image_urls(&html, url);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

@@ -78,7 +78,7 @@ use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunReques
 use crate::tools::region_edit_v2::engine::region_size_refusal;
 // The debounced, atomic settings writer every hosted engine shares (save gate, quiet time,
 // retry backoff, teardown flush).
-use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsSaver, SettingsWriteError, write_settings_json};
+use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsLoadAnswer, SettingsSaver, SettingsWriteError, user_data_suppressed_by_tests, take_settings_load, teardown_load_wait, write_settings_json};
 use ms_model_store::jobs::revision_moved;
 use ms_sysprobe::ai_models;
 use ms_sysprobe::ai_models::store_revision;

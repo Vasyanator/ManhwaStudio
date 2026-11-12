@@ -26,6 +26,13 @@ FILE HEADER (crates/ms-tab-typing/src/lib.rs)
   - `rotation_ctrl_wheel`: app-wide runtime-global выбор режима поворота Ctrl+колесо
     (Vector/Raster); пишется из Settings «Тайп», читается в Ctrl+wheel-хендлере.
     Сам модуль живёт в крейте `ms-config` (`crates/ms-config/src/rotation_ctrl_wheel.rs`) и здесь реэкспортируется.
+
+  - `rotation_ctrl_wheel` детали: значение по умолчанию Vector; засевается при старте из
+    `TextTab.rotation_ctrl_wheel_mode`; учитывает его только поворот ТЕКСТОВОГО слоя
+    (`typing.layer.rotate`, `tab/selection_rasters.rs`), растровый слой всегда вращается обычным
+    поворотом.
+  - `advanced_form_params` реэкспортируется `pub(crate)`, потому что стартовый seed и писатель
+    конфига живут вне typing (`seed_advanced_form_search_from_config` здесь).
 */
 
 #![warn(clippy::all)]

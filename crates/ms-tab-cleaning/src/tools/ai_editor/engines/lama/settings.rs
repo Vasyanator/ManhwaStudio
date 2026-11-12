@@ -10,7 +10,8 @@ debounce, retry, teardown flush); this file only writes it, atomically, through 
 
 Main responsibilities:
 - own `LamaSettings`, its defaults and its clamping (`normalized`);
-- read and write the settings file on worker threads;
+- read and write the settings file on worker threads (a test process does neither:
+  `user_data_suppressed_by_tests`);
 
 Key structures:
 - `LamaSettings`
@@ -101,9 +102,14 @@ impl LamaSettings {
 /// Reads the settings file, falling back to defaults on any error.
 ///
 /// A missing file is the normal first-run case and a corrupt one must not block the tool, so
-/// neither is reported: the engine simply starts from its defaults. Runs on a worker thread.
+/// neither is reported: the engine simply starts from its defaults. A test process reads
+/// nothing and gets the defaults (`user_data_suppressed_by_tests`: the path is the user's
+/// real data directory). Runs on a worker thread.
 #[must_use]
 pub(super) fn load_lama_settings() -> LamaSettings {
+    if user_data_suppressed_by_tests() {
+        return LamaSettings::default();
+    }
     let path = config::lama_engine_settings_path();
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
@@ -120,17 +126,18 @@ pub(super) const LAMA_LOG_LABEL: &str = "Lama";
 /// (the shared `write_settings_json`). Runs on a worker thread (the saver's, or the studio
 /// teardown worker).
 ///
-/// A test build of this crate writes NOTHING and answers `Ok(())`, like the FLUX engines'
-/// writers: the path is the user's real data directory, and the saver's teardown flush can
-/// reach this function from any test that leaves a loaded, dirty engine behind (the engines
-/// are built only inside this crate, so `cfg!(test)` covers every test that reaches it).
+/// A test process writes NOTHING and answers `Ok(())`, like every cleaning settings writer
+/// (`user_data_suppressed_by_tests`: this crate's tests, and another crate's test that
+/// armed the latch before building the cleaning tab): the path is the user's real data
+/// directory, and the saver's teardown flush can reach this function from any test that leaves
+/// a loaded, dirty engine behind.
 ///
 /// # Errors
 /// Returns a user-facing message when the data directory cannot be created, when the
 /// settings cannot be serialized, or when the write fails.
 pub(super) fn save_lama_settings(settings: &LamaSettings) -> Result<(), String> {
-    if cfg!(test) {
-        ms_log::runtime_log::log_info(format!("[cleaning] {LAMA_LOG_LABEL} settings not written: a test build never writes the user's settings file"));
+    if user_data_suppressed_by_tests() {
+        ms_log::runtime_log::log_info(format!("[cleaning] {LAMA_LOG_LABEL} settings not written: a test process never writes the user's settings file"));
         return Ok(());
     }
     write_settings_json(&config::lama_engine_settings_path(), &settings.normalized()).map_err(|err| match err {

@@ -36,7 +36,15 @@ Mesh density is an EDIT-mode property, not a storage property: a stored mesh of 
 mode resamples it to `DEFORM_EDIT_GRID`. The
 arithmetic is pinned bit-exactly by tests here and next to each caller; the float evaluation order
 is the one of the persisted / exported default overlay mesh, so change it only together with those
-pins.
+pins (here, `mesh_geometry.rs`, `mask.rs`, `text_payload.rs` tests).
+The default mesh of an un-deformed text overlay is `projective_mesh_points(footprint_quad_uv(..))`; a
+legacy `transform_uv` quad expands the same way. `effective_mesh` returns a stored deform verbatim
+(never resampled or clamped).
+
+Not second owners (they stay with their tab and describe the same footprint within float rounding):
+the typing overlay quad drawn on the canvas (`mesh_geometry::default_overlay_quad_scene`: display
+math in SCENE space, zoom inside the arithmetic) and the PS editor's `PsTextLayer::world_corners`
+(the clockwise outline of its hit-tests and affine draw, in the PS camera's types).
 */
 
 use super::manifest::{DeformRec, TransformRec};

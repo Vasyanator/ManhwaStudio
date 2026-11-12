@@ -255,8 +255,23 @@ def resolve_discrete_backend_device(
     return "cpu"
 
 
+def _mps_available(torch: object) -> bool:
+    """True when `torch` has the MPS backend and it is available on this machine.
+
+    May raise whatever the torch probe raises; the caller logs it.
+    """
+    backends = getattr(torch, "backends", None)
+    mps_backend = getattr(backends, "mps", None)
+    if mps_backend is None or not hasattr(torch, "mps"):
+        return False
+    return bool(mps_backend.is_available())
+
+
 def clear_torch_cache(*, owner: str, include_mps: bool = True) -> None:
     """Run `gc.collect()`, then release the CUDA allocator cache (and MPS when `include_mps`).
+
+    Each cache is released only when its backend is available
+    (`torch.cuda.is_available()`, `torch.backends.mps.is_available()`).
 
     Best-effort and never raises: a missing torch only skips the release, and a
     failing release is logged at WARNING naming `owner` (the service, for the
@@ -279,7 +294,9 @@ def clear_torch_cache(*, owner: str, include_mps: bool = True) -> None:
     if not include_mps:
         return
     try:
-        if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        # `torch.mps.empty_cache` exists on every torch build, but raises without the MPS
+        # backend; only a build where MPS is actually available has a cache to release.
+        if _mps_available(torch) and hasattr(torch.mps, "empty_cache"):
             torch.mps.empty_cache()
     except Exception as exc:
         log.warning("%s: could not release the torch MPS cache: %s", owner, exc, exc_info=True)

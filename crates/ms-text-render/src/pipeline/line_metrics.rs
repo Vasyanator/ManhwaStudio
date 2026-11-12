@@ -12,6 +12,37 @@ Key functions:
 
 Notes:
 `InlineHeightRoom` is declared in `pipeline/mod.rs`; its `impl` lives here.
+
+LINE SPACING IS A WHOLE-TEXT RULE, NOT A PER-SPAN ONE. Only the GLOBAL
+`glyph_height_percent` is coupled to line spacing (`effective_spacing_percent`,
+`spacing% = clamp(line_spacing% + (glyph_height% - 100), +-300)`; specified in
+`ms-tab-typing/src/panel/MODULE_README.md` and mirrored by the form search). A
+per-character `<stretching>` span never enters `compute_line_extra_spacing_table` (that
+re-spaced the whole line, and on the vertical path the whole COLUMN GAP, because one
+word was scaled). A TALL span instead gets grow-only room from
+`line_baseline_advance_table`, under three product decisions — do not "simplify" them:
+- UPWARD ONLY: the room enlarges the gap ABOVE its own line; the gap below stays
+  byte-identical to the untagged render. A large multiplier therefore pushes a stretched
+  descender (р, у, д) down toward the next line — ACCEPTED (the author raises the line
+  spacing); symmetric growth was rejected because it moved untagged text.
+- REAL INK, NOT THE FACE `ascent`: the room is the outline's own extent above the
+  baseline (`Outline::local_bbox`, `y = 0` on the baseline), at the glyph's own em, from
+  its OWN face and faux variant — the resolvers the draw pass rasterizes. `ascent`
+  carries headroom far above most ink (x-height ~0.53 em vs ~0.9 em ascent) and made the
+  gap grow faster than the letters. An outline-less glyph (color/emoji, embedded bitmap)
+  falls back to its face ascent (over-allocation, the safe side).
+- MAXIMUM, NEVER A SUM: several height tags on one line ask for the largest rise; two
+  150 % spans space like one, and 150 % beside 200 % like the 200 % alone.
+The room is `max(0, height_mul - global_height_mul)` times that ink rise, maxed per line
+(`InlineHeightRoom::measure` over the SHAPED buffer, looking up only glyphs carrying an
+excess); a span asking for LESS than the global height changes nothing, so the line box
+grows but never shrinks. The vertical path reads the same entries as column gaps and
+keeps the plain `compute_line_extra_spacing_table` (a vertical cell is sized by its own
+scaled ink extent, the cell WIDTH, not the gap).
+Every consumer of `line_baseline_advance_table` passes `compute_horizontal_line_baselines`
+the REAL default extra line spacing, never `table.first()`: grow room landing in entry 0
+would otherwise be subtracted from every later gap in the `has_inline_size_overrides`
+branch, breaking the grow-only rule when `<size>` and a tall `<stretching>` are mixed.
 */
 
 use crate::inline_styles::InlineStyleSpan;

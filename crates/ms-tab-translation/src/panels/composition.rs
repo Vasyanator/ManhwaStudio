@@ -2030,6 +2030,7 @@ pub(crate) mod tests {
         ExportFormat, emit_composition_items, image_bubble_area_translations, is_hint_bubble,
         is_image_bubble, read_composition_options_json, write_composition_options_json, write_export,
     };
+    use ms_models::bubbles_model::{BubblesModel, SharedCanvasSettings};
     use ms_platform::file_dialog::SaveTarget;
     use ms_project::{Bubble, CanvasSettings, ProjectData, ProjectPaths};
     use serde_json::{Map, Value, json};
@@ -2375,6 +2376,56 @@ pub(crate) mod tests {
             emit_composition_items(&items, params_with_sep(" | ", Some(24), false, false)),
             vec!["aaaa"]
         );
+    }
+
+    /// A `BubblesModel` staged in its own temp directory, for tests that bind a canvas to a
+    /// model; derefs to the shared `Arc<Mutex<BubblesModel>>`.
+    ///
+    /// On drop it joins the model's saver first and only then removes the directory: the saver
+    /// creates missing parent directories, so a write landing after the removal would bring the
+    /// directory back.
+    pub(crate) struct TestBubblesModel {
+        model: Arc<std::sync::Mutex<BubblesModel>>,
+        /// Removed after `Drop::drop` joined the saver (fields drop after it).
+        _dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for TestBubblesModel {
+        type Target = Arc<std::sync::Mutex<BubblesModel>>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.model
+        }
+    }
+
+    impl Drop for TestBubblesModel {
+        fn drop(&mut self) {
+            // A test that panicked while holding the lock poisoned it; the saver still has to stop.
+            let mut model = self.model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(err) = model.shutdown_saver() {
+                eprintln!("[translation tests] bubbles saver shutdown failed; the temp dir may be recreated: {err}");
+            }
+        }
+    }
+
+    /// A model over `bubbles` (no staged document) in a fresh temp directory.
+    pub(crate) fn test_bubbles_model(bubbles: Vec<Bubble>) -> TestBubblesModel {
+        let dir = tempfile::Builder::new()
+            .prefix("manhwastudio_translation_test_")
+            .tempdir()
+            .unwrap_or_else(|err| panic!("test temp dir could not be created: {err}"));
+        let model = BubblesModel::new_with_staging_probe(bubbles, dir.path().join("bubbles.json"), dir.path().join("unsaved_bubbles.json"), SharedCanvasSettings::default(), None, false);
+        TestBubblesModel { model: Arc::new(std::sync::Mutex::new(model)), _dir: dir }
+    }
+
+    /// The fixture removes its temp directory, and the joined saver cannot bring it back.
+    #[test]
+    fn the_test_bubbles_model_leaves_no_directory_behind() {
+        let model = test_bubbles_model(Vec::new());
+        let dir = model._dir.path().to_path_buf();
+        model.lock().expect("model lock").create_or_replace(text_bubble(1, 0.5, "source", "text")).expect("write");
+        drop(model);
+        assert!(!dir.exists());
     }
 
     /// Minimal `ProjectData` for the `compose_plain` end-to-end tests. Every path points at the

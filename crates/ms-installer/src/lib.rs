@@ -62,7 +62,7 @@ pub mod window;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod utils;
 // The app's Python dependency set: the embedded package list, the status of an environment
-// against it (freeze, the per-spec verdict and its strict / readiness "missing" filters, `cv2`
+// against it (freeze, the per-spec verdict and the one "missing" filter over it, `cv2`
 // collisions), the pip / uv runner, the dependency-group install steps, and the launcher's
 // per-package report, repair worker and environment-job slot. `pub` because its readers outside
 // the installer workers (the `--check-venv` check, the launcher) must share these rules, never

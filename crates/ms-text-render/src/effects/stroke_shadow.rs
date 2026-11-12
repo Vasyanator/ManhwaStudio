@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/effects/stroke_shadow.rs
+File: crates/ms-text-render/src/effects/stroke_shadow.rs
 
 Purpose:
 Contour-based stroke/shadow эффекты нового рендера typing.

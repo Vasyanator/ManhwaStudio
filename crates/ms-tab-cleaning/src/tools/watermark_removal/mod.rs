@@ -92,7 +92,7 @@ Contracts:
   length before slicing (`split_watermark_remove_blob`).
 - Model ids (`slbr`/`wdnet`/`splitnet`) and mode wire values are the persisted
   selection identity, so they stay literals; the catalog and its ✓/«скачать»
-  hint are reused from `base.rs`, never duplicated here.
+  hint are reused from `../mask_generation.rs`, never duplicated here.
 - Apply goes through `CanvasView` (the base's own apply, or
   `replace_overlay_region_px` per patch in chapter mode). This tool never writes
   `CleanOverlaysModel` storage itself.

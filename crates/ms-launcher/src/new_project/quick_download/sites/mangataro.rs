@@ -17,7 +17,7 @@ thing the image endpoint needs. `GET /auth/chapter-content?chapter_id=<id>` answ
 endpoint is deliberately not used: the quick downloader resolves one chapter, not a series.
 */
 
-use super::super::http::fetch_json_value;
+use super::super::http::{HttpSession, fetch_json_value};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::path_segments;
 use serde_json::Value;
@@ -30,14 +30,14 @@ const MANGATARO_ORIGIN: &str = "https://mangataro.org";
 /// # Errors
 /// Returns `QuickDownloadError` when the URL carries no chapter id, when the content
 /// request fails, or when the response holds no image URLs.
-pub(crate) fn mangataro_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn mangataro_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let chapter_id = mangataro_chapter_id(url).ok_or_else(|| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.invalid_url_error").to_string(),
         log_message: format!("mangataro url '{url}' is not '/read/<slug>/<name>-<chapter id>'"),
     })?;
     let api_url = format!("{MANGATARO_ORIGIN}/auth/chapter-content?chapter_id={chapter_id}");
     // The browser issues this request from the chapter page, so it is the honest `Referer`.
-    let json = fetch_json_value(&api_url, Some(url))?;
+    let json = fetch_json_value(http, &api_url, Some(url))?;
     let image_urls = parse_mangataro_images(&json);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

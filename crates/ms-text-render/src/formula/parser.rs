@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/formula/parser.rs
+File: crates/ms-text-render/src/formula/parser.rs
 
 Purpose:
 Tokenizer, AST and parser for typing formula language.

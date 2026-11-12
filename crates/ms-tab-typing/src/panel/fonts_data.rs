@@ -134,6 +134,35 @@ conflict report's document and fingerprint come from ONE read (`read_typed_snaps
 quarantine rename/copy is `ms_docstore::quarantine` (under the same lock). A read/parse failure yields `LoadOutcome::Invalid` with a `runtime_log`
 warning instead of degrading to empty, so imported fonts + overrides are never silently
 wiped.
+
+More contracts:
+- Durability is `Durability::Contents` (no directory fsync): nothing deletes a data source after this
+  write, and it runs on every debounced profile edit. Both loaders parse the exact BYTES into the typed
+  serde mirror (`ms_docstore::read::<T>`), never via a `Value`, so a duplicated document-level field
+  stays `Invalid`. `ms_docstore` owns `Fingerprint` / `SaveBaseline`; `presets_store` uses the same
+  guard. The store's write itself checks the baseline (`DocStoreError::Conflict { found }`).
+- THREE WRITE GUARDS (`guard_existing_document`, driven by `font_settings_store::save_snapshot_now`):
+  a NEWER schema is never overwritten (`SaveError::NewerVersion`; refusing beats preserving unknown
+  fields through a flatten bag — stamping the current version onto a half-newer payload yields a
+  document that is neither, and unknown fields may reference the very keys the migration re-keys); a
+  document changed since the caller's `SaveBaseline` (a SECOND app instance) is a `SaveError::Conflict`
+  carrying the parsed on-disk document, which the store merges and retries once; a corrupt document
+  that could NOT be quarantined disables persistence for the session (`quarantine_bad_file`: `rename`
+  -> `copy` -> `QuarantineOutcome::Failed`; only on `Failed` is the original still the sole copy, and
+  the atomic write's rename would destroy it).
+- `FontSettingsRecord::is_empty` counts `custom_kerning`: a record left with nothing is dropped rather
+  than written, and a record holding only kerning must survive.
+- `sanitize_custom_kerning` runs on decode AND encode AND in the store mutator: a non-finite offset is
+  dropped (it would serialize as `null` and come back as `0.0`, a cancellation nobody asked for),
+  `(left, right)` is deduplicated FIRST-WINS, user order is preserved.
+- `sanitize_virtual_groups` (decode AND encode): blank names / keys dropped, blank aliases -> `None`,
+  duplicate members by key and case-insensitive duplicate group names collapsed (first wins), user
+  order preserved; lossless round trip for sane data.
+- Custom-font decode: a recipe with an unknown `hybrid2` algorithm is `Unsupported`, reported as kind
+  `hybrid2/<algorithm>`; only an entry under a BLANK identity is dropped. Collision rule between two
+  keys naming one identity: the app's minted spelling, else an already-trimmed key, else the first is
+  the font; every other spelling is `Unsupported` / `IdentityCollision` under its RAW key, logged, and
+  the merge matches such an entry by its exact key, so it survives a cross-instance merge too.
 */
 
 use super::*;

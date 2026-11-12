@@ -12,6 +12,35 @@ Key functions:
 
 Notes:
 A child of `plan.rs`; pure like its parent (no filesystem access).
+
+Crop semantics (`PageOpKind::Crop`, one page rotated then cropped in place):
+- Page COUNT and ORDER are kept: `old_to_new` is the identity and no other page's files move.
+  The page is mapped into its ROTATED CANVAS (`crop_geometry::RotatedPage`) and `rect` selects
+  the kept region, which becomes the new page size: one `PlacementMap` with `scale = 1`,
+  `dx = dy = 0` and a non-identity `PageRotation`, so every helper is shared with the split.
+- Rotated and cropped with the SAME transform: the page image (re-encoded as PNG), the clean
+  overlay, the typing mask and — only under a pure quarter turn — the detection mask (masks
+  nearest-neighbour, `ComposeSource::nearest`); originals to the trash. Layer PNGs (`layers/`) are
+  neither rotated nor renamed (layer pixels are layer-local, the page prefix does not change).
+  Pixel exactness: `fs_exec.rs` header.
+- Survival: an entry whose footprint still OVERLAPS the kept region survives (and may hang off
+  the edge); one ENTIRELY outside is archived like a `Delete` archives a page's entries, with a
+  counted warning. Layers use the split's evidence order (cell-by-cell mesh, else the transform
+  quad with the image size — probed `rendered_file` for a TEXT node —, else the centre with a
+  warning); a record with NO placement evidence is KEPT. Bubbles are judged by their
+  `rect_coords` box, falling back to the anchor (unlike the split's anchor-only rule: a crop asks
+  whether anything stays visible). Legacy `text_info` by mesh cell area, else its centre (a
+  missing position reads as the page centre). A page-crop bubble pointing at this page keeps its
+  index; only `crop_rect` is mapped and clamped (trim warned), and a rect with nothing left
+  inside loses its link.
+- The manifest page entry always survives (the page exists); `z` is re-ranked after a drop, a
+  `GroupRec` / `TextGroupRec` whose last member is gone is removed, `layer_idx` is not re-based.
+- Fine-angle (`angle_deg != 0`) degradations, each a `runtime_log` warning: a stored
+  axis-aligned rect (bubble `rect_coords`, `text_areas[].rect`, `crop_rect`) becomes the bounding
+  box of the rotated rect, and the page's detection files go to the trash (decided BEFORE the
+  trust gates). Under a pure quarter turn none applies (detection: `plan/detection.rs`).
+- `alt_vers/` warns although the count did not change: the alternate version keeps the page's
+  OLD size and orientation.
 */
 
 use super::split::{clip_half_plane, polygon_area};

@@ -17,21 +17,30 @@ Main responsibilities:
   never runs again;
 - keep the live value for the GUI thread and save it through the shared `SettingsSaver`
   (quiet-time debounce, retry, teardown flush): `PostprocessStore`;
-- never write in a test process (`cfg!(test)` OR a sticky latch armed by
-  `suppress_postprocess_persistence_for_tests`).
+- never read, adopt or write a file in a test process (the crate's one test-process latch,
+  `engine_settings_file::user_data_suppressed_by_tests`).
 
 Key structures:
 - `PostprocessStoreSpec`, `PostprocessDocument`, `PostprocessLoad`, `PostprocessStore`
 
 Key functions:
-- `load_postprocess_from()`, `adopt_legacy()`, `suppress_postprocess_persistence_for_tests()`
+- `load_postprocess_from()`, `adopt_legacy()`
 - `PostprocessStore::{new, settings, edit, poll, flush_blocking, notice}`
 
 Notes:
 Every disk access runs on a worker (`ms_thread`, the saver's writer, or the studio teardown
 worker for `flush_blocking`); the paths are resolved there too, because `ms_config::data_dir`
 may stat the disk. The document keeps the frozen `PostprocessSettings` key names, flattened, so a
-legacy engine file and the host's file share them.
+legacy engine file and the host's file share them, plus a `version`; its path is serde-skipped
+because the saver's write is a bare `fn`. An edit made before the load landed wins and is written
+to the resolved path. A legacy file is adopted only when its post-process keys, NORMALIZED, differ
+from the defaults; the host's file is written at once after an adoption or a move-aside.
+Ownership: the settings are the HOST's, one instance per hosted tool (files
+`ms_config::ai_editor_postprocess_settings_path` / `ai_api_edit_postprocess_settings_path`, each
+with its own frozen section salt). No engine persists, draws or publishes them; an engine only says
+whether it answers raw (`AiEngine::answers_raw`, read at hand-off and per frame). Every raw variant
+follows the one live value whichever engine produced it, also after a switch to a final-pixel
+engine, so `Variant::stale(live)` always has a value to compare with.
 Race with the engines' own savers: an engine rewrites its file WITHOUT the legacy keys only after
 its own load landed and 700 ms of quiet, and only on a change; the host's read is spawned at host
 construction, before any engine is polled, so it reads the legacy keys first. Should an engine
@@ -39,23 +48,18 @@ still win that race, the adoption finds defaults and the user's old values are n
 (nothing is corrupted).
 */
 
-use super::engine_settings_file::{SaveGate, SettingsProblem, SettingsSaver, SettingsWriteError, read_settings_file, unix_now_secs, write_settings_json};
+use super::engine_settings_file::{SaveGate, SettingsLoadAnswer, SettingsProblem, SettingsSaver, SettingsWriteError, read_settings_file, user_data_suppressed_by_tests, take_settings_load, teardown_load_wait, unix_now_secs, write_settings_json};
 use ms_region_postprocess::PostprocessSettings;
 use ms_thread as thread;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{self, Receiver};
 use web_time::{Duration, Instant};
 
 /// Format version of the host's post-process file. Written for diagnostics only: the settings
 /// are `#[serde(default)]`, so any version loads.
 const POSTPROCESS_DOCUMENT_VERSION: u32 = 1;
-
-/// How long the teardown flush waits for a load still in flight before an edit made before it
-/// would be flushed; a small JSON read lands in milliseconds.
-const FLUSH_LOAD_WAIT: Duration = Duration::from_secs(5);
 
 /// What a consumer tool declares about its «Постобработка» settings (a field of `HostSpec`).
 ///
@@ -184,40 +188,16 @@ pub(super) fn adopt_legacy(paths: &[PathBuf], log_label: &str) -> Option<(PathBu
     })
 }
 
-/// `true` once this process has been identified as a TEST process; never cleared.
-///
-/// Why a runtime latch and not `cfg!(test)` alone: `cfg!(test)` holds only while THIS crate is
-/// its own test target. Another crate's test binary that builds the cleaning tab links this crate
-/// as a plain dependency, where `cfg!(test)` is false and a save would write the developer's real
-/// file. A `test-support` feature gate on the write itself would not do either (`cargo build
-/// --all-targets` unifies dev-dependency features into the runnable binary), so the feature only
-/// exposes the door and the door arms this latch at runtime. The pattern of
-/// `ms-tab-typing/src/panel/font_settings_store.rs`.
-static TEST_PROCESS_LATCH: AtomicBool = AtomicBool::new(false);
-
-/// Marks this process as a test process: from now on no hosted tool writes its «Постобработка»
-/// file. Sticky. For tests only: this crate's own and, through the `test-support` feature enabled
-/// from a `[dev-dependencies]` entry, any other crate's test that builds the cleaning tab.
-#[cfg(any(test, feature = "test-support"))]
-pub fn suppress_postprocess_persistence_for_tests() {
-    TEST_PROCESS_LATCH.store(true, Ordering::Release);
-}
-
-/// Whether the file must not be written because this process runs tests.
-#[must_use]
-fn persistence_suppressed_by_tests() -> bool {
-    cfg!(test) || TEST_PROCESS_LATCH.load(Ordering::Acquire)
-}
-
 /// The saver's write fn: replaces `document.path` atomically (the shared `write_settings_json`).
 /// Runs on a worker (the saver's, or the studio teardown worker). A test process writes nothing
-/// and answers `Ok` (the saver reads `Ok` as "nothing owed any more").
+/// and answers `Ok` (`user_data_suppressed_by_tests`; the saver reads `Ok` as "nothing owed
+/// any more").
 ///
 /// # Errors
 /// A technical description naming the failed step and the path; the store shows it inside its
 /// localized `postprocess_save_error` line and the saver logs it.
 fn write_postprocess_document(document: &PostprocessDocument) -> Result<(), String> {
-    if persistence_suppressed_by_tests() {
+    if user_data_suppressed_by_tests() {
         return Ok(());
     }
     if document.path.as_os_str().is_empty() {
@@ -276,11 +256,20 @@ impl std::fmt::Debug for PostprocessStore {
 
 impl PostprocessStore {
     /// The store of the tool `spec` describes, with its load already running on a worker (the
-    /// paths are resolved there). The defaults are live until it lands.
+    /// paths are resolved there). The defaults are live until it lands. In a test process
+    /// (`user_data_suppressed_by_tests`) the load touches no file: it answers what a
+    /// missing file without a legacy one would, minus the write-back nothing may perform.
     #[must_use]
     pub(super) fn new(spec: &'static PostprocessStoreSpec) -> Self {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
+            if user_data_suppressed_by_tests() {
+                // No path: the writer refuses every write in this process before it reads one.
+                let first_run = PostprocessLoad { settings: None, adopted_from: None, problem: None, write_back: false };
+                // A failed send means the host was dropped meanwhile: nobody waits for the answer.
+                let _ = tx.send((PathBuf::new(), first_run));
+                return;
+            }
             let path = (spec.path)();
             let legacy = (spec.legacy_paths)();
             let load = load_postprocess_from(&path, &legacy, unix_now_secs(), spec.log_label);
@@ -349,10 +338,11 @@ impl PostprocessStore {
     }
 
     /// Teardown only (the studio teardown worker): writes the value still owed synchronously. A
-    /// load still in flight is awaited first, at most [`FLUSH_LOAD_WAIT`] and only when an edit
-    /// is owed, so an edit made before it is written under the resolved path. Blocks.
+    /// load still in flight is awaited first, only when an edit is owed and at most the shared
+    /// `teardown_load_wait` bound, so an edit made before it is written under the resolved path.
+    /// Blocks.
     pub(super) fn flush_blocking(&mut self) {
-        self.drain_load(self.dirty.then_some(FLUSH_LOAD_WAIT));
+        self.drain_load(teardown_load_wait(self.dirty));
         let gate = SaveGate { dirty: &mut self.dirty, loaded: self.loaded, blocked: self.blocked };
         self.saver.flush_blocking(gate, &self.document);
     }
@@ -362,17 +352,10 @@ impl PostprocessStore {
         let Some(rx) = self.load_rx.as_ref() else {
             return;
         };
-        let answer = match wait {
-            None => match rx.try_recv() {
-                Ok(answer) => Ok(answer),
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => Err(()),
-            },
-            Some(wait) => match rx.recv_timeout(wait) {
-                Ok(answer) => Ok(answer),
-                Err(RecvTimeoutError::Timeout) => return,
-                Err(RecvTimeoutError::Disconnected) => Err(()),
-            },
+        let answer = match take_settings_load(rx, wait, self.log_label) {
+            SettingsLoadAnswer::Landed(answer) => Ok(answer),
+            SettingsLoadAnswer::Pending => return,
+            SettingsLoadAnswer::Lost => Err(()),
         };
         self.load_rx = None;
         self.loaded = true;
@@ -432,7 +415,7 @@ mod tests {
     impl Scratch {
         fn new(name: &str) -> Self {
             static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!("ms_postprocess_store_{name}_{}_{serial}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("create the scratch dir");
             Self(dir)
@@ -588,8 +571,6 @@ mod tests {
         let document = PostprocessDocument { path: path.clone(), version: POSTPROCESS_DOCUMENT_VERSION, settings: TUNED };
         assert_eq!(write_postprocess_document(&document), Ok(()));
         assert!(!path.exists(), "a test build writes nothing");
-        suppress_postprocess_persistence_for_tests();
-        assert!(TEST_PROCESS_LATCH.load(Ordering::Acquire) && persistence_suppressed_by_tests());
     }
 
     #[test]

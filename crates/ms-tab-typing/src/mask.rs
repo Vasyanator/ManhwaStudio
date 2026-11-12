@@ -34,6 +34,23 @@ FILE HEADER (tabs/typing/mask.rs)
   - `edit_count`: monotonic count of user mask edits (one per brush gesture, applied fill or
     page clear). The mask is outside the autosave gate's writers, so the single-image session
     compares this counter with its saved baseline to tell whether the mask changed since.
+
+- Контракты:
+  - Mask data is binary alpha (`0` / `255`); RGBA buffers must match `width * height * 4`, mask buffers
+    `width * height`, and public helpers reject invalid sizes instead of panicking.
+  - Mask files live in the COMMITTED `text_images/` (not the `_unsaved` staging dir), page-indexed
+    independently of the layer PNGs; they are written directly there on panel close, so mask edits
+    persist at once and unvisited pages' masks stay on disk untouched — project save
+    (`copy_dir_overwrite_except`) needs no mask handling (and gates on layers only, not on masks). The
+    whole-chapter eager loader loads every mask at chapter open; `masks_loaded(project)` gates the
+    whole-project export so `export_masks_snapshot` is never partial
+    (`masks_loaded_is_false_until_loader_finishes_for_the_chapter` pins `masks_loaded_for_dir`).
+  - The clip maps a layer's own `(u, v)` onto page UV through the shared mesh sampler
+    (`ms_models::layer_model::geometry::MeshGrid`, run on the UV control points); export and live
+    rendering use the same sampling. Clipping applies only when the layer enables its mask clip.
+  - A CLIP NEVER FALLS BACK TO THE UNCLIPPED LAYER: a layer with no pixel inside the page mask (mask clip
+    on) is drawn and exported EMPTY; a page whose mask has no painted pixel clips nothing
+    (`page_mask_active`; "has a painted pixel" is an O(1) count kept here).
 */
 use ms_log::trace::cat;
 use ms_memory::{

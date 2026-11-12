@@ -41,6 +41,16 @@ Notes:
   passes Torch's text through byte-identical.
 - On this HIP build Torch still emits the CUDA spelling of the variable
   (verified in `libc10_hip.so`), so both spellings are handled.
+- `rocm_runtime.configure_rocm_runtime()` is the only writer of the gate
+  (`configure_error_text(rocm_runtime=...)`, set on every one of its exits).
+- The match is anchored on Torch's own advice wording (`try setting ...`), NOT
+  on surrounding sentence text: a Torch OOM line whose numbers carry no
+  sentence-ending period offers nothing for a `[^.\n]*?` prefix to stop at,
+  and the diagnostic the user has to forward would be eaten. The result is
+  kept free of any string the rewrite itself matches (that is what makes it
+  idempotent). The UNTOUCHED text always stays in the process log.
+- Callers: `ipc/dispatcher.py` sanitizes the terminal error frame. Services
+  storing `_last_error` do not sanitize yet (`dev-docs/known_gaps.md` KG-007).
 - The transformation is idempotent and never raises: it runs on an error path,
   where a second failure would replace a real diagnostic with nothing.
 """

@@ -10,6 +10,8 @@ Main items:
   data: the launch working directory, else the executable directory, else a repository build's
   checkout (`<repo>/target/<profile>/<exe>`), whichever first holds the program markers
   (`dir_has_program_markers`); pure precedence and `repo_build_root` in module `runtime_root`.
+  Resolved ONCE per process (`RUNTIME_ROOT`, on the first call) and cached: the root cannot
+  change while running, and path helpers sit on per-frame GUI paths.
 - `default_projects_root` / `projects_root_from_user_settings`: resolve projects directory
   (default `{Documents}/manhwastudio_projects`, override from `user_config.json`).
 - `JsonConfig`: load/merge/set wrapper for JSON configs with default backfilling that
@@ -308,8 +310,6 @@ pub const GENERAL_AI_ONNX_DEVICE_ID_CONFIGURED_KEY: &str = "ai_onnx_device_id_co
 pub const GENERAL_AI_MAX_LOADED_MODELS_KEY: &str = "ai_max_loaded_models";
 /// `General` key holding the per-scope ONNX Runtime SIGILL load-guard map (a JSON
 /// object; entries keyed by [`ort_load_scope_key`]). Read by [`read_ort_load_guard`].
-// Phase 0 config plumbing; the ORT load path reads/writes it in Phase 1 (not yet wired).
-#[allow(dead_code)]
 pub const GENERAL_ORT_LOAD_STATE_KEY: &str = "ort_load_state";
 pub const GENERAL_MEMORY_PROFILE_KEY: &str = "memory_profile";
 /// `General.ui_language`: the interface language tag (an `ms_i18n::LocaleTag`, or
@@ -605,8 +605,6 @@ pub fn ai_max_loaded_models_from_user_settings(cfg: &Value) -> u32 {
 /// returns normally. A crash between those two writes leaves `attempted &&
 /// !succeeded` on disk, which the next launch reads to avoid re-triggering the
 /// fault. Missing entries default to both fields `false`.
-// Phase 0 model for the SIGILL guard; constructed by the Phase 1 ORT load path.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrtLoadGuard {
     /// A load was started for this scope and the flag was flushed before the load.
@@ -617,8 +615,6 @@ pub struct OrtLoadGuard {
 
 /// Decision derived from an [`OrtLoadGuard`] about whether it is safe to touch
 /// the ONNX Runtime library for the corresponding scope on this launch.
-// Phase 0 decision type; the Phase 1 ORT load path branches on it.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrtLoadDecision {
     /// No aborted attempt recorded: loading ORT for this scope is allowed.
@@ -633,8 +629,6 @@ pub enum OrtLoadDecision {
 /// Returns [`OrtLoadDecision::Suspect`] iff `attempted && !succeeded` (a prior
 /// load began but never confirmed success, so it most likely aborted the
 /// process via SIGILL); otherwise [`OrtLoadDecision::Safe`].
-// Pure logic invoked by the Phase 1 ORT load path; unused in non-test code until then.
-#[allow(dead_code)]
 #[must_use]
 pub fn ort_load_decision(guard: OrtLoadGuard) -> OrtLoadDecision {
     match (guard.attempted, guard.succeeded) {
@@ -667,8 +661,6 @@ pub fn ort_load_scope_key(provider_id: &str, device_id: Option<i32>, ort_version
 /// A missing map, missing entry, or non-boolean fields default to `false`, so an
 /// absent or malformed entry reads as "no attempt recorded" ([`OrtLoadGuard`]
 /// with both fields `false`).
-// Read by the Phase 1 launch-time guard check; unused in non-test code until then.
-#[allow(dead_code)]
 #[must_use]
 pub fn read_ort_load_guard(cfg: &Value, scope_key: &str) -> OrtLoadGuard {
     let entry = cfg
@@ -778,9 +770,27 @@ fn is_inside_macos_app_bundle(exe_path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".app"))
 }
 
+/// The process's runtime root, resolved by [`resolve_runtime_root`] on the FIRST call of
+/// [`data_dir`] / [`program_dir`] and returned unchanged for the rest of the process.
+///
+/// The root cannot change while the program runs (its files, Python environment and logs live
+/// there), so the marker probes run once instead of on every path helper call, several of which
+/// sit on per-frame GUI paths. Every `set_current_dir` of the program happens either before the
+/// first call (Android's `android_entry::enter_runtime_root`, before `native_main`) or in a
+/// process that must keep the root it started with (the sd.cpp worker's `prepare_library_dir`
+/// moves into the library package, which holds no program markers).
+static RUNTIME_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The value cached in `cell`, filled by `resolve` on the first call only (concurrent first
+/// callers block until one `resolve` finished; `resolve` runs at most once per cell).
+fn cached_runtime_root(cell: &std::sync::OnceLock<PathBuf>, resolve: impl FnOnce() -> PathBuf) -> PathBuf {
+    cell.get_or_init(resolve).clone()
+}
+
 /// Resolve the app's runtime root: the macOS `.app` bundle data root when inside a bundle, else
 /// the portable rule of [`runtime_root::resolve_runtime_root_with`] over the real working
-/// directory, executable path and marker probe. Blocking (a few `exists` probes).
+/// directory, executable path and marker probe. Blocking (a few `exists` probes); called once
+/// per process through [`RUNTIME_ROOT`].
 fn resolve_runtime_root() -> PathBuf {
     // macOS: inside a signed/quarantined `.app` the bundle is read-only, so the
     // writable runtime root moves to Application Support. Outside a bundle (a
@@ -801,8 +811,11 @@ fn resolve_runtime_root() -> PathBuf {
     runtime_root::resolve_runtime_root_with(cwd.as_deref(), exe.as_deref(), &dir_has_program_markers)
 }
 
+/// The writable runtime root (`user_config`, logs, app-managed models). The same directory as
+/// [`program_dir`]; resolved once per process ([`RUNTIME_ROOT`]), so after the first call
+/// (made at startup) it is a plain clone without file-system access.
 pub fn data_dir() -> PathBuf {
-    resolve_runtime_root()
+    cached_runtime_root(&RUNTIME_ROOT, resolve_runtime_root)
 }
 
 pub fn user_config_path() -> PathBuf {
@@ -950,8 +963,10 @@ pub fn watermark_library_dir() -> PathBuf {
     data_dir().join("watermark_library")
 }
 
+/// The program root (bundled resources, the Python environment and backend). The same directory
+/// as [`data_dir`], resolved once per process ([`RUNTIME_ROOT`]).
 pub fn program_dir() -> PathBuf {
-    resolve_runtime_root()
+    cached_runtime_root(&RUNTIME_ROOT, resolve_runtime_root)
 }
 
 #[allow(dead_code)]
@@ -2722,6 +2737,33 @@ mod tests {
         assert!(is_source_checkout(temp.path()));
         assert!(!is_source_checkout(&temp.path().join("missing")));
         Ok(())
+    }
+
+    /// The runtime-root cache resolves on the first call only: a later call returns the first
+    /// root even when a fresh resolution would answer differently (a changed working directory),
+    /// and never runs its resolver again.
+    #[test]
+    fn runtime_root_cache_resolves_once() {
+        let cell = std::sync::OnceLock::new();
+        let calls = std::cell::Cell::new(0_u32);
+        let first = cached_runtime_root(&cell, || {
+            calls.set(calls.get() + 1);
+            PathBuf::from("/home/u/ms")
+        });
+        let second = cached_runtime_root(&cell, || {
+            calls.set(calls.get() + 1);
+            PathBuf::from("/home/u/elsewhere")
+        });
+        assert_eq!(first, PathBuf::from("/home/u/ms"));
+        assert_eq!(second, first);
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// `data_dir` and `program_dir` name the same, stable root within one process.
+    #[test]
+    fn data_dir_and_program_dir_are_one_stable_root() {
+        assert_eq!(data_dir(), program_dir());
+        assert_eq!(data_dir(), data_dir());
     }
 
     #[test]

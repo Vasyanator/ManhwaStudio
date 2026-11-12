@@ -11,7 +11,8 @@ Main responsibilities:
 - own `MaskInpaintSettings`, the per-key read with clamping and default (`value`), the wire view
   (`normalized_params`) and the persisted view (`persisted`);
 - read the file on a worker (`load_mask_inpaint_settings*`) and write it
-  (`save_mask_inpaint_settings`, a test build writes nothing).
+  (`save_mask_inpaint_settings`); a test process does neither on the real path
+  (`user_data_suppressed_by_tests`).
 
 Key structures:
 - `MaskInpaintSettings`, `MaskInpaintSettingsLoad`
@@ -84,9 +85,14 @@ impl MaskInpaintSettingsLoad {
     }
 }
 
-/// Reads the settings file of `desc`. Runs on a worker thread.
+/// Reads the settings file of `desc`. Runs on a worker thread. A test process reads nothing
+/// (and so never moves a damaged file aside) and gets the first-run answer: empty settings, no
+/// problem (`user_data_suppressed_by_tests`: the path is the user's real data directory).
 #[must_use]
 pub(super) fn load_mask_inpaint_settings(desc: &MaskInpaintDescriptor) -> MaskInpaintSettingsLoad {
+    if user_data_suppressed_by_tests() {
+        return MaskInpaintSettingsLoad { settings: MaskInpaintSettings::default(), problem: None };
+    }
     load_mask_inpaint_settings_from(desc, &(desc.settings_path)(), unix_now_secs())
 }
 
@@ -115,18 +121,17 @@ fn parse_settings(value: &Value) -> Result<MaskInpaintSettings, serde_json::Erro
 /// replacing it atomically. Runs on a worker (the saver's, or the studio teardown worker); reached
 /// through the descriptor's `save_settings`.
 ///
-/// A test build of this crate writes NOTHING and answers `Ok(())`: the path is the user's real
-/// data directory, and the saver's teardown flush can reach this function from any test that
-/// leaves a loaded, dirty engine behind. `cfg!(test)` is enough here: the engines are built only
-/// by this crate's `engines/mod.rs`, so every test that reaches them is one of this crate's own
-/// (the reasoning of `reference_edit`'s `save_ref_edit_settings`).
+/// A test process writes NOTHING and answers `Ok(())` (`user_data_suppressed_by_tests`:
+/// this crate's tests, and another crate's test that armed the latch before building the
+/// cleaning tab): the path is the user's real data directory, and the saver's teardown flush
+/// can reach this function from any test that leaves a loaded, dirty engine behind.
 ///
 /// # Errors
 /// A user-facing message when the directory cannot be created, the settings cannot be
 /// serialized, or the write fails.
 pub(super) fn save_mask_inpaint_settings(desc: &MaskInpaintDescriptor, settings: &MaskInpaintSettings) -> Result<(), String> {
-    if cfg!(test) {
-        ms_log::runtime_log::log_info(format!("[cleaning] {} settings not written: a test build never writes the user's settings file", desc.log_label));
+    if user_data_suppressed_by_tests() {
+        ms_log::runtime_log::log_info(format!("[cleaning] {} settings not written: a test process never writes the user's settings file", desc.log_label));
         return Ok(());
     }
     let model = (desc.title)();

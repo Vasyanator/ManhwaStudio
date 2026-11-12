@@ -61,6 +61,58 @@ placement may rotate. The two exceptions are documented where they occur: an
 axis-aligned RECT (`rect_coords`, `text_areas`, detector blocks) degrades to
 the bounding box of the mapped quad under a rotation, and a HALF-SPECIFIED
 point is mapped only while the placement does not rotate.
+
+Stitch document merge: the N manifest page entries become ONE — `tree`,
+`groups`, `text_groups` and `surfaces` concatenated in ascending page order
+(first page at the BOTTOM), `z` re-ranked densely across the merged bands,
+`layer_idx` re-based per page so the typing tab's text groups stay distinct
+(offsets computed chapter-wide over both trees' manifests AND every
+`text_info.json`, so all documents agree). Bubbles and `text_info` entries keep
+every entry, mapped through their page's placement, `side` re-derived; a
+`crop_rect` is mapped through the CROPPED page's placement (when both pages are
+stitched this moves the image-area rect and text areas to the crop page's
+placement on reload, with a runtime warning).
+
+Transformation layers (`PageLayers.surfaces`, a side table of the page entry,
+not a `tree` node, so a pre-v5 build keeps reading the chapter; shape owned by
+`ms_models::layer_model`, schema v5; this file works on the JSON shape only):
+- every operation maps `outline_px`, `mapping.quad_px` / `mapping.points_px`
+  (homography quad, mesh lattice with `cols`/`rows`/`interior` verbatim, contour
+  handles with their normalized fields verbatim) and `source.display_px`
+  through the page's placement (a crop's rotation turns the POINTS, order
+  kept; a surface stores no angle);
+- the surface-local frame (`mapping.uv_size`, `source.points`,
+  `surface_binding` `u`/`v`/`scale`) changes ONLY under a scaling placement (a
+  stitch with k != 1), by the same k, so one (u, v) unit stays one page px and
+  the placement the `ms-models` reader re-derives from a binding equals the
+  scaled `transform` / `deform` written here; `uv_size` stays the source bbox
+  size under every op, and a surface without `source` never gains one;
+- `z` re-ranks scan `tree`, `text_groups` AND `surfaces` (`BAND_KEYS`); a stitch
+  refuses a surface uid carried by two merged pages;
+- a split routes a surface by the exact-area rule over its `outline_px` (then
+  its grid ring, then the vertex mean with a warning, then the first surviving
+  part); a crop keeps one whose outline overlaps the kept region; a dropped one
+  is archived under `surfaces` of the same `deleted_layers_pages.json` entry;
+- a bound layer routes by its OWN footprint; landing on another page than its
+  surface (or losing it) leaves the binding dangling on purpose (the reader
+  treats it as unbound) and the plan warns with a count;
+- a page entry without the key never gains it (an emptied table is omitted),
+  so a v4-shaped document stays byte-identical
+  (`a_page_without_surfaces_never_gains_the_key`).
+
+Stored angles gain the page's total rotation (crop only): `layers.json`
+`transform.rotation` (radians, wrapped into `[-PI, PI)`) and `text_info`
+`rotation_deg` (degrees, legacy alias `angle`, wrapped into `[-180, 180)`, the
+convention of the typing tab's `normalize_angle_deg`). The wrap matters because
+crops compose (four quarter turns must not store a full turn shown as a degree
+readout); readers go through `sin`/`cos`. A record without an angle gains one
+(readers default to zero, which is no longer correct); a zero-rotation placement
+writes nothing, which keeps a stitch and a split byte-identical. Exception: a
+record bound to a surface the entry still carries keeps `transform` equal to
+what the reader re-derives from its binding (`materialize::placement_of`): a
+warped one turns through its surface's points with no angle change; a
+`warp_disabled` one adds the angle to both `transform.rotation` and
+`surface_binding.rotation`. A dangling binding follows the general rule.
 */
 
 use super::PageOpError;

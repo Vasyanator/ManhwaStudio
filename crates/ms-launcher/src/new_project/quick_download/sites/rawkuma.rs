@@ -19,7 +19,7 @@ content, plus the generic "does this look like an image" filter.
 */
 
 use super::super::html::{extract_html_tags, get_html_attr};
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{dedupe_preserve, looks_like_image_url, normalize_network_url};
 
@@ -36,8 +36,8 @@ const CHROME_PATH_MARKERS: [&str; 3] = [
 /// # Errors
 /// Returns `QuickDownloadError` when the chapter page cannot be fetched or read, or when the
 /// page carries no image `<img>` source outside the WordPress chrome paths.
-pub(crate) fn rawkuma_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
-    let html = fetch_text(url, None)?;
+pub(crate) fn rawkuma_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+    let html = fetch_text(http, url, None)?;
     let image_urls = parse_rawkuma_images(&html, url);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

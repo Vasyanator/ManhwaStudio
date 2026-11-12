@@ -181,7 +181,7 @@ draw(ctx, ui, project, page_infos, textures, op_in_progress) -> Vec<PageManagerA
   `quantize_angle`, `validate_state`, `confirm_enabled`, `build_crop_op`).
 - `stitch.rs`: the "stitch pages" window — an `egui::Window` with a zoomable,
   pannable board of draggable page rectangles (camera: `PsViewport` from
-  `tabs/ps_editor/viewport.rs`), the arrangement / fit / background strip, and
+  `crates/ms-tab-ps-editor/src/viewport.rs`), the arrangement / fit / background strip, and
   the confirm that emits `PageOpKind::Stitch`. Only draws and routes input; all
   geometry decisions live in `stitch_layout.rs`.
 - `clean.rs`: clean worker protocol and jobs (`run_unlink` / `run_bind` / delete / attach,

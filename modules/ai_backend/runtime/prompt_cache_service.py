@@ -25,6 +25,33 @@ Main responsibilities:
 - `require_prompt_to_cache` / `refuse_unknown_marker` - the shared refusals.
 
 Notes:
+- What `plan` serves: per text the run needs (`adapter.texts_needed`), the
+  memory and library entries with the EXACT text (the backend-normalized
+  `strip()`ed text; case and inner whitespace significant) and length, minus
+  every candidate whose width the transformer does not accept, ranked by
+  `prompt_library.select_entry` (the request's encoder source first, then its
+  precision order, memory before a file, newer, file name). The run, `.status`
+  and the encoder forecast all derive from it, so they cannot diverge.
+- `serve_locked` reads a chosen file lazily (the tensor then stays in
+  memory); a file that vanished or changed since the plan (`LibraryEntryGone`)
+  re-plans once; a text still unserved is encoded when an encoder is
+  available, else the run is refused naming the file.
+- Presets: a preset is the library's entries of one exact text; its NAME
+  lives in every entry's metadata (display name = newest non-empty). `build`
+  writes, for every needed text, an entry of the CURRENT encoder unless one
+  exists, reusing an embedding this process encoded with that encoder; an
+  empty name keeps the preset's name (a new one gets the first ~40
+  characters), a different name RENAMES the preset (a header rewrite of all
+  its entries, no encode). Generation encodes stay memory-only.
+- `listing` (no transformer / VAE needed) answers the presets newest first,
+  `""` never listed, each entry at the request's length ranked by the same
+  rule (the first is `selected`); every `EntryInfo` carries
+  `current_encoder`, `encoder_source`, `encoder_format`, `encoder_fp8`, so the
+  client decides «Кэшировать» without asking again. `export` copies one entry
+  atomically; `import_file` files a v2 file under ITS OWN library
+  (`library_matches`) and hands a legacy file to the adapter. Writes are
+  deterministic (`entry_file_name`), so build, import and migration are
+  idempotent (`already_present`).
 - Locking: the owning service's lock guards every MUTATION of the memory
   (`store`, `get`, and the orchestrator's `*_locked` methods); `plan`,
   `status`, `listing`, `export` and `import_file` take no service lock (the

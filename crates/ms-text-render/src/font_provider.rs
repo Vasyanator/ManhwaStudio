@@ -28,13 +28,33 @@ Key traits/functions:
 
 Notes:
 `content_id` MUST be produced by `font_content_id` on every provider (app-side and
-the path-based compat loader alike) so identical bytes share one id and register
+`FontContentSet` alike) so identical bytes share one id and register
 into a reused `FontSystem` only once.
 
 `CustomKerningTable` is the RENDER-SIDE runtime type. The app persists the same
 facts as `ms_tab_typing::font_admin::CustomKerningPair`; the two are deliberately
 NOT the same type — persistence owns a serializable ordered list, the renderer
 owns a lookup-optimised map — and the app-side provider converts between them.
+The provider converts once per font-list revision and hangs the table on
+`FontContent.custom_kerning` (an `Arc`, cheap to clone into render threads).
+`custom_kerning` is NOT part of `content_id`: it changes no byte fontdb registers, so
+the face load cache must still hit. Offsets are THOUSANDTHS OF AN EM
+(`delta_px = offset / 1000 * font_size_px`); an entry of `0.0` is meaningful (it cancels
+a built-in pair) and must never be filtered out.
+
+`FontContent.data` is `FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>`, exactly what
+`fontdb::Source::Binary` takes, so a provider may hand over an owned `Vec<u8>` or the
+`'static` bytes `ms-fonts` already holds for a bundled font, and neither is copied on
+the way into fontdb.
+
+REJECTED: applying user kerning by patching the font BINARY. A legacy `kern` table is
+consulted by HarfRust only when the font has no GPOS `kern` feature (and not at all in
+Indic / USE / Khmer / Myanmar / Thai runs; `harfrust-0.5.2/src/hb/ot_shape.rs:237-243`),
+so injecting one would silently do nothing on most modern fonts; patching GPOS means
+growing the table and rewriting LookupList/FeatureList offsets; and no font-WRITING
+dependency exists (`ttf-parser`/`read-fonts`/`skrifa` are read-only).
+`font_ligature_patch.rs` is no precedent: it is removal-only and size-preserving, which
+is exactly what makes it safe.
 */
 
 use std::collections::HashMap;

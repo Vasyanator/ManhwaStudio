@@ -24,6 +24,19 @@ Key functions:
 - draw_text_detector_mask_overlay_on_page / build_text_detector_mask_texture_page /
   update_text_detector_mask_texture_tiles / text_detector_mask_texture_page_estimated_bytes:
   tiled GPU mask textures (params type `TextDetectorMaskOverlayDrawParams` lives in `tab.rs`).
+
+Contracts:
+- Mirroring into `TextMaskModel` passes the boxes that match the stored mask:
+  `sync_text_mask_page_from_result` stores the RAW backend glyph mask and passes the RAW
+  `result.blocks`; `materialize_text_mask_page_from_blocks_if_missing` rasterizes the RESOLVED
+  (expanded / merged) blocks and passes those. `detector_rects_to_blocks_px` converts float
+  rects to integer source-pixel `[x1,y1,x2,y2]` covering rects; boxes stay in source-page pixels.
+- Page results carry source size, block rects in source pixels, mask size and mask alpha bytes;
+  a mask buffer must match `width * height`, invalid geometry is rejected.
+- A new detector entry (a line on an undetected page) takes its size from the page loader's
+  `PageImageInfo` (`known_page_sizes`, refreshed by the host), never from disk.
+- The mask textures are a reconstructable display cache: GPU eviction drops only the tiled
+  `TextureHandle` pages, never detector results, `TextMaskModel` data or pending storage jobs.
 */
 
 use ms_models::text_mask_model::TextMaskPage;

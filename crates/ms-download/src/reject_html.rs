@@ -13,7 +13,7 @@ Notes:
 - Knows nothing about any particular host; the consumer decides which sources need it.
 */
 
-use crate::resumable::{FetchError, FetchResponse, RangeFetcher};
+use crate::resumable::{AbortHandle, FetchError, FetchResponse, RangeFetcher};
 
 /// Wraps a [`RangeFetcher`] and refuses a `text/html` answer of the inner fetcher with
 /// [`FetchError::Permanent`] (`status: None`: the answer itself was a success). Any other
@@ -30,6 +30,10 @@ impl RangeFetcher for RejectHtml<'_> {
             }
             _ => Ok(response),
         }
+    }
+
+    fn abort_handle(&self) -> Option<AbortHandle> {
+        self.0.abort_handle()
     }
 }
 

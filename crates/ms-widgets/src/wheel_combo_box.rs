@@ -20,6 +20,13 @@ FILE HEADER (widgets/wheel_combo_box.rs)
     smoothed scroll delta is zeroed so a parent `ScrollArea` receives no scroll;
   - шаг колеса и циклический сдвиг индекса живут в `wheel_input_guard`, общие с
     `SearchableComboBox`, чтобы поведение двух combobox'ов не разъезжалось.
+  - Known defect: `egui::ComboBox::show_ui` re-salts the `id_salt` it is given
+    (`egui-0.36.2/src/containers/combo_box.rs:232`), so `ComboBox::is_open` with
+    this widget's already salted id answers `false` forever. It works only because
+    the popup closure publishes the guard rect before that check runs; a new popup
+    widget owns a plain `bool` instead (as `SearchableComboBox` does).
+  - `from_label` seeds the id from the label text: with a localized label chain
+    `.id_salt("stable_key")` (`dev-docs/i18n_exclusions.md` §C).
 */
 #![allow(dead_code)]
 

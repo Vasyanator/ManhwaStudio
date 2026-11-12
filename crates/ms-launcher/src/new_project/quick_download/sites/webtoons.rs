@@ -30,7 +30,7 @@ un-recompressed original is downloaded rather than the site's display copy.
 */
 
 use super::super::html::{extract_html_tags, get_html_attr, html_unescape};
-use super::super::http::{fetch_json_value, fetch_text};
+use super::super::http::{HttpSession, fetch_json_value, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{
     dedupe_preserve, normalize_network_url, path_segments, query_param,
@@ -53,14 +53,14 @@ const WEBTOONS_REFERER: &str = "https://www.webtoons.com/";
 /// # Errors
 /// Returns `QuickDownloadError` when a series URL has no `title_no`, when the episode API
 /// response is malformed, when a fetch fails, or when the viewer page yields no page images.
-pub(crate) fn webtoons_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn webtoons_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let chapter_url = if is_viewer_url(url) {
         desktop_viewer_url(url)
     } else {
-        latest_episode_viewer_url(url)?
+        latest_episode_viewer_url(http, url)?
     };
 
-    let html = fetch_text(&chapter_url, Some(WEBTOONS_REFERER))?;
+    let html = fetch_text(http, &chapter_url, Some(WEBTOONS_REFERER))?;
     let image_urls = extract_webtoons_image_urls(&html, &chapter_url);
     if image_urls.is_empty() {
         // Tell the two failures apart: a missing container means the markup changed (or the
@@ -115,7 +115,7 @@ fn desktop_viewer_url(url: &str) -> String {
 /// # Errors
 /// Returns `QuickDownloadError` when `url` carries no `title_no`, when the API response has
 /// no `episodeList`, when its last entry has no `viewerLink`, or when the fetch fails.
-fn latest_episode_viewer_url(url: &str) -> Result<String, QuickDownloadError> {
+fn latest_episode_viewer_url(http: &HttpSession, url: &str) -> Result<String, QuickDownloadError> {
     let title_no = query_param(url, "title_no").ok_or_else(|| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.webtoons_no_titleno_error").to_string(),
         log_message: format!("webtoons url '{url}' has no title_no"),
@@ -128,7 +128,7 @@ fn latest_episode_viewer_url(url: &str) -> Result<String, QuickDownloadError> {
     };
     let api_url =
         format!("https://m.webtoons.com/api/v1/{webtoon_type}/{title_no}/episodes?pageSize=2000");
-    let json = fetch_json_value(&api_url, Some(WEBTOONS_REFERER))?;
+    let json = fetch_json_value(http, &api_url, Some(WEBTOONS_REFERER))?;
     let episodes = json
         .get("result")
         .and_then(|result| result.get("episodeList"))

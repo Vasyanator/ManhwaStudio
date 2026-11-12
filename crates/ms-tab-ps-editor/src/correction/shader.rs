@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/correction/shader.rs
+File: crates/ms-tab-ps-editor/src/correction/shader.rs
 
 Purpose:
 The GPU side of the PS editor's VIEW-ONLY «Коррекция»: turns the model's

@@ -229,7 +229,7 @@ pub struct Flux2KleinEngine {
     /// by [`Self::poll_catalog_bundle`].
     ///
     /// `Some` for every engine the product builds ([`Self::new`]); `None` only in a TEST
-    /// build, where a real controller could adopt — hash and mark — the developer's real model
+    /// process (`user_data_suppressed_by_tests`), where a real controller could adopt — hash and mark — the developer's real model
     /// files (test hygiene: a test never writes a document the running program owns).
     pub(super) downloads: Option<OcrModelDownloadController>,
     /// The installed-formats probe in flight ([`probe_flux2_installed_formats`] on a worker);
@@ -276,9 +276,9 @@ impl Flux2KleinEngine {
         let mut engine = Self::at_rest();
         engine.variant = variant;
         engine.settings.variant = variant.wire().to_string();
-        // Both variants download through the app's catalog. A test build gets no controller:
+        // Both variants download through the app's catalog. A test process gets no controller:
         // its automatic adoption would hash and mark the developer's real model files.
-        if !cfg!(test) {
+        if !user_data_suppressed_by_tests() {
             engine.downloads = Some(OcrModelDownloadController::new());
             engine.installed_formats_wanted = true;
         }
@@ -387,11 +387,18 @@ impl Flux2KleinEngine {
     /// [`Self::poll_settings_load`] with the capability source of a deferred selection decision
     /// injected (tests pass a fixed snapshot; production reads `AiCaps::current`).
     pub(super) fn poll_settings_load_with(&mut self, caps: impl FnOnce() -> AiCaps) {
+        self.receive_settings_load_with(None, caps);
+    }
+
+    /// [`Self::poll_settings_load_with`], blocking at most `wait` for a load still in flight
+    /// (the teardown flush passes `teardown_load_wait`; `None` never blocks). Same edit-wins
+    /// rule, same deferred selection decision.
+    fn receive_settings_load_with(&mut self, wait: Option<Duration>, caps: impl FnOnce() -> AiCaps) {
         let Some(rx) = self.settings_rx.as_ref() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(load) => {
+        match take_settings_load(rx, wait, FLUX2_LOG_LABEL) {
+            SettingsLoadAnswer::Landed(load) => {
                 self.settings_save_blocked = load.save_blocked();
                 self.settings_problem = load.problem.clone();
                 if !self.dirty {
@@ -405,8 +412,8 @@ impl Flux2KleinEngine {
                 self.settings_loaded = true;
                 self.settings_rx = None;
             }
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
+            SettingsLoadAnswer::Pending => return,
+            SettingsLoadAnswer::Lost => {
                 self.settings_loaded = true;
                 self.settings_rx = None;
                 // The file was never read: the in-memory settings are DEFAULTS, and a switch
@@ -1084,9 +1091,11 @@ pub(super) fn same_region_size(a: Option<&OverlayRectPx>, b: Option<&OverlayRect
 
 impl AiEngine for Flux2KleinEngine {
     /// The value the shared `SettingsSaver` still owes, written now on the teardown worker. A
-    /// settings load that landed meanwhile is applied first, so its gate is the real one.
+    /// settings load still in flight is awaited first while an edit is owed (bounded, the
+    /// shared `teardown_load_wait`) and applied under the edit-wins rule, so its gate is the real
+    /// one and an edit made before it landed is written instead of dropped.
     fn flush_settings_blocking(&mut self) {
-        self.poll_settings_load();
+        self.receive_settings_load_with(teardown_load_wait(self.dirty), AiCaps::current);
         self.saver.flush_blocking(
             SaveGate { dirty: &mut self.dirty, loaded: self.settings_loaded, blocked: self.settings_save_blocked },
             &self.settings,
@@ -1811,6 +1820,39 @@ mod tests {
             settings_save_due(engine.dirty, engine.settings_loaded, engine.saver.rx.is_some()),
             "the surviving edit is what gets written next"
         );
+    }
+
+    /// S-129: a teardown that begins before the settings load landed waits for it (bounded),
+    /// keeps the edit made before it (the edit wins) and WRITES that edit — not drops it because
+    /// the saver refuses to write before the load. The load lands only after the flush started.
+    #[test]
+    fn a_teardown_that_beats_the_load_still_writes_the_edit() {
+        static WRITES: std::sync::Mutex<Vec<Flux2KleinSettings>> = std::sync::Mutex::new(Vec::new());
+        fn record(settings: &Flux2KleinSettings) -> Result<(), String> {
+            WRITES.lock().map_err(|err| err.to_string())?.push(settings.clone());
+            Ok(())
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut engine = Flux2KleinEngine {
+            settings_rx: Some(rx),
+            settings_loaded: false,
+            dirty: false,
+            ..Flux2KleinEngine::default()
+        };
+        engine.saver = SettingsSaver::new(record, "test");
+        engine.settings.steps = FLUX2_STEPS_MIN;
+        engine.note_settings_changed();
+        let from_file = plain_load(Flux2KleinSettings { steps: FLUX2_STEPS_MAX, ..runnable_settings() });
+        let late_loader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx.send(from_file).is_ok()
+        });
+        engine.flush_settings_blocking();
+        assert!(late_loader.join().expect("the late loader thread ran"), "the engine still listened for the load");
+        let writes = WRITES.lock().expect("the test log");
+        assert_eq!(writes.len(), 1, "the edit is written once, synchronously, at teardown");
+        assert_eq!(writes[0].steps, FLUX2_STEPS_MIN, "the edit, not the file, is written");
+        assert!(engine.settings_loaded && !engine.dirty, "the load was taken and nothing is owed any more");
     }
 
     /// With nothing edited, the load applies as it always did.

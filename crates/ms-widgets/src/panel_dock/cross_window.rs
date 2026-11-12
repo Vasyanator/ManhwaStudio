@@ -47,7 +47,7 @@ window-local tension model of `window.rs`. Nothing here invents a coordinate.
 Everything in this file is a pure function of plain geometry: no `egui::Context`,
 no viewport ids, no logging — which is what makes the whole addressing model
 testable without a window. Building the geometry list from a live `Context` is
-`mod.rs::window_geometries`.
+`sub_windows.rs::window_geometries`.
 */
 
 use std::cmp::Ordering;

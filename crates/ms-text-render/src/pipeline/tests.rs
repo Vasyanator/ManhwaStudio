@@ -3481,7 +3481,7 @@ fn extra_info_centers_stay_in_bounds_under_formula_rotation() {
 /// upright face marked `FAKE_ITALIC`, which the renderer strips, i.e. silently
 /// upright text. The guard (`font_registry::family_has_matching_face`) routes the
 /// request to the renderer's own faux italic instead.
-/// A panic here is doubly bad: `with_leased_font_system` has no Drop guard,
+/// A panic here is doubly bad: `FontSystemPool::with_leased` has no Drop guard,
 /// so it also leaks the leased `FontSystem` out of the pool.
 #[test]
 fn real_italic_without_an_italic_face_degrades_to_faux_instead_of_panicking() {
@@ -4650,4 +4650,235 @@ fn a_trailing_line_feed_changes_nothing_in_any_layout_mode() {
             "{mode}: a trailing line feed must not change the extra-info centers"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Render admission (`font_system_pool.rs`, RENDER ADMISSION): a render on a reused
+// `FontSystem` must equal the same render on a fresh one, whatever fonts earlier
+// renders left in that system. Every test here renders through PRIVATE pools, so
+// the history is exactly the one the test sets up (the global pool is shared by
+// every test of this binary).
+// ---------------------------------------------------------------------------
+
+/// Copy of `bytes` (a plain sfnt, not a collection) with the big-endian `u16` at
+/// `offset` inside table `tag` replaced by `value`. Test-only font surgery: fontdb
+/// and the shapers do not verify table checksums, so the copy stays loadable.
+fn with_table_u16(bytes: &[u8], tag: &[u8; 4], offset: usize, value: u16) -> Vec<u8> {
+    let read_u16 = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+    let read_u32 =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let table_count = usize::from(read_u16(4));
+    let record = (0..table_count)
+        .map(|index| 12 + 16 * index)
+        .find(|record| &bytes[*record..*record + 4] == tag)
+        .unwrap_or_else(|| panic!("the fixture must carry a {:?} table", String::from_utf8_lossy(tag)));
+    let table_offset =
+        usize::try_from(read_u32(record + 8)).expect("a table offset fits in usize");
+    let mut patched = bytes.to_vec();
+    patched[table_offset + offset..table_offset + offset + 2].copy_from_slice(&value.to_be_bytes());
+    patched
+}
+
+/// A one-font provider resolving `params.font_name` to `bytes`.
+fn provider_over(params: &TextRenderParams, bytes: &[u8]) -> FontContentSet {
+    FontContentSet::new(vec![FontContent {
+        name: params.font_name.clone(),
+        original_name: params.font_name.clone(),
+        data: Arc::new(bytes.to_vec()),
+        face_index: params.selected_face_index,
+        content_id: font_content_id(bytes),
+        custom_kerning: None,
+    }])
+}
+
+/// Renders `params` with `bytes` as the selected font on `pool`.
+fn render_on(
+    pool: &crate::font_system_pool::FontSystemPool,
+    params: &TextRenderParams,
+    bytes: &[u8],
+) -> RenderedTextImage {
+    super::render_text_pass_in(pool, params, &provider_over(params, bytes), None, None)
+        .unwrap_or_else(|err| panic!("render on a private pool failed: {err}"))
+}
+
+/// The parts of a render that must not depend on pool history.
+fn render_fingerprint(image: &RenderedTextImage) -> (u32, u32, u32, u32, &[u8], &[String]) {
+    (
+        image.width,
+        image.height,
+        image.content_origin_x,
+        image.content_origin_y,
+        image.rgba.as_slice(),
+        image.warnings.as_slice(),
+    )
+}
+
+/// S-138: two byte-distinct fonts declaring the SAME (family, weight, style,
+/// stretch). Before render admission, a pooled system that already held one of them
+/// drew it for a render that selected the other (`Family::Name` resolves to the
+/// lower face id), and only dropped the system afterwards. Both history orders must
+/// now give exactly the fresh render of the selected font.
+#[test]
+fn a_same_face_font_left_by_an_earlier_render_never_draws_for_another() {
+    use crate::font_system_pool::FontSystemPool;
+
+    let regular = std::fs::read(test_font_path()).expect("the tracked caller fixture must be readable");
+    // Same names, weight, style and stretch; `head.unitsPerEm` (offset 18) set to
+    // 4096 — twice Arimo's 2048 — so every glyph of this copy draws at half size:
+    // visibly another font (the precondition below proves it).
+    let half_size = with_table_u16(&regular, b"head", 18, 4096);
+
+    let mut params = base_params();
+    params.text = "Hamburgefonts".to_string();
+    params.font_size_px = 48.0;
+    params.width_px = 640;
+
+    let fresh_regular = render_on(&FontSystemPool::new(), &params, &regular);
+    let fresh_half = render_on(&FontSystemPool::new(), &params, &half_size);
+    assert_ne!(
+        render_fingerprint(&fresh_regular),
+        render_fingerprint(&fresh_half),
+        "precondition: the two fonts must render differently, or this test proves nothing"
+    );
+
+    for (first, second, expected) in [
+        (&regular, &half_size, &fresh_half),
+        (&half_size, &regular, &fresh_regular),
+    ] {
+        let pool = FontSystemPool::new();
+        let _history_render = render_on(&pool, &params, first);
+        let after_history = render_on(&pool, &params, second);
+        assert_eq!(
+            render_fingerprint(&after_history),
+            render_fingerprint(expected),
+            "a render after another same-face font must equal the fresh render"
+        );
+        // And back: the first font must again render as on a fresh system.
+        let expected_first = if std::ptr::eq(expected, &fresh_half) {
+            &fresh_regular
+        } else {
+            &fresh_half
+        };
+        let back = render_on(&pool, &params, first);
+        assert_eq!(
+            render_fingerprint(&back),
+            render_fingerprint(expected_first),
+            "switching back must render the first font as on a fresh system"
+        );
+    }
+}
+
+/// S-138, the real/faux half: whether a real bold request is served by a Bold face
+/// of the selected family or synthesized depends on which faces of that family the
+/// render can see (`pipeline/faux.rs`). A Bold sibling left by an earlier render must
+/// not turn this render's faux bold into a real one: the render must equal the fresh
+/// render (faux, with its warning) in both history orders.
+#[test]
+fn a_bold_sibling_left_by_an_earlier_render_does_not_change_the_faux_choice() {
+    use crate::font_system_pool::FontSystemPool;
+
+    let regular = std::fs::read(test_font_path()).expect("the tracked caller fixture must be readable");
+    // The same family declared at `OS/2.usWeightClass` (offset 4) 700: a byte-distinct
+    // Bold sibling of the upright-only fixture.
+    let bold_sibling = with_table_u16(&regular, b"OS/2", 4, 700);
+
+    let mut plain = base_params();
+    plain.text = "Hamburgefonts".to_string();
+    plain.font_size_px = 48.0;
+    plain.width_px = 640;
+    let mut bold_request = plain.clone();
+    bold_request.force_bold = true;
+
+    let fresh_faux = render_on(&FontSystemPool::new(), &bold_request, &regular);
+    assert!(
+        !fresh_faux.warnings.is_empty(),
+        "precondition: on a fresh system the upright-only fixture must synthesize the bold (and warn)"
+    );
+    let fresh_sibling = render_on(&FontSystemPool::new(), &plain, &bold_sibling);
+
+    // The sibling first, then the bold request on the selected regular font.
+    let pool = FontSystemPool::new();
+    let _history_render = render_on(&pool, &plain, &bold_sibling);
+    let after_sibling = render_on(&pool, &bold_request, &regular);
+    assert_eq!(
+        render_fingerprint(&after_sibling),
+        render_fingerprint(&fresh_faux),
+        "a Bold sibling from an earlier render must not make the bold request real"
+    );
+
+    // The other order: the sibling rendered after the faux request.
+    let pool = FontSystemPool::new();
+    let _history_render = render_on(&pool, &bold_request, &regular);
+    let sibling_after = render_on(&pool, &plain, &bold_sibling);
+    assert_eq!(
+        render_fingerprint(&sibling_after),
+        render_fingerprint(&fresh_sibling),
+        "the sibling must render as on a fresh system after the regular font"
+    );
+}
+
+/// Render admission with a FONT PLAN: a layer whose inline `<font=…>` is a sibling
+/// of its selected font (selected Regular + inline Bold of the same family) must be
+/// placed on an admitting system up front — no run is ever discarded — and every
+/// repeated render (a live edit) must equal the fresh render, including after a
+/// history that left the sibling in a parked system. The faux-bold request makes
+/// the difference visible: on a fresh system the selected font's bold decision is
+/// taken before the inline sibling loads, so it is synthesized.
+#[test]
+fn a_layer_with_a_same_family_inline_font_is_planned_without_an_aborted_run() {
+    use crate::font_system_pool::FontSystemPool;
+
+    let regular = std::fs::read(test_font_path()).expect("the tracked caller fixture must be readable");
+    let bold_sibling = with_table_u16(&regular, b"OS/2", 4, 700);
+    let mut params = base_params();
+    params.text = "Ham<font=bold-sibling>burg</font>efonts".to_string();
+    params.enable_inline_style_tags = true;
+    params.force_bold = true;
+    params.font_size_px = 48.0;
+    params.width_px = 640;
+    let provider = FontContentSet::new(vec![
+        FontContent {
+            name: params.font_name.clone(),
+            original_name: params.font_name.clone(),
+            data: Arc::new(regular.clone()),
+            face_index: 0,
+            content_id: font_content_id(&regular),
+            custom_kerning: None,
+        },
+        FontContent {
+            name: "bold-sibling".to_string(),
+            original_name: "bold-sibling".to_string(),
+            data: Arc::new(bold_sibling.clone()),
+            face_index: 0,
+            content_id: font_content_id(&bold_sibling),
+            custom_kerning: None,
+        },
+    ]);
+    let render = |pool: &FontSystemPool, params: &TextRenderParams| {
+        super::render_text_pass_in(pool, params, &provider, None, None)
+            .unwrap_or_else(|err| panic!("render on a private pool failed: {err}"))
+    };
+
+    let fresh_pool = FontSystemPool::new();
+    let fresh = render(&fresh_pool, &params);
+    assert_eq!(fresh_pool.discarded_runs(), 0, "a fresh pool never discards a run");
+
+    let pool = FontSystemPool::new();
+    // History: the sibling as a selected font leaves it in a parked system.
+    let mut sibling_alone = base_params();
+    sibling_alone.font_name = "bold-sibling".to_string();
+    let _history_render = render(&pool, &sibling_alone);
+    for edit in 0..3 {
+        let live = render(&pool, &params);
+        assert_eq!(
+            render_fingerprint(&live),
+            render_fingerprint(&fresh),
+            "live edit {edit} must equal the fresh render"
+        );
+    }
+    assert_eq!(
+        pool.discarded_runs(),
+        0,
+        "the font plan must place every render on an admitting system without an aborted run"
+    );
 }

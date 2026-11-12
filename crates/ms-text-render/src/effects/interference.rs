@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/effects/interference.rs
+File: crates/ms-text-render/src/effects/interference.rs
 
 Purpose:
 Interference (помехи/glitch) post-effect for the new typing renderer.

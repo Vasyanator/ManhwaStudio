@@ -21,7 +21,7 @@ order. The CDN ignores a `?type=` parameter here, so the linked URL already is t
 */
 
 use super::super::html::{extract_html_tags, get_html_attr};
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{dedupe_preserve, normalize_network_url, query_param};
 
@@ -34,7 +34,7 @@ const NAVER_CONTENT_IMAGE_ID_PREFIX: &str = "content_image";
 /// # Errors
 /// Returns `QuickDownloadError` when the URL lacks `titleId`/`no`, when the page fetch
 /// fails, or when the page carries no episode images.
-pub(crate) fn comic_naver_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+pub(crate) fn comic_naver_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
     let title_id = query_param(url, "titleId").ok_or_else(|| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.naver_no_titleid_error").to_string(),
         log_message: format!("naver url '{url}' has no titleId"),
@@ -43,7 +43,7 @@ pub(crate) fn comic_naver_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownl
         user_message: t!("launcher.new_project.quick_dl.naver_no_chapter_error").to_string(),
         log_message: format!("naver url '{url}' has no no parameter"),
     })?;
-    let html = fetch_text(url, None)?;
+    let html = fetch_text(http, url, None)?;
     let image_urls = parse_naver_images(&html, url, &title_id, &episode_no);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

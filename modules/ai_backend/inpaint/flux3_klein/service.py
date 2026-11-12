@@ -86,6 +86,103 @@ Notes:
 - `_clear_cache` calls the module name `_clear_torch_cache` and `_device_of` the
   module name `_resolve_selected_backend_device`, so a patch on this module
   reaches the moved code.
+- Defaults: no image to the encoder (`EncoderMode.TEXT`), `Fp8Compute.AUTO`,
+  AE float32, `reference_max_pixels=None`, `VramStep.AUTO` / `RamStep.AUTO`.
+  Where each component lives is the step pair's (`tiers.template_for`; e.g.
+  «Минимум» VRAM keeps no DiT block on the card and runs the encoder on the
+  CPU unless RAM is also «Минимум», which streams both from the file; «Только
+  текущий этап» parks idle components in RAM, or drops them under RAM
+  «Минимум»; under ample budgets «Не больше половины» plans like «Только
+  текущий этап»).
+- The service never moves a weight: every placement change is a manager step;
+  a phase function fetches its module from the `PhaseContext` on every call
+  and is restartable (a memory failure retries on a gentler plan: a device
+  failure lowers only the VRAM step, a host failure only the RAM step;
+  `applied.degraded` / `steps_effective` report it, `steps_requested` and the
+  options are never rewritten). `Flux3Applied.steps_effective` is the
+  pipeline's pair; `degraded` is true when either handle degraded
+  (`degrade_reason` the pipeline's, else the encoder's).
+- Failures: a refusal before or at the admissions touches nothing (no phase,
+  nothing read; `last_error` set for an admission refusal; a refused encoder
+  finishes the admitted pipeline session, which only shrinks). A failed load
+  scope registers nothing: both sessions finish and the run's pipeline handle
+  (its key alone) is unloaded. A failed run otherwise keeps the between-runs
+  state (a memory failure makes the manager drop everything); every failure
+  is logged with its traceback, then `_release_failed_run_memory` clears the
+  frames' locals and releases the allocator cache. A CANCEL is not a failure:
+  no degrade retry, nothing unloaded, logged at INFO, `last_error` untouched.
+- `generate(..., step_callback=)`: `(step, total)` after every flow-map step
+  (repeats steps after a degrade retry; exceptions propagate).
+  `load_progress=` is registered as both sessions' disk-read sink right after
+  the admissions, so every checkpoint read of the run (load scope,
+  transitions, degrade reloads, DISK / DROPPED re-reads) reaches it on the
+  run's thread; no throttle is added (the manager's `ByteProgress`) and a
+  raising sink cannot cancel a read.
+- `status(params)`: file checks through `large_model.formats` with a
+  placeholder fp8 path (never a probe); `formats` per offered DiT id,
+  `text_encoder_formats` `{id: {available, reason, bytes}}` for `bf16` and
+  every offered GGUF encoder, `text_encoder_present` = the selected encoder
+  format. `large_model_profiles` has FLUX.2's answer shape (`selected` the
+  pipeline's plan, `encoder` the encoder's or `null` exactly when
+  `EncoderNeed.counted` is false, `encoder_formats` its rows); the fp8 path is
+  probed once per device, cached.
+- `health()` never takes the lock. Published at the end of a run / unload:
+  `device`, `model_key` (the pipeline's), `variant`, `fp8_compute` (applied),
+  `compute_path`, `vram_step` / `ram_step` (the pipeline's effective pair),
+  `degraded`, `last_error`. Live, from the manager's ledger of BOTH handle keys
+  (`LargeModelManager.placements`, never waits for a session): `loaded`
+  (either handle), `ready` (DiT + AE held), `dit_device` / `encoder_resident`
+  (the run device while any block is on the card, `cpu` when parked in RAM or
+  run on the CPU, `None` when not held). The observer actions read the
+  "before" side from the ledger (`Session.placements`) too; the service keeps
+  no placement bookkeeping of its own.
+- The text processor (tokenizer + image processor) is a small host object
+  cached per encoder directory outside the manager, dropped by `unload()`.
+- Device: `options.device`, else `_resolve_selected_backend_device("cuda")`
+  (never an integrated GPU), normalized (`cuda` -> `cuda:0`) before the key is
+  built.
+- Encode cache key: `encode_key("bf16", <text_encoder dir>, pixel digests of
+  the subset as the encoder receives it (RGB), caption, inputs = (name, size,
+  mtime_ns) of the shards and the directory's other files, images =
+  "<tag>;vl_ref_max_pixels=<n>")`; a hit opens no encoder session
+  (ENCODER_LOAD `cached`); kept by `unload`; the forecast never predicts a hit.
+- `prompt_cache_build`: the encoder handle ALONE (no pipeline, no ceiling, the
+  request's steps, a minimal shape), phases `ENCODER_LOAD` / `ENCODE` /
+  `ENCODER_RELEASE`; a handle that held nothing before is unloaded afterwards.
+  It requires the selected encoder even when memory already holds the
+  embedding (the entry records its provenance), and is refused naming
+  `region_to_encoder` / `references_to_encoder` while an image switch is on.
+  A served caption's `real_length` is its stored (padded) length: no
+  tokenizer is read.
+
+Observer phases and `info` keys: every `Phase` is reported exactly once per
+call as a `begin` / `end` pair (`end` repeats `begin`'s info and adds
+`failed`), no-op steps included, so a measurement table is uniform; a failure
+ends its phase with `failed=True` and no later phase follows.
+- every phase: `variant` (DiT format id), `text_encoder_format`,
+  `encoder_mode` (after the presence rule), `fp8_compute` (requested),
+  `ae_dtype`, `device`, `reference_max_pixels`, `n_refs`, `width`, `height`
+  (the generated canvas), `steps`, `seed`, `image_tokens`, `ref_tokens`,
+  `vram_step` / `ram_step` (requested, may be `auto`), `compute_path`,
+  `vram_step_effective` / `ram_step_effective` (the plan in force of the
+  step's handle at its begin), `forecast_device_peak` / `forecast_host_peak`
+  of the step on ITS handle's forecast (the load scope and `DIT_OFFLOAD` are
+  parts of the pipeline's `idle->ref_encode`, `ENCODER_LOAD` the encoder's
+  `idle->encode`, `ENCODE` its `encode`; `None` for `ENCODER_RELEASE`),
+  `forecast_run_device_peak` / `forecast_run_host_peak` of the whole run
+  (`paired.run_forecast` over `FLUX3_PAIR`; host = the pipeline's host peak
+  plus the encoder's growth above the baseline RSS, an upper bound), and
+  `forecast_calibrated` (both handles);
+- `DIT_LOAD`, `AE_LOAD`: `action` = `loaded` | `resident`;
+- `DIT_OFFLOAD`, `DIT_OFFLOAD_DECODE`: `action` = `offloaded` | `on_host` |
+  `skipped`; `DIT_RESTORE`: `restored` | `resident`;
+- `ENCODER_LOAD`: `action` = `loaded` (also after an exec-device change) |
+  `restored` (from RAM to the device) | `resident` | `cached` (a served
+  caption: no encoder handle; the three encoder phases then carry `None`
+  forecast keys);
+- `ENCODER_RELEASE`, `REF_ENCODE`, `DIT_RESTORE`, `DENOISE`,
+  `DIT_OFFLOAD_DECODE`, `DECODE`: `text_tokens` (padded DiT text length),
+  `text_real_tokens`.
 - torch and the torch-side modules (`packing`, `sampling`, `text_encoder`,
   `quant`, `edit_engine.flux2_autoencoder`, `edit_engine.image_tensors`) are
   imported inside the methods, so importing this module (and the
@@ -438,8 +535,8 @@ class Flux3KleinService(EditServiceCore):
         AE_LOAD) and the run scope (DIT_OFFLOAD, ENCODER_LOAD, ENCODE,
         ENCODER_RELEASE, REF_ENCODE, DIT_RESTORE, DENOISE, DIT_OFFLOAD_DECODE,
         DECODE), every phase reported to `observer` exactly once (the mapping
-        onto manager steps and the info keys are in this package's
-        `MODULE_README.md`).
+        onto manager steps: this package's `MODULE_README.md` "Run order";
+        the info keys: this module's header).
 
         # Raises
         `FileNotFoundError` for missing package files, or missing encoder

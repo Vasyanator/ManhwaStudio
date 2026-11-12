@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/layers.rs
+File: crates/ms-tab-ps-editor/src/layers.rs
 
 Purpose:
 Layer model for the PS-like editor. Holds an ordered stack of layers for a single page plus the
@@ -20,6 +20,15 @@ overlay, and the tab writes those edits back to `CleanOverlaysModel`. Any number
 stack above them. Base layers are page-sized with the identity transform; raster layers may be
 smaller than the page ("incomplete") and carry an arbitrary transform so they can be
 moved/rotated/scaled.
+Pixel editability (`Layer::can_edit_pixels`) and structural locking (`LayerKind::is_base` plus
+`remove_layer` / `reorder_rasters` / `set_layer_group` / `is_transformable`) are separate axes.
+Groups (`LayerGroup`) are single-level: a raster carries an optional `group`; a hidden group hides
+its members and its opacity multiplies theirs (`layer_visible` / `layer_opacity`, resolved at
+composite time). Groups are stashed / restored per page with the rasters and persisted in
+`layers.json` (`group_uid` per node + a `groups` list).
+Default names are PERSISTED (`layers.json`), so they stay non-localized literals: `Слой {n}`,
+`Группа {n}`, `Запечён: {name}`, the clip names `Копия` / `Вырезка` (i18n exclusion,
+`dev-docs/i18n_exclusions.md` §A). The base names `Исходник` / `Клин` are display-only and localized.
 */
 
 use eframe::egui;

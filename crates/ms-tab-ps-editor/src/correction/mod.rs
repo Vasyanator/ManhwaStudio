@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/correction/mod.rs
+File: crates/ms-tab-ps-editor/src/correction/mod.rs
 
 Purpose:
 Module root of the PS editor's «Коррекция» — a VIEW-ONLY correction of what the canvas shows, so a

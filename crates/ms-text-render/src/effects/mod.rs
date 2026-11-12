@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/effects/mod.rs
+File: crates/ms-text-render/src/effects/mod.rs
 
 Purpose:
 Корневой пакет effects нового рендера typing.

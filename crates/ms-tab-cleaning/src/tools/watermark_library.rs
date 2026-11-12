@@ -29,16 +29,21 @@ Key structures:
 - `EntrySummary`: what a picker needs without decoding any image.
 
 Key functions:
-- `save_entry()`, `load_entry()`, `load_entry_template()`, `load_entry_planes()`,
-  `list_entries()`, `rename_entry()`, `delete_entry()`;
-- `export_entry_zip()`, `export_entry_dir()`, `import_entry()`, `validate_entry_dir()`;
+- `save_entry()`, `load_entry()`, `list_entries()`: the installation's library
+  (`config::watermark_library_dir()`), for the chapter mode;
+- every operation as `*_in(root, ..)` against an explicit library root, which the library panel
+  uses throughout (`LibraryRoot`: the installation's library resolved on the worker, or a
+  test's temporary root): `save_entry_in()`, `load_entry_in()`, `load_entry_template_in()`,
+  `load_entry_planes_in()`, `list_entries_in()`, `rename_entry_in()`, `delete_entry_in()`,
+  `export_entry_zip_in()`, `export_entry_dir_in()`, `import_entry_in()`;
+- `validate_entry_dir()`;
 - `new_entry_id()`, `is_valid_entry_id()`.
 
 Notes:
 - The CALIBRATION SAMPLES are the reconstruction source, not the plane PNGs: the engine
   builds a model only through `WatermarkKind::refit`, so a loaded entry is refitted from
   its crops. The planes are written for inspection and interchange and are verified
-  against a refit by this module's tests. `load_entry_planes` reads them back for DISPLAY
+  against a refit by this module's tests. `load_entry_planes_in` reads them back for DISPLAY
   only — the card's mark-on-white icon — because that costs two small PNG decodes per entry
   whatever the sample count, while a refit costs one decode per crop plus the fit. Anything
   that needs the model itself still refits.
@@ -49,7 +54,7 @@ Notes:
   builds the whole new directory in a staging sibling (`stage_entry`) and swaps it in at the
   end (`commit_entry_dir`). A rewrite that fails — or a process that dies — therefore leaves
   the previous entry intact and valid, instead of metadata naming crops a `samples/` wipe has
-  already removed. `import_entry` uses the same stage-then-rename shape.
+  already removed. `import_entry_in` uses the same stage-then-rename shape.
 - Two guards hold on every metadata write, for the same reasons they hold for typing
   documents: a document of a NEWER schema is never overwritten (its unknown fields would
   be lost), and a document changed since it was read is MERGED rather than clobbered —
@@ -72,6 +77,19 @@ Notes:
 - The origin of a sample is recorded but not required to be a page: an entry calibrated
   from standalone reference crops (the mark on white and on black, where `B` is known
   exactly) is a first-class case of this format.
+- The format version is read from the UNTYPED document before it is interpreted, so a newer
+  entry is named as a version problem instead of surfacing as a JSON error. The tagged
+  `background` enum has no catch-all on purpose (an unknown `kind` is a parse failure).
+- `rename_entry_in` is merge-only, for the merge guard above.
+- `(source key, page width, anchor key, variant id)` is SEARCH METADATA inside an entry, not its
+  storage key (one entry may serve several sources); matching an open chapter to an entry goes
+  through `MarkSignature` / `find_matching_kind` first.
+- The INTERCHANGE boundary: `export_entry_zip_in` / `export_entry_dir_in` write exactly the
+  members `entry.json` declares; `import_entry_in` stages the incoming entry beside the library,
+  runs `validate_entry_dir` on it and only then renames it into place under a free id. Member
+  paths are UNTRUSTED once an entry can be imported: every relative path out of `entry.json` goes
+  through `entry_member_path`, which refuses anything but plain components, and an imported
+  archive's members are size-capped and counted.
 */
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -552,6 +570,31 @@ pub(super) struct EntrySummary {
 /// half-rewritten directory whose metadata names crops that no longer exist.
 ///
 /// # Errors
+/// Which library directory a library job reads and writes.
+///
+/// The default is the installation's own library, resolved by [`Self::resolve`] when the job
+/// RUNS — on its worker, because resolving the data directory may touch the disk. A test hands
+/// the library panel a temporary root instead ([`Self::at`]), so its jobs never write into the
+/// installation's library (nor, in a repository build, into the working tree).
+#[derive(Debug, Clone, Default)]
+pub(super) struct LibraryRoot(Option<PathBuf>);
+
+impl LibraryRoot {
+    /// An explicit library root. Tests only: the product always uses the installation's.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn at(root: PathBuf) -> Self {
+        Self(Some(root))
+    }
+
+    /// The library directory: the explicit root, or `config::watermark_library_dir()`. Call it
+    /// on the worker that does the I/O.
+    #[must_use]
+    pub(super) fn resolve(&self) -> PathBuf {
+        self.0.clone().unwrap_or_else(config::watermark_library_dir)
+    }
+}
+
 /// Returns a user-facing message when the id is invalid, when the entry on disk carries a
 /// NEWER format than this build understands (it is never overwritten), when a directory
 /// cannot be created, when an image cannot be encoded, when the metadata cannot be
@@ -794,12 +837,9 @@ fn rename_entry_dir(from: &Path, to: &Path) -> Result<(), String> {
 /// # Errors
 /// A user-facing message for an invalid id, an unreadable or unparsable `entry.json`, a
 /// NEWER on-disk format, or a failed write.
-pub(super) fn rename_entry(entry_id: &str, name: &str) -> Result<(), String> {
-    rename_entry_in(&config::watermark_library_dir(), entry_id, name)
-}
-
-/// [`rename_entry`] against an explicit library root (see [`save_entry_in`]).
-fn rename_entry_in(root: &Path, entry_id: &str, name: &str) -> Result<(), String> {
+///
+/// `root` is the library directory (`LibraryRoot::resolve`, called on the worker).
+pub(super) fn rename_entry_in(root: &Path, entry_id: &str, name: &str) -> Result<(), String> {
     let dir = entry_dir_in(root, entry_id)?;
     let raw = read_metadata_value(&dir)?;
     refuse_newer_format_value(&raw)?;
@@ -815,12 +855,9 @@ fn rename_entry_in(root: &Path, entry_id: &str, name: &str) -> Result<(), String
 /// # Errors
 /// A user-facing message for an invalid id or a failed removal. A missing directory is
 /// reported as success: the caller asked for the entry to be gone, and it is.
-pub(super) fn delete_entry(entry_id: &str) -> Result<(), String> {
-    delete_entry_in(&config::watermark_library_dir(), entry_id)
-}
-
-/// [`delete_entry`] against an explicit library root (see [`save_entry_in`]).
-fn delete_entry_in(root: &Path, entry_id: &str) -> Result<(), String> {
+///
+/// `root` is the library directory (`LibraryRoot::resolve`, called on the worker).
+pub(super) fn delete_entry_in(root: &Path, entry_id: &str) -> Result<(), String> {
     let dir = entry_dir_in(root, entry_id)?;
     if !dir.exists() {
         return Ok(());
@@ -942,12 +979,9 @@ pub(super) fn load_entry_in(root: &Path, entry_id: &str) -> Result<LoadedEntry, 
 ///
 /// # Errors
 /// The same messages [`load_entry`] would produce for that file.
-pub(super) fn load_entry_template(entry_id: &str) -> Result<Option<RgbaImage>, String> {
-    load_entry_template_in(&config::watermark_library_dir(), entry_id)
-}
-
-/// [`load_entry_template`] against an explicit library root (see [`save_entry_in`]).
-fn load_entry_template_in(root: &Path, entry_id: &str) -> Result<Option<RgbaImage>, String> {
+///
+/// `root` is the library directory (`LibraryRoot::resolve`, called on the worker).
+pub(super) fn load_entry_template_in(root: &Path, entry_id: &str) -> Result<Option<RgbaImage>, String> {
     let dir = entry_dir_in(root, entry_id)?;
     let meta = read_metadata(&dir)?;
     refuse_newer_format(Some(&meta))?;
@@ -971,11 +1005,8 @@ fn load_entry_template_in(root: &Path, entry_id: &str) -> Result<Option<RgbaImag
 /// A user-facing message for an invalid id, a missing or unparsable `entry.json`, a format
 /// version this build cannot read, a member path escaping the entry, a plane that is not 16-bit
 /// RGB at the template's own size, or a plane scale that is not finite and positive.
-pub(super) fn load_entry_planes(entry_id: &str) -> Result<Option<LoadedPlanes>, String> {
-    load_entry_planes_in(&config::watermark_library_dir(), entry_id)
-}
-
-/// [`load_entry_planes`] against an explicit library root (see [`save_entry_in`]).
+///
+/// `root` is the library directory (`LibraryRoot::resolve`, called on the worker).
 pub(super) fn load_entry_planes_in(
     root: &Path,
     entry_id: &str,
@@ -1102,7 +1133,8 @@ pub(super) fn list_entries() -> Vec<EntrySummary> {
 }
 
 /// [`list_entries`] against an explicit library root (see [`save_entry_in`]).
-fn list_entries_in(root: &Path) -> Vec<EntrySummary> {
+#[must_use]
+pub(super) fn list_entries_in(root: &Path) -> Vec<EntrySummary> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -1568,18 +1600,15 @@ fn validate_plane(dir: &Path, file: &str, width: u32, height: u32) -> Result<(),
 ///
 /// The archive IS the entry directory: members are stored at the archive root under the
 /// same relative names `entry.json` uses, so unpacking it anywhere produces a directory
-/// [`import_entry`] accepts. The entry is validated before it is packed — exporting a
+/// [`import_entry_in`] accepts. The entry is validated before it is packed — exporting a
 /// broken entry only spreads it.
 ///
 /// # Errors
 /// A user-facing message for an invalid id, an entry that fails validation, or a failed
 /// write.
-pub(super) fn export_entry_zip(entry_id: &str, dest: &Path) -> Result<(), String> {
-    export_entry_zip_in(&config::watermark_library_dir(), entry_id, dest)
-}
-
-/// [`export_entry_zip`] against an explicit library root (see [`save_entry_in`]).
-fn export_entry_zip_in(root: &Path, entry_id: &str, dest: &Path) -> Result<(), String> {
+///
+/// `root` is the library directory (`LibraryRoot::resolve`, called on the worker).
+pub(super) fn export_entry_zip_in(root: &Path, entry_id: &str, dest: &Path) -> Result<(), String> {
     let dir = entry_dir_in(root, entry_id)?;
     let meta = validate_entry_dir(&dir)?;
     let mut buffer = Cursor::new(Vec::new());
@@ -1624,12 +1653,9 @@ fn export_entry_zip_in(root: &Path, entry_id: &str, dest: &Path) -> Result<(), S
 /// # Errors
 /// A user-facing message for an invalid id, an entry that fails validation, a destination
 /// that already exists (it is never overwritten), or a failed copy.
-pub(super) fn export_entry_dir(entry_id: &str, dest_parent: &Path) -> Result<PathBuf, String> {
-    export_entry_dir_in(&config::watermark_library_dir(), entry_id, dest_parent)
-}
-
-/// [`export_entry_dir`] against an explicit library root (see [`save_entry_in`]).
-fn export_entry_dir_in(
+///
+/// `root` is the library directory (`LibraryRoot::resolve`, called on the worker).
+pub(super) fn export_entry_dir_in(
     root: &Path,
     entry_id: &str,
     dest_parent: &Path,
@@ -1677,12 +1703,9 @@ fn export_entry_dir_in(
 /// # Errors
 /// A user-facing message for an unreadable source, a member that escapes the entry, a
 /// member larger than [`MAX_IMPORT_MEMBER_BYTES`], a failed validation, or a failed write.
-pub(super) fn import_entry(source: &Path) -> Result<String, String> {
-    import_entry_in(&config::watermark_library_dir(), source)
-}
-
-/// [`import_entry`] against an explicit library root (see [`save_entry_in`]).
-fn import_entry_in(root: &Path, source: &Path) -> Result<String, String> {
+///
+/// `root` is the library directory (`LibraryRoot::resolve`, called on the worker).
+pub(super) fn import_entry_in(root: &Path, source: &Path) -> Result<String, String> {
     fs::create_dir_all(root)
         .map_err(|err| tf!("cleaning.settings_io.create_dir_error", err = err))?;
     let staging = root.join(format!(
@@ -2270,8 +2293,11 @@ mod tests {
 
     #[test]
     fn load_rejects_an_id_that_escapes_the_root() {
-        assert!(load_entry("../secrets").is_err());
-        assert!(save_entry(&sample_request("../secrets")).is_err());
+        // A root that is never created: the id guard refuses before anything touches it.
+        let root = std::env::temp_dir().join(format!("manhwastudio-wm-library-test-escape-{}", std::process::id()));
+        assert!(load_entry_in(&root, "../secrets").is_err());
+        assert!(save_entry_in(&root, &sample_request("../secrets")).is_err());
+        assert!(!root.exists(), "a refused id writes nothing");
     }
 
     /// Rewrites `entry.json` of one entry through a closure, bypassing the writer's own

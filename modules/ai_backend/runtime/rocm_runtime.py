@@ -48,6 +48,19 @@ Notes:
   CUDA capability (gfx1201: 12.0) that passes its `>= 7` gate, so the flag
   would download an NVIDIA kernel from the network. Removing it is the second
   deliberate override of a user value; see `_drop_gguf_cuda_kernels_flag`.
+- Only `expandable_segments` is rewritten: every other option of the value
+  (`max_split_size_mb`, `garbage_collection_threshold`, ...) is preserved
+  verbatim and in order, and a value that already says `False` comes back
+  byte-identical. The reversal is logged at WARNING with the symptom and the
+  way out; the opt-out leaves the value exactly as found, also at WARNING.
+  Timing is safe: Torch's allocator config is a lazily initialized singleton
+  read at the FIRST GPU allocation, not at `import torch`.
+- The MIOpen user/kernel cache is pinned under
+  `ManhwaStudio_AI_Models/.cache/miopen` (root from
+  `_resolve_cache_root`, which imports `..engines.paddle_onnx` LAZILY: keep it
+  lazy, or a ROCm startup tweak pulls cv2/onnxruntime into a Torch-only
+  install). Torch services must not depend on a specific MIOpen Find mode and
+  must not re-enable cudnn benchmark. Never raises.
 - MIOpen reads `MIOPEN_FIND_MODE` at convolution Find time and the cache paths
   at handle creation (first GPU convolution), so configuring this before the
   first inference request is sufficient.

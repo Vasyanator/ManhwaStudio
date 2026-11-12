@@ -32,6 +32,28 @@ The host->device move of the built pipeline is wrapped in
 `runtime.rocm_mmap_transfer.patched_module_to`, which is a strict no-op off
 ROCm; see `_build_sdxl_inpaint_pipeline` for why.
 
+- The loaded UNet's `in_channels` must match the mode: `_validate_mode_channels`
+  raises on a mismatch, never a silent fallback to the other mode (the wrong
+  channel count produces garbage, not a degraded result).
+- `four_channel`: `normalize_sdxl_params` caps `denoise_strength` below 1.0,
+  because strength 1.0 re-noises the hole to pure noise and throws the LaMa
+  prefill away. It takes a SECOND lease (the shared LaMa), so a user cap of
+  `max_loaded_models = 1` fails with the manager's explicit limit error
+  instead of silently exceeding the cap.
+- A ckpt/safetensors `config=` must be an existing directory holding
+  `model_index.json` (checked first): otherwise diffusers fetches the configs
+  from the Hub even with `local_files_only=True`. The curated id's `fp16`
+  variant is decided by that id, never by sniffing file names. The resolved
+  source (path, config dir, variant) is part of the lease key.
+- Progress: with a `progress_callback`, a diffusers `callback_on_step_end`
+  emits a cheap linear latent->RGB preview per step (`_latent_preview_rgb`, no
+  VAE decode); `ipc/handlers/sdxl.py` streams them as `progress` frames with a
+  preview PNG blob, then a terminal `response` (`ipc/PROTOCOL.md` §5.4).
+- fp16 runs set `pipe.vae.config.force_upcast` rather than calling
+  `upcast_vae()`, which would break the fp16 masked-image encode.
+- `SAMPLER_CONFIGS` stays in sync with `SDXL_SAMPLERS` in
+  `crates/ms-tab-cleaning/src/tools/ai_editor/engines/sdxl/mod.rs`.
+
 `_encode_png_bytes_rgb` is part of this module's contract beyond the service
 class: `ipc/handlers/sdxl.py` imports it directly to encode the streamed latent
 previews. Do not rename or move it.

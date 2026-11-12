@@ -71,6 +71,63 @@ the initial state, not a change). Display-name overrides, custom kerning, import
 and virtual groups share the SAME revision, so a change to any of them reloads both the
 settings font lists and the typing panels; per-font PROFILES deliberately do not bump it
 (see `set_font_profile`).
+
+More contracts:
+- Write path (`save_snapshot_now`): on `SaveError::Conflict` the parsed disk document is merged in
+  (`merge_disk_into_state`: additive — theirs added, ours kept, per-font records FIELD-WISE, the
+  custom-kerning LIST unioned) and the write retried once. Accepted asymmetry: a deletion by the other
+  instance can come back ("never destroy the last clue").
+- Kerning merges (`union_custom_kerning`, used by the conflict merge and by `merge_settings_record` of
+  the v1 key collapse): every pair of OURS keeps our offset, every pair of THEIRS whose `(left, right)`
+  we lack is APPENDED in their order, the result re-sanitized. Only a key both sides hold with a
+  DIFFERENT offset is lost, each such pair warned about individually.
+- `set_font_custom_kerning` follows the DISPLAY-NAME model: a real change bumps the shared revision and
+  persists IMMEDIATELY (the bump is the delivery mechanism: every open panel reloads its fonts and the
+  pairs reach the renderer); a no-op bumps and persists nothing.
+- Batch mutators skip what exists (including a duplicate inside the batch), keep an existing member's
+  alias, refuse a blank identity with a warning, and bump / persist nothing when nothing was added.
+- Seeding: `Loaded` uses the file; `Missing` runs the one-time legacy `TextTab.imported_system_fonts`
+  migration; `Invalid` quarantines the file then migrates. The legacy key is never written again and is
+  deleted only by `presets_store::drop_migrated_user_config_keys`. The store cannot see folder groups,
+  so a virtual name colliding with a folder group is validated in the UI.
+- `set_font_profile` writes the font's DEFAULT profile through a DEBOUNCED writer
+  (`PROFILE_SAVE_DEBOUNCE`) and does NOT bump the revision (a profile changes on every parameter edit).
+  The accepted loss window is a CRASH only: studio teardown's `StudioTab::flush_debounced_stores_blocking`
+  (`tab/studio_tab.rs`) -> `font_admin::flush_pending_saves()` writes the pending snapshot synchronously.
+- Per-font records are found and mutated CASE-INSENSITIVELY (`find_record_key`), so a differently-cased
+  caller cannot create a second record for one font.
+- Custom fonts: names unique case-insensitively among custom fonts (a clash with a real font name is a
+  UI check); a recipe naming a custom font as a source is refused (D4); an unsupported entry is never
+  overwritten (`CustomFontStoreError::Unsupported`); the conflict merge adds identities we lack and keeps
+  ours WHOLE (name + recipe are one definition).
+- NO TEST PROCESS MAY REACH THE REAL DOCUMENT: `persist_off_thread`, `persist_off_thread_debounced`
+  and `flush_pending_saves` return early while `persistence_suppressed_by_tests()` = `cfg!(test) ||
+  test_process_latch()`. Both halves are needed: `cfg!(test)` covers this crate's tests; the sticky
+  runtime latch, armed by `test_lock` / `test_reset`, covers ANOTHER crate's test binary linking this
+  crate as a plain dependency (where writer threads once hit the developer's `fonts/fonts_data.json`,
+  left orphaned `.fonts_data.json.<pid>.tmp` files and could replace it with fixtures, the baseline
+  being `Unchecked` after a reset). A `cfg!(feature = "test-support")` gate is NOT a substitute: `cargo
+  build --all-targets` unifies dev-dependency features into the runnable binary. Covered by
+  `font_groups::tests::store_mutations_never_touch_the_real_fonts_directory` in the binary.
+- Deferred v1 migration (`migrate_legacy_font_keys`): ONLY the COMBINED list pass may run it (the
+  folder-only subset's identities are pre-collision: a folder font contested by an imported one looks
+  uncontested there, and a one-way re-key to the bare name would never be redone). It completes only
+  when EVERY legacy reference resolved (an empty resolution never completes it). Placeholder entries (a
+  file unreadable / unparsable this run, identity = family-or-stem fallback) are excluded from
+  `LegacyKeyResolution`, so a briefly unreadable file is never re-keyed to a stem guess. The pending
+  flag is PERSISTED, so the next launch retries. A key that already IS a loaded identity needs no
+  translation (`LegacyKeyResolution.identities` tells a second pass from a loss). An unresolved key is
+  kept verbatim and logged; two legacy keys collapsing onto one identity merge FIELD-WISE
+  (`merge_settings_record`, an empty kerning list playing `None`), a collapsing group member keeps the
+  first non-empty alias (`merge_group_member`), and only a field both set differently is dropped,
+  warned individually. The rewrite goes through the normal off-thread save and does NOT bump the
+  revision; closing the app before it runs loses nothing.
+- Profile memory (panel side, `panel::FontProfileMemory`, field `font_profiles_by_identity`): the
+  session map answers first, a miss falls back to the persisted default and caches it; a store writes
+  the session map always and the persisted default only with `DefaultProfileWrite::UpdateFontDefault`.
+  The two-layer rule is tested through the injected `get_with` / `insert_with` hooks and the which-layer
+  rule through `panel::take_persisted_default_writes` (`persist_profile` records instead of storing under
+  `#[cfg(test)]`); persistence itself is tested here, serialized, because the store is process-global.
 */
 
 use super::*;

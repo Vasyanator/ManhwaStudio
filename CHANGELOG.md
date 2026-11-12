@@ -56,12 +56,21 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Rare characters in the text renderer** — Armenian, Greek, Hebrew and Oriya characters added in Unicode 17, and the Jurchen and Proto-Cuneiform scripts, are drawn from the bundled fallback fonts instead of empty boxes.
 - **Vector deformation of text** — after releasing a handle of the vector deformation, the text now stays exactly where the preview showed it. It used to jump away, for example down when the top edge was dragged up, and moving the whole mesh was lost.
 - **Text hidden by the clip mask** — a text or image layer whose every pixel lies outside the painted clip mask is no longer shown and exported whole: it is now empty, as the mask says. A page whose mask was cleared clips nothing.
-- **Merging deformed layers in the PS editor** — «Merge down» of a layer with a perspective deformation now keeps it exactly as it looked; before, the merge ignored the deformation.
+- **Merging deformed layers in the PS editor** — «Merge down» of a layer with a perspective deformation now keeps it exactly as it looked; before, the merge ignored the deformation. Copy, cut, the patch tool and the eyedropper also read a deformed layer, or one bound to a transformation layer, exactly where it is drawn, and a cut removes everything it covered inside the selection.
+- **Wrong font of the same family** — text could be drawn with another font of the same family used earlier in the session, and whether bold or italic was real or synthesized could depend on earlier renders. Every render now uses exactly the fonts it names.
+- **Centring of mirrored text** — the centring assist used the unmirrored text centres for a layer with the Reflect effect.
+- **Bubble merge and image bubbles** — text typed in the Bubbles panel just before «merge» is kept in the merged bubble; a changed source type or description of an image bubble shows at once in the panel and in the canvas footer instead of snapping back; an area edit still waiting to be saved is no longer lost when the bubble's other fields change.
+- **Region editor settings** — a setting changed in the AI region editor right after opening the studio is no longer lost when the studio closes.
+- **Cancelling downloads** — cancelling a quick chapter download or a model or runtime download now stops a stalled connection at once instead of after up to a minute; a cancelled download is never taken for a complete one.
+- **Deleting downloaded models** — deleting a model also removes the files of its earlier versions, and deleting a waifu2x download that was stopped halfway now actually removes it.
+- **Python environment repair** — the environment check and the update no longer install a second `onnxruntime` next to an installed GPU build (on Windows a CPU-only `onnxruntime` is no longer joined by the DirectML build), and a brief network error while upgrading pip no longer fails the update.
+- **Log of the previous session** — the environment check run before every start (and other service modes) no longer pushes the previous session's `last.log` and `memory-last.log` out; it adds its lines to the current log.
 
 ### Technical
 
 - **Memory forecast log** — after every FLUX.2 Klein, FLUX.3 Klein, Fibo and Qwen Image generation, `memory-last.log` (the previous session in `memory-previous.log`) records the RAM and VRAM forecast, the memory actually used, the graphics card, the PyTorch build, the model and its formats, the memory steps and the region size. A forecast that was too low, or far too high, is marked as an error there, and `last.log` gets one short line about it.
 - **AI backend log from an external backend** — when the AI backend was started outside this copy of the program (by hand or by another open copy), its log lines now reach `last.log` and the backend panel, marked `[remote]`.
+- **Python packages** — the installer requires `gguf` 0.17 or newer (needed by FLUX.2 GGUF weights).
 - **Dependency update** — libraries updated, closing known vulnerabilities in TLS, HTTP/2, zstd and ZIP handling; the bundled SQLite is 3.54, the built-in ONNX runtime binding gets over 30 memory-safety fixes, and archive extraction refuses absolute paths, path escapes and symbolic links and never keeps setuid bits.
 
 ---
@@ -124,10 +133,19 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Редкие символы в рендере текста** — добавленные в Unicode 17 армянские, греческие, еврейские символы и символы ория, а также письменности чжурчжэней и протоклинопись рисуются из встроенных запасных шрифтов, а не пустыми квадратами.
 - **Векторная трансформация текста** — после отпускания ручки векторной трансформации текст остаётся ровно там, где его показывал предпросмотр. Раньше он отскакивал, например вниз, если тянуть верхний край вверх, а сдвиг всей сетки терялся.
 - **Текст, скрытый маской обрезки** — текстовый слой или картинка, все пиксели которых лежат вне закрашенной маски обрезки, больше не показываются и не экспортируются целиком: теперь они пустые, как и велит маска. Страница с очищенной маской ничего не обрезает.
-- **Слияние искривлённых слоёв в PS-редакторе** — «Слить вниз» для слоя с перспективным искривлением теперь сохраняет его ровно таким, каким он выглядел; раньше слияние искривление игнорировало.
+- **Слияние искривлённых слоёв в PS-редакторе** — «Слить вниз» для слоя с перспективным искривлением теперь сохраняет его ровно таким, каким он выглядел; раньше слияние искривление игнорировало. Копирование, вырезание, заплатка и пипетка тоже берут искривлённый слой или слой, привязанный к слою трансформации, ровно там, где он нарисован, а вырезание убирает всё, что он закрывал внутри выделения.
+- **Не тот шрифт того же семейства** — текст мог рисоваться другим шрифтом того же семейства, использованным ранее в сеансе, а настоящий или синтетический жирный/курсив зависел от предыдущих рендеров. Теперь каждый рендер использует ровно те шрифты, которые в нём указаны.
+- **Центровка отражённого текста** — помощник центровки брал неотражённые центры текста для слоя с эффектом «Отражение».
+- **Объединение пузырей и пузыри-картинки** — текст, набранный на панели пузырей перед «объединить», сохраняется в объединённом пузыре; изменённые тип источника и описание пузыря-картинки сразу видны на панели и в подвале холста, а не откатываются; ещё не сохранённая правка области больше не теряется при изменении других полей пузыря.
+- **Настройки редактора области** — настройка ИИ-редактора области, изменённая сразу после открытия студии, больше не теряется при её закрытии.
+- **Отмена загрузок** — отмена быстрой загрузки главы или загрузки модели или рантайма теперь сразу обрывает зависшее соединение, а не ждёт до минуты; отменённая загрузка никогда не принимается за завершённую.
+- **Удаление скачанных моделей** — удаление модели убирает и файлы её прежних версий, а удаление остановленной на полпути загрузки waifu2x теперь действительно её удаляет.
+- **Восстановление Python-окружения** — проверка окружения и обновление больше не ставят второй `onnxruntime` рядом с установленной GPU-сборкой (в Windows к CPU-сборке `onnxruntime` больше не добавляется сборка DirectML), а кратковременный сбой сети при обновлении pip больше не обрывает обновление.
+- **Лог прошлого сеанса** — проверка окружения перед каждым запуском (и другие служебные режимы) больше не вытесняет `last.log` и `memory-last.log` прошлого сеанса, а дописывает свои строки в текущий лог.
 
 ### Техническое
 
 - **Лог прогноза памяти** — после каждой генерации FLUX.2 Klein, FLUX.3 Klein, Fibo и Qwen Image в `memory-last.log` (прошлый сеанс — в `memory-previous.log`) записываются прогноз RAM и VRAM, фактически занятая память, видеокарта, сборка PyTorch, модель и её форматы, шаги памяти и размер области. Слишком низкий или сильно завышенный прогноз отмечается там как ошибка, а в `last.log` попадает одна короткая строка об этом.
 - **Лог ИИ бэкенда, запущенного извне** — если ИИ бэкенд запущен не этой копией программы (вручную или другой открытой копией), его строки лога теперь попадают в `last.log` и в панель бэкенда с пометкой `[remote]`.
+- **Python-пакеты** — установщик требует `gguf` версии 0.17 или новее (нужен весам FLUX.2 в GGUF).
 - **Обновление зависимостей** — обновлены библиотеки, закрыты известные уязвимости в TLS, HTTP/2, zstd и обработке ZIP; встроенный SQLite — версии 3.54, привязка встроенного ONNX-рантайма получила более 30 исправлений безопасности памяти, а распаковка архивов отклоняет абсолютные пути, выход за пределы папки и символические ссылки и никогда не сохраняет setuid-биты.

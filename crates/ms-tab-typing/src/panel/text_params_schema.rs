@@ -44,6 +44,32 @@ pins every value so such a change cannot pass unnoticed.
 `font_recipe` did NOT bump the version: it is a new sibling key, and an older build reading
 a layer that uses a custom font sees an unknown `font` identity and reports the font as
 missing — never a wrong render.
+
+More contracts:
+- Schema 2 write: `font`, `text` and `width_px` always survive (so the small direct readers stay
+  correct); an empty `effects` array is omitted; the dead keys `strict_shape_fit` /
+  `aggressive_word_breaks` are dropped; `font_path` / `font_label` / `font_original_name` /
+  `font_family` are never written (~1600 B -> ~350 B per payload). Readers (`tab/codec.rs`,
+  `create_apply.rs`, `psd_export.rs`) call `read_text_params` FIRST. A schema-less payload is schema 1,
+  whose absent keys mean the LEGACY defaults (e.g. `line_placement_reference` = `glyph_height`,
+  `trim_extra_spaces` / `hanging_punctuation` / `replace_ellipsis_with_dots` = off, `text_shape` =
+  `rectangle`, `line_spacing` = 50 %). Both the codec (which converts) and the PSD export (which names the
+  font) take the FIRST entry of `legacy_font_name_candidates` when they need one name.
+- `hanging_punctuation` is an `f32` strength (`0.0..=1.0`) every older build stored as a `bool`; it is
+  WRITTEN as the legacy bool at its two exact endpoints and as a number only when strictly fractional,
+  so an older build (reading `Value::as_bool`) still renders a project saved here and `true` stays
+  `Value`-equal to the frozen default (omitted as before). The version is NOT bumped (no written value
+  changes meaning); a fractional value degrades to off in an old build. Reading accepts either shape,
+  clamps, rejects other JSON kinds. The panel edits it as a 0..100 % `WheelSlider`; the section summary
+  counts it as enabled at any non-zero value. A future type change of another key follows this shape.
+- `force_remove_ellipsis_glyph` is a MODIFIER of `replace_ellipsis_with_dots` (frozen default `false`),
+  ANDed with its parent at every `TextRenderParams` build (`create_apply::build_render_params_for`,
+  `tab/codec.rs`); drawn indented under its parent only while it is on, excluded from the section's
+  «включено N» summary.
+- The frozen `faux_bold_outward_only` default stays `true` (what an omitted key in an existing
+  document means) although NEW overlays default to `false` (`create_state.rs`, written explicitly); the
+  per-field fallbacks in `create_apply` / `codec` stay `true`.
+- Conversion of schema-1 documents lives on the TAB side (`tab/codec.rs`).
 */
 
 use crate::custom_fonts::identity::{is_adhoc_identity, is_saved_identity};

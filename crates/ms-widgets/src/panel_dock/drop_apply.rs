@@ -16,6 +16,13 @@ Key functions:
 - `detach_tab_into_sub_window` / `detach_panel_into_sub_window`: open a new window.
 - `resolve_window_placement`: where a new sub-window is placed.
 - `apply_mutations`: applies the reported panel mutations (pure, unit-tested).
+
+Notes:
+A detach fires when the gesture ENDS, so `ViewportCommand::StartDrag` is never
+sent: the button is already up and there is no drag for the window manager to
+carry. A new window's position is applied ONCE, at creation
+(`opened_sub_windows`); re-asserting it would fight the user and the window
+manager.
 */
 
 use egui::{Pos2, Vec2};

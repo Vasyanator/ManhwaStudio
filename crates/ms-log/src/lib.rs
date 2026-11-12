@@ -15,7 +15,8 @@ Main responsibilities:
 
 Contract:
 - No dependency on the application crate or its config. Log directories are passed
-  in by the caller (`init_session_logs(log_dir)`, `init_trace(log_dir, enabled)`,
+  in by the caller (`init_session_logs(log_dir)` / `init_session_logs_appending(log_dir)`,
+  `init_trace(log_dir, enabled)`,
   `init_memory_log(log_dir)`),
   so this crate never resolves paths on its own.
 */

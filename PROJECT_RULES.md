@@ -122,7 +122,7 @@ the file-size calibration of global §2.5 (recalibrated counts).
   - Canvas layouts take every built-in through `CanvasLayoutPresets::effective_builtin`.
   - Opening a URL or folder goes through `ms_platform::shell_open`.
   - The line-guided inpainters' working-size fit and inside-mask composite are owned by
-    `inpaint/mask_region.py`; `aot.py` keeps an older copy (`STATE.md` S-127).
+    `inpaint/mask_region.py`; `aot.py` keeps its own, pixel-different fit and pad (`STATE.md` S-127).
   - The polygon rasterizer is `ms_raster::fill_polygon_spans`; the sole named exception is
     `ms_text_detect::glyph_mask` (calibrated on OpenCV `fillPoly`).
 - ROCm PyTorch comes only from AMD's whl-next index in its OWN uv call (`--index-url` alone):

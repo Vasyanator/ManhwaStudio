@@ -15,6 +15,7 @@ Main responsibilities:
   (the choice itself is the shared `ms_installer::torch::draw_torch_choice` widget; this page
   keeps the Idle/Preparing/Choice/Running state machine around it). The install runs as an
   environment job (`env_maintenance.rs`: slot + backend lease), its progress in `install_console.rs`;
+  a Base -> Full upgrade persists `General.ai_install_type` as the job's last step (job thread);
 - host a background-driven shell console for the detected Python environment;
 - keep `pip` console commands usable via the active env or `uv pip` fallback;
 - notify the launcher runtime when the projects root changes so dependent pages refresh;
@@ -273,7 +274,17 @@ impl LogSaveState {
 #[derive(Debug, Default)]
 struct AiComputationsProbeState {
     status: AiProbeStatus,
-    rx: Option<Receiver<Result<AiComputationsReport, String>>>,
+    rx: Option<Receiver<Result<AiProbeOutcome, String>>>,
+}
+
+/// A finished AI computations probe, as the probe thread hands it to the GUI: the report and
+/// the install type it already persisted (`update_ai_install_type_from_probe`, done on that
+/// thread so no config I/O runs on the GUI thread).
+#[derive(Debug)]
+struct AiProbeOutcome {
+    report: AiComputationsReport,
+    /// `Some(Full)` when the probe upgraded the saved install type; the launcher is told.
+    install_type_upgrade: Option<config::AiInstallType>,
 }
 
 // Torch-upgrade state carries installer events; the installer subsystem is
@@ -985,9 +996,40 @@ impl SettingsPageState {
         }
     }
 
+    /// Starts the probe (`spawn_ai_computations_probe`) and a relay thread that waits for its
+    /// report and reconciles the saved install type with it (`update_ai_install_type_from_probe`:
+    /// a `user_config` read and write, so never on the GUI thread). A probe that ends without
+    /// a report leaves the relay channel closed (`ai_env_no_response`); a refused relay thread
+    /// is logged and shown as the probe's error.
     fn start_ai_probe(&mut self, ui: &Ui) {
-        self.ai_probe.status = AiProbeStatus::Running;
-        self.ai_probe.rx = Some(spawn_ai_computations_probe(config::program_dir()));
+        let probe_rx = spawn_ai_computations_probe(config::program_dir());
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new().name("launcher-ai-probe-apply".to_string()).spawn(move || {
+            // `Err` here means the probe ended without a report: dropping `tx` unsent closes the
+            // channel, which the GUI reports as `ai_env_no_response`.
+            let Ok(result) = probe_rx.recv() else {
+                runtime_log::log_warn("[launcher-settings] AI computations probe ended without a report");
+                return;
+            };
+            let outcome = result.map(|report| AiProbeOutcome {
+                install_type_upgrade: update_ai_install_type_from_probe(&report),
+                report,
+            });
+            if tx.send(outcome).is_err() {
+                runtime_log::log_info("[launcher-settings] AI computations probe result dropped: the page no longer waits for it");
+            }
+        });
+        match spawned {
+            Ok(_detached) => {
+                self.ai_probe.status = AiProbeStatus::Running;
+                self.ai_probe.rx = Some(rx);
+            }
+            Err(err) => {
+                runtime_log::log_error(format!("[launcher-settings] could not start the AI probe relay thread: {err}"));
+                self.ai_probe.status = AiProbeStatus::Error(tf!("ai_install.probe_spawn_error", err = err));
+                self.ai_probe.rx = None;
+            }
+        }
         ui.ctx().request_repaint();
     }
 
@@ -996,10 +1038,8 @@ impl SettingsPageState {
 
         let mut action = None;
         match rx.try_recv() {
-            Ok(Ok(report)) => {
-                if let Some(install_type) = update_ai_install_type_from_probe(&report) {
-                    action = Some(PageNavAction::AiInstallTypeChanged(install_type));
-                }
+            Ok(Ok(AiProbeOutcome { report, install_type_upgrade })) => {
+                action = install_type_upgrade.map(PageNavAction::AiInstallTypeChanged);
                 self.ai_probe.status = AiProbeStatus::Ready(report);
                 ui.ctx().request_repaint();
             }
@@ -1240,7 +1280,15 @@ impl SettingsPageState {
             &self.ai_backend,
             "launcher-torch-upgrade-install",
             ui.ctx().clone(),
-            move |job| run_torch_upgrade_worker(root_dir, selection, install_full_dependencies, job, &tx),
+            // A Base install is persisted as Full here, on the job thread, so the config write
+            // never runs on the GUI thread; the job's `Ok` means installed AND persisted.
+            move |job| {
+                run_torch_upgrade_worker(root_dir, selection, install_full_dependencies, job, &tx)?;
+                if install_full_dependencies {
+                    persist_full_install_type_after_upgrade()?;
+                }
+                Ok(())
+            },
         );
         let upgrade = &mut self.torch_upgrade;
         upgrade.pending_ai_install_type_action = None;
@@ -1336,15 +1384,12 @@ impl SettingsPageState {
         }
     }
 
-    /// A successful install: a `Base` install becomes `Full` (persisted, then reported to the
-    /// launcher), the tab shows Completed. A failed persist is the tab's error.
+    /// A successful install: a `Base` install becomes `Full` (already persisted by the install
+    /// job, see `start_torch_upgrade_install`; a failed persist arrived as the job's error), is
+    /// reported to the launcher, and the tab shows Completed.
     #[cfg(not(target_arch = "wasm32"))]
     fn finish_torch_upgrade(&mut self) {
         if self.ai_install_type == config::AiInstallType::Base {
-            if let Err(err) = persist_ai_install_type(config::AiInstallType::Full) {
-                self.torch_upgrade.status = TorchUpgradeStatus::Error(tf!("launcher.settings.install_saved_full_error", err = err));
-                return;
-            }
             self.ai_install_type = config::AiInstallType::Full;
             self.torch_upgrade.pending_ai_install_type_action = Some(config::AiInstallType::Full);
         }
@@ -1793,7 +1838,11 @@ impl PythonConsoleRuntime {
     }
 }
 
-// Only invoked from the native Torch-upgrade completion path.
+/// Writes `install_type` to `user_config` (`General.ai_install_type`). Blocking document I/O:
+/// call it only off the GUI thread.
+///
+/// # Errors
+/// The config load or write failure.
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_ai_install_type(install_type: config::AiInstallType) -> anyhow::Result<()> {
     let mut cfg = config::load_user_config()?;
@@ -1804,6 +1853,25 @@ fn persist_ai_install_type(install_type: config::AiInstallType) -> anyhow::Resul
     Ok(())
 }
 
+/// The Torch-upgrade job's last step after a Base -> Full install: persists `Full`, logging a
+/// failure with its cause. Runs on the job thread.
+///
+/// # Errors
+/// The localized `install_saved_full_error` message, which the tab shows as its error.
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_full_install_type_after_upgrade() -> Result<(), String> {
+    persist_ai_install_type(config::AiInstallType::Full).map_err(|err| {
+        runtime_log::log_error(format!(
+            "[launcher-torch] PyTorch installed, but saving the AI install type 'full' to user_config failed: {err:#}"
+        ));
+        tf!("launcher.settings.install_saved_full_error", err = err)
+    })
+}
+
+/// Persists `Full` as the AI install type when `report` shows a full AI install and the saved
+/// type is not `Full` yet; returns `Some(Full)` exactly when it wrote. Blocking `user_config`
+/// I/O: runs on the probe relay thread (`start_ai_probe`). A load or write failure is logged
+/// and returns `None` (the page keeps the old type).
 fn update_ai_install_type_from_probe(
     report: &AiComputationsReport,
 ) -> Option<config::AiInstallType> {
@@ -2014,10 +2082,6 @@ pub(crate) fn torch_upgrade_tab_label(install_type: config::AiInstallType) -> Op
     }
 }
 
-/// The one action `show` returns this frame: the oldest pending one. `frame_action` (this
-/// frame's navigation or tab result) is appended behind the shared-section actions queued
-/// earlier in the frame, so e.g. a saved projects root still reaches `LauncherApp` before a
-/// Back navigation leaves the page. Nothing is dropped — the rest waits for later frames.
 /// Width of the settings tab sidebar for a card body `region_width` points wide: a sixth of
 /// it, clamped to `SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH`, and never wider than the region
 /// itself (0 for a degenerate region).
@@ -2034,6 +2098,10 @@ fn python_console_fits_pinned(content_height: f32) -> bool {
     content_height >= CONSOLE_MIN_HEIGHT + CONSOLE_BOTTOM_BLOCK_RESERVE
 }
 
+/// The one action `show` returns this frame: the oldest pending one. `frame_action` (this
+/// frame's navigation or tab result) is appended behind the shared-section actions queued
+/// earlier in the frame, so e.g. a saved projects root still reaches `LauncherApp` before a
+/// Back navigation leaves the page. Nothing is dropped — the rest waits for later frames.
 fn next_action(queue: &mut VecDeque<PageNavAction>, frame_action: Option<PageNavAction>) -> Option<PageNavAction> {
     queue.extend(frame_action);
     queue.pop_front()

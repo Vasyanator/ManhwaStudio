@@ -34,6 +34,25 @@ encoding, i.e. over exactly what `ms_project::single_image` hashed when it wrote
 so an untouched page compares equal to its `opened_digest` and is never re-encoded. The GUI thread
 never does file I/O here beyond what the existing residency / loader-start paths already do; the
 saver barrier, decode, digest, encode and write run on the worker.
+
+Gate (`request_flatten_to_file` refuses with `NoSuchPage`, or `Busy` unless): the export gate
+`export_dispatch_ready` (pass drained, masks loaded, no save) with its doc-sync term fed by
+`page_projection_current(page_idx)`, AND chapter load settled, AND the page resident (or the
+preparation's pass drained — the export's give-up semantics), AND no flatten / no running or
+deferred project export. A resident page is never re-read by `build_page_job`, so
+`prepare_flatten_to_file` re-projects a PS-tab doc edit itself (`drive_doc_sync_without_draw(ctx,
+page_idx)`: polls the save / create / effects / edit jobs that make
+`maybe_reproject_from_doc_version` back off, then re-projects the flattened page, which need not be
+the canvas's current one); like the export, that is the gate's LAST, lazy term
+(`flatten_dispatch_ready(gate, doc_synced)`).
+Outcomes: digest equal to the request's `unchanged_if` -> `FlattenOutcome::Unchanged` (nothing encoded
+or written); `FlattenDestination::ComposeOnly` on a changed page -> `Composed`; otherwise encode and
+write atomically (`Written`). An EXISTING target is canonicalized first so a symlink survives and its
+permissions are re-applied (owner, ACLs and hard links are not kept); a failed write leaves the old
+file and no temp. While a flatten runs, `draw` folds `flatten_to_file_in_progress()` into the export's
+`save_busy` term; the result must be collected with `poll_flatten_to_file` or exports stay deferred.
+Clip masks are still saved into the chapter's `text_images/` on mask-panel close; in single-image mode
+that directory is inside the scratch.
 */
 
 use super::*;

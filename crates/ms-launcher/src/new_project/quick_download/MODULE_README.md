@@ -47,7 +47,8 @@ list with `PlannedImage::from_urls`.
   permanent, rule in `classify_status`/`classify_transport`), and `fetch_page`, which returns the
   body with the final URL after redirects and a `PageFetchFailure` whose `PageFetchFailureKind`
   says whether the site answered with a Cloudflare challenge (rule: `is_cloudflare_challenge`). Owns the shared timeout and
-  User-Agent, the process-wide `ureq` agent, `DOWNLOAD_PARALLELISM` and the pool
+  User-Agent, `HttpSession` (one `ureq` agent per download run, the first parameter of every
+  fetch entry point), `DOWNLOAD_PARALLELISM` and the pool
   `install_on_download_pool` runs the image download on, and the wasm stubs.
 - `url_util.rs`: URL normalization, host/query/path extraction, relative link resolution,
   `dedupe_preserve`, `looks_like_image_url`. Unit-tested.
@@ -90,9 +91,13 @@ list with `PlannedImage::from_urls`.
   non-blocking (`try_recv`) by contract.
 - **Downloads run on the module's own thread pool, never on the global rayon one.** They are
   network-bound and block on sockets: occupying the global pool would stall the app's compute
-  work and cap the fan-out at the core count. `DOWNLOAD_PARALLELISM` is that pool's size, and
-  every request goes through the one shared `ureq` agent so TCP/TLS connections (and the cookie
-  jar) survive between the pages of a chapter.
+  work and cap the fan-out at the core count. `DOWNLOAD_PARALLELISM` is that pool's size.
+- **One `HttpSession` per run.** Every request of a run (the site plan's pages and APIs, every
+  image, every hedge lane) goes through the run's `HttpSession`, one `ureq` agent, so TCP/TLS
+  connections and the cookie jar survive between the plan and the pages of a chapter. Sites
+  receive it as the first argument of their plan function and pass it to every `http` call; a
+  request made outside it could not be aborted by cancel. Runs share nothing: each starts with
+  an empty jar and pool.
 - Every failure carries both a localized `user_message` and a technical `log_message`
   (`QuickDownloadError`); no silent fallbacks and no placeholder pages.
 - Images are decoded from the downloaded bytes, never from the URL extension
@@ -119,14 +124,18 @@ list with `PlannedImage::from_urls`.
   attempt, inside the backoff wait (the injected sleep takes the flag; production
   `cancellable_sleep` polls it every `CANCEL_POLL_INTERVAL`) and inside both hedge waits. A
   cancelled run ends `QuickDownloadAbort::Cancelled`: logged at info level, no event, no pages
-  (the downloader writes no files, so nothing is staged or left behind). Residual: an HTTP request
-  already in flight is not interrupted (`ureq` has no cancel); it ends within the socket timeouts
-  and its result is dropped, which bounds how long a cancelled worker can still run.
+  (the downloader writes no files, so nothing is staged or left behind). The controller sets the
+  flag FIRST and then shuts the run's `HttpSession` down (`ureq::Agent::shutdown`), which fails
+  every request of the run waiting on the server (response head or a stalled body) at once; a
+  step that fails while the flag is set counts as the cancel (`abort_unless_cancelled`,
+  `fetch_page_with_fallbacks`), never as a failure. Residual: a name lookup or TCP connect in
+  progress is not interrupted by ureq; it ends within its 20 s timeout, its result dropped.
 - **Hedging** (the official MangaDex reader's scheme): an attempt on a URL that still has a later
   candidate runs on its own thread; if it has not finished within `HEDGE_DELAY` (5 s), the rest
   of the page's candidates start on a second thread and the first validated image wins. The
-  loser's request is not interrupted — it ends within the socket timeouts and its result is
-  dropped (a loser walking further URLs stops at its next cancel check once the run is cancelled). These
+  loser's request is not interrupted while the run goes on (it shares the run's session) — it
+  ends within the socket timeouts and its result is dropped; a cancel of the run ends it at once
+  through the session shutdown. These
   lanes are dedicated short-lived threads, NEVER tasks on the download pool: the pool's workers
   block waiting for them, so lanes queued on the same fixed-size pool could deadlock.
 - **Dead hosts** (`DeadHosts`, one per `download_images_ordered` run): once a host has failed 3

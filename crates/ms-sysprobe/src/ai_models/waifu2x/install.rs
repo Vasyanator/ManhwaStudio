@@ -8,7 +8,7 @@ of the model manager are both this `install`.
 
 Key items:
 - `install()` + `Waifu2xInstallProgress` / `Waifu2xInstallError`.
-- `delete()`.
+- `delete()`: the generation and the download staging.
 
 Notes:
 - The archive goes through `ms_download::fetch_verified` against the pinned size and sha256 (retry
@@ -40,6 +40,10 @@ use super::{ACTIVE_MARKER, Waifu2xPackage, generation_name, package, probe_packa
 
 /// Log prefix of every line this module writes.
 const LOG_TAG: &str = "[waifu2x-package]";
+
+/// The download staging directory under the root: the archive's `.part`, its identity sidecar and
+/// the verified archive until it is unpacked. Owned by the package alone.
+const STAGING_DIR: &str = ".download";
 
 /// One step of an [`install`], in order of appearance. `Downloading` with `total` 0 means the
 /// transfer has not reported a size yet.
@@ -146,7 +150,7 @@ pub(super) fn download_package(
     root: &Path,
     progress: &mut dyn FnMut(Waifu2xInstallProgress),
 ) -> Result<PathBuf, Waifu2xInstallError> {
-    let download_dir = root.join(".download");
+    let download_dir = root.join(STAGING_DIR);
     let archive_path = download_dir.join(package.archive);
     let part_path = download_dir.join(format!("{}.part", package.archive));
     progress(Waifu2xInstallProgress::Downloading { done: 0, total: 0 });
@@ -334,14 +338,16 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     ms_atomic_file::sync_directory(dir).map_err(io::Error::from)
 }
 
-/// Deletes this platform's generation under `root`. Idempotent: nothing installed is success, and
-/// no hook runs for it. The root itself, `.download/` (a resumable `.part`) and any other generation
-/// stay.
+/// Deletes this platform's generation under `root` and the package's download staging
+/// ([`STAGING_DIR`]: a `.part` of a stopped download, as every other model store's delete removes
+/// its staged bytes). Idempotent: nothing installed and nothing staged is success, and no hook runs
+/// when nothing is installed. The root itself and any other generation stay.
 ///
-/// Order: the busy key shared with [`install`]; the link check (the root and every directory down to
-/// the model folder); the before-delete hook; the [`ACTIVE_MARKER`], so that a crash from here on
-/// reads as not installed; only then the generation's directory. Blocking, worker threads only;
-/// bumps `store_revision` when the marker or anything else went.
+/// Order: the busy key shared with [`install`] (so no download is writing the staging); the link
+/// check (the root and every directory down to the model folder, and the staging directory); the
+/// before-delete hook; the [`ACTIVE_MARKER`], so that a crash from here on reads as not installed;
+/// then the generation's directory; last the staging directory. Blocking, worker threads only;
+/// bumps `store_revision` once past the hook, on failure too (something may have gone).
 ///
 /// # Errors
 /// [`DeleteError::Unsupported`] on a platform without a package, [`DeleteError::Busy`],
@@ -357,28 +363,48 @@ pub(super) fn delete_package(root: &Path, package: &Waifu2xPackage, hook: Option
     let _guard = BusyGuard::try_acquire(&busy_key(root)).map_err(|_busy| DeleteError::Busy { id: "waifu2x" })?;
     let generation = generation_name(package);
     refuse_symlinked_store(root, &Path::new(&generation).join(package.dir).join(package.model_dir))?;
+    refuse_symlinked_store(root, Path::new(STAGING_DIR))?;
     let marker = root.join(ACTIVE_MARKER);
     let generation_dir = root.join(&generation);
-    if fs::symlink_metadata(&marker).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) && fs::symlink_metadata(&generation_dir).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+    let staging = root.join(STAGING_DIR);
+    let absent = |path: &Path| fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    let installed = !absent(&marker) || !absent(&generation_dir);
+    if !installed && absent(&staging) {
         return Ok(DeleteReport::default());
     }
-    run_before_delete(hook, &DeleteTarget::Waifu2x)?;
-
-    match fs::remove_file(&marker) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(delete_error(&marker, error)),
-    }
     let existed = generation_dir.exists();
-    let removed = match fs::remove_dir_all(&generation_dir) {
-        Ok(()) => sync_dir(root).map_err(|error| delete_error(root, error)),
+    let removed = if installed { remove_generation(root, &marker, &generation_dir, hook) } else { Ok(()) };
+    // The staging goes only after the generation: a failure above keeps it for the re-run.
+    let removed = removed.and_then(|()| match fs::remove_dir_all(&staging) {
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(delete_error(&generation_dir, error)),
-    };
-    store_revision::bump();
+        Err(error) => Err(delete_error(&staging, error)),
+    });
+    if !matches!(removed, Err(DeleteError::Unload(_))) {
+        store_revision::bump();
+    }
     match &removed {
-        Ok(()) => ms_log::runtime_log::log_info(format!("{LOG_TAG} waifu2x generation '{generation}' deleted from '{}'", root.display())),
+        Ok(()) => ms_log::runtime_log::log_info(format!("{LOG_TAG} waifu2x generation '{generation}' and download staging deleted from '{}'", root.display())),
         Err(error) => ms_log::runtime_log::log_error(format!("{LOG_TAG} waifu2x delete failed: {error}")),
     }
     removed.map(|()| DeleteReport { removed: if existed { vec![package.dir] } else { Vec::new() }, kept_shared: Vec::new() })
+}
+
+/// The installed half of [`delete_package`]: the hook, the [`ACTIVE_MARKER`], then the generation's
+/// directory (and an fsync of `root`).
+///
+/// # Errors
+/// [`DeleteError::Unload`] with nothing touched; `InUse` / `Io` naming what stayed.
+fn remove_generation(root: &Path, marker: &Path, generation_dir: &Path, hook: Option<BeforeDeleteHook>) -> Result<(), DeleteError> {
+    run_before_delete(hook, &DeleteTarget::Waifu2x)?;
+    match fs::remove_file(marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(delete_error(marker, error)),
+    }
+    match fs::remove_dir_all(generation_dir) {
+        Ok(()) => sync_dir(root).map_err(|error| delete_error(root, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(delete_error(generation_dir, error)),
+    }
 }

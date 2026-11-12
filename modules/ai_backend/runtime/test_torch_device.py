@@ -6,7 +6,7 @@ Unit tests for `runtime/torch_device.py`: the `General.ai_device` resolution
 order, the `not-selected` sentinel, both per-service device policies
 (`accept_mps`, `mps_last_resort`), the CPU-only answer of a failing device probe,
 the integrated-GPU rule and the discrete resolution of the large-model services
-(table-driven over faked device properties), and `clear_torch_cache` (CUDA always, MPS only with `include_mps`, a failing
+(table-driven over faked device properties), and `clear_torch_cache` (CUDA always, MPS only with `include_mps` and an available MPS backend, a failing
 release logged rather than raised, no torch tolerated).
 
 Notes:
@@ -213,7 +213,7 @@ class NormalizeBackendDeviceTests(unittest.TestCase):
         self.assertEqual(torch_device.normalize_backend_device("mps", "cpu", accept_mps=False), "cpu")
 
 
-def _fake_torch(*, cuda_available: bool, cuda_raises: bool = False) -> tuple[types.ModuleType, list[str]]:
+def _fake_torch(*, cuda_available: bool, cuda_raises: bool = False, mps_available: bool = True) -> tuple[types.ModuleType, list[str]]:
     calls: list[str] = []
     torch = types.ModuleType("torch")
 
@@ -227,7 +227,14 @@ def _fake_torch(*, cuda_available: bool, cuda_raises: bool = False) -> tuple[typ
         empty_cache=empty_cache,
         ipc_collect=lambda: calls.append("cuda.ipc_collect"),
     )
-    torch.mps = types.SimpleNamespace(empty_cache=lambda: calls.append("mps.empty_cache"))  # type: ignore[attr-defined]
+    def mps_empty_cache() -> None:
+        # Real torch raises here when the MPS backend is absent (`hasattr` is still true).
+        if not mps_available:
+            raise RuntimeError("Cannot execute emptyCache() without MPS backend.")
+        calls.append("mps.empty_cache")
+
+    torch.mps = types.SimpleNamespace(empty_cache=mps_empty_cache)  # type: ignore[attr-defined]
+    torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: mps_available))  # type: ignore[attr-defined]
     return torch, calls
 
 
@@ -256,6 +263,12 @@ class ClearTorchCacheTests(unittest.TestCase):
             torch_device.clear_torch_cache(owner="Svc")
         self.assertEqual(calls, ["mps.empty_cache"])
         self.assertIn("Svc: could not release the torch CUDA cache", logs.output[0])
+
+    def test_unavailable_mps_is_skipped_without_warning(self) -> None:
+        torch, calls = _fake_torch(cuda_available=True, mps_available=False)
+        with mock.patch.dict(sys.modules, {"torch": torch}), self.assertNoLogs(torch_device.log, "WARNING"):
+            torch_device.clear_torch_cache(owner="test")
+        self.assertEqual(calls, ["cuda.empty_cache", "cuda.ipc_collect"])
 
     def test_missing_torch_is_tolerated(self) -> None:
         # `None` in sys.modules makes `import torch` raise ImportError.

@@ -68,6 +68,74 @@ The marks brush paints a colour layer under the masks with a brush of its OWN ra
 mode `cleaning.frame.marks_rect` (Ctrl+drag over the body by default) draws an unfilled
 rectangle. The canvas zoom drag cannot start over the frame (the router sees no canvas there), so
 nothing has to be blocked for it.
+
+Contracts:
+- The lock is DERIVED, never assigned: `Processing` > `ResultPending` > `MaskPainted` > `Free`. A
+  locked frame cannot be moved or resized and is NOT kept in view (it scrolls away and grows the
+  arrow), which is what lets `MaskStack::resize` clear freely. A paint / erase stroke whose button
+  is still down derives `MaskPainted` even on an empty mask (`drag_active()`): erasing the last
+  pixel mid-stroke must not free the frame, or the page transition, the clamp and the resize a page
+  change performs would run under the live stroke and drop its undo snapshot. A move/resize drag
+  keeps the keep-in-view clamp on purpose (it IS "dragging stops at the viewport border").
+- Handles lie wholly OUTSIDE the frame (half disc on a side, three-quarter disc on a corner), so the
+  interior belongs to painting. The hitbox therefore grows by `FrameChrome::handle_margin` on every
+  side, the chrome rows are measured from the handles' outer edge, and a corner is sensed through
+  TWO `ui.interact` rects keyed by one `HandleKind`.
+- The chrome does not inherit the frame's screen width: rows are at least `FrameChrome::min_row_w`,
+  widened symmetrically about the centre (the hitbox grows with them), laid out from the HITBOX; a
+  status that still does not fit is elided. `CHROME_MIN_W` is sized for the widest Russian /
+  English caption of FIVE slots (`chrome_caption_slots_hold_the_russian_and_english_captions`).
+- The frame is never the only way to resolve a pending result: the host's main panel offers
+  «Применить» / «Отменить» too, through the same `FrameButtons` / `FrameOutcome`
+  (`request_apply` / `request_cancel`, re-checked against the enablement table and folded at the
+  TOP of the pass, so they survive the off-screen early return). «Обработать» has no chrome button
+  (a run is always a panel action); slot order is «Применить», «Сравнить», «Скрыть рамку»,
+  «Отменить», «Стереть маску». A panel must NOT repeat «Сравнить» / «Скрыть рамку», but does repeat
+  the variant switcher (`request_variant`, the same `variant_combo`).
+- «Сравнить» is enabled while a result is held (also under a further run, when «Применить» is
+  closed; «Применить» also waits out a settling result, `set_result_settling`). `compare_held` is
+  recomputed every drawn pass as "enabled AND `is_pointer_button_down_on`", never toggled, and
+  `result_hidden` re-checks the enablement when painting, so a result applied or cancelled
+  mid-hold never leaves the frame hiding a gone layer. The mask layers keep drawing.
+- «Скрыть рамку» (`FrameButtons::hide_frame`, «Сравнить»'s enablement) flips the private
+  `frame_hidden` latch, read only through `chrome_hidden(buttons, latch)`; cleared by
+  `set_result(None)` and `reset()` (apply, cancel, deactivate, a dropped result), deliberately NOT
+  by `cancel_gestures`, which runs on every off-screen pass. Hidden: strip (paint and sensing),
+  border, handles, marks, masks, status row; kept: button row with its plate, result layer,
+  off-screen arrow, unchanged hitbox. With «Сравнить» held too only the page and the row show.
+- Red wins over green: a locked frame whose size stopped satisfying the consumer is red and its
+  status says it must be released first.
+- The consumer's shape is PUSHED in and never resizes the frame: `set_constraints` only
+  re-validates (a refused rectangle turns red and blocks «Обработать», never snapped);
+  `set_mask_layers` with the same count only re-tints / renames (`MaskStack::retint`: pixels,
+  counters, active layer, marks, undo stay, under any lock), another count re-creates the stack
+  and is refused (logged) unless the frame is free; `set_allows_empty_mask` relaxes only the
+  non-empty-mask requirement of «Обработать».
+- The frame applies nothing: `update` borrows the canvas SHARED and reports intent; the tool
+  applies with `&mut CanvasView` and must refuse a result whose size differs from `rect_px`
+  (`replace_overlay_region_px` silently rescales).
+- Painting is refused while a result is pending or work runs, while a canvas zoom modifier
+  (Ctrl/Cmd/`Z`) is held (except the marks rectangle; `Z` refuses in every mode), and while the
+  host's marks eyedropper waits for its click (`set_painting_suppressed`).
+- Two brushes, one policy: both are `MaskBrush`es; the first switch to marks creates the marks
+  brush at `max(1, mask / 2)`. The mask value is a RADIUS, the marks value a DIAMETER (stroke and
+  rectangle wall exactly that wide, cursor ring half of it, centred on the next stamp). The slider
+  and the shared `brush.*` actions act on `active_brush_mut`.
+- `cleaning.frame.marks_rect` in marks mode draws an unfilled rectangle (walls the marks size
+  thick, inside the dragged rect, clamped to the frame; a one-axis drag is a line; live preview
+  between marks and masks; one undo step on release; a release at the start commits nothing; the
+  erase mode held at the press erases). In mask mode it paints nothing.
+- Erasing follows `stroke_erases`: `cleaning.frame.erase` (right button, or the erase mode held at
+  the press) erases, and the panel's `set_erase` turns `cleaning.frame.paint` into an erase. The
+  brush ring is painted INSIDE the pass (`tab.rs` draws a tool cursor only over the canvas view).
+  The stroke undo `cleaning.frame.undo_stroke` (the host's `apply_input`) shadows the clean-overlay
+  undo while the frame is up.
+- Gestures: another button's drag does nothing; the one raw read left is the pointer POSITION of a
+  drag already claimed through a `Response`. The body senses `drag()` only, so a stroke starts at
+  the press and a click paints a dot.
+- `place_for_test` is how a CONSUMER's tests reach a placed frame; production code cannot set the
+  rectangle, which keeps every placement inside the pass with its constraints and clamp.
+- Every `t!` key of the frame lives under `cleaning.region_frame.*`.
 Design and the decisions behind it: `dev-docs/region_edit_v2_plan.md` (§1, §2 D1-D6/D10, §10).
 */
 

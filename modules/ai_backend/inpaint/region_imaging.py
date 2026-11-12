@@ -2,9 +2,10 @@
 File: modules/ai_backend/inpaint/region_imaging.py
 
 Purpose:
-The wire codecs of the region editors (FLUX.2 klein, FLUX.3 klein): decoding the
-region and the mask off the wire, validating a `whole_region` mask, and encoding
-the answer. Model-agnostic: PNG bytes in, numpy arrays out, and back.
+The wire codecs of the region editors (FLUX.2 klein, FLUX.3 klein, Fibo, Qwen
+Image; ZITS / ZITS++ reuse the decoders and the encoder): decoding the region and
+the mask off the wire, validating a `whole_region` mask, and encoding the answer.
+Model-agnostic: PNG bytes in, numpy arrays out, and back.
 
 The post-processing of a region result (colour match, feathered composite, mask
 morphology) is not done here: the backend answers the RAW decoded region and the
@@ -15,6 +16,11 @@ Main responsibilities:
 - wire encoding (`encode_png_rgb`).
 
 Notes:
+The mask is accepted only as L8 (`decode_mask` refuses any other PIL mode).
+There is no conversion path: taking the alpha or the per-channel maximum of an
+RGB/RGBA mask would silently promote stray coloured pixels to "edit this", a
+client bug turned into an edit of the wrong area; the wire contract is the check.
+
 numpy and PIL are imported lazily inside the functions, so importing this module
 stays cheap.
 """

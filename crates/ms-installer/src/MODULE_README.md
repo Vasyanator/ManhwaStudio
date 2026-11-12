@@ -60,9 +60,12 @@ files `requirements/base.txt` / `requirements/torch.txt` are hand-kept mirrors (
 - `update.rs`: update window shell, background release re-check, test-version override,
   executable-update progress, PyTorch choice continuation, completion state, and no-update exit.
 - `utils.rs`: worker pipeline and platform helpers used by installer and updater UI, and the
-  progress / console helpers (`send_progress`, `send_console_line`, `lerp`; `pub(crate)`).
+  progress / step / console helpers (`send_progress`, `send_step`, `send_console_line`, `lerp`;
+  `pub(crate)`). A send on a worker's event channel fails only when its window is gone, so the
+  helpers drop that error by contract; a worker's terminal failure that cannot be delivered is
+  logged instead.
 - `python_deps/`: the Python dependency set — package list and install-type rule
-  (`catalog.rs`), freeze and the strict / readiness "missing" views plus the `cv2` collision
+  (`catalog.rs`), freeze, the per-spec verdict and the "missing" view plus the `cv2` collision
   decision (`status.rs`), the pip / uv runner (`runner.rs`), the group install steps
   (`install_steps.rs`), the launcher's report (`report.rs`), repair worker (`repair.rs`) and
   environment-job slot (`env_job.rs`). `pub` for the launcher; see its `MODULE_README.md`.
@@ -183,11 +186,11 @@ files `requirements/base.txt` / `requirements/torch.txt` are hand-kept mirrors (
   working environment either: an interpreter found by `python_manager` (including a user `venv/`
   in the root) is reused verbatim, and only a broken installer-owned `installer_files/venv` may be
   removed before a fresh uv-managed venv is created.
-- A version specifier in the embedded lists binds EXISTING environments too, and readiness may
-  only ever be softer than installation: the strict / readiness "missing" rules, the `cv2`
-  cleanup and the marker rule are `python_deps/MODULE_README.md` contracts.
-- Repair installs only the specs `python_deps::missing_dependency_specs` reports,
-  and skips the Torch stage exactly when `torch::installed_torch_is_current` (against the recorded
+- A version specifier in the embedded lists binds EXISTING environments too: the "missing"
+  rule, the `cv2` cleanup and the marker rule are `python_deps/MODULE_README.md` contracts.
+- Repair (and the update continuation) installs only the specs
+  `python_deps::missing_specs_for_readiness` reports — the readiness check's own rule, through
+  `python_deps::install_missing_static_dependencies` — and skips the Torch stage exactly when `torch::installed_torch_is_current` (against the recorded
   torch choice, `torch::read_torch_choice_record`) says so.
 - Every PyPI install that runs while a torch is installed — the torch extras after the Torch
   stage, repair (base and extras), the update continuation's missing dependencies and the
@@ -202,8 +205,10 @@ files `requirements/base.txt` / `requirements/torch.txt` are hand-kept mirrors (
   by the single predicate `installed_torch_is_current`, which the readiness check
   (`src/venv_check.rs`), the repair worker and the update flow all share — a "ready" verdict must
   imply the worker has nothing left to do.
-- Before repair and the update continuation install into an existing environment, the colliding
-  `cv2` distributions are uninstalled (`python_deps::uninstall_conflicting_module_distributions`).
+- Repair and the update continuation install into an existing environment only through
+  `python_deps::install_missing_static_dependencies` (colliding `cv2` distributions uninstalled
+  first, then the "missing" filter); neither keeps its own copy of that step. The continuation's
+  installer events reach the update window through `utils.rs`'s `UpdateToInstallEventBridge`.
 - Environment repair must leave a READY environment behind: if it cannot record
   `General.ai_install_type`, the outcome is `Failed`, not `Completed` (a silent failure there would
   make the next `--check-venv` reopen the installer forever). A full install keeps the older

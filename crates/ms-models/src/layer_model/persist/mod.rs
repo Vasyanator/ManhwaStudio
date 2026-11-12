@@ -2,16 +2,14 @@
 File: models/layer_model/persist/mod.rs
 
 Purpose:
-Disk save/load for the layer model. Phase 1 persists the PS editor's normal (raster) layers only:
-each layer's pre-effects base pixels go to a PNG in the layers dir, and the per-page tree is
-recorded in `layers.json` (see `manifest.rs`). Text / group / effects nodes are part of the schema
-but not produced yet; the loader skips any node it cannot yet materialize so a future writer cannot
-break an older reader.
+Disk save/load for the layer model: raster base / effects PNGs, rendered-text PNGs and the per-page
+tree in `layers.json` (see `manifest.rs`). The loader skips any node it cannot materialize. Module
+contracts (docstore ownership, absent-vs-empty, merge ownership): `MODULE_README.md` here.
 
 Staging:
-Saves are written to the chapter's `*_unsaved/layers/` dir; the existing project-merge step copies
-it into the main `layers/` on "save to project". Loads read the unsaved dir first and fall back to
-the main dir (both for the manifest and for each PNG), mirroring how `text_images/` is loaded.
+Saves are written to the chapter's `*_unsaved/layers/` dir; "save to project" merges it per page
+into the committed `layers/` (`merge.rs`). Loads read the unsaved dir first and fall back to the
+main dir (both for the manifest and for each PNG).
 
 Transactions:
 `ManifestTxn` is the one read-modify-write of a manifest under `MANIFEST_LOCK`; the page writers

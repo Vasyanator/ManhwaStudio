@@ -233,10 +233,29 @@ mod tests {
         }
     }
 
-    /// Without a catalog `t!` returns the key, so each part of the line is its key.
+    /// Installs the embedded `en` catalog under the process-wide locale lock, so no other test
+    /// of this binary switches the catalog while the returned guard is held.
+    fn english() -> std::sync::MutexGuard<'static, ()> {
+        let guard = ms_config::locale_store::GLOBAL_LOCALE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tag = ms_i18n::LocaleTag::parse("en").unwrap_or_else(|err| panic!("the `en` tag parses: {err:?}"));
+        ms_i18n::set_locale(&tag).unwrap_or_else(|err| panic!("the embedded catalog installs: {err:?}"));
+        guard
+    }
+
+    /// The line holds exactly the parts the entry has, in order, joined by " · ". Expected parts
+    /// are the same `t!` / `tf!` texts under the locked `en` catalog, so the test pins the
+    /// structure, not the wording, and does not depend on which test installed a catalog first.
     #[test]
     fn an_entry_line_names_only_what_the_entry_has() {
-        assert_eq!(large_model_entry_line(&entry()), "ai_backend.large_models.entry_status");
+        let _locale = english();
+        let base = entry();
+        let entry_part = tf!(
+            "ai_backend.large_models.entry_status",
+            model = base.model,
+            vram = large_models::format_gib(base.device_bytes),
+            ram = large_models::format_gib(base.host_bytes)
+        );
+        assert_eq!(large_model_entry_line(&base), entry_part);
         let full = LargeModelEntry {
             vram_step: Some(VramStep::Phase),
             ram_step: Some(RamStep::Keep),
@@ -245,11 +264,15 @@ mod tests {
             degrade_reason: Some(FailureKind::DeviceOom),
             ..entry()
         };
-        assert_eq!(
-            large_model_entry_line(&full),
-            "ai_backend.large_models.entry_status · ai_backend.large_models.steps_status · ai_backend.large_models.in_use_status · ai_backend.large_models.degraded_status"
-        );
+        let expected = [
+            entry_part.clone(),
+            tf!("ai_backend.large_models.steps_status", vram_step = VramStep::Phase.label(), ram_step = RamStep::Keep.label()),
+            t!("ai_backend.large_models.in_use_status").to_string(),
+            tf!("ai_backend.large_models.degraded_status", failure = FailureKind::DeviceOom.label()),
+        ]
+        .join(" · ");
+        assert_eq!(large_model_entry_line(&full), expected);
         let half = LargeModelEntry { vram_step: Some(VramStep::Min), ..entry() };
-        assert_eq!(large_model_entry_line(&half), "ai_backend.large_models.entry_status", "one step alone is not a pair");
+        assert_eq!(large_model_entry_line(&half), entry_part, "one step alone is not a pair");
     }
 }

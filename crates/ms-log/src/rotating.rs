@@ -10,13 +10,18 @@ line writer. Callers own their statics, file names, thread names and line format
 Key items:
 - `RotationNames`: the two file names of one pair plus the labels of its error texts.
 - `rotate_pair`: remove `previous`, rename `last` -> `previous`, create an empty `last`.
+- `open_last_for_append`: the non-rotating open of `last` for a process that joins the
+  current session's file instead of starting a new one (service run modes).
 - `spawn_line_writer` / `run_line_writer`: one named writer thread per pair that appends
   one line per channel message and flushes after each line.
+- `report_to_stderr`: the one stderr line a failing writer leaves behind.
 
 Contract (best effort, deliberate): a log must never stop or slow the program it describes.
-A writer that cannot open its file, or whose write fails, ends silently and every later
-message is dropped; a failed flush is ignored. Only the rotation reports errors, so the
-caller can say at startup that a file log is unavailable.
+A writer that cannot open its file, or whose write fails, ends and every later message is
+dropped; a failed flush keeps the line buffered for the next write or flush. The FIRST such
+failure of a writer is reported once on stderr (the file log itself is what failed), never
+retried in a loop and never a panic. The rotation returns its errors, so the caller can say
+at startup that a file log is unavailable.
 */
 
 use std::fs::{self, File, OpenOptions};
@@ -67,6 +72,22 @@ pub(crate) fn rotate_pair(log_dir: &Path, names: &RotationNames) -> Result<PathB
     Ok(last_path)
 }
 
+/// Prepares appending to the CURRENT `last` file of one pair in `log_dir` without rotating it:
+/// creates the directory if missing, opens `last` for appending (creating an empty one if
+/// absent; existing contents are kept) to prove it is writable, and returns its path for
+/// [`spawn_line_writer`]. `previous` is never touched.
+///
+/// # Errors
+/// A human-readable message naming the path when the directory cannot be created or `last`
+/// cannot be opened for appending.
+pub(crate) fn open_last_for_append(log_dir: &Path, names: &RotationNames) -> Result<PathBuf, String> {
+    fs::create_dir_all(log_dir).map_err(|err| format!("failed to create {} '{}': {err}", names.dir_label, log_dir.display()))?;
+    let last_path = log_dir.join(names.last);
+    // The probe handle is dropped at once; the writer thread opens its own in the same mode.
+    OpenOptions::new().create(true).append(true).open(&last_path).map_err(|err| format!("failed to open '{}' for appending: {err}", last_path.display()))?;
+    Ok(last_path)
+}
+
 /// Spawns the writer thread `thread_name` (through `ms_thread`: a Web Worker on wasm) that runs
 /// `run_line_writer` on `last_path`, and returns the sender feeding it. The thread ends when
 /// every sender is dropped.
@@ -81,19 +102,47 @@ pub(crate) fn spawn_line_writer(last_path: PathBuf, thread_name: &str) -> io::Re
 
 /// Appends every message of `rx` to `path` followed by a newline, flushing after each one, until
 /// the channel disconnects. Best effort (see the file header): an open or write failure ends the
-/// writer silently, a flush failure is ignored.
+/// writer, a flush failure does not; the first failure is reported once on stderr.
 pub(crate) fn run_line_writer(path: &Path, rx: &Receiver<String>) {
-    let Ok(file) = OpenOptions::new().create(true).append(true).open(path) else {
-        return;
-    };
-    let mut writer = BufWriter::new(file);
+    run_line_writer_reporting(path, rx, &mut report_to_stderr);
+}
+
+/// Writes `message` as one stderr line: the last channel left when a log file failed. A failed
+/// stderr write is ignored on purpose, because there is nowhere further to report it, and
+/// `eprintln!` is avoided since it panics when stderr is unwritable.
+fn report_to_stderr(message: &str) {
+    let mut stderr = io::stderr().lock();
+    if writeln!(stderr, "{message}").is_err() {
+        // Nothing to do: stderr was the last place a log failure could be reported.
+    }
+}
+
+/// [`run_line_writer`] with the failure report injected (`report` is called at most once).
+fn run_line_writer_reporting(path: &Path, rx: &Receiver<String>, report: &mut dyn FnMut(&str)) {
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(file) => write_lines(BufWriter::new(file), path, rx, report),
+        Err(err) => report(&format!("[ms-log] cannot open log file '{}': {err}; its messages of this session are dropped", path.display())),
+    }
+}
+
+/// The writer loop over any `writer` (`path` only names it in the report). Ends on a write
+/// failure or when `rx` disconnects; a flush failure keeps going, the buffered line is retried
+/// by the next write or flush. `report` receives the first failure only.
+fn write_lines(mut writer: impl Write, path: &Path, rx: &Receiver<String>, report: &mut dyn FnMut(&str)) {
+    let mut reported = false;
     while let Ok(line) = rx.recv() {
-        if writeln!(writer, "{line}").is_err() {
+        if let Err(err) = writeln!(writer, "{line}") {
+            if !reported {
+                report(&format!("[ms-log] writing log file '{}' failed: {err}; its later messages of this session are dropped", path.display()));
+            }
             break;
         }
-        // Ignored by contract (file header): a failed flush keeps the line buffered and the next
-        // write or flush retries it; a log must not stop the program it describes.
-        let _ = writer.flush();
+        if let Err(err) = writer.flush()
+            && !reported
+        {
+            reported = true;
+            report(&format!("[ms-log] flushing log file '{}' failed: {err}; its messages may be incomplete", path.display()));
+        }
     }
 }
 
@@ -132,5 +181,118 @@ pub(crate) mod test_support {
     /// Reads a whole file, panicking with the path on failure (test-only).
     pub(crate) fn read(path: &Path) -> String {
         fs::read_to_string(path).unwrap_or_else(|err| panic!("read '{}': {err}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{TempDir, read};
+    use super::*;
+
+    /// A writer whose writes or flushes fail on demand.
+    struct FailingWriter {
+        fail_write: bool,
+        fail_flush: bool,
+        written: Vec<u8>,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_write {
+                return Err(io::Error::other("write refused"));
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush { Err(io::Error::other("flush refused")) } else { Ok(()) }
+        }
+    }
+
+    /// A channel already holding `lines`, its sender dropped so the writer loop ends.
+    fn channel_with(lines: &[&str]) -> Receiver<String> {
+        let (tx, rx) = mpsc::channel::<String>();
+        for line in lines {
+            tx.send((*line).to_string()).unwrap_or_else(|err| panic!("{err}"));
+        }
+        rx
+    }
+
+    /// An unopenable file (its directory is missing) is reported once, naming the path.
+    #[test]
+    fn open_failure_is_reported_once() {
+        let tmp = TempDir::new("writer-open");
+        let path = tmp.0.join("missing-dir").join("last.log");
+        let rx = channel_with(&["alpha", "beta"]);
+        let mut reports = Vec::new();
+        run_line_writer_reporting(&path, &rx, &mut |msg: &str| reports.push(msg.to_string()));
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("cannot open log file"), "{}", reports[0]);
+        assert!(reports[0].contains("last.log"), "{}", reports[0]);
+        assert!(!path.exists());
+    }
+
+    /// A failed write ends the writer with one report; the remaining messages are dropped.
+    #[test]
+    fn write_failure_ends_the_writer_with_one_report() {
+        let rx = channel_with(&["alpha", "beta", "gamma"]);
+        let mut reports = Vec::new();
+        let writer = FailingWriter { fail_write: true, fail_flush: false, written: Vec::new() };
+        write_lines(writer, Path::new("/home/u/ms/last.log"), &rx, &mut |msg: &str| reports.push(msg.to_string()));
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("writing log file '/home/u/ms/last.log' failed"), "{}", reports[0]);
+        // The writer stopped at the first message: the rest are still queued, never written.
+        assert_eq!(rx.try_iter().count(), 2);
+    }
+
+    /// Failed flushes keep the writer going and are reported only once.
+    #[test]
+    fn flush_failures_keep_writing_and_report_once() {
+        let rx = channel_with(&["alpha", "beta"]);
+        let mut reports = Vec::new();
+        let mut writer = FailingWriter { fail_write: false, fail_flush: true, written: Vec::new() };
+        write_lines(&mut writer, Path::new("/home/u/ms/last.log"), &rx, &mut |msg: &str| reports.push(msg.to_string()));
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("flushing log file"), "{}", reports[0]);
+        assert_eq!(writer.written, b"alpha\nbeta\n");
+    }
+
+    /// The append open keeps both files of the pair as they are and creates a missing `last`.
+    #[test]
+    fn append_open_keeps_the_pair_untouched() {
+        let tmp = TempDir::new("append-open");
+        let names = RotationNames { last: "last.log", previous: "previous.log", dir_label: "log dir", file_label: "log" };
+        let fresh = open_last_for_append(&tmp.0.join("nested"), &names).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(read(&fresh), "");
+        fs::write(tmp.0.join("previous.log"), "older run\n").unwrap_or_else(|err| panic!("{err}"));
+        fs::write(tmp.0.join("last.log"), "running session\n").unwrap_or_else(|err| panic!("{err}"));
+        let last = open_last_for_append(&tmp.0, &names).unwrap_or_else(|err| panic!("{err}"));
+        let rx = channel_with(&["service line"]);
+        run_line_writer(&last, &rx);
+        assert_eq!(read(&tmp.0.join("last.log")), "running session\nservice line\n");
+        assert_eq!(read(&tmp.0.join("previous.log")), "older run\n");
+    }
+
+    /// A `last` that cannot be opened (a directory of that name) is an init error.
+    #[test]
+    fn append_open_reports_an_unopenable_last() {
+        let tmp = TempDir::new("append-blocked");
+        fs::create_dir_all(tmp.0.join("last.log")).unwrap_or_else(|err| panic!("{err}"));
+        let names = RotationNames { last: "last.log", previous: "previous.log", dir_label: "log dir", file_label: "log" };
+        let err = open_last_for_append(&tmp.0, &names).err().unwrap_or_default();
+        assert!(err.starts_with("failed to open '"), "{err}");
+    }
+
+    /// A healthy file reports nothing and gets one line per message.
+    #[test]
+    fn healthy_writer_reports_nothing() {
+        let tmp = TempDir::new("writer-ok");
+        let path = rotate_pair(&tmp.0, &RotationNames { last: "last.log", previous: "previous.log", dir_label: "log dir", file_label: "log" }).unwrap_or_else(|err| panic!("{err}"));
+        let rx = channel_with(&["alpha", "beta"]);
+        let mut reports = Vec::new();
+        run_line_writer_reporting(&path, &rx, &mut |msg: &str| reports.push(msg.to_string()));
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(read(&path), "alpha\nbeta\n");
     }
 }

@@ -47,6 +47,42 @@ Main responsibilities:
   (`_weight_bytes`, `_path_state`, `_component_states`, `_first_unavailable_reason`).
 
 Notes:
+- A single-file transformer REQUIRES its own `config.json` on disk. diffusers
+  0.39 recognizes every FLUX.2 checkpoint as `flux-2-dev` and, given no
+  `config`, resolves the gated `black-forest-labs/FLUX.2-dev` repo over the
+  network: the config of a DIFFERENT model. The search order is
+  `<checkpoint dir>/transformer`, `<checkpoint dir>`, `<parent>/transformer`,
+  `<parent>` (shared with the error message through `component_probe_order`);
+  none found refuses the run naming the file to provide. Two things must not
+  be "fixed": do not reconstruct the config from the checkpoint (`rope_theta`
+  — 2000 for klein —, `eps` and `patch_size` do not follow from tensor shapes,
+  and a wrong `rope_theta` loads with EXACTLY the same shapes and quietly wrong
+  images), and do not let the Hub fallback back in. A found `config.json`
+  whose `_class_name` is not `Flux2Transformer2DModel` is refused, because the
+  search also probes the checkpoint's own directory.
+- Encoder <-> transformer variant check: the pipeline concatenates the
+  encoder's hidden states at layers `(9, 18, 27)` and hands them to
+  `context_embedder = nn.Linear(joint_attention_dim, ...)`, so the contract is
+  `TEXT_ENCODER_OUT_LAYERS * hidden_size == joint_attention_dim` (3*4096 =
+  12288 for klein 9B, 3*2560 = 7680 for 4B). The indices are a diffusers
+  default we do not own (`Flux2Pipeline` uses `(10, 20, 30)`), so they are
+  passed explicitly and `TEXT_ENCODER_OUT_LAYERS` is derived from the tuple.
+  Without this guard a 4B transformer beside a 9B encoder passes every other
+  check and dies as a bare matmul error ~34 GB into the read. It reads the two
+  `config.json` files only, fires from `inpaint_image_bytes` and the
+  transformer/VAE `load` action before any admission, and stays SILENT when it
+  cannot PROVE a mismatch (empty path, component not on disk, field absent):
+  each of those has a better diagnosis further down. `transformer_config_dir`
+  must resolve to the SAME directory `large_model.transformer_config_dir`
+  builds the skeleton from.
+- A weights FILE stands in for its component folder (`component_dir_for_path`)
+  when the folder holds a `config.json`: a path normalization, not a fallback
+  (the folder IS the component). The transformer is exempt: the manager reads
+  a single file directly.
+- `checkpoint_is_distilled` reads only the transformer's and the VAE's roots
+  (`model_index_search_roots`), the two paths the pipeline handle's key
+  carries, so the flag needs no key field; the encoder's path is deliberately
+  not a root.
 - `_weight_bytes` is the DISK size (`status.components[*].size_bytes`); what a
   component occupies once loaded is the manager's inventory (the truncated
   encoder's resident bytes included), never this figure.

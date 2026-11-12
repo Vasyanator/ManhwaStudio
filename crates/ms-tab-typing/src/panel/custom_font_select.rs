@@ -47,6 +47,22 @@ build_render_data_json_for` (identity + `font_recipe`), `create_apply::editor_fo
 (the ad-hoc entry draws the on-canvas editor in the interface font) and the advanced-form
 metric resolve (`create_advanced::poll_advanced_form_font`). None of them may branch on the
 ad-hoc entry themselves.
+
+- Ad-hoc entry in the typing UI: never selected on the user's behalf — `ensure_selected_font_in_group`
+  takes the first non-synthetic member and the combo's display clamp cannot adopt it
+  (`combo_font_idx_to_adopt`: only a genuine pick). The inline-span refusal is explained under the combo
+  while the selection lasts; saved custom fonts are valid span fonts. The row under the combo (both
+  panels, only while the ad-hoc entry is selected) is drawn OUTSIDE the missing-font gate: it is how a
+  blocked ad-hoc layer is repaired. Its «Настроить гибридный шрифт» raises `configure_requested`, drained
+  by the params body (`drain_hybrid_dock_request`); the summary uses `hybrid_editor::weight_shares`; the
+  status is `HybridRowStatus`, pushed by `sync_hybrid_dock`. Block captions:
+  `typing.hybrid_font.not_configured_caption`, `missing_source_caption` (a source not among the non-custom
+  entries, matched by identity), `invalid_recipe_caption`. The ad-hoc entry persists
+  `MSCustom-adhoc-hybrid` + `font_recipe` (the schema writer drops `font_recipe` next to any other font)
+  and renders by `custom_fonts::adhoc::render_name(recipe)`; unconfigured, it renders by the persisted
+  identity, which resolves to nothing. `editor_font_spec` is `None` for it (interface font). Profile
+  snapshots (`build_font_profile_json_for_idx`, the local-preset payload) carry the ad-hoc recipe; picking
+  the entry restores no per-font profile in either identity mode.
 */
 
 use super::*;

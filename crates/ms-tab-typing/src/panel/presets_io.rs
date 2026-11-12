@@ -26,6 +26,15 @@ free fns are `pub(super)` so panel.rs and sibling submodules can call them.
 Every `user_config.json` READ goes through `read_user_config_value` (the
 `ms_docstore` reader, `DocKind::UserConfig`); every WRITE through
 `config::update_user_config_file` (the serialized read-modify-write).
+
+The built-in formula-preset NAMES of `default_text_tab_formula_presets` (all eleven: «Дуга (мягкая)»,
+«Наклонная линия», «Волна», «Спираль», «Экспонента», «Парабола», «Пульс», «Лемниската», «Сердце»,
+«Капля», «Вертикальная волна») are persisted `TextTab.formula_presets` map keys, NOT UI labels: byte-
+identical Russian literals, never localized (`dev-docs/i18n_exclusions.md` §A1); translating one would
+double every user's built-ins via `merge_missing`. Formula presets are saved by name VERBATIM (a blank
+name saves nothing) through each panel's ordered writer (`ms_config::preset_store::OrderedWriter`, job
+`FormulaPresetsWrite`, step `run_formula_presets_write`); a failed write reaches that panel's status line
+(`poll_formula_preset_writes`, both panels, every frame).
 */
 
 use super::*;

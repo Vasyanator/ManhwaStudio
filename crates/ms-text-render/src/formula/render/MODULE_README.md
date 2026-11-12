@@ -52,6 +52,25 @@ shared types and the tuning constants. Each entry point retries its `_once` pass
   median pre-pass and the real walk.
 - No copies of `pipeline` lookups, hyphen or line tables here.
 - Gap measurement is `crate::pair_gap`; the optical formula is `crate::optical`.
+- LINE PLACEMENT (`TextRenderParams.line_placement_percent`, `[-100, 100]`, default 0)
+  places each glyph PERPENDICULAR to the line / path at the vector level: `0` centres the
+  ink on the line, `+100` rests it above (ink bottom on the line), `-100` below. It is a
+  SHOW-only feature of `Formula` and `CustomVectorLines`; because those functions are
+  shared with HIDE siblings (`Shape`, `CustomRasterLines`), the router
+  (`pipeline::effective_line_placement_frac`) is the single gate and feeds `0.0` to every
+  other mode, so a stale panel value never leaks. One helper applies the offset
+  (`apply_line_placement`, `offset = line_frac * scaled_ink_height / 2` toward the top
+  side, the negation of the `normal_offset_px` "down" normal `(-sin, cos)`), used by both
+  formula spots and `drawn_line_glyph_destination_center_raw`. Both line modes share
+  "0 = ink centre" (the vector-lines path centres the INK, not the baseline); projects
+  saved before the key load as 0. It does not affect layout text.
+  `line_placement_reference` (`CustomVectorLines` only): `GlyphHeight` (legacy, each glyph
+  centred by its own scaled ink height) or `LineBox` (one shared baseline: a per-render
+  `ascent_scaled` = primary font ascent at the line size x base vertical stretch, each
+  glyph offset by its own scaled top bearing; `line_frac` then snaps the band
+  top / centre / baseline). The typing panel defaults NEW text to `LineBox`; older
+  projects load as `GlyphHeight`. Pinned by
+  `line_box_reference_shares_one_baseline_across_glyph_heights`.
 
 ## Editing map
 - On-path step / seed floors: `OnPathStepSpacing` in `mod.rs`.

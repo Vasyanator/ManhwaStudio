@@ -28,6 +28,18 @@ create panel's (no `missing_font` reset, no per-font parameter memory): the miss
 font is reported here by the red banner above the section. Both font rows refuse the
 ad-hoc hybrid entry as a span font and draw its configure row
 (`custom_font_select::{refuse_inline_adhoc_pick, draw_custom_font_row}`).
+
+Character table (`char_table/`, edit panel only): its button sits on the «Изначальный текст» header of
+`create_advanced::draw_text_accordion` and the window is pumped once per frame by
+`drive_char_table_window` next to `draw_advanced_form_window` (the create panel's `char_table` stays
+unloaded). The window is a free fn returning a `CharTableAction`; the edit lands in
+`insert_text_at_caret`, which writes the buffer named by `inline_text_target` at
+`text_selection_char_range` (the inline-tag notions, never a second "active field").
+`sync_text_selection_from_text_edit` records a COLLAPSED caret while the field has focus (an empty range
+is still "no selection" to every other reader). A `<font=...>` tag is emitted only when the picked font's
+`render_identity_name()` differs from the panel's BASE font (no caret-position style resolver; see
+`char_table/MODULE_README.md`). `normalize_desired_inline_tag_style` compares RESOLVED font identities, so
+a legacy `<font=stem>` on the base font is stripped, not duplicated.
 */
 
 use super::*;

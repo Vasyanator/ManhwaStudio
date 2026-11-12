@@ -17,6 +17,17 @@ Notes:
 Extracted verbatim from `panel.rs`. Free fns are `pub(super)` and the parent
 `panel.rs` glob-re-exports them so siblings can call them unqualified.
 `use super::*;` pulls in the parent module's types and imports.
+
+`order_advanced_forms(forms, params)` guarantees: (1) QUALITY FLOOR — a form worse than `best +
+params.quality_floor_milli()` is dropped (whole junk buckets go); (2) card #1 is the global
+`quality_milli` minimum; (3) ROUND-ROBIN over line-count buckets split into SUB-ROUNDS — a bucket with
+`slots` cards per round places its rank-`i` card at `round = i / slots`, `sub = i % slots`, output sorted
+by `(round, sub, quality_milli)`, so sub-round 0 of a round holds exactly one card per non-empty bucket;
+(4) NARROW LEAN — a bucket whose best `aspect_milli` is at or below the LOWER MEDIAN of all buckets' best
+aspects gets `params.narrow_slots` slots per round (relative to this text, never an absolute threshold).
+The sub-round is what makes 3 and 4 compatible at the default `narrow_slots = 2`; both are asserted at
+the default. Forms carrying `forms::UNSCORED_QUALITY_MILLI` (from `forms::enumerate_forms`, unused by the
+window) are ranked as a separate group appended at the END.
 */
 
 use super::*;

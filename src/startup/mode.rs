@@ -12,6 +12,8 @@ Key items:
   Stable-Diffusion.cpp worker process, Windows Start Menu shortcut, Windows uninstall,
   `--check-venv`, refused self-update.
 - `PlatformFacts`: the platform inputs of the decision (`current()` reads them for this build).
+- `StartupLogging` / `startup_logging`: how the run opens the session and memory logs (skip,
+  append to the current session log, or rotate both), decided from the flags and the mode.
 
 Notes:
 No flag is silently dropped: Windows-only service flags off Windows and `--project` with
@@ -179,6 +181,41 @@ pub(super) fn decide(cli: &Cli, platform: PlatformFacts) -> RunMode {
     RunMode::Main(MainRun { preludes, main })
 }
 
+/// How a run opens the file logs (`mod.rs::init_startup_logging_best_effort`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StartupLogging {
+    /// No file log at all: a process that runs next to the app that started it (the elevated
+    /// registration helper, the sd.cpp worker) and reports through its result file / stderr.
+    Skip,
+    /// Append to the CURRENT `last.log`, rotate nothing and leave the memory log closed: a service
+    /// run is no session of its own, so it must not push the previous session's `last.log` /
+    /// `memory-last.log` into `previous` (run-dev runs `--check-venv` right before every start).
+    Append,
+    /// A new session: rotate `last.log` and `memory-last.log` into their `previous` files.
+    Rotate,
+}
+
+/// Decides [`StartupLogging`] for a parsed command line and its decided `mode`. The skip is keyed
+/// on the helper and worker FLAGS, so a usage error that names one of them also runs without a
+/// file log; otherwise only the main run rotates, every other service mode appends.
+#[must_use]
+pub(super) fn startup_logging(cli: &Cli, mode: &RunMode) -> StartupLogging {
+    if cli.system_registration_apply.is_some() || cli.sdcpp_worker {
+        return StartupLogging::Skip;
+    }
+    match mode {
+        RunMode::Main(_) => StartupLogging::Rotate,
+        RunMode::Service(service) => match service {
+            ServiceMode::RegistrationHelper | ServiceMode::SdCppWorker => StartupLogging::Skip,
+            ServiceMode::UsageError(_)
+            | ServiceMode::WindowsStartMenuShortcut { .. }
+            | ServiceMode::WindowsUninstall { .. }
+            | ServiceMode::CheckVenv
+            | ServiceMode::SelfUpdateRefused => StartupLogging::Append,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +291,32 @@ mod tests {
         for (name, argv, platform, expected) in rows() {
             let cli = Cli::try_parse_from(std::iter::once("manhwastudio_rs").chain(argv)).unwrap_or_else(|err| panic!("row {name}: command line must parse: {err}"));
             assert_eq!(decide(&cli, platform), expected, "row {name}");
+        }
+    }
+
+    /// Only the main run rotates the logs; helper and worker flags skip them, even inside a usage
+    /// error; every other service mode appends to the current session log.
+    #[test]
+    fn startup_logging_rotates_only_in_the_main_run() {
+        use StartupLogging::{Append, Rotate, Skip};
+        let rows: Vec<(&str, Vec<&str>, PlatformFacts, StartupLogging)> = vec![
+            ("main", vec![], DESKTOP_OTHER, Rotate),
+            ("main_with_update_prelude", vec!["--update"], WINDOWS, Rotate),
+            ("continue_update", vec!["--continue-update"], WINDOWS, Rotate),
+            ("test_launcher", vec!["--test-launcher"], DESKTOP_OTHER, Rotate),
+            ("check_venv", vec!["--check-venv"], DESKTOP_OTHER, Append),
+            ("usage_error", vec!["--ignore-installed", "--update"], DESKTOP_OTHER, Append),
+            ("self_update_refused", vec!["--update"], NO_INSTALLED_COPY, Append),
+            ("windows_start_menu_shortcut", vec!["--create-start-menu-shortcut-install-dir", "/home/u/MS"], WINDOWS, Append),
+            ("windows_uninstall", vec!["--uninstall", "--continue-uninstall"], WINDOWS, Append),
+            ("registration_helper", vec!["--system-registration-apply", "x", "--system-registration-result", "/home/u/r.json"], WINDOWS, Skip),
+            ("usage_error_with_registration_helper", vec!["--ignore-installed", "--system-registration-apply", "x", "--system-registration-result", "/home/u/r.json"], WINDOWS, Skip),
+            ("sdcpp_worker", vec!["--sdcpp-worker"], DESKTOP_OTHER, Skip),
+            ("usage_error_with_sdcpp_worker", vec!["--sdcpp-worker", "--project", "/home/u/ch1"], DESKTOP_OTHER, Skip),
+        ];
+        for (name, argv, platform, expected) in rows {
+            let cli = Cli::try_parse_from(std::iter::once("manhwastudio_rs").chain(argv)).unwrap_or_else(|err| panic!("row {name}: command line must parse: {err}"));
+            assert_eq!(startup_logging(&cli, &decide(&cli, platform)), expected, "row {name}");
         }
     }
 

@@ -27,7 +27,7 @@ the engine. Nothing here blocks the GUI thread: the settings load and save, the 
 run (which may download the model first) all live on workers.
 */
 use crate::tools::region_edit_v2::engine::{AiEngine, EnginePoll, EngineRunRequest, EngineSection, MaskLayerSpec, ParametersCtx, ParametersRequest, region_size_refusal};
-use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsProblem, SettingsSaver, SettingsWriteError, read_settings_file, unix_now_secs, write_settings_json};
+use crate::tools::region_edit_v2::engine_settings_file::{SaveGate, SettingsLoadAnswer, SettingsProblem, SettingsSaver, SettingsWriteError, read_settings_file, user_data_suppressed_by_tests, take_settings_load, teardown_load_wait, unix_now_secs, write_settings_json};
 use crate::tools::region_edit_v2::geometry::FrameConstraints;
 use crate::tools::region_png::{encode_color_image_png_rgba, encode_mask_png_l8};
 use eframe::egui;

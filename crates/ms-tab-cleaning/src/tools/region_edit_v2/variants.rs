@@ -31,6 +31,48 @@ a variant, so a flat index stays valid for the whole life of the store and a req
 frame late still means the variant the user saw. The host may switch the engine while variants are
 held (an equal mask-layer count, `RegionEditHost::engine_switch_refusal`), so one store may mix
 engines; each variant records its own. GUI-free apart from `ColorImage` as data.
+
+Contracts (the host's side lives in `host.rs`):
+- A repeated «Обработать» keeps what is pending and adds a generation, jumped to when it lands.
+  The frame has ONE `ResultLayer` (one texture); the host shows a variant through `show_result`, a
+  full upload sharing the pixels. «Применить» merges what is on screen and releases everything.
+- One post-process worker, retargeted by lineage: a worker whose lineage is in the store belongs
+  to the shown variant (`reconcile_postprocess` drops it otherwise); one whose lineage is not is
+  LANDING, at most one exists and it outranks a re-derivation. Settling is one fact,
+  `shown.stale(live)`, true in the very call a dial or a pick changes it, so «Применить» never
+  opens on a picture the settings no longer describe.
+- `Processing` over a result leaves it clear of the scrim with the row, «Сравнить» and «Скрыть
+  рамку» live; «Применить» and «Стереть маску» are closed (`apply_result` and
+  `clear_requested_mask` restate it). The mask stays locked while any result is held.
+- «Отменить» has two meanings: with work in flight `cancel_work` stops it and keeps every finished
+  variant (a landing derivation counts as unfinished); with none `cancel_run` drops them all. A
+  frame never stays `Processing`: a failed load, run or landing releases it.
+- The budget refuses, it never evicts: `MemoryBudget::region_variant_bytes` by the live memory
+  profile, read per frame with `try_lock` (a worker may hold that mutex across a page clone, so a
+  busy model keeps the last value); `budget_block_reason` closes «Обработать», charging the whole
+  count and what the run keeps (`RunKeeps`: an overlay-marks raw generation holds two capture
+  images); a first single run always fits; a running sequence is never re-checked.
+- A sequence is the host's; an engine still does "one `start`, one image". `variant_count()` is
+  read at «Обработать» and frozen in `RunSequence`; region, masks and marks are captured once per
+  generation at hand-off (`SequenceInput`), so later runs need no load and see the same pixels.
+  Parameters are NOT frozen (an engine reads its settings per `start`; accepted). `variant_index`
+  moves only a pinned seed (`pinned_variant_seed`, wrapping inside the runtime's domain); a pinned
+  seed with an unchanged click repeats the previous generation. The next run starts in
+  `advance_sequence` after `land_variant` counted the last one (after its derivation), and
+  `Processing` is held across the gap. The first variant opens the generation with Y = planned and
+  is jumped to; later ones join without moving the view. `end_run` is the one way a run ends: it
+  seals Y to what landed, so a failure, a refused start, a gate closed between variants (engine
+  gate only: it stops rather than waits) or a cancel keeps what landed. Nothing advances while
+  the tab is undrawn (the host is polled only from `draw_overlay_ui`), so the cloud engine never
+  starts a paid request unattended.
+- A cancelled run cannot land: `AiEngine::cancel` empties the engine's run slot and `poll` reads
+  only that slot; the host keeps no run id of its own, so every engine must keep this.
+- Variants survive an engine switch: the held variants, the shown variant's worker and the host's
+  post-process settings are untouched; `Variant` keeps the engine's catalog index
+  (`RunSequence::engine`, frozen at the press). `VariantStore::row` carries `engine_titles` only
+  while two or more engines are mixed, and the label then reads «Генерация #X: N/Y · <engine>»
+  (`variant_engine_label`); the combo truncates its selected text to its fixed width and shows the
+  full label on hover.
 */
 
 use super::engine::EngineRunRequest;

@@ -30,6 +30,81 @@ submodules of `tab` can use them. `use super::*;` pulls in the parent module's
 types and imports. Struct/enum definitions and the rest of the big
 `impl TypingTextOverlayLayer` block remain in `tab.rs`; these methods reach the
 private items that stay there as descendants of module `tab`.
+
+Contracts:
+- `sync_from_doc` is doc-authoritative for text: it reconciles-OR-CREATES — a doc Text node with no
+  local runtime is MATERIALIZED (`helpers::text_runtime_from_doc_node`, mirroring the PS editor's
+  `sync_view_from_doc`), which is what shows the text of a MIGRATED chapter (its `text_info.json` is
+  retired, so the legacy loader populates nothing). The runtime's PNG `file_name` is rebuilt
+  deterministically by `ms_models::layer_model::persist::text_image_file_name(page, uid)` (the name the doc's text flush
+  writes). Creation is additive (append), so existing overlay indices (`selected_overlay_idx`, the
+  upload queue) stay valid across a sync. Legacy `TextGroup`s are flattened into per-text bands ON READ
+  by `layer_doc::ensure_page_loaded`, preserving the page-Y visual order; text order is FULLY MANUAL —
+  every text is pinned with an explicit Z on one axis with rasters (text may sit below a raster), new
+  text lands on top (`doc.add_node` -> max Z + 1).
+- Projection inputs per page: `bands_by_page` (`ordering::doc_page_bands`), `groups_by_page` (the doc
+  page's PS groups; disk: `PageRasters::groups`), per runtime `group_uid` + the text node's `visible`.
+  `maybe_reproject_from_doc_version` reruns `sync_from_doc` on every page-revision bump, so a PS group
+  eye / opacity (`LayerDoc::set_group_meta`) or PS text eye (`set_visibility`) reaches the canvas and
+  the export live. `projected_page_revision` keeps one entry per page (set by `sync_from_doc` / the
+  adopt-only path, removed by the doc-less fallbacks of `ensure_raster_layers_for_page`): an edit of
+  page A never makes page B read stale (`page_projection_current`), and a page the PS tab edited
+  re-projects on its own first use (shown, flattened or exported). A text carries no opacity of its own
+  (item opacity 1.0); only its PS group dims it.
+- Text mask clip is doc-owned for re-projection: `sync_from_doc` projects a stored `Some(mask_clip)`
+  onto an existing runtime (the menu toggle writes the doc at once).
+- Hit-tests skip what the composite plan omits: `topmost_overlay_at` per overlay,
+  `composited_raster_flags` for the raster entries, and `unified_topmost_pointer_target`
+  (`mesh_geometry.rs`, pure, overlay wins ties) compares the two winners by `ordering::composite_rank`.
+- «Слои» rows (`unified_layer_rows` -> `order_unified_layer_rows`): every layer of the page — text,
+  image, raster — top first, in EXACTLY the canvas composite order reversed (the rows enter
+  `ordering::composite_plan` as order-only items in the fill pass's input order: band Z, overlay above
+  raster at equal Z, newest on top among equal ranks; hidden rows stay listed). The eye
+  (`toggle_overlay_visibility`: `LayerDoc::set_visibility` through `route_to_doc_reporting`, persisted
+  by the deferred text save, shared with the PS text eye, one `Visibility` undo step); ⬆/⬇ through
+  `move_overlay_in_unified_z` / `move_raster_in_unified_z` -> the uid-based core
+  `move_node_in_unified_z` + a band-order save job (`enqueue_page_band_order`, like the PS editor's
+  band move, so a later flush never clobbers it: `merge_preserved_text_fields` keeps the pinned Z).
+- `apply_band_order` PINS every text node of the page at an explicit Z (dissolving any remaining
+  legacy text-group auto-order; harmless, `write_page_text_payload` forces `pinned` anyway) and leaves
+  a band whose uid is not in the on-disk tree at its stale Z — so a band-order write needs a WHOLE-PAGE
+  save enqueued first (`persist_current_page_rasters`). `place_node_directly_above_in_unified_z` (the
+  duplicate) relies on that.
+- NO RE-PROJECTION WHILE A RUNTIME HOLDS GEOMETRY THE DOC LACKS (`reconcile_page_text_geometry_into_doc`).
+  Settled gestures reach the doc at settle, but deferred non-gesture placement edits (visibility-limit
+  clamp, centering reconcile) live only in the runtime until the deferred text save; a structural doc
+  edit before that save would re-project from the stale node, revert the edit, and the eager structural
+  save would make it permanent. The reconcile pushes live text geometry FIRST — only while the page's
+  projection is current; a stale one is re-projected before (the doc wins, ARCHITECTURE §12;
+  `undo.rs::projection_stale`). Exactly two call sites cover every path: `route_to_doc_reporting` (every
+  structural doc edit: delete, duplicate, ▲▼, raster transform / deform / mask clip, effects) and
+  `persist_current_page_rasters` (writes doc -> disk WITHOUT the funnel; pre-flush of both band-order
+  writers). It takes the already-locked document and writes only on a real difference, so it cannot
+  recurse (unlike `sync_overlay_state_into_doc`), costs no extra re-projection and keeps
+  `route_to_doc_reporting`'s "a no-op changes nothing" contract.
+- Whole-project async page PRELOAD (export, save, flatten need every page; residency is otherwise lazy):
+  `begin_preload_all_pages` spawns ONE worker that decodes every not-yet-resident page through
+  `LayerDoc::decode_page_payload` (a `Send` pure fn) and streams the payloads; it and the per-page decode
+  pass `doc_legacy_text_dir` (the GATED legacy `text_images/` dir: `Some` only for an un-migrated
+  chapter; set once per chapter in `render_jobs::ensure_loader_started` via
+  `migrate::manifest_has_inline_text`), so legacy uid-less overlays reach the doc with the DETERMINISTIC
+  `text_payload::stable_overlay_uid` (matching this tab's loader, no double render) and a migrated
+  chapter never re-reads a stale `text_info.json`. `drive_page_preload` (every frame from `draw`, and
+  from the studio's `drive_pending_save_preload` while a save waits — then up to 8 pages per frame
+  instead of `TYPING_PRELOAD_APPLY_BATCH` (4); idempotent, left as is) applies through the MEMOIZED
+  `LayerDoc::insert_decoded_page` (an already-resident page discards the payload) then `sync_from_doc`,
+  so a preload never clobbers a resident page's unsaved edits nor resurrects a session deletion; the
+  user's raster/overlay selection is saved/restored around the loop. `all_pages_loaded` is the cheap
+  residency predicate; `preload_all_pages_active` / `preload_all_pages_progress` feed «Подготовка
+  страниц N/M». A page whose decode fails (corrupt `layers.json` / `page_*.json`, a worker panic dropping
+  the sender) never becomes resident, so consumers gate on PASS COMPLETION, never on residency; the
+  driver counts such errors and logs one aggregated warning (plus per-page detail).
+- Testing note: the deterministic cores are unit-tested (`all_page_indices_resident` transitions, the
+  memoized apply preserving edits and deletions,
+  `export_overlay_snapshot_is_empty_before_residency_and_populated_after`). The full async drive (worker,
+  channel, batched apply) and the export-deferral transition need an `egui::Context` and multi-frame
+  polling and are exercised only through the GUI drive point; their risky invariants are covered
+  against `insert_decoded_page`, `build_export_overlay_snapshots` and `masks_loaded_for_dir`.
 */
 
 use super::*;

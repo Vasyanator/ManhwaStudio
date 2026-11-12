@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/types.rs
+File: crates/ms-text-render/src/types.rs
 
 Purpose:
 Публичный контракт нового рендера вкладки typing, вынесенный отдельно от алгоритмов.
@@ -585,6 +585,25 @@ impl RenderedTextExtraInfo {
         if let Some(center) = self.median_center.as_mut() {
             center[0] += dx;
             center[1] += dy;
+        }
+    }
+
+    /// Mirror every populated center's x about an image `width` px wide: the
+    /// continuous coordinate `x` becomes `width - x` (pixel `i` maps to
+    /// `width - 1 - i`). Exact for both metrics: a reflection is affine, so it
+    /// commutes with the hull centroid, and it is monotone, so it commutes with
+    /// the per-axis median. Used by the reflect effect. `None` metrics stay `None`.
+    pub(crate) fn mirror_x(&mut self, width: f32) {
+        for center in [self.mean_center.as_mut(), self.median_center.as_mut()].into_iter().flatten() {
+            center[0] = width - center[0];
+        }
+    }
+
+    /// Mirror every populated center's y about an image `height` px tall; the
+    /// vertical counterpart of [`Self::mirror_x`].
+    pub(crate) fn mirror_y(&mut self, height: f32) {
+        for center in [self.mean_center.as_mut(), self.median_center.as_mut()].into_iter().flatten() {
+            center[1] = height - center[1];
         }
     }
 }

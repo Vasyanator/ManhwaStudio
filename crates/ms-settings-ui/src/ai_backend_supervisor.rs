@@ -498,16 +498,27 @@ impl AiBackendSupervisor {
 /// `Drop` so it runs on every `run_main` return path, including the early returns
 /// inside the launcher/studio loop.
 impl Drop for AiBackendSupervisor {
+    /// App exit: asks the process worker to shut the backend down and the probe thread to stop,
+    /// and joins both. Nothing here can be retried at exit, so every failure is logged: a
+    /// refused send means that thread had already ended, a failed join that it panicked.
     fn drop(&mut self) {
         if let Some(runtime) = self.process_runtime.take() {
-            let _ = runtime.tx.send(AiBackendProcessCommand::Shutdown);
-            let _ = runtime.thread.join();
+            if runtime.tx.send(AiBackendProcessCommand::Shutdown).is_err() {
+                runtime_log::log_warn("[ai-backend] shutdown not delivered at exit: the process thread had already ended");
+            }
+            if runtime.thread.join().is_err() {
+                runtime_log::log_error("[ai-backend] the process thread panicked before exit (the panic hook reported its message)");
+            }
         }
-        if let Some(tx) = self.handle.probe_tx.as_ref() {
-            let _ = tx.send(AiBackendProbeCommand::Stop);
+        if let Some(tx) = self.handle.probe_tx.as_ref()
+            && tx.send(AiBackendProbeCommand::Stop).is_err()
+        {
+            runtime_log::log_warn("[ai-backend] probe stop not delivered at exit: the probe thread had already ended");
         }
-        if let Some(thread) = self.probe_thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.probe_thread.take()
+            && thread.join().is_err()
+        {
+            runtime_log::log_error("[ai-backend] the probe thread panicked before exit (the panic hook reported its message)");
         }
     }
 }

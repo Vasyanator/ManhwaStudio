@@ -6,7 +6,7 @@ Pure, GUI-free generic undo/redo engine for ManhwaStudio (design notes:
 self-inverting command contract, an in-memory history and an optional raster delta
 primitive — and no domain behavior. Concrete Ops live with their domain and must NOT
 live here: `BubbleSnapshotOp` (`ms-canvas/src/bubble_action.rs`), `CleanOverlayDiffOp`
-(`ms-models/src/clean_overlays_model.rs`) and `PsEditOp` (`ms-tab-ps-editor/src/edit_op.rs`).
+(`ms-models/src/clean_overlays_model.rs`) and `LayerEditOp` (`ms-models/src/layer_model/history/apply.rs`, the shared layer history).
 
 ## Architecture
 Two small, independent pieces:
@@ -25,7 +25,7 @@ Two small, independent pieces:
   straight-alpha RGBA8 image into `tile_side`-sized tiles and stores only changed
   tiles, each with its own tight bbox plus a zstd-compressed signed `[i16;4]`
   delta. It is a standalone primitive: it does NOT implement `ReversibleAction`;
-  domain Ops wrap it (`CleanOverlayDiffOp`, `PsEditOp`).
+  domain Ops wrap it (`CleanOverlayDiffOp`, `LayerEditOp`).
 
 ## Files and submodules
 - `src/lib.rs`: crate root; crate-level clippy lints; re-exports `ReversibleAction`,

@@ -44,6 +44,29 @@ px across), the marks writer as a DIAMETER (a stroke exactly that many px wide).
 segment walk are still ONE rasterizer (`Disc`, `visit_disc`, `for_each_stamp`) shared by both;
 only the `Disc` they build differs. `ms_tools`' colour-image brush is not reused because it stamps
 at a coarser cadence and reports no dirty box.
+
+Contracts:
+- A mask that did not come from the brush enters through `set_active_from_alpha`, the same door a
+  stroke uses: it writes the ACTIVE layer only, binarizes to `0`/`255` (the layer invariant that
+  keeps the counter exact) and SNAPSHOTS first, so a generated mask is one undo step. A buffer
+  that is not exactly `width * height` bytes is refused having written nothing and taken no
+  snapshot; the consumer checks the SHAPE (a transposed buffer has the right length), this checks
+  the length. The host's «Сгенерировать маску» is the only caller.
+- `fill_enclosed_in_active` fills what the active layer encloses through the one hole fill
+  `ms_raster::fill_enclosed` (background flooded 4-connected from the border: a loop closed only by
+  the frame edge encloses nothing, a diagonal-only wall still closes). Computed on a copy: nothing
+  enclosed changes nothing and takes no undo step; otherwise the old buffer is ONE undo step,
+  filled pixels are `255` and the counter grows by the returned count.
+- The marks layer is owned by `MaskStack` but is not a mask layer: no spec, no index, never in
+  `bytes(idx)`, drawn UNDER the masks; `resize` and `clear_all` cover it. Mask strokes, marks
+  strokes and marks rectangles share ONE ordered undo history (an enum step, bounded by count and
+  by a byte budget shared with the mask snapshots), so «Отменить мазок» takes back the latest
+  gesture. It is allocated LAZILY (no buffer or texture until the first mark; an empty-layer
+  snapshot is a marker; `resize` / `clear_all` release it). A mark REPLACES the pixel (straight
+  alpha, never blended) and erases to transparent. Marks lock the frame like a mask (`is_blank` is
+  the lock signal; `is_empty` stays masks-only) but never enable «Обработать».
+- `ResultLayer`: a patch upload (`ResultPatch`) is trusted only within one `Lineage`, after the
+  texture exists, and only when it fits; anything else is one full upload.
 Design and the decisions behind it: `dev-docs/region_edit_v2_plan.md`.
 */
 

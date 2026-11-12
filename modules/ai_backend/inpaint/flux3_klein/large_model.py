@@ -75,6 +75,28 @@ Notes:
   variant follows the SELECTED encoder (`options.encoder`; `PhaseWork`
   callables see no format), so another encoder format's `formats` row is
   planned with the selected one's activation cost (display only).
+- Residency keys: pipeline
+  `flux3_klein:{dit format}|{device}|{fp8 requested}|{ae dtype}|{root}`
+  (`pipeline_key`), then `|dit=<file>` for a GGUF DiT (two files may share an
+  id); encoder `flux3_klein_text_encoder:{encoder format}|{device}|{encoder
+  mode}|{root}` (`encoder_key`), then `|enc=<file>` for a GGUF encoder, plus
+  `|host_pin=encoder` under «Энкодер на CPU» (added by `LargeModelSpec.key`):
+  everything that changes a handle's loaded bytes, modules or placement;
+  `reference_max_pixels` and the resource steps are in neither. Learned floors
+  of the former single-handle FLUX.3 models stay unused in the floors file
+  until «Забыть».
+- All four models are family `FAMILY` (`flux3_klein`, the calibration key);
+  switching AE dtype or encoder mode makes another handle, and the idle one
+  stays reclaimable by the residency arbiter; `unload()` drops all four.
+- `formats` rows: the client's offer order is the quality order
+  (`quality_rank` = count - index; default natives bf16 / fp8r / nvfp4 =
+  3 / 2 / 1); fp8r computes `scaled_mm` or `dequant` (the concrete path is
+  resolved before the admission), nvfp4 `dequant`, a GGUF id `gguf`. A refusal
+  names the formats that would fit.
+- «Энкодер на CPU» (`Flux3Options.encoder_on_cpu`: dataclass default `False`,
+  WIRE default `true`) pins `encoder` to host execution through the spec's
+  `host_pin_of` (`runtime/large_models` "Host pin"): CPU from RAM at every VRAM
+  step, placed by the RAM step alone.
 - Torch-free at import: the loader callables import `loading` /
   `edit_engine.flux2_autoencoder` / `text_encoder` on call and look them up as
   `<module>.<name>` (the tests patch them there); `runtime.qwen3_gguf` builds

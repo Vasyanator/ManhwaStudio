@@ -29,6 +29,24 @@ unless it shares the toolbar's panel);
 switching the detector off turns off its lines / mask edit modes. The bodies run the tools' panels
 (`crate::panels::*`) and apply the actions they return; heavy work starts on the controllers'
 workers.
+- Each tool tab is declared EVERY frame with `.visible(on)`, so switching a tool off keeps its
+  panel, position, detached window and size; the toolbar is always visible (the only way back to
+  a switched-off tool). Focus happens only on the frame a tool is switched on; switching
+  Composition on requests a rebuild.
+- The on-set persists as the toolbar tab's `TabExtras` flags `tool.<name>` (default off): read
+  once per state by the host before the first hotkey (`restore_tool_toggles`) and written before
+  `PanelDock::begin` on change (`PanelDockState::set_tab_extras_flag`), so it persists even while
+  the toolbar is collapsed. The `tool.<name>` keys and the `translation.tool*` tab ids are
+  persistence keys: never rename one without migrating stored layouts.
+- The toolbar's `initial_size` width is measured from its captions every frame
+  (`tools_tab_sizes`): a dock panel never re-measures its own width.
+- Per-frame tool work runs outside the bodies (only the front tab of a panel runs its body):
+  `prepare_tool_frame` caches the current page size for the detector body, refreshes the backend
+  health snapshot every frame (cloned only on a revision change; the quick-OCR gesture gates on
+  it with every tool off) and, while any tool is on, the OCR route inputs; the overlay hook polls
+  the MT request preview, rebuilds Composition while it is on and a rebuild is pending, and loads
+  the stored detection while the detector is on. The OCR body asks for a frame every
+  `OCR_BODY_REFRESH` only while it is actually drawn.
 */
 
 use eframe::egui;
@@ -450,6 +468,7 @@ impl TranslationTabState {
             footer_overrides: &mut self.footer_overrides,
             pending_footer_patches: &mut self.pending_footer_patches,
             pending_footer_patch_changed_at: &mut self.pending_footer_patch_changed_at,
+            footer_patches_in_flight: &self.footer_patches_in_flight,
             pending_characters_refresh: &mut self.pending_characters_refresh,
             last_is_known_character: &mut self.last_is_known_character,
             last_character_name: &mut self.last_character_name,

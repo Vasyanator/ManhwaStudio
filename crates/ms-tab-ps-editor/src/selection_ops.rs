@@ -15,6 +15,21 @@ Key functions:
 
 Notes:
 All methods are inherent methods of `PsEditorTabState`.
+`draw_selection_menu` takes `hud_gesture_possible` (Alt && the brush is active) and returns early:
+`Popup::context_menu` opens from `secondary_clicked`, and a short Alt + right drag (the brush HUD) on
+this `click_and_drag` canvas still registers as a click. Under other tools Alt + right click is an
+ordinary right click and opens the menu.
+Copy / cut (`perform_clip` -> `clip_into_new_layer`) composites the chosen layers bottom-to-top
+inside the mask into a new raster CROPPED to the selection bounds, placed at the matching page
+position, through `composite_rect` at opacity 1.0 per layer (the user picked the layers; visibility
+and opacity are deliberately not applied). A cut also clears the selected pixels of every chosen
+layer except `Исходник`; a `Клин` clear goes through `write_clean_region_to_model`, so it survives a
+page switch and reaches the other tabs.
+`merge_down` flattens a raster onto the visually-below layer by unified band Z
+(`raster_below_uid`), through `composite_to_page`; into `Клин` it writes back over the upper layer's
+`page_footprint_rect` only (elsewhere the composite reproduces `Клин` unchanged).
+The marquee is a static 1px black / white dashed line from `Selection::outline_loops` (no fill),
+matching the drag preview of `tools/select.rs`; dash length is in screen px (zoom-invariant).
 A child of the crate root (`lib.rs`); reaches the root's types, constants and imports through
 `use super::*`.
 */

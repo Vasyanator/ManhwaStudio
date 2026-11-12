@@ -37,6 +37,28 @@ sender; the worker finishes the render in hand (bounded, a few hundred ms on a 6
 the finest scale) and exits — it is never joined on the GUI thread. The inputs are read through a
 shared `RawSource`, so the host can drop a worker and start another on the same variant without
 copying a buffer; the worker's stage caches die with it.
+
+Raw-answer contract (with `host.rs`, design plan §13.3, D12 amended):
+- An engine whose `answers_raw()` is `true` answers `EnginePoll::DoneRaw(RawRegionResult { image,
+  mask, sample_mask, whole_region })`; every other engine answers `Done` with final pixels. Raw is
+  decided at hand-off (`hand_region_to_engine` keeps a `RunCapture` instead of a `MarksRestore`);
+  `Done` after a capture or `DoneRaw` without one is a logged contract violation and is refused.
+- The composite BASE is the unmarked region (outside the run mask the result is the page as
+  loaded, original alpha included, and marks never bleed in); the colour-match REFERENCE is the
+  region the model was sent, measured on the ring around the run mask or, for a `whole_region`
+  run, on the region's edge band (`ms_region_postprocess::ColourReference`, chosen here).
+- The first derivation runs while the frame is still `Processing` and creates the variant; later
+  ones replace the shown pixels in place (`ResultLayer::replace_image`): a re-derivation of the
+  SAME variant (the host's `raw_lineage`) uploads only the mask's bounding box
+  (`TextureHandle::set_partial`), anything else is one full `TextureHandle::set`. While the shown
+  variant is stale the frame is SETTLING («Применить» closed, the status says so, `processing`
+  never toggled). `cancel_run`, `apply_result` and `deactivate` drop the capture and the worker.
+- Logging: the first derivation at INFO, later ones to the trace log (`ms_log::trace_log!`),
+  failures as warnings. A failed derivation is shown as `error_postprocess`: on a landing it
+  releases the frame with nothing added; on a stored variant it drops the worker and leaves the
+  last good image pending with «Применить» open (reachable only through a worker panic or a
+  `Render` error the normalized settings cannot produce), reported once, after which edits no
+  longer re-derive it. Dropping the result like a cancel was considered and not taken.
 */
 
 use super::engine::RawRegionResult;

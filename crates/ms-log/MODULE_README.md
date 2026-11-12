@@ -23,9 +23,11 @@ paths.
 ## Files and submodules
 - `src/lib.rs`: crate root; declares the modules; `#[macro_export]` puts
   `trace_log!` / `trace_scope!` at the crate root (`ms_log::trace_log!`).
-- `src/rotating.rs`: `RotationNames`, `rotate_pair`, `spawn_line_writer` / `run_line_writer`;
+- `src/rotating.rs`: `RotationNames`, `rotate_pair`, `open_last_for_append`, `spawn_line_writer` /
+  `run_line_writer`;
   test-only `test_support` (unique temp dir, file read).
-- `src/runtime_log.rs`: `init_session_logs`, `log_info/warn/error/ai_backend`, panic hook.
+- `src/runtime_log.rs`: `init_session_logs` (rotating) / `init_session_logs_appending` (no
+  rotation, for service runs), `log_info/warn/error/ai_backend`, panic hook.
 - `src/trace.rs`: `init_trace`, `emit`, `trace_enabled`, `TraceSpan`, `cat::*`, macros.
 - `src/memory_log.rs`: `init_memory_log`, `write_entry`.
 
@@ -35,11 +37,14 @@ paths.
 - Callers pass the log directory in. The crate must not call into `config` or
   discover paths itself.
 - Each `init_*` runs once per process (a second call is a no-op) and rotates its pair: remove
-  `previous`, rename `last` -> `previous`, create an empty `last`. Only the rotation and the
-  thread spawn report errors.
+  `previous`, rename `last` -> `previous`, create an empty `last`. The exception is
+  `init_session_logs_appending`, which appends to the current `last.log` and never rotates (the
+  caller decides per run mode which one a process uses). Only the open (rotation or append) and
+  the thread spawn return errors.
 - Writing is best effort, deliberately: a message sent before init is dropped; a writer that
-  cannot open its file or fails a write ends silently and later messages are dropped; a failed
-  flush is ignored. A log must never stop or slow the program it describes.
+  cannot open its file or fails a write ends and later messages are dropped; a failed flush
+  keeps the line buffered. A writer's FIRST such failure is reported once on stderr (no panic,
+  no retry loop). A log must never stop or slow the program it describes.
 - One message = one `writeln!` + flush on the writer thread, so a multi-line entry is never
   interleaved with another message of the same file.
 - The `trace_log!` / `trace_scope!` macros use `$crate::trace::...`, so they resolve

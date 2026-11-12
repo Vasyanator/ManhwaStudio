@@ -17,6 +17,25 @@ dock declaration calls) so `tab.rs` and sibling submodules of `tab` can use them
 types and imports. Struct/enum definitions and the rest of the big
 `impl TypingTextOverlayLayer` block remain in `tab.rs`; these methods reach the
 private items that stay there as descendants of module `tab`.
+
+Contracts:
+- «Слои» body (`draw_layers_tab_body(ui, page_idx)`, on `text_overlays` because the layer state lives
+  there; rows from `doc_layers::unified_layer_rows`): a text/image row carries the doc visibility eye
+  and a hidden row is drawn dimmed (the row is the only way back to a text the canvas no longer
+  draws); ⬆/⬇ at most one move per frame; a click selects (opening the edit panel). WIDTH is whatever
+  the dock panel gives (its grip is the only width control); the preview char budget is derived from
+  `ui.available_width()` each frame (`mesh_geometry::preview_char_budget(panel_width - overhead,
+  char_px) = max(LAYERS_PANEL_MIN_PREVIEW_CHARS (5), fits)`). HEIGHT follows content, capped at
+  `LAYERS_PANEL_DEFAULT_ROWS` (8) by the inner `ScrollArea::max_height` + `auto_shrink([false, true])`.
+  `char_px` / `row_height` come from a measured `оооооооооо` galley (`ctx.fonts_mut(layout_no_wrap)`).
+  Labels: `Текст ({preview})` with `preview = text_preview_label(text_params.text, max_chars)` (the first
+  `max_chars` chars + trailing dots brought to >= 3: `.` = 1, `…` = 3, counting existing ones), image
+  rows `Картинка`, rasters `🖼 {name}`. The row text is offered to `ui_fonts::ensure_covers`.
+- Layout editor: while it is open on a text overlay every re-render syncs `center_page_px` to
+  `frame_page_rect.center()` (`rerender_layout_editor_overlay` for the optimistic redraw,
+  `render_jobs::apply_edit_overlay_render_result` for the doc-persisted result): the quad is drawn
+  `from_center_size`, so the layer would otherwise drift off the frame on a frame resize.
+  `exit_layout_editor` flushes (leaving the editor is a focus loss).
 */
 
 use super::*;

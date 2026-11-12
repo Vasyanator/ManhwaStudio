@@ -397,6 +397,11 @@ ms-tab-typing = { path = "crates/ms-tab-typing", features = ["test-support"] }
 # accessors (`ensure_page_loaded`, `node`, `is_text`, `display_image`) that the typing
 # tab's tests drive. Test builds only, for the same reason.
 ms-models = { path = "crates/ms-models", features = ["test-support"] }
+# Same again for `ms-tab-cleaning`: `test-support` exposes
+# `suppress_settings_persistence_for_tests`, the sticky latch the root tests arm before
+# building `CleaningTabState` so no engine settings file of the user is read, quarantined or
+# written. Test builds only, for the same reason.
+ms-tab-cleaning = { path = "crates/ms-tab-cleaning", features = ["test-support"] }
 
 # Android port forks (plan: dev-docs/ANDROID_PORT.md): `winit` and the egui family come from
 # the user's GitHub forks, branch `manhwastudio-android`; `Cargo.lock` pins the exact commit

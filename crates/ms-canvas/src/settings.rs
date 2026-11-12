@@ -32,6 +32,27 @@ Notes:
   (`composition.method`, `ms_project::bubble_order`); the user writer stores only the
   cross-title preferences.
 - This module keeps settings-specific logic out of the main canvas facade.
+- Why the serialized writers: the saver runs off the GUI thread. The `user_config` half goes through
+  `config::update_user_config_file` (an unlocked read-modify-write could drop the ORT load-guard
+  marker written concurrently under the same lock); the title half's `ms_docstore::update` mutator
+  edits only the canvas keys (the `canvas` object, the legacy mirrors, `composition.method`), so it
+  cannot revert keys other writers own (translation tab, spellcheck words).
+- Scope split: the title half writes the whole per-title LAYOUT (`ms_project::CanvasLayout`, all
+  `JSON_KEYS`), the marker `canvas.layout_per_title = true` (the reader then takes the layout from
+  the title alone) and a legacy root mirror of the display types and focus for older builds; the
+  user half writes only cross-title preferences (status rules, page cache, status display, hint
+  default). The preset SELECTION (`canvas.layout_preset`) is written by the Settings pane's saver.
+- `canvas_state_from_project`: legacy `bubble_type` resolution, enum normalization, no clamping.
+  `shared_settings_from_state` is the one owner of the `CanvasState` -> `SharedCanvasSettings`
+  mapping; their composition `shared_canvas_settings_from_project` seeds `BubblesModel`'s canvas
+  settings. Callers outside the crate use these instead of spelling either struct literal; a test
+  pins the composition to the studio's former field-by-field seeding.
+- `CanvasState::bubble_order_mode` travels this path as a per-title parameter outside the
+  13-field layout set: no preset owns it and Settings has no control for it (the pane republishes
+  it unchanged). Its one key outside `canvas` is `composition.method` (the key titles already
+  store): the project writer sets only that key of `composition`, the Translation tab's section
+  writer never writes it, and no `canvas.*` key or default exists (the defaults backfill runs before
+  the settings reader and would flip `order` titles to `height`).
 */
 
 use super::types::{CanvasSettingsSaveRequest, pixel_setting_to_f32};

@@ -18,6 +18,10 @@ FILE HEADER (tabs/typing/auto_typing.rs)
   - Область валидируется по геометрии (`fill/solidity/shape/radial`) как в тестовом
     `examples/test_center_find.rs` этого крейта.
   - Для UI отладки результат возвращает UV-контур/границы/центр (по сглаженному контуру).
+
+- Контракт: работает только по `CleanOverlaysModel::cached_page_rgba` + текущему clean overlay; если
+  страница ещё не в кэше — понятная пользовательская ошибка, никакой выдуманной подложки. Анализ
+  идёт по снимку, без удержания `Mutex` общих моделей.
 */
 
 use ms_models::clean_overlays_model::CleanOverlaysModel;

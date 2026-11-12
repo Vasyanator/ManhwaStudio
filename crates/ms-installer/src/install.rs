@@ -588,6 +588,7 @@ impl ExistingInstallApp {
             .spawn(move || {
                 let result =
                     query_executable_version(&probe_install.launcher_path, &probe_install.install_dir);
+                // `Err`: the window that polls this channel is closed; nothing shows the version.
                 let _ = probe_tx.send(ExistingInstallEvent::InstalledVersionProbed(result));
             });
         Self {
@@ -618,7 +619,12 @@ impl ExistingInstallApp {
             .name("existing-install-replace".to_string())
             .spawn(move || {
                 let result = run_existing_install_replace_worker(&install);
-                let _ = tx.send(ExistingInstallEvent::ReplaceFinished(result));
+                // The window shows the outcome; when it is closed, keep a failure in the session log.
+                if let Err(unsent) = tx.send(ExistingInstallEvent::ReplaceFinished(result))
+                    && let ExistingInstallEvent::ReplaceFinished(Err(err)) = unsent.0
+                {
+                    ms_log::runtime_log::log_warn(format!("[existing-install] window closed; replacing the installed copy failed: {err}"));
+                }
             });
     }
 
@@ -684,7 +690,12 @@ impl ExistingInstallApp {
             .name("existing-install-reinstall".to_string())
             .spawn(move || {
                 let result = run_existing_install_reinstall_worker(&install);
-                let _ = tx.send(ExistingInstallEvent::ReinstallFinished(result));
+                // The window shows the outcome; when it is closed, keep a failure in the session log.
+                if let Err(unsent) = tx.send(ExistingInstallEvent::ReinstallFinished(result))
+                    && let ExistingInstallEvent::ReinstallFinished(Err(err)) = unsent.0
+                {
+                    ms_log::runtime_log::log_warn(format!("[existing-install] window closed; removing the installed copy failed: {err}"));
+                }
             });
     }
 }
@@ -1171,6 +1182,7 @@ impl InstallerApp {
             .name("mini-launcher-torch-preflight".to_string())
             .spawn(move || {
                 let result = detect_torch_preflight();
+                // `Err`: the window that polls this channel is closed; no choice is asked any more.
                 let _ = tx.send(InstallEvent::TorchPreflightReady(result));
             });
     }
@@ -1243,6 +1255,8 @@ impl InstallerApp {
                         &cancel,
                     ),
                 };
+                // `Err`: the window that polls this channel is closed; closing set the cancel
+                // flag, so the result is that cancel and nobody is left to show it to.
                 let _ = tx.send(InstallEvent::Finished(result));
             });
     }
@@ -1984,6 +1998,7 @@ pub(super) fn send_uninstall_progress(
     status: impl Into<String>,
     detail: impl Into<String>,
 ) {
+    // `Err`: the window that polls this channel is closed; progress has no reader.
     let _ = tx.send(UninstallEvent::Progress {
         value: value.clamp(0.0, 1.0),
         status: status.into(),
@@ -2004,7 +2019,12 @@ pub(super) fn run_windows_uninstall_window(
         .name("mini-launcher-uninstall".to_string())
         .spawn(move || {
             let result = run_windows_uninstall_worker(current_exe, install_dir, &tx);
-            let _ = tx.send(UninstallEvent::Finished(result));
+            // The window shows the outcome; when it is closed, keep a failure in the session log.
+            if let Err(unsent) = tx.send(UninstallEvent::Finished(result))
+                && let UninstallEvent::Finished(Err(err)) = unsent.0
+            {
+                ms_log::runtime_log::log_warn(format!("[uninstall] window closed; the uninstall failed: {err}"));
+            }
         })
         .map_err(|e| tf!("installer.install.start_uninstall_worker_error", e = e))?;
 

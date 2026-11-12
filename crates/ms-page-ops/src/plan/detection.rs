@@ -13,6 +13,25 @@ Key functions:
 
 Notes:
 A child of `plan.rs`; pure like its parent (no filesystem access).
+
+Rules (committed tree only: `text_detection/` has no `_unsaved` mirror; the blocks file stays
+plain JSON in both storage modes, which the `mask_file` rewrite relies on):
+- Ordinary ops re-key both files by index and rewrite `mask_file` when it names the per-page
+  default mask. An unparseable blocks file is renamed opaquely (a dangling custom `mask_file`
+  degrades on load to an empty mask).
+- Stitch: merged into ONE document (blocks mapped, `source_size` = `mask_size` = the canvas,
+  masks composed) only when every stitched page's document is trustworthy
+  (`json_remap::detection_merge_blocker`: valid JSON, `source_size` equal to the page image,
+  mask not downscaled); otherwise the stitched pages' files go to the trash with a warning —
+  deliberate degradation of regenerable data instead of a wrong remap.
+- Split: the same trust gate PLUS a routability gate (`detection_rect_blocker`: every block an
+  object with numeric `x1`/`y1`/`x2`/`y2`, or a block no part claims would vanish). Both are
+  all-or-nothing and evaluated ONCE before any per-part document; on failure the page's files go
+  to the trash. Otherwise each part gets its own blocks file (blocks routed by rectangle area,
+  mapped into the part, sizes = the part) and its cropped mask.
+- Crop: a fine angle trashes the files before the gates run (blocks are axis-aligned); a pure
+  quarter turn remaps them exactly (blocks entirely outside dropped with a count, sizes = the
+  new page), gated like a split.
 */
 
 use super::builder::to_pretty;

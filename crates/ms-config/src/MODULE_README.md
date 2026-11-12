@@ -69,7 +69,10 @@ that defines the type.
   repository-build rule, re-exported at the crate root; `ms-os-integration`'s `copy_identity`
   uses it for the working directory of every OS record it writes — never copy the rule there).
   `lib.rs::resolve_runtime_root` does the I/O (cwd, `current_exe`, `dir_has_program_markers`)
-  and handles the macOS `.app` bundle data root before it. Also the source-checkout rule
+  and handles the macOS `.app` bundle data root before it. `program_dir()` / `data_dir()` cache its answer
+  for the whole process (`RUNTIME_ROOT`, filled by the first call): a `set_current_dir` that
+  must change the root has to run before that first call (Android enters `ms_root` before
+  `native_main`). Also the source-checkout rule
   `is_source_checkout_with` (`Cargo.toml` AND `.git` in a directory; a release package has
   neither), probed for real by `lib.rs::is_source_checkout`; the launch counter's gate asks it
   about `program_dir()` (a run-dev copy published into the checkout root is no `target/` build).

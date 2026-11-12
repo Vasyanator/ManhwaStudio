@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/correction/ui.rs
+File: crates/ms-tab-ps-editor/src/correction/ui.rs
 
 Purpose:
 The «Коррекция» dock-tab body and the reusable per-kind parameter CARD it renders.

@@ -38,12 +38,53 @@ Key functions:
 Notes:
 - Paths keep their own frame capture (each path has its own glyph geometry and
   its own rotation pivot); only the construction, growth, warp and anchor live
-  here, so a new stage is added in this file alone.
+  here, so a new stage is added in this file alone: a field of `OutlineWarp` built in
+  `OutlineWarp::build` and composed in `warp_point` / `warp_polygon` / `grow_bounds` /
+  `anchor_in_canvas`. The paths carry the pass's `page_stage` through `RunShaping`,
+  `VerticalRasterRequest` and `FormulaRenderRequest`.
 - Outlines reach the seam already flattened (`vector::DEFAULT_FLATTEN_TOLERANCE_PX`).
   Under the own stage only their vertices move (historical, bit-exact fixtures);
   under the page stage every edge is subdivided to <= 1 page px and <= half a
   mesh cell (`OutlineWarp::warp_polygon`). Subdividing under the own stage too
   would be a behaviour change of every own-warped text.
+
+Own stage (`TextRenderParams.raster_transform`, MESH WARP contract in `MODULE_README.md`):
+- Applied to glyph OUTLINES at the single rasterizer vertex seam, AFTER per-glyph
+  placement (path / formula / cell + group / inline rotation, already baked into the
+  `GlyphTransform`) but BEFORE global rotation and rasterization.
+- Frame: the PRE-warp, PRE-global-rotation content AABB the path computes from its
+  laid-out placements (the fixed canvas for custom vector lines without a global
+  rotation). When the mesh carries stored source dims (`src_width_px`/`src_height_px`,
+  the UN-WARPED output size the typing tab normalizes its handles over) the box takes
+  that SIZE CENTRED on the content box, so it coincides with the un-warped image the user
+  edits (centred on its effect-padded ink); only a one-sided effect (shadow) or the trim
+  rounding leaves a residual offset.
+- `VectorMeshWarp` is a `cols x rows` lattice; `points_norm[i*cols+j]` is the warped
+  normalized position of the node whose identity position is `(j/(cols-1), i/(rows-1))`,
+  bilinearly interpolated over the box (points outside `[0,1]` clamp to the edge cell).
+  Order: peel the global rotation about centroid C, warp, reapply. Each path's frame
+  centroid and angle are exactly the pivot and angle its own global-rotation pass uses
+  (`apply_global_rotation` / `rotate_placements_about_centroid` / the vertical block
+  rotation), so the peel/reapply is exact.
+- `None`, an identity mesh, an invalid mesh or a degenerate box take the BYTE-IDENTICAL
+  fast path: the pre-box capture is gated on `is_requested`, `for_params` returns `None`,
+  no anchor means no padding.
+- Canvas bounds grow to the warped+rotated lattice-node extent
+  (`grow_bounds` -> `PixelBounds::include_point`), so a strong outward warp never clips;
+  custom VECTOR lines drop their fixed output canvas under a non-identity warp (as under
+  a global rotation).
+- PLACEMENT: callers place a text image by its CENTRE, and the centre of an un-warped
+  image is the warp-box centre. Each warp path stores the box centre in canvas px
+  (`anchor_in_canvas` -> `RenderedTextImage::warp_anchor`, crate-private); trim and effects
+  move it like the `extra` centres (the mirror effect mirrors it), and
+  `render_text_to_image`'s single exit pads with transparent pixels so the anchor is the
+  image centre within 0.25 px (`raster::center_on_warp_anchor`; never crops; refuses with
+  a warning above 16384 px per side). A whole-mesh translation and asymmetric growth thus
+  keep their place against the un-warped image.
+- The color-glyph BITMAP fallback does not warp on any path; a bitmap-fallback draw site
+  must call `note_unwarped_bitmap`, or a page render would silently draw that glyph
+  unwarped. Production overlays reach this through the typing tab's on-canvas VECTOR
+  transform mode (`crates/ms-tab-typing/src/tab/vector_transform.rs`).
 */
 
 use crate::raster::PixelBounds;

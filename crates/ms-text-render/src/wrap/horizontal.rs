@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/wrap/horizontal.rs
+File: crates/ms-text-render/src/wrap/horizontal.rs
 
 Purpose:
 DP-ядро horizontal wrap нового рендера typing.

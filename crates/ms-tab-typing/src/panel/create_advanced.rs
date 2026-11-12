@@ -25,8 +25,7 @@ faux). Its `FontSystem` holds an empty fontdb plus the one selected font FILE, s
 the request is additionally gated by `metric_real_face_availability`, which decides
 with the renderer's own real-style rule (`ms_text_render::face_serves_real_style`): a
 face that file does not contain is never requested, so the metric never measures a
-face the renderer would not draw. See `panel/MODULE_README.md` for the fidelity
-trade-off.
+face the renderer would not draw. The fidelity trade-off is "METRIC FIDELITY" below.
 
 THE METRIC'S FONT BYTES ARE OBTAINED OFF THE GUI THREAD. `poll_advanced_form_font`
 dispatches a `FontProvider::resolve` (a cache miss is an `fs::read`, forbidden here —
@@ -64,8 +63,7 @@ lives in `AdvancedFormSearchBase` and `run_advanced_form_search` hands the SAME 
 metric and to the search. `apply_advanced_form` then puts the tags back on the chosen form
 (`forms::reapply_inline_tags_to_form_text`) from the base of the SHOWN result — `formed_text`
 replaces the source text in the render, so skipping that step erased every `<m …>` style the
-user had applied. See `panel/MODULE_README.md`, "THE ENGINE GETS THE TAGS, AND GIVES THEM
-BACK".
+user had applied. See "TAG SCOPE" below.
 
 NEITHER IS THE SEARCH ITSELF ON THE GUI THREAD. `AdvancedFormSearchKey` describes the
 whole input; a change to it arms a ~200 ms debounce and then a named
@@ -77,6 +75,78 @@ drawing the PREVIOUS result plus a "recomputing" line — never an empty grid.
 The presentation order (`text_forms::order_advanced_forms`) is applied on the GUI
 thread, because it is a sort over a few hundred cards and its two knobs (quality
 floor, narrow lean) must NOT re-run the search.
+
+Window per frame (window state in `panel.rs`):
+- Order: `poll_advanced_form_font` -> `poll_advanced_form_search` -> `schedule_advanced_form_search`
+  (reset ranges on a base change, debounce, spawn) -> `reorder_advanced_form_cache_if_needed` ->
+  `poll_advanced_form_params_save` -> draw the LAST known result (+
+  `typing.advanced.form_recomputing_status` while recomputing).
+- `AdvancedFormSearchKey` = `AdvancedFormSearchBase` (RAW source text with its tags, the preset,
+  `AdvancedFormMetricSignature`, the five knobs that change WHICH forms exist, the line height in em,
+  the tag scope) + the two range filters. Only a key change invalidates the cache (changing the preset or
+  reopening the window keeps it). `ADVANCED_FORM_SEARCH_DEBOUNCE` = 200 ms, with
+  `request_repaint_after` while the timer runs. The worker checks the cancel flag before starting and
+  before sending; `forms::search_forms` takes no token (bounded by node budgets), so a cancel stops the
+  delivery and the metric build, not a running enumeration. `AdvancedFormMetricSpec` is the worker's
+  whole snapshot (resolved bytes, face index, bundled-chain flag, the four bold / italic flags, hanging
+  punctuation); bytes are never read from disk there.
+- RANGE FILTERS are search inputs while `filters_prune` is on: panel fields are `Option` (`None` = not
+  narrowed; only a value strictly inside the bounds is written back); a cache from a CONSTRAINED run
+  CARRIES the previous bounds forward (unioned with what it observed), so the user can widen back; a BASE
+  change resets both ranges to `None` before the key is built (compared with the SHOWN cache's base).
+  `filters_prune` is NOT part of the base (it changes no form), so toggling keeps both ranges
+  (`toggling_filters_prune_keeps_both_range_filters`). The quality floor and the narrow lean
+  (`AdvancedFormOrderKey`) never re-search: `order_advanced_forms` re-runs over the retained
+  `AdvancedFormCache::searched_forms` (kept because the floor DROPS forms).
+- «Параметры поиска» lives IN THE WINDOW (meaningless without the grid; no launcher counterpart, so no
+  double-interface pattern), a `collapsing_param_section` closed by default, `not_persisted`, binding
+  the `*_MIN` / `*_MAX` constants of `advanced_form_params.rs`. An edit applies to the process-global
+  value at once and is written after `ADVANCED_FORM_PARAMS_SAVE_DEBOUNCE` (600 ms) on the named thread
+  `typing-form-search-params-save`, which computes `config::user_config_path()` itself; closing the
+  window flushes; accepted loss window: a crash (or exit without closing the window) inside the 600 ms.
+  ORDER-SAFE WRITES: `AdvancedFormParamsSaveGate` stamps a monotonic generation at spawn and admits only
+  the newest, checked under the gate's own mutex (the config lock is taken INSIDE the gate); a superseded
+  save abandons silently; a save whose thread failed to start RELEASES its generation.
+- TAG SCOPE (`advanced_form_inline_tag_scope`, from `enable_inline_style_tags`): OFF -> the renderer
+  draws `<b>` literally, so the search keeps and measures it (`InlineTagScope::NoBreakOnly`); ON ->
+  `InlineTagScope::All` with the render's `font_size_px`. `run_advanced_form_search` reads it ONCE and
+  hands it to both the metric build and the search (`build_advanced_form_glyph_widths_from_spec` takes
+  it as an argument). See `crates/ms-text-render/src/wrap/MODULE_README.md`, "Inline tags: the text
+  arrives RAW and the tags go back".
+- KNOWN LIMITATION, a shake effect: the renderer parses inline tags when `enable_inline_style_tags ||
+  preprocess_generated_inline_tags` (`ms-text-render/src/pipeline.rs`), and the Text-Shake preprocess
+  sets the second flag whenever its spread is non-zero (`ms-text-render/src/effects/mod.rs`). With the
+  checkbox OFF and a shake active, the render consumes `<b>` while the search measured it (a slightly
+  wider form). The scope stays derived from the checkbox alone (a user-visible switch; the effect list is
+  not). REMOVE this note when the shake preprocess stops emitting its offsets as user tag syntax (then
+  `preprocess_generated_inline_tags` disappears).
+- `apply_advanced_form` re-tags from `cache.key.base` (a keystroke during a debounced search must not
+  shift markup); on a mapping refusal the untagged form is applied, `runtime_log::log_warn` says why and
+  the user is told (`typing.advanced.form_tags_lost_status`), never a guessed position; preview CARDS stay
+  tag-free. That warning is kept in the sticky `advanced_form_tags_lost`, NOT in `status_line` (the
+  preview render owns that line: `queue_preview_render` and `poll_preview_render_results` overwrite it),
+  drawn by `create_sections::draw_preview_section`, and cleared wherever `formed_text` is replaced from
+  another source (overlay switch, document load, «Вернуть исходный»). A test of it must run with
+  `preview_enabled == true`.
+- LINE HEIGHT (`advanced_form_line_height_em`, the caller's job): mirrors `ms_text_render::pipeline::
+  render_text_to_image`'s line-spacing block and its `pub(crate)` `effective_spacing_percent`:
+  `spacing% = clamp(line_spacing_percent + (glyph_height_percent - 100), ±300)`, `line_height_px =
+  max(font_size_px + line_spacing_px + font_size_px * spacing% / 100, 1)`, `em = line_height_px /
+  font_size_px / (glyph_width_percent / 100)` (the rule itself is stated in `panel/MODULE_README.md`).
+  The worker's second half is the metric's em scale (`GLYPH_METRIC_UNITS_PER_EM` 1000, or
+  `CHAR_METRIC_UNITS_PER_EM` ~2 chars per em for `CharWidthMetric`); the figure is guaranteed finite and
+  positive (it enters the key; a `NaN` would loop the restart). Pinned by
+  `advanced_form_line_height_folds_spacing_and_glyph_width_into_metric_units`.
+- METRIC FIDELITY: remaining divergence — the renderer's pooled `FontSystem` can match a same-family
+  Bold / Italic face in ANOTHER registered file, which this one-file metric cannot see; a file whose
+  heaviest face is Semibold reports no Bold. Then widths are an approximation for real-face bold /
+  italic (never a crash; faux styles stay exact). cosmic-text (since 0.17) ranks style instead of
+  filtering it, which is why the availability gate exists; only an empty database could reach its
+  `shape.rs` `expect`, and this one always holds the selected file. For the BUNDLED entry
+  `register_bundled_core_fallback` adds the remaining `core` files (`Source::Binary` over the `'static`
+  `ms_fonts` buffers, no I/O) AFTER `metric_real_face_availability` (which must see only the selected
+  file); `ext` is NOT registered (the db is rebuilt per metric-cache rebuild on the GUI thread), so a
+  script only `ext` covers measures as `.notdef`.
 */
 
 use super::*;
@@ -1044,8 +1114,7 @@ impl TypingCreatePanelState {
     /// preprocess effect sets the second one as soon as it has a non-zero spread
     /// (`effects/mod.rs`) — it emits `<offset=…>` tags and the whole prepared text is then
     /// parsed, the user's `<b>` included. The scope stays derived from the checkbox alone:
-    /// see `panel/MODULE_README.md`, "Known limitation: a shake effect parses the tags the
-    /// form search measured".
+    /// see the file header, "KNOWN LIMITATION, a shake effect".
     ///
     /// The font size is exactly the one that goes to the render
     /// (`create_apply::build_render_params_for`): whether `<offset=…>`/`<stretching=…>` are

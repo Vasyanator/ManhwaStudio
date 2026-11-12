@@ -5,7 +5,8 @@ Purpose:
 In-memory download of a small body (API answers, manifests, metadata files, dictionaries)
 under the same network rule as the file engine: transient failures retried with capped
 exponential backoff, resume with `Range` from the bytes already received, cancel polled per
-read and per backoff slice, and a hard size cap.
+read and per backoff slice and watched during a blocked read (`with_cancel_watch`), and a hard
+size cap.
 
 Key items:
 - `SmallRequest`: URL + size cap.
@@ -24,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::error::DownloadError;
-use crate::resumable::{CHUNK, FetchError, FetchStatus, RangeFetcher, RetryPolicy, chunk_len, sleep_cancellable};
+use crate::resumable::{CHUNK, FetchError, FetchStatus, RangeFetcher, RetryPolicy, chunk_len, sleep_cancellable, with_cancel_watch};
 
 /// One small body to fetch into memory.
 #[derive(Debug, Clone, Copy)]
@@ -64,12 +65,32 @@ pub fn fetch_small(
     log_tag: &str,
     log_context: &str,
 ) -> Result<Vec<u8>, DownloadError> {
+    with_cancel_watch(fetcher, cancel, || fetch_small_watched(fetcher, retry, cancel, req, log_tag, log_context))
+}
+
+/// The body of [`fetch_small`], run under the cancel watch.
+fn fetch_small_watched(
+    fetcher: &dyn RangeFetcher,
+    retry: &RetryPolicy<'_>,
+    cancel: &AtomicBool,
+    req: &SmallRequest<'_>,
+    log_tag: &str,
+    log_context: &str,
+) -> Result<Vec<u8>, DownloadError> {
     let mut buffer = Vec::new();
     let mut total: Option<u64> = None;
     let mut failures = 0_u32;
     loop {
         let before = buffer.len();
-        let (detail, retry_after) = match attempt(fetcher, cancel, req, &mut buffer, &mut total, log_tag, log_context)? {
+        let outcome = attempt(fetcher, cancel, req, &mut buffer, &mut total, log_tag, log_context);
+        // With the flag set, any outcome may come from the cancel watch: a failure, and also an
+        // end of stream, because ureq's shutdown can wake a blocked read with EOF, which a
+        // close-delimited body (no announced size) would take for its end. Only a body that
+        // reached its announced size is provably whole; everything else is the cancel.
+        if cancel.load(Ordering::Relaxed) && !matches!(outcome, Ok(Attempt::Done) if total == Some(chunk_len(buffer.len()))) {
+            return Err(DownloadError::Cancelled);
+        }
+        let (detail, retry_after) = match outcome? {
             Attempt::Done => return Ok(buffer),
             Attempt::Transient { detail, retry_after } => (detail, retry_after),
         };

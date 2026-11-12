@@ -39,6 +39,10 @@ Notes:
 This module is deliberately GUI-free and I/O-free: no egui, no `ms_storage`, no file
 system, no logging of pixel data. It is pure arithmetic over straight RGBA8 buffers, which
 is what makes it unit-testable and safe to run on an export worker thread.
+
+`target_height_px` returning `None` means "cannot re-paginate" and MUST be surfaced as an error by the
+caller, never silently defaulted. The slicer keeps peak memory at about one target page plus one
+input page instead of the whole chapter.
 */
 
 use std::num::NonZeroU32;

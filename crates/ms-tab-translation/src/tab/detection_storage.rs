@@ -17,7 +17,16 @@ Key functions:
 
 Notes:
 - A page whose stored files exist but cannot be read is reported, never treated as empty, and
-  Save keeps it untouched (`load_failed_detection_pages`).
+  Save keeps it untouched (`load_failed_detection_pages`, logged per page): what the session
+  holds for it may be only a merged region. The status line says how many were kept; a full
+  page detection of it (`PageDetected`) lifts that.
+- Save writes the masks the user sees — the shared `TextMaskModel`'s, brush edits and region
+  merges included — with the tab's blocks, plus pages that only have a hand-painted mask
+  (`detector_region::detection_pages_for_save`; the button is enabled for either). A legacy page
+  (stored blocks, no stored mask) the user never edited is written as before, without a mask.
+- Storage is under `ProjectPaths::text_detection_dir`; jobs load and save real block / mask data,
+  never a synthesized success. The mask is never autosaved. A single-image session has no
+  detector storage (no lazy load, no Save).
 */
 
 use ms_canvas::CanvasView;

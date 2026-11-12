@@ -81,7 +81,7 @@ pub use font_system_pool::prewarm_font_system_pool;
 // Конструктор `FontSystem` над бандловой базой (`font_base.rs`). Публичен только
 // ради внешних render-харнессов (пример `examples/text_render_test.rs`), чтобы они шейпили
 // на той же детерминированной базе, что и продакшен, а не на шрифтах ОС.
-// Продакшен-рендер обязан брать систему из пула (`with_leased_font_system`).
+// Продакшен-рендер обязан брать систему из пула (`FontSystemPool::with_leased`).
 pub use font_base::new_render_font_system;
 
 type RenderNextCancel<'a> = Option<(&'a std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>;

@@ -109,12 +109,15 @@ use ms_log::trace::cat;
 use super::effects::{apply_effects_pipeline, apply_text_preprocess_effects};
 use super::extra_info::ExtraInfoAccumulator;
 use super::fallback_diag::collect_font_fallback_report;
-use super::font_provider::FontProvider;
+use super::font_provider::{FontContent, FontProvider};
 use super::font_registry::{
     CustomKerningMap, InlineFontRegistry, build_inline_font_registry, load_font_content,
+    normalize_inline_font_label,
 };
 use super::font_ligature_patch::EllipsisLigatureMode;
-use super::font_system_pool::with_leased_font_system;
+use super::font_system_pool::{
+    FontSystemPool, RENDER_RESTART_ERROR, global as global_font_system_pool,
+};
 use super::formula::{
     FormulaRenderOutcome, FormulaRenderRequest, render_text_with_drawn_lines_layout,
     render_text_with_formula_layout, render_text_with_vector_lines_layout,
@@ -147,6 +150,7 @@ use ms_text_util::segmentation::with_default_segmenter;
 use cosmic_text::{
     Attrs, Buffer, FontSystem, LayoutRun, Metrics, Shaping, SwashCache, SwashContent, Wrap,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -674,6 +678,23 @@ pub fn render_text_to_image(
     render_text_pass(params, fonts, cancel, None)
 }
 
+/// The inline fonts a render resolved up front (keyed by NORMALIZED label), served
+/// to `build_inline_font_registry` in place of the caller's provider so no font is
+/// resolved twice; any other name falls through to `fallback`.
+struct PlannedFonts<'a> {
+    resolved: &'a BTreeMap<String, FontContent>,
+    fallback: &'a dyn FontProvider,
+}
+
+impl FontProvider for PlannedFonts<'_> {
+    fn resolve(&self, name: &str) -> Option<FontContent> {
+        match self.resolved.get(name) {
+            Some(content) => Some(content.clone()),
+            None => self.fallback.resolve(name),
+        }
+    }
+}
+
 /// [`render_text_to_image`] with an optional outer page-space stage.
 ///
 /// `page_stage: None` is exactly `render_text_to_image`. With a stage (the second
@@ -686,6 +707,25 @@ pub fn render_text_to_image(
 /// # Errors
 /// As [`render_text_to_image`].
 pub(crate) fn render_text_pass(
+    params: &TextRenderParams,
+    fonts: &dyn FontProvider,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+    page_stage: Option<&PageStage>,
+) -> Result<RenderedTextImage, String> {
+    render_text_pass_in(global_font_system_pool(), params, fonts, cancel, page_stage)
+}
+
+/// [`render_text_pass`] leasing its `FontSystem` from `pool` instead of the
+/// process-global pool. Tests use a private pool to set up an exact font history.
+///
+/// The leased body may run more than once (render admission,
+/// `font_system_pool.rs`): it stops as soon as a font load is refused and is
+/// rerun on another system, so only the accepted run's result leaves here.
+///
+/// # Errors
+/// As [`render_text_to_image`].
+fn render_text_pass_in(
+    pool: &FontSystemPool,
     params: &TextRenderParams,
     fonts: &dyn FontProvider,
     cancel: Option<(&Arc<AtomicU64>, u64)>,
@@ -711,19 +751,10 @@ pub(crate) fn render_text_pass(
     // time, ~32ms after), which dominated render time. The leased system returns
     // to the pool when this closure finishes; `?` and `return` inside the closure
     // return the render `Result` to this call, which is this function's result.
-    // The lease is taken from the pool partition of this render's ellipsis mode:
-    // a patched and an unpatched face of the same font must never meet in one
-    // `FontSystem` (see `font_system_pool.rs`, ELLIPSIS-PATCH PARTITION).
-    with_leased_font_system(ellipsis_ligature_mode(params), |font_system, font_cache| {
-    let width_px = params.width_px.max(1);
-    let font_size_px = params.font_size_px.max(1.0);
-    let line_spacing_percent =
-        effective_spacing_percent(params.line_spacing_percent, params.glyph_height_percent);
-    let extra_line_spacing_px =
-        params.line_spacing_px + font_size_px * (line_spacing_percent / 100.0);
-    let base_line_height_px = font_size_px.max(1.0);
-    let line_height_px = (base_line_height_px + extra_line_spacing_px).max(1.0);
-    let mut warnings = Vec::new();
+    // Text preparation and font resolution need no `FontSystem`, so they run once,
+    // before the lease: the render's font PLAN (selected font + every inline
+    // `<font=…>` the parsed text requests) must be known to pick a system that
+    // admits all of them (render admission, `font_system_pool.rs`).
     let prepared_text = prepare_source_text(&params.text, params);
     let (prepared_text, preprocess_generated_inline_tags) =
         apply_text_preprocess_effects(prepared_text.as_str(), params.effects_json.as_str())?;
@@ -743,6 +774,46 @@ pub(crate) fn render_text_pass(
             params.font_name
         )
     })?;
+    // Each planned inline font is resolved ONCE here and served to the inline
+    // registry through `PlannedFonts`, so the provider (which may read or compile a
+    // font) is not asked twice. The plan is a superset of what the render loads: a
+    // span dropped by the text remap still has its font resolved (and planned).
+    let planned_inline = parsed_inline_styles
+        .as_ref()
+        .map(|parsed| {
+            collect_requested_inline_font_labels(parsed.spans.as_slice())
+                .iter()
+                .map(|label| normalize_inline_font_label(label))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|label| fonts.resolve(&label).map(|content| (label, content)))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let planned_fonts = PlannedFonts {
+        resolved: &planned_inline,
+        fallback: fonts,
+    };
+    let mut plan_contents = vec![&content];
+    plan_contents.extend(planned_inline.values());
+    let font_plan = pool.plan_render_fonts(&plan_contents);
+
+    // The lease is taken from the pool partition of this render's ellipsis mode:
+    // a patched and an unpatched face of the same font must never meet in one
+    // `FontSystem` (see `font_system_pool.rs`, ELLIPSIS-PATCH PARTITION). The pool
+    // leases a system that admits the whole plan; should a load still be refused
+    // (the plan missed a font), the body returns early (the selected font's `?`,
+    // the check after the inline fonts) and the pool reruns it elsewhere.
+    pool.with_leased(ellipsis_ligature_mode(params), &font_plan, |font_system, font_cache| {
+    let width_px = params.width_px.max(1);
+    let font_size_px = params.font_size_px.max(1.0);
+    let line_spacing_percent =
+        effective_spacing_percent(params.line_spacing_percent, params.glyph_height_percent);
+    let extra_line_spacing_px =
+        params.line_spacing_px + font_size_px * (line_spacing_percent / 100.0);
+    let base_line_height_px = font_size_px.max(1.0);
+    let line_height_px = (base_line_height_px + extra_line_spacing_px).max(1.0);
+    let mut warnings = Vec::new();
     let selected_face = load_font_content(
         font_system,
         font_cache,
@@ -781,13 +852,17 @@ pub(crate) fn render_text_pass(
     // family — so a bold request on a family without a Bold file silently jumps to
     // another typeface AND puts the whole run out of reach of every weight-filtered
     // fallback pass (see `font_registry::family_has_face_of_requested_weight`).
+    // The two degradation log lines are emitted only once this run is known to be
+    // KEPT (after the inline fonts were admitted, or at the early unchanged-layout
+    // exit): a run discarded by render admission must not repeat them in the log.
+    let mut deferred_degradation_logs: Vec<String> = Vec::new();
     let synthesized_italic = synthesized_italic_slant_deg(font_system, &attrs, params);
     let synthesized_bold = synthesized_bold_params(font_system, &attrs, params);
     let degraded_params;
     let params = if synthesized_italic.is_some() || synthesized_bold.is_some() {
         let mut degraded = params.clone();
         if let Some(slant) = synthesized_italic {
-            runtime_log::log_warn(format!(
+            deferred_degradation_logs.push(format!(
                 "[ms_text_render] real italic requested for font '{}' (family '{}'), but no italic \
                  face of that family is registered and the bundled base ships none; synthesizing \
                  faux italic at {slant:.1} deg instead. Load the family's Italic file, or set an \
@@ -803,7 +878,7 @@ pub(crate) fn render_text_pass(
             degraded.faux_italic_slant_deg = Some(slant);
         }
         if let Some(faux) = synthesized_bold {
-            runtime_log::log_warn(format!(
+            deferred_degradation_logs.push(format!(
                 "[ms_text_render] real bold requested for font '{}' (family '{}'), but that family \
                  has no face at weight {}; synthesizing faux bold ({}% of the em) instead. Keeping \
                  the real request would draw the text in another typeface and would cut the run \
@@ -898,6 +973,11 @@ pub(crate) fn render_text_pass(
         if compare_layout_text == layout_text {
             warnings.push(UNCHANGED_LAYOUT_TEXT_WARNING.to_string());
             if compare_params.cancel_render_if_layout_text_unchanged {
+                // This exit returns before the inline fonts load, so no refusal
+                // can discard the run any more: it is kept, emit its logs.
+                for message in deferred_degradation_logs.drain(..) {
+                    runtime_log::log_warn(message);
+                }
                 return Ok(RenderedTextImage {
                     width: 0,
                     height: 0,
@@ -941,9 +1021,18 @@ pub(crate) fn render_text_pass(
     let mut inline_font_registry_build = build_inline_font_registry(
         font_system,
         font_cache,
-        fonts,
+        &planned_fonts,
         requested_inline_fonts.as_slice(),
     );
+    // A refused inline font means this run is discarded and rerun on another
+    // system (render admission); stop before anything is shaped with it.
+    if font_cache.render_rejected() {
+        return Err(RENDER_RESTART_ERROR.to_string());
+    }
+    // No font is loaded after this point, so this run is the one kept.
+    for message in deferred_degradation_logs.drain(..) {
+        runtime_log::log_warn(message);
+    }
     // Inline `<font=…>` fonts carry their own overrides; fold them into the render's
     // map so a pair inside an inline span is kerned by ITS font's table. Taken
     // BEFORE the warnings, which move out of the same struct.

@@ -1786,6 +1786,109 @@ fn a_failed_file_delete_leaves_the_tombstone_and_the_leftovers_and_a_rerun_finis
     assert!(delete_leftovers(root.path(), spec, &[spec]).is_empty());
 }
 
+#[test]
+fn an_exclusive_delete_removes_the_files_an_older_pin_recorded() {
+    let shared = content(40, 30);
+    let (old_spec, old_bodies) = make_spec("older_pin_delete", REV_A, &[("shared.bin", &shared), ("old.bin", &content(50, 31)), ("old_sub/deep.bin", &content(60, 32))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(old_bodies, RangeMode::Honour), root.path(), old_spec);
+    // The catalog moved on: the current pin no longer lists `old.bin` / `old_sub/deep.bin`.
+    let (new_spec, _) = make_spec("older_pin_delete", REV_B, &[("shared.bin", &shared), ("new.bin", &content(70, 33))]);
+    let dir = new_spec.local_dir(root.path());
+
+    let report = delete(root.path(), new_spec, &[new_spec]).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(report.removed, vec!["shared.bin"], "the report names the current list only");
+    assert!(!dir.exists(), "the older pin's files and their directory went too");
+}
+
+#[test]
+fn a_delete_removes_files_of_staging_records_but_never_one_another_spec_lists() {
+    let (spec, bodies) = make_spec("staged_records_delete", REV_A, &[("a.bin", &content(40, 34))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), spec);
+    let dir = spec.local_dir(root.path());
+    let staging = spec.staging_dir(root.path());
+    std::fs::create_dir_all(&staging).unwrap_or_else(|err| panic!("{err}"));
+    for name in ["abandoned.bin", "previous.bin", "kept.bin"] {
+        std::fs::write(dir.join(name), b"old").unwrap_or_else(|err| panic!("{err}"));
+    }
+    let abandoned = AbandonedFiles { paths: vec!["abandoned.bin".to_owned(), "../escape.bin".to_owned(), "kept.bin".to_owned()] };
+    write_json_atomically(&staging.join(ABANDONED_FILES), &abandoned).unwrap_or_else(|err| panic!("{err}"));
+    let (previous, _) = make_spec("staged_records_delete", REV_B, &[("previous.bin", b"old")]);
+    write_json_atomically(&staging.join(PREVIOUS_MARKER), &Marker::for_spec(previous)).unwrap_or_else(|err| panic!("{err}"));
+    // Another spec lists `kept.bin` at the same location: it is never removed by name.
+    let other: &'static ExternalModelSpec = Box::leak(Box::new(ExternalModelSpec { id: "staged_records_other", ..*make_spec("staged_records_delete", REV_A, &[("kept.bin", b"old")]).0 }));
+
+    delete(root.path(), spec, &[spec, other]).unwrap_or_else(|err| panic!("{err}"));
+    assert!(!dir.join("abandoned.bin").exists());
+    assert!(!dir.join("previous.bin").exists());
+    assert_eq!(read(&dir.join("kept.bin")), b"old");
+    assert_eq!(listing(&dir), vec!["kept.bin".to_owned()], "marker, staging and tombstone are gone");
+}
+
+#[test]
+fn a_shared_delete_never_removes_a_file_by_an_older_record() {
+    let (specs, bodies) = detector_family("shared_older_record", 1);
+    let root = temp_root();
+    install(&FakeFetcher::new(bodies, RangeMode::Honour), root.path(), specs[0]);
+    let dir = specs[0].local_dir(root.path());
+    std::fs::write(dir.join("old_rec.pth"), b"old").unwrap_or_else(|err| panic!("{err}"));
+    let (older, _) = make_spec("shared_older_record_0", REV_A, &[("old_rec.pth", b"old")]);
+    write_json_atomically(&specs[0].marker_path(root.path()), &Marker::for_spec(older)).unwrap_or_else(|err| panic!("{err}"));
+
+    delete(root.path(), specs[0], &specs).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(read(&dir.join("old_rec.pth")), b"old", "a sibling may own it");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_older_pin_file_keeps_the_marker_lists_it_and_a_rerun_finishes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (old_spec, old_bodies) = make_spec("older_pin_failed", REV_A, &[("a.bin", &content(40, 35)), ("locked/old.bin", &content(50, 36))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(old_bodies, RangeMode::Honour), root.path(), old_spec);
+    let (new_spec, _) = make_spec("older_pin_failed", REV_B, &[("a.bin", &content(40, 35))]);
+    let dir = new_spec.local_dir(root.path());
+    let locked = dir.join("locked");
+    let mode = |bits| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(bits)).unwrap_or_else(|err| panic!("{err}"));
+    mode(0o555);
+    if std::fs::write(locked.join("probe"), b"x").is_ok() {
+        // Running as root: permissions stop nothing, so the failure cannot be staged.
+        ms_log::runtime_log::log_info("skipping the failed older-pin delete test: permissions are not enforced here");
+        mode(0o755);
+        return;
+    }
+
+    let result = delete(root.path(), new_spec, &[new_spec]);
+    mode(0o755);
+    assert!(matches!(&result, Err(DeleteError::Io { path, .. }) if path.ends_with("locked/old.bin")), "{result:?}");
+    assert!(dir.join(COMPLETE_MARKER).exists(), "the record of the failed file stays");
+    assert!(!dir.join("a.bin").exists(), "the current files were still tried");
+    assert_eq!(delete_leftovers(root.path(), new_spec, &[new_spec]), vec!["locked/old.bin"]);
+    assert_eq!(external_model_status(root.path(), new_spec), ExternalModelStatus::Missing);
+
+    delete(root.path(), new_spec, &[new_spec]).unwrap_or_else(|err| panic!("{err}"));
+    assert!(!dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_directory_of_an_older_pin_refuses_the_delete() {
+    let (old_spec, old_bodies) = make_spec("older_pin_linked", REV_A, &[("a.bin", &content(40, 37)), ("old_sub/x.bin", &content(50, 38))]);
+    let root = temp_root();
+    install(&FakeFetcher::new(old_bodies, RangeMode::Honour), root.path(), old_spec);
+    let (new_spec, _) = make_spec("older_pin_linked", REV_B, &[("a.bin", &content(40, 37))]);
+    let dir = new_spec.local_dir(root.path());
+    let outside = outside_with("x.bin");
+    std::fs::remove_dir_all(dir.join("old_sub")).unwrap_or_else(|err| panic!("{err}"));
+    std::os::unix::fs::symlink(outside.path(), dir.join("old_sub")).unwrap_or_else(|err| panic!("{err}"));
+
+    assert!(matches!(delete(root.path(), new_spec, &[new_spec]), Err(DeleteError::Symlinked { path }) if path == dir.join("old_sub")));
+    assert!(dir.join("a.bin").exists(), "nothing touched");
+    assert_eq!(read(&outside.path().join("x.bin")), b"precious");
+}
+
 std::thread_local! {
     /// The root the observing hook below inspects: a hook is a plain `fn`, it captures nothing.
     static HOOK_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };

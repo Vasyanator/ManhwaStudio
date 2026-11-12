@@ -18,6 +18,11 @@ Notes:
 Extracted verbatim from `tab.rs`. Free fns are `pub(super)` so `tab.rs` and
 sibling submodules of `tab` can use them. `use super::*;` pulls in the parent
 module's types and imports.
+
+A NEW line's defaults live in exactly one place, `TypingLayoutEditorLine::new` (`tab.rs`):
+`distance_mode` starts at `MinimumPreviousDistance` (an even ink-to-ink gap around a bend). That applies
+to NEW lines only: `vector_line_distance_mode_from_value` still falls back to `ByLineLength` for a
+stored line whose JSON carries no mode, so existing layers render exactly as saved.
 */
 
 use super::*;

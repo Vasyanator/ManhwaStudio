@@ -7,6 +7,7 @@ timeout/User-Agent, plus text/bytes/JSON readers on top of it, and the classifie
 the controller's retry/fallback loop is built on.
 
 Key structures:
+- HttpSession - one download run's HTTP client (connection pool + cookie jar), shut down by cancel
 - FetchFailureKind, ImageFetchFailure - transient-vs-permanent verdict of a failed image fetch
 - FetchedPage, PageFetchFailureKind, PageFetchFailure - a text page with its final URL, and why
   fetching it failed (Cloudflare challenge vs anything else) for sites with mirror fallbacks
@@ -16,7 +17,7 @@ Key constants:
 - DOWNLOAD_PARALLELISM
 
 Key functions:
-- http_agent() - the process-wide `ureq` agent, i.e. the connection pool (native only)
+- HttpSession::new() / shutdown() - build a run's client; abort every request of the run
 - install_on_download_pool() - runs the parallel image download on the downloader's own pool
 - execute_request() - the single request builder (headers + optional JSON body) all others use
 - get_text() - a text GET with the one stale-connection re-send (`is_stale_connection`)
@@ -31,8 +32,10 @@ Key functions:
 Notes:
 The native path uses `ureq`, which is not compiled for wasm; the wasm stubs return a clear
 error instead of a fake response. Keep the `cfg` pairs in sync when editing.
-All requests share ONE agent, so TCP/TLS connections (and the cookie jar) are reused across
-the pages of a chapter instead of being renegotiated per image. The agent returns 4xx / 5xx as
+All requests of one download run share ONE agent (`HttpSession`), so TCP/TLS connections (and
+the cookie jar) are reused across the pages of a chapter instead of being renegotiated per
+image. Cancel shuts that agent down (`ureq::Agent::shutdown`), which fails every request of the
+run at once, including a body read blocked on a stalled server. The agent returns 4xx / 5xx as
 responses (`http_status_as_error(false)`); `send_request` turns them into
 `RequestFailure::Status`, keeping headers and body for the Cloudflare check. It reads no proxy
 from the environment, and ureq never re-sends a request itself: an image retry is the
@@ -65,38 +68,66 @@ const MAX_IDLE_CONNECTIONS: usize = 100;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_REDIRECTS: u32 = 5;
 
-/// A response of the shared agent.
+/// A response of a session's agent.
 #[cfg(not(target_arch = "wasm32"))]
 type HttpResponse = ureq::http::Response<ureq::Body>;
 
-/// Process-wide HTTP agent of the quick downloader, i.e. its connection pool.
-#[cfg(not(target_arch = "wasm32"))]
-static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-
-/// Returns the shared agent, building it on first use.
+/// The HTTP client of ONE download run: its own `ureq` agent, i.e. connection pool and cookie
+/// jar. Clones share that agent, so the run's worker, page tasks and hedge lanes all use one
+/// pool, and `shutdown` through any clone (the controller keeps one) reaches all of them.
 ///
-/// A per-request agent would renegotiate TCP+TLS for every page of a chapter; one shared
-/// agent keeps the connections alive. The per-host idle cap is raised to the download
+/// One agent per run, not per process, because shutting an agent down is final and closes
+/// every connection it holds: a process-wide agent could not be aborted for one run. A new
+/// run starts with an empty cookie jar, as the first run after an app start always did.
+#[derive(Clone, Debug)]
+pub(crate) struct HttpSession {
+    #[cfg(not(target_arch = "wasm32"))]
+    agent: ureq::Agent,
+}
+
+impl HttpSession {
+    /// Builds a run's client. No I/O: TLS setup and connections happen at the first request,
+    /// so this is cheap enough for the GUI thread.
+    pub(crate) fn new() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            agent: build_agent(),
+        }
+    }
+
+    /// Aborts the run's network work: every connection of this session is closed, so a request
+    /// waiting on the server (response head or body) fails at once with an I/O error instead
+    /// of running into its 20 s socket timeout, and every later request of the session fails
+    /// immediately. Name resolution and a TCP connect already in progress are not interrupted
+    /// (bounded by their own timeouts, then they fail too). Non-blocking; idempotent.
+    pub(crate) fn shutdown(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.agent.clone().shutdown();
+    }
+}
+
+/// Builds the agent of one `HttpSession`.
+///
+/// A per-request agent would renegotiate TCP+TLS for every page of a chapter; one agent per
+/// run keeps the connections alive. The per-host idle cap is raised to the download
 /// fan-out (ureq's default of 3 would defeat the reuse exactly in the parallel case) and the
 /// overall cap kept above it. Error statuses come back as responses (see `send_request`).
 #[cfg(not(target_arch = "wasm32"))]
-fn http_agent() -> &'static ureq::Agent {
-    HTTP_AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            // ureq 3 times the name lookup apart from the connect: bound both.
-            .timeout_resolve(Some(REQUEST_TIMEOUT))
-            .timeout_connect(Some(REQUEST_TIMEOUT))
-            .timeout_per_read(Some(REQUEST_TIMEOUT))
-            .timeout_per_write(Some(REQUEST_TIMEOUT))
-            .max_idle_connections(MAX_IDLE_CONNECTIONS)
-            .max_idle_connections_per_host(DOWNLOAD_PARALLELISM)
-            .max_redirects(MAX_REDIRECTS)
-            .http_status_as_error(false)
-            // ureq 3 reads the proxy environment by default; this agent never did.
-            .proxy(None)
-            .build()
-            .new_agent()
-    })
+fn build_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        // ureq 3 times the name lookup apart from the connect: bound both.
+        .timeout_resolve(Some(REQUEST_TIMEOUT))
+        .timeout_connect(Some(REQUEST_TIMEOUT))
+        .timeout_per_read(Some(REQUEST_TIMEOUT))
+        .timeout_per_write(Some(REQUEST_TIMEOUT))
+        .max_idle_connections(MAX_IDLE_CONNECTIONS)
+        .max_idle_connections_per_host(DOWNLOAD_PARALLELISM)
+        .max_redirects(MAX_REDIRECTS)
+        .http_status_as_error(false)
+        // ureq 3 reads the proxy environment by default; this agent never did.
+        .proxy(None)
+        .build()
+        .new_agent()
 }
 
 /// The downloader's own worker pool, or the reason it could not be built. Built once per
@@ -155,15 +186,15 @@ where
 /// # Errors
 /// Returns `QuickDownloadError` on a transport/HTTP failure or if the body is not readable.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn fetch_text(url: &str, referer: Option<&str>) -> Result<String, QuickDownloadError> {
+pub(crate) fn fetch_text(http: &HttpSession, url: &str, referer: Option<&str>) -> Result<String, QuickDownloadError> {
     let headers: Vec<(&str, &str)> = referer.map(|value| ("Referer", value)).into_iter().collect();
-    get_text(url, &headers).map(|page| page.body).map_err(|failure| failure.into_error(url))
+    get_text(http, url, &headers).map(|page| page.body).map_err(|failure| failure.into_error(url))
 }
 
 /// Web stub: the direct downloader uses a native HTTP client (`ureq`) that is not
 /// compiled for wasm. Returns a clear error instead of a fake response.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn fetch_text(_url: &str, _referer: Option<&str>) -> Result<String, QuickDownloadError> {
+pub(crate) fn fetch_text(_http: &HttpSession, _url: &str, _referer: Option<&str>) -> Result<String, QuickDownloadError> {
     Err(QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.download_web_unsupported").to_string(),
         log_message: "quick download HTTP client is not available on the web build".to_string(),
@@ -211,9 +242,9 @@ impl From<PageFetchFailure> for QuickDownloadError {
 /// Returns `PageFetchFailure` with `CloudflareChallenge` when the response is a Cloudflare bot
 /// check, `Other` for every other transport/HTTP failure or an unreadable body.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn fetch_page(url: &str, referer: Option<&str>) -> Result<FetchedPage, PageFetchFailure> {
+pub(crate) fn fetch_page(http: &HttpSession, url: &str, referer: Option<&str>) -> Result<FetchedPage, PageFetchFailure> {
     let headers: Vec<(&str, &str)> = referer.map(|value| ("Referer", value)).into_iter().collect();
-    get_text(url, &headers).map_err(|failure| match failure {
+    get_text(http, url, &headers).map_err(|failure| match failure {
         TextGetFailure::Request(err) => classify_request_error(url, err),
         TextGetFailure::Read(err) => PageFetchFailure { kind: PageFetchFailureKind::Other, error: read_text_error(url, &err) },
     })
@@ -221,7 +252,7 @@ pub(crate) fn fetch_page(url: &str, referer: Option<&str>) -> Result<FetchedPage
 
 /// Web stub twin of `fetch_page`; see `fetch_text`.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn fetch_page(_url: &str, _referer: Option<&str>) -> Result<FetchedPage, PageFetchFailure> {
+pub(crate) fn fetch_page(_http: &HttpSession, _url: &str, _referer: Option<&str>) -> Result<FetchedPage, PageFetchFailure> {
     Err(PageFetchFailure {
         kind: PageFetchFailureKind::Other,
         error: QuickDownloadError {
@@ -241,15 +272,17 @@ pub(crate) fn fetch_page(_url: &str, _referer: Option<&str>) -> Result<FetchedPa
 /// Returns `QuickDownloadError` on a transport/HTTP failure or if the body is not readable.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fetch_text_with_headers(
+    http: &HttpSession,
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<String, QuickDownloadError> {
-    get_text(url, headers).map(|page| page.body).map_err(|failure| failure.into_error(url))
+    get_text(http, url, headers).map(|page| page.body).map_err(|failure| failure.into_error(url))
 }
 
 /// Web stub twin of `fetch_text_with_headers`; see `fetch_text`.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn fetch_text_with_headers(
+    _http: &HttpSession,
     _url: &str,
     _headers: &[(&str, &str)],
 ) -> Result<String, QuickDownloadError> {
@@ -318,7 +351,8 @@ fn classify_transport(error: &ureq::Error) -> FetchFailureKind {
 /// failure is worth retrying on the same URL.
 ///
 /// No HTTP `Range` resume: a page image is small and fetched in one piece, so a transfer cut
-/// short is simply retried from the start (classified `Transient`).
+/// short is simply retried from the start (classified `Transient`). A stalled transfer ends at
+/// the per-read timeout, or at once when `http` is shut down (the run was cancelled).
 ///
 /// # Errors
 /// Returns `ImageFetchFailure` carrying the `FetchFailureKind` (see `classify_status` /
@@ -326,11 +360,12 @@ fn classify_transport(error: &ureq::Error) -> FetchFailureKind {
 /// as the other fetch helpers.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fetch_image_bytes(
+    http: &HttpSession,
     url: &str,
     referer: Option<&str>,
 ) -> Result<Vec<u8>, ImageFetchFailure> {
     let headers: Vec<(&str, &str)> = referer.map(|value| ("Referer", value)).into_iter().collect();
-    let response = send_request(url, &headers, None).map_err(|err| {
+    let response = send_request(http, url, &headers, None).map_err(|err| {
         let kind = match &err {
             RequestFailure::Status(response) => classify_status(response.status().as_u16()),
             RequestFailure::Transport(error) => classify_transport(error),
@@ -341,7 +376,7 @@ pub(crate) fn fetch_image_bytes(
         }
     })?;
     // Unlimited reader (ureq's 10 MB cap applies only to `read_to_vec`); the per-read timeout
-    // bounds a stalled image.
+    // bounds a stalled image, and `HttpSession::shutdown` closes the socket under this read.
     let mut reader = response.into_body().into_reader();
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(|err| ImageFetchFailure {
@@ -358,6 +393,7 @@ pub(crate) fn fetch_image_bytes(
 /// so the controller neither retries nor sleeps on the web build.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn fetch_image_bytes(
+    _http: &HttpSession,
     _url: &str,
     _referer: Option<&str>,
 ) -> Result<Vec<u8>, ImageFetchFailure> {
@@ -376,10 +412,11 @@ pub(crate) fn fetch_image_bytes(
 /// Returns `QuickDownloadError` if the fetch failed or the body is not valid JSON; the log
 /// message then carries the raw body for diagnosis.
 pub(crate) fn fetch_json_value(
+    http: &HttpSession,
     url: &str,
     referer: Option<&str>,
 ) -> Result<Value, QuickDownloadError> {
-    let text = fetch_text(url, referer)?;
+    let text = fetch_text(http, url, referer)?;
     serde_json::from_str::<Value>(&text).map_err(|err| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.unexpected_json_error").to_string(),
         log_message: format!("failed to parse json from '{url}': {err}; body={text}"),
@@ -396,10 +433,11 @@ pub(crate) fn fetch_json_value(
 /// Returns `QuickDownloadError` if the fetch failed or the body is not valid JSON; the log
 /// message then carries the raw body for diagnosis.
 pub(crate) fn fetch_json_with_headers(
+    http: &HttpSession,
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<Value, QuickDownloadError> {
-    let text = fetch_text_with_headers(url, headers)?;
+    let text = fetch_text_with_headers(http, url, headers)?;
     serde_json::from_str::<Value>(&text).map_err(|err| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.unexpected_json_error").to_string(),
         log_message: format!("failed to parse json from '{url}': {err}; body={text}"),
@@ -416,11 +454,12 @@ pub(crate) fn fetch_json_with_headers(
 /// the response is not valid JSON; the log message then carries the raw body for diagnosis.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn post_json_value(
+    http: &HttpSession,
     url: &str,
     body: &Value,
     headers: &[(&str, &str)],
 ) -> Result<Value, QuickDownloadError> {
-    let text = execute_request(url, headers, Some(body))?
+    let text = execute_request(http, url, headers, Some(body))?
         .body_mut()
         .read_to_string()
         .map_err(|err| QuickDownloadError {
@@ -436,6 +475,7 @@ pub(crate) fn post_json_value(
 /// Web stub twin of `post_json_value`; see `fetch_text`.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn post_json_value(
+    _http: &HttpSession,
     _url: &str,
     _body: &Value,
     _headers: &[(&str, &str)],
@@ -486,7 +526,7 @@ fn read_text_error(url: &str, err: &ureq::Error) -> QuickDownloadError {
 }
 
 /// Whether `err` means the peer closed the connection under the request (reset, abort, broken
-/// pipe, or an end of stream before the answer / body was complete). On the shared agent that is
+/// pipe, or an end of stream before the answer / body was complete). On a session's agent that is
 /// typically a pooled connection the server dropped between ureq 3's pre-reuse probe and the
 /// send — the case ureq 2 re-sent once by itself. Timeouts, DNS / connect failures, TLS and
 /// protocol errors are not this case.
@@ -507,8 +547,8 @@ fn is_stale_connection(err: &ureq::Error) -> bool {
 /// One text GET of `url` with the caller's `headers`: the body as text and the URL that served
 /// it after redirects.
 #[cfg(not(target_arch = "wasm32"))]
-fn get_text_once(url: &str, headers: &[(&str, &str)]) -> Result<FetchedPage, TextGetFailure> {
-    let mut response = send_request(url, headers, None).map_err(TextGetFailure::Request)?;
+fn get_text_once(http: &HttpSession, url: &str, headers: &[(&str, &str)]) -> Result<FetchedPage, TextGetFailure> {
+    let mut response = send_request(http, url, headers, None).map_err(TextGetFailure::Request)?;
     let final_url = ureq::ResponseExt::get_uri(&response).to_string();
     let body = response.body_mut().read_to_string().map_err(TextGetFailure::Read)?;
     Ok(FetchedPage { body, final_url })
@@ -523,8 +563,8 @@ fn get_text_once(url: &str, headers: &[(&str, &str)]) -> Result<FetchedPage, Tex
 /// # Errors
 /// The `TextGetFailure` of the last attempt.
 #[cfg(not(target_arch = "wasm32"))]
-fn get_text(url: &str, headers: &[(&str, &str)]) -> Result<FetchedPage, TextGetFailure> {
-    let failure = match get_text_once(url, headers) {
+fn get_text(http: &HttpSession, url: &str, headers: &[(&str, &str)]) -> Result<FetchedPage, TextGetFailure> {
+    let failure = match get_text_once(http, url, headers) {
         Ok(page) => return Ok(page),
         Err(failure) => failure,
     };
@@ -532,7 +572,7 @@ fn get_text(url: &str, headers: &[(&str, &str)]) -> Result<FetchedPage, TextGetF
         return Err(failure);
     };
     ms_log::runtime_log::log_info(format!("[quick-download] GET '{url}' lost its connection, sending it once more: {err}"));
-    get_text_once(url, headers)
+    get_text_once(http, url, headers)
 }
 
 /// Performs a request through `send_request` and maps its failure with `request_error`.
@@ -542,11 +582,12 @@ fn get_text(url: &str, headers: &[(&str, &str)]) -> Result<FetchedPage, TextGetF
 /// status error, or the transport error otherwise.
 #[cfg(not(target_arch = "wasm32"))]
 fn execute_request(
+    http: &HttpSession,
     url: &str,
     headers: &[(&str, &str)],
     json_body: Option<&Value>,
 ) -> Result<HttpResponse, QuickDownloadError> {
-    send_request(url, headers, json_body).map_err(|err| request_error(url, err))
+    send_request(http, url, headers, json_body).map_err(|err| request_error(url, err))
 }
 
 /// Why `send_request` produced no usable response.
@@ -572,11 +613,12 @@ enum RequestFailure {
 /// that got no answer — so a caller can classify it before mapping it.
 #[cfg(not(target_arch = "wasm32"))]
 fn send_request(
+    http: &HttpSession,
     url: &str,
     headers: &[(&str, &str)],
     json_body: Option<&Value>,
 ) -> Result<HttpResponse, RequestFailure> {
-    let agent = http_agent();
+    let agent = &http.agent;
     // A JSON body implies a POST; every other request in this module is a plain GET.
     // `send_json` serializes the value and sets `Content-Type: application/json` unless the
     // caller already set that header.
@@ -728,11 +770,13 @@ fn request_error(url: &str, err: RequestFailure) -> QuickDownloadError {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{
-        FetchFailureKind, PageFetchFailureKind, REQUEST_TIMEOUT, body_excerpt, classify_status, classify_transport, fetch_image_bytes,
-        fetch_page, fetch_text, http_agent, is_cloudflare_challenge,
+        FetchFailureKind, HttpSession, PageFetchFailureKind, REQUEST_TIMEOUT, body_excerpt, classify_status, classify_transport,
+        fetch_image_bytes, fetch_page, fetch_text, is_cloudflare_challenge,
     };
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn classify_transport_retries_network_weather_only() {
@@ -788,12 +832,72 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n0123456789")
                 .expect("write the truncated response");
         });
-        let Err(failure) = fetch_image_bytes(&format!("http://{address}/page.png"), None) else {
+        let Err(failure) = fetch_image_bytes(&HttpSession::new(), &format!("http://{address}/page.png"), None) else {
             panic!("a body shorter than Content-Length must fail");
         };
         server.join().expect("the loopback server thread finishes");
         assert_eq!(failure.kind, FetchFailureKind::Transient, "{}", failure.error.log_message);
         assert!(failure.error.log_message.contains("failed to read binary response"), "{}", failure.error.log_message);
+    }
+
+    /// Serves one response head announcing a 1000-byte body plus its first 10 bytes, then holds
+    /// the connection open without sending more (a stalled transfer) until the returned sender
+    /// is used or dropped. The first receiver fires once the stalled part was written.
+    fn serve_stalled_body() -> (String, mpsc::Receiver<()>, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let address = listener.local_addr().expect("loopback listener has an address");
+        let (stalled_tx, stalled_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the test client connects");
+            let mut request = [0_u8; 1024];
+            // Only consume the request; its content is irrelevant to the test.
+            let _read = stream.read(&mut request).expect("read the request");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789")
+                .expect("write the stalled response start");
+            stalled_tx.send(()).expect("the test waits for the stall");
+            // Holds the connection open: `Err` (sender dropped) is the release as well.
+            let _released = release_rx.recv_timeout(Duration::from_secs(60));
+        });
+        (format!("http://{address}"), stalled_rx, release_tx, server)
+    }
+
+    /// A body read blocked on a stalled server ends as soon as the session is shut down (the
+    /// run's cancel), far below the 20 s per-read timeout, and a later request of the shut
+    /// session fails at once.
+    #[test]
+    fn shutting_the_session_down_interrupts_a_stalled_body_read() {
+        let (base, stalled_rx, release_tx, server) = serve_stalled_body();
+        let http = HttpSession::new();
+        let (done_tx, done_rx) = mpsc::channel();
+        let client = {
+            let http = http.clone();
+            let url = format!("{base}/page.png");
+            std::thread::spawn(move || {
+                let outcome = fetch_image_bytes(&http, &url, None);
+                done_tx.send(outcome).expect("the test waits for the fetch");
+            })
+        };
+        stalled_rx.recv_timeout(Duration::from_secs(10)).expect("the server reached the stall");
+        // Gives the client time to block in the body read after the 10 bytes it got.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(done_rx.try_recv().is_err(), "the fetch must still be blocked on the stalled body");
+        let shut_at = Instant::now();
+        http.shutdown();
+        let outcome = done_rx.recv_timeout(Duration::from_secs(2)).expect("the fetch returns promptly after the shutdown");
+        assert!(shut_at.elapsed() < Duration::from_secs(2), "took {:?}", shut_at.elapsed());
+        let Err(failure) = outcome else {
+            panic!("a shut-down transfer cannot deliver the whole body");
+        };
+        assert!(failure.error.log_message.contains("/page.png"), "{}", failure.error.log_message);
+        client.join().expect("the client thread finishes");
+        drop(release_tx);
+        server.join().expect("the loopback server thread finishes");
+
+        let started = Instant::now();
+        assert!(fetch_image_bytes(&http, &format!("{base}/next.png"), None).is_err(), "a shut session sends nothing");
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
     }
 
     #[test]
@@ -848,7 +952,7 @@ mod tests {
             "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nCf-Mitigated: challenge\r\n\
              Content-Length: 31\r\nConnection: close\r\n\r\n<title>Just a moment...</title>",
         );
-        let Err(failure) = fetch_page(&format!("{base}/manga/x/chapter-1"), None) else {
+        let Err(failure) = fetch_page(&HttpSession::new(), &format!("{base}/manga/x/chapter-1"), None) else {
             panic!("a 403 challenge must fail");
         };
         server.join().expect("the loopback server thread finishes");
@@ -862,7 +966,7 @@ mod tests {
         let (base, server) = serve_once(
             "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden",
         );
-        let Err(failure) = fetch_page(&format!("{base}/page"), None) else {
+        let Err(failure) = fetch_page(&HttpSession::new(), &format!("{base}/page"), None) else {
             panic!("a 403 must fail");
         };
         server.join().expect("the loopback server thread finishes");
@@ -875,7 +979,7 @@ mod tests {
         let (base, server) =
             serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         let url = format!("{base}/manga/x/chapter-1?x=1");
-        let page = fetch_page(&url, None).expect("a 200 response is a page");
+        let page = fetch_page(&HttpSession::new(), &url, None).expect("a 200 response is a page");
         server.join().expect("the loopback server thread finishes");
         assert_eq!(page.body, "ok");
         assert_eq!(page.final_url, url);
@@ -905,9 +1009,10 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_agent_bounds_the_name_lookup() {
-        assert_eq!(http_agent().config().timeouts().resolve, Some(REQUEST_TIMEOUT));
-        assert_eq!(http_agent().config().timeouts().connect, Some(REQUEST_TIMEOUT));
+    fn a_session_agent_bounds_the_name_lookup() {
+        let http = HttpSession::new();
+        assert_eq!(http.agent.config().timeouts().resolve, Some(REQUEST_TIMEOUT));
+        assert_eq!(http.agent.config().timeouts().connect, Some(REQUEST_TIMEOUT));
     }
 
     /// The first connection is dropped after the request (no answer), as a server does with a
@@ -915,7 +1020,7 @@ mod tests {
     #[test]
     fn a_text_get_is_resent_once_after_a_dropped_connection() {
         let (base, _, server) = serve_each(vec!["", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"]);
-        let text = fetch_text(&format!("{base}/chapter"), None).expect("the re-sent GET succeeds");
+        let text = fetch_text(&HttpSession::new(), &format!("{base}/chapter"), None).expect("the re-sent GET succeeds");
         assert_eq!(text, "ok");
         assert_eq!(server.join().expect("the loopback server thread finishes"), 2);
     }
@@ -927,7 +1032,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
             "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfull",
         ]);
-        assert_eq!(fetch_text(&format!("{base}/chapter"), None).expect("the re-sent GET succeeds"), "full");
+        assert_eq!(fetch_text(&HttpSession::new(), &format!("{base}/chapter"), None).expect("the re-sent GET succeeds"), "full");
         assert_eq!(server.join().expect("the loopback server thread finishes"), 2);
     }
 
@@ -937,14 +1042,14 @@ mod tests {
     fn statuses_are_not_resent_and_the_resend_happens_once() {
         let (base, address, server) =
             serve_each(vec!["HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"]);
-        let err = fetch_text(&format!("{base}/missing"), None).expect_err("a 404 fails");
+        let err = fetch_text(&HttpSession::new(), &format!("{base}/missing"), None).expect_err("a 404 fails");
         assert!(err.log_message.contains("status 404"), "{}", err.log_message);
         // Releases the server's wait for a second connection the client never made.
         drop(std::net::TcpStream::connect(address).expect("connect the release connection"));
         assert_eq!(server.join().expect("the loopback server thread finishes"), 1);
 
         let (base, address, server) = serve_each(vec!["", "", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"]);
-        let err = fetch_text(&format!("{base}/flaky"), None).expect_err("two dropped connections fail");
+        let err = fetch_text(&HttpSession::new(), &format!("{base}/flaky"), None).expect_err("two dropped connections fail");
         assert!(err.log_message.contains("/flaky"), "{}", err.log_message);
         drop(std::net::TcpStream::connect(address).expect("connect the release connection"));
         assert_eq!(server.join().expect("the loopback server thread finishes"), 2);

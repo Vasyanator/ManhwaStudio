@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/wrap/vertical.rs
+File: crates/ms-text-render/src/wrap/vertical.rs
 
 Purpose:
 Vertical wrap/layout preparation для staged рендера typing.

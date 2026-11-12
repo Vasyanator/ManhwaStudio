@@ -25,6 +25,13 @@ emits the same edit request as any parameter change. A commit whose panel / laye
 the one the editor was opened for is dropped with a warning, never applied elsewhere.
 GUI thread only; nothing here blocks: the catalog build clones list entries (no I/O), the
 editor's preview and compile run on its own workers.
+
+Visibility: the tab shows while opened AND the ACTIVE panel's font is the ad-hoc entry
+(`hybrid_dock_visible`); default panel `#7` under «Маска» (`tab.rs`). A binding change rebuilds the
+editor (an unapplied draft is discarded and a running full-face commit cancelled by the editor's `Drop`,
+as on «Закрыть» or when the tab hides); a clean idle editor follows a changed panel recipe; the catalog
+is rebuilt when the panel's provider changes (font reload). `install_adhoc_recipe` clears a damaged /
+missing-source block when the sources are present.
 */
 
 use super::*;

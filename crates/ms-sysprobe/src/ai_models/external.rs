@@ -20,7 +20,8 @@ Key items:
   a sibling of a `Shared` directory lists too.
 - `delete_external_models()` + `BundleDelete` / `DeleteReport` / `DeleteError`: removes a bundle of
   specs, refusing the whole of it before anything changes and keeping a file a sibling spec of a
-  `Shared` directory still holds; `delete_leftovers()` lists what a failed delete left; `set_before_delete_hook()` + `DeleteTarget`: the one call that releases a loaded
+  `Shared` directory still holds, and in an `Exclusive` one also the files an older pin recorded
+  (`recorded_stale_files`); `delete_leftovers()` lists what a failed delete left; `set_before_delete_hook()` + `DeleteTarget`: the one call that releases a loaded
   model first. The helpers the main-repository delete shares are `pub(super)`.
 - `verify_external_model()` + `VerifyReport`: the repair path — hash every file against its
   pin, delete mismatching ones and the markers of every spec listing them.
@@ -1206,8 +1207,9 @@ fn sha256_of_file(path: &Path, cancel: &AtomicBool, on_hashed: &mut dyn FnMut(u6
 /// What a successful delete did, by catalog path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeleteReport {
-    /// Files that were on disk and are gone now. An already absent file is not listed, so a
-    /// second run of a finished delete reports nothing.
+    /// Files of the spec's current list that were on disk and are gone now. An already absent
+    /// file is not listed, so a second run of a finished delete reports nothing. Files of an
+    /// older pin that the delete also removed are only logged.
     pub removed: Vec<&'static str>,
     /// Files left on disk because something else still needs them.
     pub kept_shared: Vec<&'static str>,
@@ -1319,9 +1321,13 @@ pub struct BundleDelete {
 /// is removed as a link); then the before-delete hook, once, for every spec with something on disk.
 /// A later spec's refusal therefore leaves the earlier ones untouched and loaded.
 ///
-/// Then spec by spec, in order: the tombstone; the completion marker; the spec's staging; its files
-/// in reverse catalog order; then, with no failure, the tombstone again (Exclusive only) and the
-/// directories that became empty, by `remove_dir` only. A `Shared` tombstone stays until the next
+/// Then spec by spec, in order: the tombstone; in an `Exclusive` directory the files an older pin
+/// recorded and the current list does not name (the completion marker's list, whatever pin wrote
+/// it, plus the staging's `previous_marker.json` / `abandoned_files.json`; never a path another
+/// spec of `related` lists; logged, not in `DeleteReport`); the completion marker and the spec's
+/// staging, only once every such older file is gone, so a failure keeps the records that name
+/// them; its files in reverse catalog order; then, with no failure, the tombstone again (Exclusive
+/// only) and the directories that became empty, by `remove_dir` only. A `Shared` tombstone stays until the next
 /// download of the spec. A directory that does not exist means nothing to delete for that spec.
 /// A failure from here on is real I/O: the delete stops at that spec, the earlier ones stay deleted
 /// (`BundleDelete::report`) and the later ones untouched, and running it again finishes the job.
@@ -1424,7 +1430,10 @@ fn claim_bundle(side_models_root: &Path, specs: &[&'static ExternalModelSpec]) -
     for spec in specs {
         // First of all: a dangling link would read as "nothing on disk", a live one as the model.
         let local = spec.local_dir(Path::new(""));
-        let walked = spec.files.iter().filter_map(|file| join_relative(&local, file.path).parent().map(Path::to_path_buf)).chain(std::iter::once(spec.staging_dir(Path::new(""))));
+        // Files an older pin recorded are removed too, so their directories are walked as well.
+        let stale = recorded_stale_files(side_models_root, spec, &[]);
+        let paths = spec.files.iter().map(|file| file.path).chain(stale.iter().map(String::as_str));
+        let walked = paths.filter_map(|path| join_relative(&local, path).parent().map(Path::to_path_buf)).chain(std::iter::once(spec.staging_dir(Path::new(""))));
         refuse_symlinked_dirs(side_models_root, walked)?;
     }
     for spec in specs {
@@ -1450,8 +1459,18 @@ fn delete_claimed(side_models_root: &Path, spec: &'static ExternalModelSpec, rel
     write_tombstone(side_models_root, spec)?;
     let mut report = DeleteReport::default();
     let mut failed = Vec::new();
-    remove_file_recording(&spec.marker_path(side_models_root), &mut failed);
-    remove_staging(side_models_root, spec, &mut failed);
+    // Before the records that name them go: a failure keeps the marker and staging, so a re-run
+    // (and `delete_leftovers`) still finds these files.
+    let stale = recorded_stale_files(side_models_root, spec, related);
+    for old in &stale {
+        if remove_file_recording(&join_relative(&dir, old), &mut failed) {
+            ms_log::runtime_log::log_info(format!("{LOG_TAG} delete: removed a file of an older pin: id={} file={old}", spec.id));
+        }
+    }
+    if failed.is_empty() {
+        remove_file_recording(&spec.marker_path(side_models_root), &mut failed);
+        remove_staging(side_models_root, spec, &mut failed);
+    }
     for file in spec.files.iter().rev() {
         let path = join_relative(&dir, file.path);
         if held_by_sibling(side_models_root, spec, file, related) {
@@ -1466,7 +1485,7 @@ fn delete_claimed(side_models_root: &Path, spec: &'static ExternalModelSpec, rel
         if spec.layout == DirLayout::Exclusive {
             remove_file_recording(&spec.tombstone_path(side_models_root), &mut failed);
         }
-        prune_empty_dirs(&dir, spec.files.iter().map(|file| file.path));
+        prune_empty_dirs(&dir, spec.files.iter().map(|file| file.path).chain(stale.iter().map(String::as_str)));
         if spec.layout == DirLayout::Exclusive && failed.is_empty() {
             remove_dir_if_empty(&dir);
         }
@@ -1524,23 +1543,28 @@ fn holds_its_files(side_models_root: &Path, spec: &ExternalModelSpec) -> bool {
 
 /// Files of `spec` still on disk under its tombstone, by catalog path: what a failed delete
 /// left, to retry or to name. Empty without a tombstone (a spec nobody deleted leaves nothing)
-/// and never lists a file a sibling in `related` holds: that one is meant to stay.
+/// and never lists a file a sibling in `related` holds: that one is meant to stay. The spec's
+/// own files come first, in catalog order, then the files of an older pin that a delete keeps
+/// recorded until they are gone (`Exclusive` only, see [`delete_external_models`]).
 ///
-/// Stat-only; worker threads only, never the GUI thread.
+/// Stat-only (plus the small marker and staging records); worker threads only, never the GUI
+/// thread.
 #[must_use]
 #[cfg(not(target_arch = "wasm32"))]
-pub fn delete_leftovers(side_models_root: &Path, spec: &ExternalModelSpec, related: &[&'static ExternalModelSpec]) -> Vec<&'static str> {
+pub fn delete_leftovers(side_models_root: &Path, spec: &ExternalModelSpec, related: &[&'static ExternalModelSpec]) -> Vec<String> {
     if !spec.is_tombstoned(side_models_root) {
         return Vec::new();
     }
     let dir = spec.local_dir(side_models_root);
-    spec.files.iter().filter(|file| std::fs::symlink_metadata(join_relative(&dir, file.path)).is_ok() && !held_by_sibling(side_models_root, spec, file, related)).map(|file| file.path).collect()
+    let on_disk = |path: &str| std::fs::symlink_metadata(join_relative(&dir, path)).is_ok();
+    let own = spec.files.iter().filter(|file| on_disk(file.path) && !held_by_sibling(side_models_root, spec, file, related)).map(|file| file.path.to_owned());
+    own.chain(recorded_stale_files(side_models_root, spec, related).into_iter().filter(|old| on_disk(old))).collect()
 }
 
 /// Web build: nothing is ever deleted here.
 #[must_use]
 #[cfg(target_arch = "wasm32")]
-pub fn delete_leftovers(_side_models_root: &Path, _spec: &ExternalModelSpec, _related: &[&'static ExternalModelSpec]) -> Vec<&'static str> {
+pub fn delete_leftovers(_side_models_root: &Path, _spec: &ExternalModelSpec, _related: &[&'static ExternalModelSpec]) -> Vec<String> {
     Vec::new()
 }
 
@@ -1993,18 +2017,62 @@ fn remove_stale_files(dir: &Path, staging: &Path, spec: &ExternalModelSpec) -> R
     if let Some(previous) = read_json::<Marker>(&staging.join(PREVIOUS_MARKER)) {
         candidates.extend(previous.files.into_iter().map(|file| file.path));
     }
-    for old in &candidates {
-        if spec.files.iter().any(|file| file.path == old.as_str()) {
-            continue;
-        }
-        if !is_safe_relative_path(old) || old.split('/').next() == Some(STAGING_DIR) || old.starts_with(COMPLETE_MARKER_PREFIX) || old.starts_with(TOMBSTONE_PREFIX) {
-            ms_log::runtime_log::log_warn(format!("{LOG_TAG} ignoring unsafe stale path in a staging record: id={} path={old:?}", spec.id));
-            continue;
-        }
+    for old in &stale_candidates(spec, candidates) {
         remove_file_if_exists(&join_relative(dir, old))?;
         ms_log::runtime_log::log_info(format!("{LOG_TAG} removed stale file: id={} file={old}", spec.id));
     }
     Ok(())
+}
+
+/// The one filter of stale-file candidates (download cleanup and delete): drops every path the
+/// current `spec` lists and every path that is unsafe or names a record of this store (staging,
+/// a completion marker, a tombstone), logging the latter; sorted and unique. Paths come from
+/// records on disk, so a tampered record cannot reach outside the model directory.
+#[cfg(not(target_arch = "wasm32"))]
+fn stale_candidates(spec: &ExternalModelSpec, recorded: Vec<String>) -> Vec<String> {
+    let mut stale: Vec<String> = recorded
+        .into_iter()
+        .filter(|old| !spec.files.iter().any(|file| file.path == old.as_str()))
+        .filter(|old| {
+            let safe = is_safe_relative_path(old) && old.split('/').next() != Some(STAGING_DIR) && !old.starts_with(COMPLETE_MARKER_PREFIX) && !old.starts_with(TOMBSTONE_PREFIX);
+            if !safe {
+                ms_log::runtime_log::log_warn(format!("{LOG_TAG} ignoring unsafe stale path in a staging record: id={} path={old:?}", spec.id));
+            }
+            safe
+        })
+        .collect();
+    stale.sort_unstable();
+    stale.dedup();
+    stale
+}
+
+/// Files an older install of an `Exclusive` `spec` recorded that its current list does not name:
+/// the union of the completion marker's list (whatever pin wrote it) and the staging records
+/// `previous_marker.json` / `abandoned_files.json`, through [`stale_candidates`], minus every path
+/// another spec of `related` lists at the same location. A delete removes them with the spec's own
+/// files. Empty for a `Shared` directory: a file there that the spec no longer lists may belong to
+/// a sibling, so it is never removed by name (the download's stale cleanup has the same rule).
+///
+/// Reads records only; worker threads only.
+#[cfg(not(target_arch = "wasm32"))]
+fn recorded_stale_files(side_models_root: &Path, spec: &ExternalModelSpec, related: &[&'static ExternalModelSpec]) -> Vec<String> {
+    if spec.layout != DirLayout::Exclusive {
+        return Vec::new();
+    }
+    let staging = spec.staging_dir(side_models_root);
+    let mut recorded = read_json::<AbandonedFiles>(&staging.join(ABANDONED_FILES)).unwrap_or_default().paths;
+    for marker in [spec.marker_path(side_models_root), staging.join(PREVIOUS_MARKER)] {
+        if let Some(marker) = read_json::<Marker>(&marker) {
+            recorded.extend(marker.files.into_iter().map(|file| file.path));
+        }
+    }
+    let dir = spec.local_dir(side_models_root);
+    let mut stale = stale_candidates(spec, recorded);
+    stale.retain(|old| {
+        let path = join_relative(&dir, old);
+        !related.iter().any(|other| other.id != spec.id && other.files.iter().any(|file| join_relative(&other.local_dir(side_models_root), file.path) == path))
+    });
+    stale
 }
 
 /// Serializes `value` and replaces `target` with it through the owner recipe

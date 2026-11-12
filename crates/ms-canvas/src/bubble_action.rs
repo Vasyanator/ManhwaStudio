@@ -3,7 +3,7 @@ File: crates/ms-canvas/src/bubble_action.rs
 
 Purpose:
 Concrete bubble undo/redo action (family A of the unified action system, see
-`docs/unified_action_system.md`, "Фаза 1 — пузыри на Op"). Bubbles are cheap
+`dev-docs/unified_action_system.md`, "Фаза 1 — пузыри на Op"). Bubbles are cheap
 field data, so this is a behavior-preserving FULL snapshot op, not a field-level
 typed patch: it carries the whole bubble list before and after one logical
 mutation and reverses it by resetting `BubblesModel` to the stored snapshot.
@@ -124,23 +124,7 @@ impl ReversibleAction for BubbleSnapshotOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ms_models::bubbles_model::SharedCanvasSettings;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn test_model(bubbles: Vec<Bubble>) -> BubblesModel {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let unsaved: PathBuf =
-            std::env::temp_dir().join(format!("manhwastudio_bubble_action_test_{n}.json"));
-        BubblesModel::new(
-            bubbles,
-            unsaved.with_extension("saved.json"),
-            unsaved,
-            SharedCanvasSettings::default(),
-            None,
-        )
-    }
+    use crate::bubble_runtime::tests::test_model;
 
     fn bubble(id: i64, u: f32) -> Bubble {
         Bubble {
@@ -166,7 +150,8 @@ mod tests {
         // bubble and redo must restore the pair.
         let before = Arc::new(vec![bubble(1, 0.3)]);
         let after = Arc::new(vec![bubble(1, 0.3), bubble(2, 0.7)]);
-        let mut model = test_model(before.as_ref().clone());
+        let fixture = test_model(before.as_ref().clone());
+        let mut model = fixture.lock().expect("model lock");
 
         // Simulate the caller's own direct mutation of the model.
         model.reset(after.as_ref().clone()).expect("seed mutation");

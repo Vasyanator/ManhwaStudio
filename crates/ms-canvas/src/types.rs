@@ -28,6 +28,12 @@ Notes:
 - `CanvasState::with_layout` is the one `ms_project::CanvasLayout` -> `CanvasState` mapping;
   `CanvasState::default` is it applied to `ms_project::BASE_BUILTIN` (the layout table), and
   `settings::canvas_state_from_project` builds on it.
+- `canvas_defaults_agree_across_the_three_mirrors` (bottom of this file) is the only one of the
+  three canvas-default mirrors reachable from a crate this high (the other two are in `ms-project`
+  and `ms-models`, both below); all three take their 13 layout fields from the `ms-project` layout
+  table (`BASE_BUILTIN.factory()`).
+- `BubbleTextField` has only `Original` / `Translation`: an image bubble's per-area fields have no
+  identity here, which is why the Hangul keyboard cannot target them (`bubble_runtime.rs` header).
 */
 
 use ms_widgets::bubble_status::{BubbleStatusRule, default_bubble_status_rules};

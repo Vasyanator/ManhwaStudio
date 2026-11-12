@@ -22,6 +22,38 @@ Main items:
 Notes:
 `draw_panel_dock` must run on every frame the tab is active — `PanelDock::end` is what keeps the
 dock's detached sub-window viewports alive. GUI thread only; no I/O.
+- Eight dock tabs: the canvas' «Лента» (`canvas::CANVAS_RIBBON_TAB`, declared through
+  `canvas::declare_ribbon_tab`), «Последние персонажи», the «Инструменты» toolbar and the five
+  tool tabs. `TranslationDockCx` carries the whole `&mut TranslationTabState`, the canvas and the
+  project and is built only after every tab is declared, so declarations borrow nothing of the
+  state.
+- Default arrangement: the ribbon at the dock area's left edge, the cards docked to its right,
+  top-aligned, the toolbar flush with the bottom edge at its right end and ONE panel of the five
+  tool tabs docked on top of the toolbar, right-aligned — one chain, so the solver shrinks them
+  together and never lays the tools over the bar. Sharing that one panel is also what makes the
+  dock seed the five tools as one tabbed panel into a stored layout that predates them. A
+  `TabId` missing from the builder is dropped from the stored arrangement on every load (all
+  eight are pinned by tests).
+- «Последние персонажи» is declared on EVERY frame with `visible(!history.is_empty())` and
+  `transparent_until_hover(true)`: a hidden tab keeps its slot (a skipped declaration would make
+  the dock treat it as another program tab's and seed it a fresh panel), and transparency keeps
+  the cards frameless until hovered, with identical geometry in both states. Cards are
+  display-only: a character is activated by its recent-character binding with the bubble-create
+  command or the quick OCR gesture, never by a click.
+- A card is PAINTED, not an `egui::Frame` (contract, not style): `Frame` reserves space through
+  `Ui::allocate_rect`, which never reaches `Placer::next_space` (the only place
+  `Layout::next_frame` starts a new row), so framed cards cannot wrap. The body lays the
+  caption out unwrapped, sizes the card from that galley (`recent_character_card_size`),
+  allocates it with `Ui::allocate_exact_size` and paints into the returned rect
+  (`recent_character_card_caption_pos`); the two size helpers are each other's inverse, tested.
+- The dock state is app-owned (`StudioApp::panel_dock`) and arrives through
+  `CanvasDrawParams::panel_dock`. Running at the END of `draw_canvas_overlay_top_left` buys ONE
+  thing: a «Лента» edit lands ahead of `publish_canvas_settings`. It buys no z-order (egui's
+  layer list within one `Order` is persistent, `egui-docs/06-overlays.md` §1.1); the canvas'
+  selection capture area sits on `Order::Background`, below the dock's panels.
+- `ribbon_panel_rect` is kept for the NEXT frame (the detector edit boxes hanging under it are
+  drawn before the dock runs) and is `None` while the ribbon tab is hidden or detached
+  (`PanelDockOutput::tab_rect` answers for the main window alone).
 */
 
 use eframe::egui;

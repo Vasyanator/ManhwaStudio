@@ -79,6 +79,115 @@ FILE HEADER (crates/ms-tab-typing/src/tab.rs)
     debug авто-тайпа остаются в additional-elements layer.
   - `draw_canvas_overlay_top_left` (в `TypingHooks`): рендер верхней панели в `panel.rs` +
     обработка Shift-выделения/редактора текста.
+
+- Dock contract (the tab/body table is in the crate `MODULE_README.md`):
+  - Every floating PANEL of this tab is a tab of the shared panel dock (`ms-widgets` `panel_dock`).
+    The `PanelDockState` is app-owned (`StudioApp::panel_dock`, one per studio window) and lent in
+    through `TypingDrawParams::panel_dock`, borrow-disjoint from `top_panel` / `text_overlays` /
+    `mask_layer` (the split `PanelDock::begin` needs). `draw` passes it on to
+    `CanvasDrawParams::panel_dock`; the canvas hands it back to
+    `TypingHooks::draw_canvas_overlay_top_left`, which runs `top_panel.begin_frame` -> the dock ->
+    `top_panel.end_frame`. One dock state per window is a hard constraint: sub-window `ViewportId`s
+    are derived from a per-state index counter and the persisted window list is global
+    (`crates/ms-widgets/src/panel_dock/MODULE_README.md`, «Sub-windows in the file»).
+  - `typing_default_dock_layout` (two columns; `canvas.ribbon` is the CANVAS' tab, declared through
+    the canvas-owned `canvas::declare_ribbon_tab`, this tab only says where its dock context keeps
+    the canvas and the page count) is handed to the app as a `fn` pointer and is the DICTIONARY of
+    this tab's tab keys: a new `TabId` must be added to it or the stored arrangement drops that tab
+    on every load. Persistence is app-level: `studio.rs::restore_panel_dock` installs the stored
+    arrangement before the first frame and polls `PanelDockState::take_dirty_layouts` after this tab
+    draws and in `on_exit`.
+  - `TypingDockTabVisibility::resolve` is the ONE visibility rule set: «Превью текста» in «Создание»
+    mode, «Маска» while the mask editor is open, «Режим деформации» while an overlay is in transform
+    mode, «Редактирование раскладки» while that editor owns the canvas, «Слой трансформации» while
+    the transformation-layer edit mode is on and one is selected (never with the mask or the layout
+    editor), «Слои» everywhere EXCEPT while the layout editor owns the canvas. A panel with no visible
+    tab drops out of the frame's chain and its dependants inherit its anchor, so each column closes
+    over the hole («Действия/Слои» rises into the preview's place while editing; the layout editor
+    sits directly under it because deformation and layout editing are never active together).
+    Conditional panels are anchored to DISTINCT targets: the solver is a total function and lays two
+    panels sharing target + edge + align on top of each other; the docking gesture avoids that
+    (`drag::resolve_slot`), a hand-written default cannot.
+  - The three unconditional panels carry a pinned `size_override` (`TYPING_DEFAULT_*_PANEL_SIZE_PX`,
+    transcribed from a hand-tuned arrangement); the conditional ones stay content-sized and give
+    first when a column does not fit the dock area. The mask and deformation panels are movable and
+    collapsible; the layout editor keeps one user-controlled width. «Превью текста» hangs off the
+    «Лента» PANEL (`PanelAnchor::Panel`); an arrangement stored with the retired canvas-controls
+    anchor decodes it to `Free` at its stored position (`panel_dock/persist.rs`).
+  - Position, size, collapse and tab activation belong to the dock layout, never to typing state.
+    Bodies reach their state through `TypingDockCx` (per-frame dock context), not captured borrows:
+    several need `&mut TypingTopPanelState`, three `&mut TypingTextOverlayLayer`, one
+    `&mut TypingMaskLayer`, «Лента» the hook's own `&mut CanvasView`.
+  - A detached tab (`panel_dock::window`) is an immediate child viewport that exists only while it
+    is SHOWN every frame: `PanelDock::end` shows it while a dock-hosting program tab draws,
+    `StudioApp::ui` on every other frame (`show_idle_sub_windows`, gated on the drawn tab's
+    `StudioTab::default_dock_layout`) — exactly one of the two per frame. Detached windows survive a
+    tab switch (empty and grey, by the user's decision).
+  - Panels go in the dock; scene-anchored overlays and toasts do NOT: the create-editor "идёт рендер"
+    hint and its toasts (`tab/create_upload.rs`) stay `egui::Area`s on `Order::Foreground`
+    (transient, TTL-bound, anchored to the scene or the canvas' top centre;
+    `dev-docs/dockable_panels_plan.md` §1 non-goals), as do on-canvas handles and guides.
+- Repaint and background polling: `draw` requests the next frame at once only while work is in
+  flight or a gesture runs (`TypingTextOverlayLayer::wants_repaint`: job receivers, pending uploads,
+  layer / layout-editor drags, move session) or a mask worker runs (`TypingMaskLayer::
+  has_jobs_in_flight`); workers that wake the GUI themselves (background page loader, editor-font
+  resolve) need no entry. Open UI alone (mask panel, create editor, layout editor) repaints nothing.
+  Timed status lines (create toasts, the mask status) are armed and expired at the START of `draw`,
+  and the end of `draw` sleeps until the earliest deadline (`request_repaint_after`,
+  `create_upload.rs::timed_status_repaint_delay`). A create status raised by an off-draw poll
+  (`polling_off_draw`) stays UNARMED (`f64::INFINITY`) until the next drawn frame, so it never times
+  out unseen. `StudioTab::poll_background` (every frame, any active tab) applies finished doc-first
+  jobs — create overlay / raster, raster effects, edit render, placement save — through the same
+  `try_recv` polls (`poll_doc_jobs_in_background`), so the PS editor sees them while Typing is
+  hidden, keeping a 100 ms repaint while one runs. Mask jobs, export, auto-typing and page loads stay
+  draw-polled.
+- Per-frame order that is contract: `run_input_frame` before `canvas.draw`; after `canvas.draw`,
+  `drive_layer_move_settle` and then `drive_placement_save_debounce` (both observe marks made inside
+  `canvas.draw`'s callees); `drive_page_preload` then `run_pending_export_if_ready`.
+- Export trigger and gate (`draw_canvas_overlay_top_left` + `run_pending_export_if_ready`): the
+  trigger runs `request_export` at once only when every page is resident AND masks are loaded AND no
+  save is busy; otherwise it starts `begin_preload_all_pages` (when layers are the blocker), stores
+  `pending_export_after_preload` (the whole `TypingExportRequest`: typed destination, format,
+  re-pagination settings, output base name) on `TypingTextOverlayLayer` and shows
+  `TypingExportUiStatus::Preparing`. That indicator is gated on `has_pending_export()` ALONE (not on
+  `preload_all_pages_active`), so it stays until the export actually dispatches (progress freezes at
+  total/total while it still waits on masks or a save). Each frame `run_pending_export_if_ready`
+  dispatches once the pure `export_dispatch_ready(preload_active, masks_ready, save_busy, docs_synced)`
+  holds, consuming the request via `take_pending_export_if_ready` (which re-checks only
+  `!preload_active`). The gate has NO residency term: it dispatches on preload PASS COMPLETION, so a
+  page whose decode fails cannot hang it. `masks_ready` = `TypingMaskLayer::masks_loaded(project)`:
+  the mask store has no per-page disk fallback at export, so a snapshot taken mid-load would drop the
+  clip masks of unloaded pages; the waiting frame requests a repaint so the loader drains. The
+  clip-mask snapshot is captured AT dispatch (the mask store is whole-chapter and eager). `docs_synced`
+  is evaluated LAST and lazily: `drive_doc_sync_for_export` polls the jobs that make
+  `maybe_reproject_from_doc_version` back off and re-projects every page a PS-tab edit left stale
+  (`build_page_job` never re-reads a resident page); it restores nothing, since `sync_from_doc`'s
+  selection effects (uid remap) are the correct ones. If the preload cannot start (no doc / no layers
+  dir) and no save is busy, the trigger exports at once as a best effort. Клин is deliberately NOT
+  gated (the export reads the overlay loader's file when the model has none, `tab/export.rs`).
+  Pinned by `export_dispatch_gate_pass_completion_masks_and_mutual_exclusion`.
+- EXPORT ⇄ SAVE / FLATTEN mutual exclusion: `StudioApp` passes `save_busy`
+  (`save_to_project_rx.is_some() || pending_save_after_preload`) into `draw`, which folds
+  `flatten_to_file_in_progress()` into it; while it holds a new export trigger is DEFERRED and the
+  pending one withheld. Save always completes and never consults export state, so save wins without
+  deadlock. A flatten's result must be collected with `poll_flatten_to_file`, or exports stay deferred.
+- Session capabilities: `set_session_capabilities` (pushed once by the root,
+  `ms_models::SessionCapabilities`); without `project_export` (single-image session) the actions tab
+  hides the export format row, the re-pagination block and the export button, and every panel file
+  dialog defaults into `ProjectData::user_facing_dir()` (the picture's folder), never the scratch
+  chapter.
+- `placement_save_debounce_tick` is the pure decision core of the idle debounce (unit-tested);
+  `mark_placement_save_dirty` clears the window seed and the next frame re-seeds it, which is how a
+  re-mark restarts the window without any edit site needing a clock.
+- `discard_pending_text_edits` (DISCARD path, `src/studio/session/project/discard.rs`) DROPS every
+  unwritten edit including the parked re-fire: discard deletes the staging dir and shuts the saver
+  down, so a surviving write would re-create the dir through `enqueue_page_text_save`'s sync fallback,
+  and a surviving `has_pending_text_edits` would re-latch the studio's unsaved cache and re-open the
+  exit dialog.
+- Shared state enters through `set_bubbles_model` / `set_overlays_model` / `set_layer_doc`; this tab
+  never duplicates ownership of project bubbles or clean overlays.
+- Memory-pressure eviction may clear only tiled mask textures and text/image overlay display
+  textures; `source_rgba`, mask data, placement/deform metadata, save jobs and export snapshots stay.
 */
 use super::auto_typing::{
     TypingAutoTypingDetectionResult, TypingAutoTypingSettings, compute_overlay_visual_center,

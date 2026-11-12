@@ -1,13 +1,28 @@
 /*
-File: src/tabs/typing/render_next/raster.rs
+File: crates/ms-text-render/src/raster.rs
 
 Purpose:
-Будущие низкоуровневые raster/image helper'ы нового рендера typing.
+Low-level raster / image helpers shared by every layout mode: swash glyph sampling,
+alpha / source-over blending, scaled and rotated bitmap glyph drawing (color-glyph
+fallback and bitmap measurement / bounds only; monochrome glyphs are rasterized from
+outlines in `vector.rs`), bilinear image sampling, bounds tracking, cooperative
+cancellation (`is_cancelled`) and alpha trimming. Shared across modes: a semantic change
+here is audited against every caller.
 
 Main responsibilities:
-- держать swash sampling и alpha blending вне pipeline;
-- собрать общие pixel/image helper'ы для horizontal/vertical/formula режимов;
-- стать целевым местом для переноса общих RGBA helper-функций из старого рендера.
+- keep swash sampling and alpha blending out of the pipeline;
+- validate dimensions / buffer lengths before indexing (no panics on bad shapes);
+- the shared GLOBAL ROTATION pass (`RigidPlacement` + `rotate_placements_about_centroid`):
+  `TextRenderParams.global_rotation_deg` rotates every glyph placement rigidly about the
+  layout centroid while still vector, adds the angle to each glyph's own rotation, and
+  the canvas grows to the rotated bounds (no clipping). Horizontal routes through
+  `pipeline::rotated::render_horizontal_rotated`, formula / on-path / shape / custom lines
+  rotate their `transforms` in `formula/render/` (custom vector lines drop their fixed
+  canvas), vertical rotates its placements in `layout/vertical.rs`
+  (`vertical_layout_centroid`). The matrix (`[cos -sin; sin cos]`, screen y-down)
+  matches the typing tab's Ctrl+wheel overlay rotation
+  (`ms-tab-typing/src/tab/mesh_geometry.rs::default_overlay_quad_scene`), so a positive
+  angle turns text the same visual direction.
 
 Key structures:
 - RgbaCanvasView / RgbaView: mutable canvas and read-only RGBA8 image views
@@ -28,7 +43,7 @@ Notes:
 - `trim_rendered_image_to_alpha_bounds` moves `extra` and the vector-warp
   `warp_anchor` with its crop; `center_on_warp_anchor` is the single finishing
   step of a warped render (pads so the warp-box centre is the image centre; see
-  the mesh-warp PLACEMENT CONTRACT in `MODULE_README.md`).
+  the PLACEMENT rule in `outline_warp.rs`'s header).
 */
 
 use super::pipeline::GlyphScaleSettings;

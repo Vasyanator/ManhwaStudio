@@ -18,8 +18,36 @@ Design (per user decisions):
   the absolute-ribbon family resolves correctly.
 
 This module owns no UI / image-render code: it only moves files and rewrites `layers.json` through
-the existing `persist` writers. The typing tab spawns it on a worker thread and evicts the doc pages
-on completion so both tabs re-project the migrated v3 data.
+the existing `persist` writers. The typing tab spawns it on a worker thread (after the initial
+overlay load, so it does not race the loader on PNGs) and evicts the doc pages on completion so both
+tabs re-project the migrated v3 data.
+
+Contracts:
+- `chapter_needs_migration(layers_dir, text_images_dir)` decides on the TARGET: if
+  `layers/layers.json` already carries any inline (v3) TEXT node, the chapter is migrated and it
+  returns `None` regardless of a lingering `text_info.json` in either dir. Otherwise it needs
+  migration iff a legacy `text_info.json` (committed `layers/` preferred, else `text_images/`) holds
+  at least one TEXT overlay. A presence-only predicate let a stale secondary `text_info.json`
+  re-trigger migration and overwrite good v3 data, so a completed migration must stay permanent.
+  Trade-off: a crash that left SOME pages inline blocks eager completion of the rest; those pages
+  still load through the lazy on-read path, without data loss.
+- Per page: cross-entry migration + geometry decode through `text_payload` with the FULL page-size
+  map; each text or image overlay's PNG is RENAMED into `text_image_file_name` (bytes preserved);
+  the inline node (text render data, or `is_image: true` with `render_data: Null`; radians
+  transform / deform; `mask_clip`) is written by `write_page_text_payload` (rasters, PS groups and
+  pin / z / group preserved). An overlay whose PNG is missing is kept WITHOUT an image (logged),
+  never dropped.
+- The `.bak` rename runs LAST and retires BOTH locations (`layers/` and `text_images/`); an existing
+  `.bak` is never clobbered (`.bak.1`, `.bak.2`, ...).
+- A staging `layers.json` page that already exists (uncommitted PS edits) receives the migrated text
+  ADDITIVELY PER UID: text already inline there is KEPT verbatim (already v3 or a fresher live edit),
+  migrated nodes are added only for other uids. A full replace would drop an overlay staged only in
+  `_unsaved` and clobber an edit flushed during the migration window.
+- Known limitation (by design): an overlay whose PNG was already missing becomes an inline node with
+  `rendered_file: None`; the doc build skips imageless text nodes, so after the `.bak` rename it is
+  invisible until its next text edit re-renders it. Text and geometry survive in `layers.json`, the
+  legacy entry in `text_info.json.bak`; re-rendering here would need the typing text-render engine,
+  which the model layer does not have.
 */
 
 use super::{persist, text_payload};

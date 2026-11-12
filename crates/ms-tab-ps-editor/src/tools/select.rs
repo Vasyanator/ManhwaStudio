@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/tools/select.rs
+File: crates/ms-tab-ps-editor/src/tools/select.rs
 
 Purpose:
 Selection tools for the PS-like editor: rectangular marquee and freehand/polygonal lasso. Both
@@ -39,6 +39,18 @@ A click with no meaningful drag (a degenerate rect / fewer than three lasso poin
 `apply_rect` / `apply_polygon` anyway: with `Replace` those clear the mask (click to deselect),
 while `Add`/`Subtract`/`Intersect` leave the existing selection alone. The commit always ends in
 `PsToolContext::normalize_selection`, so an empty result is `None` and never `Some(all-zero)`.
+States of `step`: idle -> dragging (freehand samples every `FREEHAND_MIN_STEP` image px, skipped
+while Alt is held AND armed) -> finished, or the PENDING POLYGON (release with Alt commits an anchor
+and keeps the outline alive with the button UP; a further press adds an anchor; releasing Alt closes
+the path). Esc aborts without touching the selection; Backspace / Delete pops the last lasso vertex
+and aborts at zero. `Gesture::rubber_band` is recomputed every frame because `draw_overlay` receives
+no modifiers.
+Finger selection (`touch_step`, pure): `began` drops any live outline and starts at `origin` with
+`base_op` (a finger carries no modifiers); every frame feeds the finger as a held button; `Released`
+commits like a mouse release (rect `origin`..pointer, lasso the traced path); `Cancelled` aborts like
+Esc; a drag whose `began` frame was never delivered is ignored.
+`mode_row` is a label plus a WRAPPING button row: the tool panel is narrow and the four localized
+mode names overflow one line in several languages.
 */
 
 use super::{PsHotkeyRow, PsTool, PsToolContext, PsToolId, ToolOutcome, TouchSelectionInput};

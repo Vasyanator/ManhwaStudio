@@ -1,5 +1,5 @@
 /*
-File: tabs/ps_editor/tools/patch.rs
+File: crates/ms-tab-ps-editor/src/tools/patch.rs
 
 Purpose:
 The PS editor's host for the «Заплатка» (patch) tool. The tool itself — the selection, the
@@ -26,9 +26,12 @@ Key structures:
 - `ParkedCommit`: a solved patch waiting for an `interact` that can read the layer stack.
 
 Key functions:
-- `patch_target_for()`: THE refusal predicate — pure, unit-tested, and the only place the four
-  eligibility rules live.
-- `PatchTarget::local_origin_for()`: the fifth rule — the ROI must lie inside the layer's own
+- `patch_target_for()`: THE refusal predicate — pure, unit-tested (one case per variant), and the
+  only place the six eligibility rules live: no active layer, `Исходник`, an invisible layer
+  (hidden, in a hidden group or at zero effective opacity — the composite's own filter, so the
+  solve plane always contains the written layer), an unbaked effects chain, a deform mesh, and a
+  rotated / scaled / fractionally placed layer. Each refusal is shown in the options pane.
+- `PatchTarget::local_origin_for()`: the seventh rule — the ROI must lie inside the layer's own
   footprint, because `ToolRegionWrite` geometry is LAYER-local while the patch works in PAGE px.
 - `PatchTool::service_pending_region()`: the SOLVE-PLANE composite, run on the GUI thread by design.
 - `PatchTool::service_pending_commit()`: the STORE step — solved colours into layer pixels.
@@ -49,6 +52,25 @@ ROI-sized buffer walk on the GUI thread. The ROI is the user's selection box plu
 padded — small relative to the membrane solve, which IS off-thread (the core owns that worker), so
 `CLAUDE.md` §5 is honoured. A selection large enough to make this composite visible would already
 have made the solve unusable.
+
+The solve plane and the backdrop must agree: the patch is solved in `CompositeBound::UpTo(active)`
+and stored over `CompositeBound::Below(active)` with the shared
+`ms_tools::overlay_pixel_for_final_color` (the cleaning host's store step). Handing the solver the
+whole visible stack would copy the layers above the target into it and the render would paint them
+twice — reachable by default, since every user raster sits above `Клин`. This is also Photoshop's
+rule (patch the active layer, not a flattened view). For `Клин` the backdrop is `Исходник` alone,
+read from `stack.layers()[0]` whatever its view visibility (the overlay's storage contract is "over
+the source"). The solved pixel is premultiplied (`ToolRegionWrite::pixels`); the coverage is BINARY
+(255 claimed / 0 not): the feather is already in `rgb` and the solved alpha, so a second blend would
+attenuate it twice.
+
+`discard_region_load` drops only the LOAD's buffers, never a parked COMMIT (the core calls it right
+after every accepted `commit_patch`); `pending_commit` is cleared only by `start_region_load` and
+`reset`, and `reset` REPORTS what it drops. Not implemented, on purpose: `wants_main_panel` /
+`draw_main_panel` (its controls are plain parameters in `options_ui`), `set_panel_rects` (panels on
+`Order::Foreground` already cover the outline on `Order::Middle`, so `usable_viewport` is the plain
+canvas rect), `captures_canvas_pointer` (the gesture rides `interact`, which `true` would withhold),
+`freeze` (the gesture end is a LEVEL, `!primary_down`, seen on every routed frame).
 */
 
 use super::super::layers::{Layer, LayerId, LayerKind, LayerStack};
@@ -1467,6 +1489,40 @@ mod tests {
             backdrop.pixels.iter().all(|px| *px == Color32::GREEN),
             "the backdrop is the layer directly below, not the target and not the layer above"
         );
+    }
+
+    /// A raster with its own deform mesh enters the backdrop and the solve plane where the canvas
+    /// draws it (through the mesh), not at its affine footprint.
+    #[test]
+    fn a_meshed_raster_enters_the_backdrop_and_the_plane_as_drawn() {
+        let mut stack = stack_with([8, 8], Color32::RED, Color32::TRANSPARENT);
+        let lower = stack.add_raster_layer_image(
+            "lower".to_string(),
+            ColorImage::filled([2, 2], Color32::GREEN),
+            LayerTransform::identity_for([2, 2]),
+        );
+        let mesh = ms_models::layer_model::manifest::DeformRec {
+            cols: 2,
+            rows: 2,
+            points_px: vec![[4.0, 4.0], [8.0, 4.0], [4.0, 8.0], [8.0, 8.0]],
+        };
+        stack.layer_mut(lower).expect("raster resident").deform = Some(mesh);
+        let target_id = stack.add_raster_layer_image(
+            "target".to_string(),
+            ColorImage::filled([8, 8], Color32::TRANSPARENT),
+            LayerTransform::identity_for([8, 8]),
+        );
+        stack.set_active(target_id);
+        let target = patch_target_for(&stack).expect("a plain raster is patchable");
+
+        let at_mesh = backdrop_rect(&stack, &target, roi(4, 4, 2, 2));
+        assert!(at_mesh.pixels.iter().all(|px| *px == Color32::GREEN), "the mesh covers the ROI");
+        let at_affine = backdrop_rect(&stack, &target, roi(0, 0, 2, 2));
+        assert!(at_affine.pixels.iter().all(|px| *px == Color32::RED), "the affine footprint shows the source");
+
+        let plane = visible_layers_bottom_to_top(&stack, CompositeBound::UpTo(target.stack_idx));
+        let plane_at_mesh = composite_rect(&plane, roi(6, 6, 2, 2), None);
+        assert!(plane_at_mesh.pixels.iter().all(|px| *px == Color32::GREEN), "the solve plane agrees");
     }
 
     // ----------------------------------------------------------------------------------------

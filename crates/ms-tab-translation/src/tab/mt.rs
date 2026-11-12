@@ -14,6 +14,19 @@ Key functions:
   draw_ai_mt_request_preview_window.
 - mt_image_input_for_bubble / mt_image_areas_for_bubble: an image bubble's MT image input.
 - selectable_monospace / format_context_chars: preview window and progress text helpers.
+
+Notes:
+- A hint bubble (`BubbleClass::Hint`) never enters an MT batch, as an item or as context, in
+  any of the three collection paths (scope run, per-ImageBubble mode, explicit per-id request).
+- A failed AI run whose error matches `ms_ai_api::is_probable_quota_or_limit_error` stops
+  quietly: the panel shows the sticky `MtStopNotice` with the provider error behind a toggle
+  instead of an `Error` toast; other failures keep the toast.
+- The request preview runs on a worker (it decodes images) and is shown in the debug «Полный
+  запрос» window, opened from the AI API tab's button context menu.
+- The AI API connection blocks of the OCR and MT panels (key save / delete, metadata refresh)
+  bypass both controllers: one `ms_ai_api::AiApiTaskRunner` per panel (`ocr_ai_api_tasks`,
+  `mt_ai_api_tasks`), events applied in `poll_ai_api_events` (a model replaced by a refresh
+  marks that panel's settings dirty; notices become toasts).
 */
 
 use ms_canvas::CanvasView;

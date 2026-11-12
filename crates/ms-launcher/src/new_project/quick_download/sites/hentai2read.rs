@@ -22,7 +22,7 @@ marker name and the CDN join below are site-specific.
 */
 
 use super::super::html::find_js_array_literal;
-use super::super::http::fetch_text;
+use super::super::http::{HttpSession, fetch_text};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use serde_json::Value;
 
@@ -37,8 +37,8 @@ const HENTAI2READ_ROOT: &str = "https://hentai2read.com";
 /// # Errors
 /// Returns `QuickDownloadError` when the page fetch fails or the page carries no usable
 /// `'images'` list (which is also what a non-chapter URL looks like).
-pub(crate) fn hentai2read_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
-    let html = fetch_text(url, None)?;
+pub(crate) fn hentai2read_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+    let html = fetch_text(http, url, None)?;
     let image_urls = parse_hentai2read_images(&html);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {

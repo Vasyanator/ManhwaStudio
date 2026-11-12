@@ -11,13 +11,15 @@ Key items:
 - `unload_watermark_model()`, `load_watermark_settings()`, `save_watermark_settings()`
 
 Notes:
-Called from worker threads only.
+Called from worker threads only. A test process neither reads nor writes the settings file
+(`user_data_suppressed_by_tests`).
 */
 use crate::tools::mask_generation::{
     WATERMARK_DETECT_DOWNSCALE_TO, WatermarkProgress, lock_watermark_progress,
     map_watermark_call_error,
 };
 use crate::tools::mask_generation::{resolve_watermark_dir, watermark_model_spec};
+use crate::tools::region_edit_v2::engine_settings_file::user_data_suppressed_by_tests;
 use ms_backend_ipc as backend_ipc;
 use ms_config as config;
 use ms_local_ai::backend_health::ai_backend_offline_error;
@@ -317,8 +319,12 @@ pub(super) fn unload_watermark_model() -> Result<(), String> {
 }
 
 /// Loads the settings file, falling back to the defaults for a missing or
-/// unreadable file and for JSON that does not parse.
+/// unreadable file and for JSON that does not parse. A test process reads nothing and gets the
+/// defaults (`user_data_suppressed_by_tests`: the path is the user's real data directory).
 pub(super) fn load_watermark_settings() -> WatermarkRemovalSettings {
+    if user_data_suppressed_by_tests() {
+        return WatermarkRemovalSettings::default();
+    }
     let path = config::watermark_removal_settings_path();
     let Ok(raw) = fs::read_to_string(&path) else {
         return WatermarkRemovalSettings::default();
@@ -326,12 +332,16 @@ pub(super) fn load_watermark_settings() -> WatermarkRemovalSettings {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-/// Writes the settings file, creating its parent directory if needed.
+/// Writes the settings file, creating its parent directory if needed. A test process writes
+/// nothing and answers `Ok` (`user_data_suppressed_by_tests`).
 ///
 /// # Errors
 /// Returns a user-facing message when the directory cannot be created, the value
 /// cannot be serialized, or the file cannot be written.
 pub(super) fn save_watermark_settings(settings: &WatermarkRemovalSettings) -> Result<(), String> {
+    if user_data_suppressed_by_tests() {
+        return Ok(());
+    }
     let path = config::watermark_removal_settings_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)

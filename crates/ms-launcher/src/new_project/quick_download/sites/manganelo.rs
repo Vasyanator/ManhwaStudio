@@ -30,7 +30,7 @@ the marker names and the CDN join below are site-specific.
 */
 
 use super::super::html::{collect_anchor_hrefs_containing, find_js_array_literal};
-use super::super::http::{FetchedPage, PageFetchFailureKind, fetch_page};
+use super::super::http::{FetchedPage, HttpSession, PageFetchFailureKind, fetch_page};
 use super::super::plan::{PlannedImage, QuickDownloadError, SiteDownloadPlan};
 use super::super::url_util::{extract_host, normalize_network_url, path_and_query, path_contains};
 use ms_log::runtime_log::{log_info, log_warn};
@@ -58,9 +58,9 @@ const MIRROR_HOSTS: [&str; 6] = [
 /// # Errors
 /// Returns `QuickDownloadError` when a fetch fails, when a series page exposes no chapter
 /// anchors, or when the chapter page carries neither of the two expected script arrays.
-pub(crate) fn manganelo_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
-    let chapter_url = resolve_manganelo_chapter_url(url)?;
-    let page = fetch_with_mirror_fallback(&chapter_url)?;
+pub(crate) fn manganelo_plan(http: &HttpSession, url: &str) -> Result<SiteDownloadPlan, QuickDownloadError> {
+    let chapter_url = resolve_manganelo_chapter_url(http, url)?;
+    let page = fetch_with_mirror_fallback(http, &chapter_url)?;
     let image_urls = parse_manganelo_images(&page.body);
     if image_urls.is_empty() {
         return Err(QuickDownloadError {
@@ -87,11 +87,11 @@ pub(crate) fn manganelo_plan(url: &str) -> Result<SiteDownloadPlan, QuickDownloa
 /// # Errors
 /// Returns `QuickDownloadError` when the series page cannot be fetched (on any mirror, for a
 /// challenge) or contains no `/chapter-` anchor.
-fn resolve_manganelo_chapter_url(url: &str) -> Result<String, QuickDownloadError> {
+fn resolve_manganelo_chapter_url(http: &HttpSession, url: &str) -> Result<String, QuickDownloadError> {
     if path_contains(url, "/chapter-") {
         return Ok(url.to_string());
     }
-    let page = fetch_with_mirror_fallback(url)?;
+    let page = fetch_with_mirror_fallback(http, url)?;
     let chapters = collect_anchor_hrefs_containing(&page.body, &page.final_url, "/chapter-");
     chapters.last().cloned().ok_or_else(|| QuickDownloadError {
         user_message: t!("launcher.new_project.quick_dl.no_chapters_error").to_string(),
@@ -109,8 +109,8 @@ fn resolve_manganelo_chapter_url(url: &str) -> Result<String, QuickDownloadError
 /// Returns the non-challenge failure of `url`, or, when `url` was challenged and no mirror
 /// served the page, the challenge error of `url` (its user message says so) with a log listing
 /// every mirror tried and why it failed.
-fn fetch_with_mirror_fallback(url: &str) -> Result<FetchedPage, QuickDownloadError> {
-    let challenge = match fetch_page(url, None) {
+fn fetch_with_mirror_fallback(http: &HttpSession, url: &str) -> Result<FetchedPage, QuickDownloadError> {
+    let challenge = match fetch_page(http, url, None) {
         Ok(page) => return Ok(page),
         Err(failure) => match failure.kind {
             PageFetchFailureKind::CloudflareChallenge => failure.error,
@@ -122,7 +122,7 @@ fn fetch_with_mirror_fallback(url: &str) -> Result<FetchedPage, QuickDownloadErr
     ));
     let mut tried = Vec::new();
     for candidate in mirror_candidates(url) {
-        match fetch_page(&candidate, None) {
+        match fetch_page(http, &candidate, None) {
             Ok(page) => {
                 log_info(format!(
                     "[new-project] manganelo '{url}' served by mirror '{}' (requested '{candidate}')",

@@ -2,18 +2,17 @@
 File: models/layer_model/manifest.rs
 
 Purpose:
-On-disk schema (serde) for the unified layer model shared by the PS editor and (in later phases)
-the typing tab. This is the stable contract written to `{chapter}/layers/layers.json`; the
-in-memory model and capability rules live in the parent module. Only this file decides the JSON
-shape, so it is deliberately forward-looking: it already carries the fields that future phases need
-(layer groups, deform mesh, effects chain, a payload reference into `text_images/`) even though
-phase 1 only writes raster layers.
+On-disk schema (serde) for the unified layer model shared by the PS editor and the typing tab. This
+is the stable contract written to `{chapter}/layers/layers.json`: per-page trees of `LayerRec` nodes
+ordered bottom-to-top by `z`, with `groups`, `deform`, `effects`, `payload_ref` into `text_images/`,
+`group_uid` on raster and text nodes. Only this file decides the JSON shape.
 
 Layout on disk:
     {chapter}/layers/
         layers.json                      // this manifest (all pages)
         ps_p{page:04}_{uid}.png          // per-layer base pixels (pre-effects)
-        ps_p{page:04}_{uid}_rendered.png // optional post-effects cache (future)
+        ps_p{page:04}_{uid}_fx.png       // post-effects render of an effected raster
+        ps_p{page:04}_{uid}_text.png     // a TEXT node's rendered image
 
 Versioning:
 `schema_version` is explicit (unlike `text_info.json`, which infers format from field presence) so
@@ -21,6 +20,22 @@ groups / effects / typing-sync can evolve the shape with a real migration step. 
 transformation-layer side table (`SurfaceRec`) and `LayerRec.surface_binding`; their tagged values
 (`SurfaceMappingRec`: `homography` / `mesh` / `contour`, `SurfaceTransformKind`) keep an unknown kind verbatim
 through a rewrite.
+Field additions per version (all serde-default, so an older file reads cleanly; an older build
+ignores newer fields and drops them on its next whole-file write):
+- v2: `LayerRec.pinned_by_group`, `GroupRec.collapsed`.
+- v3: the TEXT payload inline on a text `LayerRec` (`render_data`, the rendered PNG in
+  `rendered_file`, `mask_clip`, `overlay_is_image`, the reused `transform` / `deform`), so the file
+  is self-sufficient for text.
+- v4: the typing tab's centering assist on a TEXT `LayerRec`: `text_centers` (`TextCentersRec
+  { mean, median }`, renderer-measured centers in FINAL-IMAGE px of the node's `rendered_file`) and
+  `centering_frame` (`CenteringFrameRec { cx, cy, half_w, half_h }`: center in PAGE px, half-extents
+  in the frame's local rotated axes, no rotation stored — the frame's angle is always the overlay's
+  total visual angle). An all-`None` measurement is normalized to an ABSENT `text_centers` at both
+  the write and the read boundary ("measured nothing" == "never measured").
+- v5: `surfaces` (`SurfaceRec`: uid, name, z, visible, outline, tagged mapping, transform kind) and
+  `LayerRec.surface_binding` on a bound node, whose `transform` / `deform` hold the materialized warp.
+Text geometry: a TEXT node reuses the canonical `transform` / `deform` (rotation in RADIANS, like a
+raster), not the legacy degree encoding of `text_info.json`.
 */
 
 use serde::{Deserialize, Serialize};

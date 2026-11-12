@@ -9,19 +9,36 @@ canvas toasts and the image-bubble file helpers.
 Key functions:
 - impl CanvasHooks for TranslationTabState: draw_canvas_overlay_top_left (polling, flushes,
   pending Composition rebuild, then the panel dock), build_bubble_footer, bubble_status_style,
-  on_bubble_action, on_bubble_merge_refused, draw_canvas_page_context_menu, canvas_scrollbar_marks, mask / page overlays.
-- TranslationTabState::build_image_bubble_footer_controls / build_hint_bubble_footer_controls.
+  on_bubble_action, on_bubble_merge_refused, flush_bubble_text_drafts_before_merge (hands the
+  bubbles panel's debounced drafts to a merge), draw_canvas_page_context_menu, canvas_scrollbar_marks, mask / page overlays.
+- TranslationTabState::build_image_bubble_footer_controls (values via image_footer_shown_state:
+  queued patch, then the patch in flight, then the record) / build_hint_bubble_footer_controls.
 - TranslationTabState::push_toast / draw_toast / draw_startup_page_load_toast.
 - is_image_bubble_record / is_hint_bubble_record (the image-bubble file paste / copy is
   `panels::bubbles::ImageBubbleSave`), project_relative_path, build_image_crop_selection /
   normalize_uv_rect / rect_coords_value (the default crop rect is
   `panels::bubbles::default_image_crop_rect`).
+
+Notes:
+- `build_bubble_footer` is a class dispatch placed AFTER the shared replica-order spin box, so
+  every class keeps the order control: `Image` gets the source / crop controls, `Hint` only the
+  `hint_show_outside_translation` checkbox, `Text` the character autocomplete. A footer control
+  reads a still-pending `pending_footer_patches` entry before `Bubble.extra` (the patch is
+  debounced and the model lags a few frames).
+- `bubble_status_style` and `canvas_scrollbar_marks` exempt `BubbleClass::Hint`: a hint has no
+  original, translation or character, so the incomplete-replica border would mark every hint
+  and its single `text` line would always read "translated".
+- Footer and ImageBubble metadata live in `Bubble.extra` and are written through debounced
+  `CanvasView::patch_bubble_extra_fields`; image bubbles do not offer the character
+  autocomplete. The create-image command makes an empty external-image bubble under the
+  pointer; the crop gesture sets the selected ImageBubble's page crop or creates one at the
+  crop centre (`build_image_crop_selection`).
 */
 
 use ms_widgets::bubble_status::{BubbleBorderStyle, BubbleStatusContext, evaluate_bubble_status_rules};
 use ms_canvas::{BubbleAction, BubbleClass, BubbleMergeRefusal, CanvasHooks, CanvasScrollbarContext, CanvasUiStatus, CanvasView};
 use ms_project::{Bubble, ProjectData};
-use crate::panels::bubbles::{ImageBubbleFilePick, ImageBubbleSave, ImageBubbleSource, bubble_extra_bool, bubble_extra_string, default_image_crop_rect, keep_footer_override_while_queued};
+use crate::panels::bubbles::{ImageBubbleFilePick, ImageBubbleSave, ImageBubbleSource, bubble_extra_bool, bubble_extra_string, default_image_crop_rect, image_control_source, keep_footer_override_while_queued};
 use ms_widgets::panel_dock::PanelDockState;
 use ms_widgets::{AutocompleteLine, ScrollMark, WheelComboBox, WheelSlider, WheelSpinBox};
 use eframe::egui;
@@ -146,6 +163,22 @@ impl TranslationTabState {
 }
 
 impl TranslationTabState {
+    /// What the canvas footer's image controls show for `bubble`: its source type (an absent one
+    /// reads as "external") and whether it has a crop rect, each taken from the user's newest
+    /// value — the queued footer patch, else the patch flushed on this frame, else the record
+    /// (`image_control_source`, shared with the panel card).
+    pub(super) fn image_footer_shown_state(&self, bubble: &Bubble) -> (String, bool) {
+        let queued = self.pending_footer_patches.get(&bubble.id);
+        let in_flight = self.footer_patches_in_flight.get(&bubble.id);
+        let shown = |key: &str| image_control_source(key, queued, in_flight, &bubble.extra);
+        let source_type = bubble_extra_string(shown("image_source_type"), "image_source_type");
+        let source_type = if source_type.is_empty() { "external".to_string() } else { source_type };
+        (source_type, shown("crop_rect").contains_key("crop_rect"))
+    }
+
+    /// Draws the image-bubble half of the canvas bubble footer: the source-type combo (a change
+    /// queues a footer patch, a switch to page crop also seeds a default crop) and, for an
+    /// external source, the paste / choose-file actions.
     fn build_image_bubble_footer_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -154,10 +187,7 @@ impl TranslationTabState {
         now_s: f64,
     ) {
         let bubble_id = bubble.id;
-        let mut source_type = bubble_extra_string(&bubble.extra, "image_source_type");
-        if source_type.is_empty() {
-            source_type = "external".to_string();
-        }
+        let (mut source_type, has_crop_rect) = self.image_footer_shown_state(bubble);
         let before_source_type = source_type.clone();
         WheelComboBox::from_id_salt(("translation_footer_image_source_type", bubble_id))
             .selected_text(if source_type == "page_crop" {
@@ -185,7 +215,7 @@ impl TranslationTabState {
                 Value::String(source_type.clone()),
                 now_s,
             );
-            if source_type == "page_crop" && !bubble.extra.contains_key("crop_rect") {
+            if source_type == "page_crop" && !has_crop_rect {
                 self.queue_footer_patch(
                     bubble_id,
                     "crop_rect",
@@ -435,7 +465,7 @@ impl CanvasHooks for TranslationTabState {
             || self.text_detector_mask_stroke_state.is_some()
             || self.text_detector_line_drag_state.is_some()
             || !self.pending_footer_patches.is_empty()
-            || !self.footer_overrides_in_flight.is_empty()
+            || !self.footer_patches_in_flight.is_empty()
             || panel_text_updates_pending
             || self.bubbles_panel.has_sent_texts_awaiting_record()
         {
@@ -584,6 +614,12 @@ impl CanvasHooks for TranslationTabState {
     fn on_bubble_merge_refused(&mut self, ctx: &egui::Context, refusal: BubbleMergeRefusal) {
         let (text, severity) = bubble_merge_refusal_notice(refusal);
         self.push_toast(ctx, text.to_string(), severity, 4.0);
+    }
+
+    /// The bubbles panel's still-debounced texts of the two bubbles go to the canvas now: the
+    /// panel is drawn after the merge drain, so a draft left there would overwrite the merge.
+    fn flush_bubble_text_drafts_before_merge(&mut self, canvas: &mut CanvasView, project: &ProjectData, bubble_ids: [i64; 2], now_s: f64) {
+        self.bubbles_panel.flush_text_updates_of(canvas, project.bubbles.as_slice(), &bubble_ids, now_s);
     }
 
     fn draw_canvas_page_context_menu(

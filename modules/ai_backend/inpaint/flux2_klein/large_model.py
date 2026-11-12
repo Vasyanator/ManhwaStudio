@@ -49,6 +49,21 @@ Main responsibilities:
 - `register_specs` - registration of every FLUX.2 spec on a manager.
 
 Notes:
+- The transformer path is one contract for both input shapes: a single
+  `.safetensors` FILE (BFL or diffusers layout) or a diffusers FOLDER (its
+  shards) is inventoried and loaded the same way; the skeleton is built from
+  the checkpoint's own config with `guidance_embeds=False` forced (klein has
+  no `guidance_in`). Every component is read one tensor at a time straight
+  into its tier (`runtime.large_models.loader`), so the host peak is one
+  tensor; diffusers' `from_single_file` / `from_pretrained` are not used.
+- Weight-only fp8 encoder (`encoder_spec(True)`, request `text_encoder_fp8`,
+  default off): the conversion quantizes each decoder-layer linear to
+  `float8_e4m3fn` with per-output-row scales WHILE it is read (load peak one
+  bf16 tensor, resident encoder ~half), dequantized to bfloat16 in `forward`;
+  the embedding and the norms stay bfloat16. A torch without
+  `float8_e4m3fn` is refused, never ignored. The Qwen3 encoder is a truncated
+  `Qwen3Model` (`lm_head` and deeper layers never built nor read); its
+  checkpoint keys lose their `model.` prefix in the spec.
 - Why the encoder is its own handle: a prompt-cache build and the encoder's
   «load» action must touch the encoder only, and a run whose prompt is cached
   must not need an encoder installed at all. The pipeline is admitted first,

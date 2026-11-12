@@ -1,5 +1,5 @@
 /*
-File: src/tabs/typing/render_next/formula/mod.rs
+File: crates/ms-text-render/src/formula/mod.rs
 
 Purpose:
 Formula-подсистема staged typing renderer.

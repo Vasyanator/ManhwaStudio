@@ -31,6 +31,44 @@ Coordinates are the same content-space units the horizontal draw pass uses; the
 `x_offset`/`y_offset` passed to `finish` are exactly the pass's content->canvas
 translation, so `canvas = content + offset`. A pure translation commutes with
 both the hull-centroid and the median, so the mapping is exact.
+
+Result: `RenderedTextImage.extra` (`RenderedTextExtraInfo`, two `Option<[f32; 2]>` in
+FINAL-IMAGE px, fractional and possibly outside the image); per-render request, not
+persisted in project JSON (codec / panel construction sites pass `default()`).
+
+Per-path protocol (EXTRA INFO contract in `MODULE_README.md`; every layout mode follows
+it: horizontal Normal + rotated in `pipeline/`, vertical in `layout/vertical.rs`,
+formula / on-path / `Shape` / custom lines in `formula/render/`):
+- Build one `ExtraInfoAccumulator::new(params.extra_info)` per render and gate work on
+  `is_active()`; call `add_glyph(corners, center, warpable, line_idx)` per drawn glyph
+  AFTER all placement transforms (post block / group / global rotation); apply the mesh
+  warp once via `map_points(|p| ctx.warp_point(p))` when a warp is active; then
+  `finish(x_offset, y_offset)` with the path's content->canvas offset, stored into the
+  image's `extra` before trim / effects. Samples come from the same placement box the
+  draw pass uses; rotated paths build it with `rotated_box_samples`.
+- `warpable` mirrors the draw branch: outline glyphs pass `true`, color-glyph
+  BITMAP-fallback glyphs `false`, so their samples stay unwarped like their pixels
+  (`placement.outline.is_some()` on the horizontal paths; the resolved outline `Option`
+  on the vertical and formula / custom-line paths).
+- A glyph that draws NO INK (every contour consumed by a faux THINNING offset: no
+  outline, no bitmap fallback, yet a non-zero box) is never sampled, on every path
+  (`HorizontalGlyphPlacement::draws_ink` / `RotatedGlyphPlacement::draws_ink`; the local
+  `draws_ink` on the vertical and formula paths, which is also what their draw branch
+  skips on). Pinned by `a_fully_consumed_glyph_does_not_vote_on_the_extra_info_centers`.
+- Hanging punctuation: glyphs of a line's leading / trailing hanging edge runs are
+  excluded when `TextRenderParams::excludes_hanging_from_extra_info` (strength reaches
+  `HANGING_EXTRA_INFO_THRESHOLD`) — thresholded, not weighted, because hull membership is
+  binary. Applies to the horizontal paths (per glyph, predicates
+  `glyph_is_hanging_punctuation` / `hanging_edge_run_bounds` / `is_edge_run_hanging` in
+  `pipeline/hanging.rs`, next to `hanging_metrics_for_layout`, so exclusion and visual hang
+  agree) and the formula / custom-line paths (marked once per seed in
+  `collect_formula_glyph_seeds` as `hanging_excluded`). Vertical is deliberately not
+  affected: `VerticalWrapRequest` carries no hanging weight, nothing hangs there.
+- After `finish`, `raster::trim_rendered_image_to_alpha_bounds` shifts the centres by the
+  crop origin and `effects::apply_effects_pipeline` by the `content_origin_x/y` delta at
+  its single exit, so effect order vs trim does not matter. Both formula render functions
+  accumulate inside their `_once` body, so the retry loop (`render_margin_pad` growth)
+  rebuilds a fresh accumulator and the stored extras always match the accepted image.
 */
 
 use crate::types::{RenderExtraInfoRequest, RenderedTextExtraInfo};
