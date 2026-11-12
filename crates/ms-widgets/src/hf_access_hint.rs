@@ -17,8 +17,11 @@ FILE HEADER (widgets/hf_access_hint.rs)
   it or moving towards it (`should_show_tooltip`, tooltip.rs:221, :274-291). The hyperlinks are
   such widgets, so the user can move into the tooltip and click them.
 - No literal user-visible text: every line is a `widgets.hf_access_hint.*` key; repository ids
-  are backend identifiers and stay literal. Nothing here blocks: links open through egui's
-  `OpenUrl` output, handled by the platform integration.
+  are backend identifiers and stay literal.
+- Links open through `ms_platform::shell_open::open_url` (the one owner of opening a URL), which
+  only spawns the handler, so a click never blocks the GUI thread. A failed open is logged with
+  its typed detail and its localized message is kept in egui temp data and shown at the bottom
+  of the tooltip until a later click succeeds (`note_open`).
 */
 
 use eframe::egui;
@@ -86,38 +89,68 @@ impl<'a> HfAccessHint<'a> {
     pub fn show(self, ui: &mut egui::Ui) -> egui::Response {
         let Self { id_salt, save_button_label, repos } = self;
         ui.push_id(id_salt, |ui| {
+            // Keyed under the salted scope, so two hints in one `Ui` keep separate errors.
+            let error_id = ui.make_persistent_id("open_error");
             ui.add(
                 egui::Label::new(egui::RichText::new(t!("widgets.hf_access_hint.trigger_label")).small().underline())
                     .selectable(false)
                     .sense(egui::Sense::hover()),
             )
-            .on_hover_ui(|ui| draw_steps(ui, save_button_label, &repos))
+            .on_hover_ui(|ui| draw_steps(ui, error_id, save_button_label, &repos))
         })
         .inner
     }
 }
 
-/// The tooltip body: the four steps, each with its page.
-fn draw_steps(ui: &mut egui::Ui, save_button_label: &str, repos: &[(&str, &str)]) {
+/// The tooltip body: the four steps, each with its page, then the last failed open (if any).
+/// `error_id` is where a failed open's message is kept (see [`note_open`]).
+fn draw_steps(ui: &mut egui::Ui, error_id: egui::Id, save_button_label: &str, repos: &[(&str, &str)]) {
     ui.set_max_width(TOOLTIP_WIDTH_PT);
     ui.label(egui::RichText::new(t!("widgets.hf_access_hint.title")).strong());
 
     ui.label(t!("widgets.hf_access_hint.step_account"));
-    ui.hyperlink_to(t!("widgets.hf_access_hint.join_link"), HF_JOIN_URL);
+    draw_link(ui, error_id, t!("widgets.hf_access_hint.join_link"), HF_JOIN_URL);
 
     ui.separator();
     ui.label(t!("widgets.hf_access_hint.step_licence"));
     for (name, repo) in repos {
         // The id stays literal: it is what the page itself is titled with.
-        ui.hyperlink_to(tf!("widgets.hf_access_hint.repo_link", name = name, repo = repo.trim()), hf_repo_url(repo));
+        draw_link(ui, error_id, tf!("widgets.hf_access_hint.repo_link", name = name, repo = repo.trim()), &hf_repo_url(repo));
     }
 
     ui.separator();
     ui.label(t!("widgets.hf_access_hint.step_token"));
-    ui.hyperlink_to(t!("widgets.hf_access_hint.token_link"), HF_TOKEN_SETTINGS_URL);
+    draw_link(ui, error_id, t!("widgets.hf_access_hint.token_link"), HF_TOKEN_SETTINGS_URL);
 
     ui.separator();
     ui.label(tf!("widgets.hf_access_hint.step_paste", save = save_button_label));
+
+    if let Some(message) = ui.ctx().data(|data| data.get_temp::<String>(error_id)) {
+        ui.separator();
+        ui.colored_label(ms_theme::status::ERROR, message);
+    }
+}
+
+/// One clickable page link; a click hands `url` to the default browser through
+/// `ms_platform::shell_open` (spawn only, no wait) and records the outcome under `error_id`.
+fn draw_link(ui: &mut egui::Ui, error_id: egui::Id, text: impl Into<egui::WidgetText>, url: &str) {
+    // `on_hover_text(url)`: the same target preview `hyperlink_to` gave.
+    if ui.link(text).on_hover_text(url).clicked() {
+        note_open(ui.ctx(), error_id, url, ms_platform::shell_open::open_url(url));
+    }
+}
+
+/// Records the outcome of opening `url`: a success clears a shown error, a failure is logged
+/// with its typed detail and its localized message kept in egui temp data under `error_id`.
+fn note_open(ctx: &egui::Context, error_id: egui::Id, url: &str, outcome: Result<(), ms_platform::shell_open::ShellOpenError>) {
+    match outcome {
+        Ok(()) => ctx.data_mut(|data| data.remove::<String>(error_id)),
+        Err(err) => {
+            ms_log::runtime_log::log_warn(format!("[widgets] hf_access_hint: opening {url} failed: {err:?}"));
+            let message = err.user_message();
+            ctx.data_mut(|data| data.insert_temp(error_id, message));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +170,20 @@ mod tests {
         assert_eq!(HF_JOIN_URL, "https://huggingface.co/join");
         assert_eq!(HF_TOKEN_SETTINGS_URL, "https://huggingface.co/settings/tokens");
         assert!(hf_repo_url("a/b").starts_with(HF_URL_PREFIX));
+    }
+
+    /// A failed open keeps the localized error under the id; a later success clears it.
+    #[test]
+    fn a_failed_open_is_kept_until_a_later_click_succeeds() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("hf_access_hint_open_error");
+        let url = "https://huggingface.co/join";
+        let source = std::io::Error::new(std::io::ErrorKind::NotFound, "no handler");
+        note_open(&ctx, id, url, Err(ms_platform::shell_open::ShellOpenError::Spawn { target: url.to_string(), is_dir: false, source }));
+        let shown = ctx.data(|data| data.get_temp::<String>(id)).expect("the error is kept");
+        assert!(!shown.trim().is_empty());
+        note_open(&ctx, id, url, Ok(()));
+        assert!(ctx.data(|data| data.get_temp::<String>(id)).is_none());
     }
 
     /// Every step is in BOTH hand-maintained catalogs with the same placeholders: a unit

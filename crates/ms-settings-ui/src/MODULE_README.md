@@ -180,7 +180,8 @@ not the dependency list.
   app's memory. The code is platform-neutral, but on Windows an external backend is unreachable
   (its endpoint is published only by our own child), so the feature is effectively unix/macOS.
 - `ai_backend_maintenance.rs`: the backend **maintenance lease** for jobs that change the Python
-  environment (`MaintenanceHolder`: Python-dependencies repair, PyTorch upgrade).
+  environment (`MaintenanceHolder`: Python-dependencies repair, PyTorch upgrade, the launcher's Python
+  console for as long as its shell runs).
   `AiBackendHandle::acquire_maintenance(holder)` (blocking, worker threads only, bounded by
   `MAINTENANCE_ACQUIRE_TIMEOUT`) sends `AcquireMaintenance` to the process worker, which stops its
   own backend (kill + reap) and answers; the returned `MaintenanceLease` is RAII and its `Drop`

@@ -26,8 +26,8 @@ The parameters of the method that is NOT selected are persisted too — switchin
 back must not silently reset the other method's `inpaint_size` or refine settings.
 
 `normalized()` is the ONLY value ever put on the wire or written to disk: a hand-edited file
-is clamped rather than rejected, and an unknown model name falls back to the default instead
-of leaving the engine with no model at all.
+is clamped rather than rejected. An unknown model name is KEPT as it is (in memory and on disk):
+the picker shows it with the error line and a run refuses it; it never becomes another model.
 */
 
 use super::*;
@@ -73,21 +73,22 @@ impl Default for LamaSettings {
 }
 
 impl LamaSettings {
-    /// The catalog entry the selection names, falling back to the default entry.
+    /// The catalog entry the selection names; `None` for a name the catalog does not know
+    /// (kept, shown as unknown, refused by a run).
     #[must_use]
-    pub(super) fn spec(&self) -> &'static LamaModelSpec {
-        lama_model_spec_or_default(&self.model)
+    pub(super) fn spec(&self) -> Option<&'static LamaModelSpec> {
+        lama_model_spec_by_name(&self.model)
     }
 
-    /// A copy with every field inside its offered range and the model name spelled the way
-    /// the catalog spells it.
+    /// A copy with every field inside its offered range and a known model name spelled the way
+    /// the catalog spells it; an unknown name is kept unchanged.
     ///
     /// This is what goes on the wire and what is written to disk, so a hand-edited file can
     /// neither push an out-of-range parameter onto the backend nor persist itself further.
     #[must_use]
     pub(super) fn normalized(&self) -> Self {
         Self {
-            model: self.spec().file_name.to_string(),
+            model: self.spec().map_or_else(|| self.model.clone(), |spec| spec.file_name.to_string()),
             refine: self.refine,
             n_iters: self.n_iters.clamp(LAMA_N_ITERS_MIN, LAMA_N_ITERS_MAX),
             max_scales: self.max_scales.clamp(LAMA_MAX_SCALES_MIN, LAMA_MAX_SCALES_MAX),
@@ -165,7 +166,7 @@ mod tests {
     }
 
     /// A hand-edited file is clamped, not rejected: out-of-range parameters come back inside
-    /// their offered ranges and an unknown model name falls back to the default entry.
+    /// their offered ranges, and an unknown model name is kept as it is (never the default).
     #[test]
     fn normalization_clamps_every_field_and_repairs_the_model_name() {
         let wild = LamaSettings {
@@ -189,7 +190,7 @@ mod tests {
             ..LamaSettings::default()
         }
         .normalized();
-        assert_eq!(unknown.model, DEFAULT_LAMA_MODEL_FILENAME);
+        assert_eq!(unknown.model, "somebody-elses.ckpt");
     }
 
     /// An absent key loads as its default rather than failing the whole document, and the

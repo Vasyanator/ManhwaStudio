@@ -436,9 +436,8 @@ pub(crate) struct FormulaRenderRequest<'a, 'font> {
 ///
 /// The default is carried separately on purpose: re-deriving it as
 /// `extra_spacing_table.first()` is wrong — with the grow-only inline height room,
-/// entry 0 can carry extra px that would then be SUBTRACTED from every later gap in
-/// the `has_inline_size_overrides` branch of `compute_horizontal_line_baselines`,
-/// pulling lines closer.
+/// entry 0 can carry extra px, and `compute_horizontal_line_baselines` uses the
+/// default for every gap the table does not cover.
 #[derive(Clone, Copy)]
 struct FormulaLines<'a> {
     base_line_height_px: f32,

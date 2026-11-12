@@ -78,6 +78,9 @@ windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging", "W
 [dev-dependencies]
 # Unique, self-removing scratch directories for the `ai_models::external` download tests.
 tempfile.workspace = true
+# `test-support` exposes `locale_store::GLOBAL_LOCALE_LOCK`: the tests that assert localized error
+# text install the embedded English catalog under it (`ai_models::english_locale_for_test`).
+ms-config = { path = "../ms-config", features = ["test-support"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # The scripted in-memory `RangeFetcher` (`ms_download::test_support`) for the main-repository

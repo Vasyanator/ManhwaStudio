@@ -85,7 +85,7 @@ shared wiki view). The studio never references
   (re-exported as `ms_tools::fill_polygon_spans`; also the transformation layer's anti-aliased
   outline coverage in `ms-models`), square binary dilation, enclosed-hole fill,
   Otsu threshold,
-  integer replicate upscale / box downscale, single-channel box blur, RGBA-over-white to RGB
+  integer replicate upscale / box downscale, RGBA-over-white to RGB
   (used by PDF export and JPEG encoding), exact Euclidean distance transform (text-render
   effects, region-edit feather).
 - `ms-log` — session log (`runtime_log`) and opt-in trace log (`trace_log!` / `trace_scope!`).
@@ -606,7 +606,9 @@ Detail: `crates/ms-text-render/src/MODULE_README.md`, `crates/ms-tab-typing/src/
   deletes).
 - **Log** (`ms-log`) — session log `last.log` / `previous.log`, opt-in trace log and the memory
   log `memory-last.log` / `memory-previous.log`, each with its own writer thread over one rotation
-  helper (`rotating.rs`), rotated once per app process start; callers pass the directory in. The
+  helper (`rotating.rs`), rotated once per app process start in that process's log slot
+  (`ms_log::log_slot`: a second process on the same directory writes `last.2.log` & co.); callers
+  pass the directory in. The
   memory log holds one entry per admitted large-model generation: the backend measures and judges
   (`runtime/large_models/run_report.py`, thresholds there only) and sends the record as a
   `memory_report` progress frame before the terminal; `ms_local_ai::memory_report` renders it and

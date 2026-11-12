@@ -36,8 +36,8 @@ Main responsibilities:
   the same orchestrator; this service adds the encoder session, the progress
   steps, the answers' extra keys and its own refusals;
 - `large_model_profiles` - the adapter `large_models.profiles` calls: the
-  pipeline's step pickers planned with the encoder's admission claimed (the
-  two-handle composition is `runtime.large_models.paired.plan_pair` over
+  pipeline's step pickers, each row the run of its cell with the encoder beside
+  the pipeline (the two-handle composition is `runtime.large_models.paired.plan_pair` over
   `memory.FLUX2_PAIR`; the encoder counted unless it is neither needed nor
   resident: `_encoder_need` decides the request's `paired.EncoderNeed`), plus
   the encoder's own format rows (`encoder_formats`); both handles are planned
@@ -67,9 +67,9 @@ Notes:
   module (`hardware._clear_torch_cache`, `prompt_library.serialize_tensor`,
   `attention.build_text_attention_mask`, ...).
 - `large_model_profiles` answer: the pipeline planned alone, the encoder
-  planned with that plan's reservation claimed, then the pipeline planned
-  again with the encoder's claimed (`LargeModelManager.profiles(
-  claimed_device_bytes=, claimed_host_bytes=)`); `selected` is the PIPELINE's
+  planned with that plan's reservation claimed (`LargeModelManager.profiles(
+  claimed_device_bytes=, claimed_host_bytes=)`), as a run admits them, and
+  every picker row the same pair planned for its cell; `selected` is the PIPELINE's
   plan, `encoder` the encoder's `selected` (`null` when neither needed nor
   resident), and the client sums them minus the one `forecast.host_baseline`
   both carry (`paired.with_host_baseline`); an encoder that does not fit
@@ -464,19 +464,18 @@ class Flux2KleinInpaintService:
         return large_model.pipeline_options(normalized, guidance=guidance), self._device_name()
 
     def large_model_profiles(self, params: dict[str, Any], shape: RequestShape, *, format: str | None, steps: Steps) -> dict[str, Any]:
-        """`large_models.profiles` for a FLUX.2 run: the PIPELINE's pickers with the text encoder's admission claimed.
+        """`large_models.profiles` for a FLUX.2 run: the PIPELINE's pickers, each row the run of its cell with the text encoder beside the pipeline.
 
         A run admits the pipeline first and the encoder on what the pipeline's
         reservation left. So (`paired.plan_pair` over `memory.FLUX2_PAIR`, its
         wire form `PairedReport.to_wire`): (1) the pipeline is planned alone;
         (2) the encoder is planned with that plan's reservation claimed, under
         the same requested `steps`, with the combined VRAM-axis ceiling a run
-        would give it (`paired.live_ceilings`, `paired` module notes); (3) the
-        pipeline is planned again with the encoder's reservation claimed, and
-        that report is the answer (`ProfilesReport.to_dict()`; `model` is the
-        dtype's registration):
-        `selected` stays the PIPELINE's plan (the encoder enters it only as a
-        claim); the run's total is the additive `run` (`paired.run_forecast`
+        would give it (`paired.live_ceilings`, `paired` module notes); (3) every
+        picker row is planned the same way for its cell, and the pipeline's
+        report with those rows is the answer (`ProfilesReport.to_dict()`;
+        `model` is the dtype's registration):
+        `selected` stays the PIPELINE's plan alone; the run's total is the additive `run` (`paired.run_forecast`
         over the plans a run admits, encoding as `_encoder_need(...).encodes`
         says); each of the two `forecast` objects carries the additive
         `host_baseline` (the baseline RSS inside its `host_peak`,

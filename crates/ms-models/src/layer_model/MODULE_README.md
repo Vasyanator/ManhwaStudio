@@ -54,6 +54,8 @@ degree encoding.
   typing canvas draw / hit-test, typing flatten / export, PS GPU composite; each builds
   `CompositeItem`s and draws the returned `CompositeStep`s, none re-implements a band lookup or sort.
   Equal ranks keep INPUT order (rasters in stack order, texts in creation order); no page-Y tie-break.
+  The doc's page-load re-rank (`LayerDoc::decode_page_payload`) orders equal-Z nodes by
+  `composite_rank` too, so a reloaded page agrees with the disk-side composites.
 - **Effective geometry** — `geometry.rs`: footprint quad (page px / UV), quad homography
   (`QuadHomography`, also under the surface mapping) and mesh expansion, `effective_mesh`, THE
   bilinear sampler (`MeshGrid::sample`), `mesh_bounds`, and the two shared policy values

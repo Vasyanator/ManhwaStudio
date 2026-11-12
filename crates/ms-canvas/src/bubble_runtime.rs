@@ -47,6 +47,15 @@ Undo / redo (`bubble_history: ActionHistory<BubbleSnapshotOp>`, op in `bubble_ac
   `finalize_pending_history` with the then-current state as `after`. A staged snapshot whose
   revision still equals the model's produced no mutation and records nothing, so one gesture is one
   op. The engine enforces `BUBBLE_HISTORY_LIMIT` and truncates the redo branch on a fresh record.
+- A user undo / redo (`run_bubble_history_step`) first asks the tab for ALL its own debounced
+  drafts (`CanvasHooks::flush_bubble_text_drafts`, `BubbleDraftScope::All`), then commits the
+  canvas' not-yet-written edits (queued or debounced upserts, focused bubbles) through
+  `commit_pending_bubble_edits_before_history` (`UpsertFlushScope::HistoryCommit`: a running drag
+  holds back only its own bubble), so such an edit is its own entry: undo reverts exactly it, and
+  before a redo it truncates the redo branch like any new edit. The snapshot apply then drops what
+  was not committed (the dragged bubble, a paste awaiting the clipboard) and RESETS those bubbles
+  from the snapshot, so the runtime never keeps an edit no queue will write. No disk write is
+  forced; the saver coalesces.
 - `flush_bubble_upserts_to_model` debounces POSITIONAL writes while a continuous gesture is active
   (`aside_drag_state` / `on_top_drag_state` / `active_rect_handle` / `active_area_handle`): the
   runtime bubble follows the pointer, the model is written on release (one undo entry, one commit).
@@ -134,7 +143,7 @@ use super::helpers::{
 use super::bubble_action::BubbleSnapshotOp;
 use super::bubble_merge::BubbleMergeRequest;
 use super::types::{
-    AsideDragState, AsideItem, BubbleAction, BubbleCopyPasteTarget, BubbleTextField,
+    AsideDragState, AsideItem, BubbleAction, BubbleCopyPasteTarget, BubbleDraftScope, BubbleTextField,
     CanvasContextMenuTarget, CopiedBubbleData, FocusedBubbleTextInput, HangulInsertTarget,
     ImageTextArea, OnTopDragState, PageBubbleBuckets, PendingBubblePaste, RectCoords, RuntimeBubble,
 };
@@ -365,6 +374,17 @@ impl BubbleRuntimeState {
             || self.on_top_drag_state.is_some()
             || self.active_rect_handle.is_some()
             || self.active_area_handle.is_some()
+    }
+
+    /// Ids of the bubbles a continuous positional gesture is moving right now (see
+    /// [`Self::positional_drag_gesture_active`]); usually none or one.
+    pub(super) fn positional_drag_bubble_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.aside_drag_state
+            .map(|drag| drag.bid)
+            .into_iter()
+            .chain(self.on_top_drag_state.map(|drag| drag.bid))
+            .chain(self.active_rect_handle.map(|(bid, _)| bid))
+            .chain(self.active_area_handle.map(|(bid, _, _)| bid))
     }
 
     /// Records that this canvas itself wrote a record with `fingerprint` for bubble `bid` into the
@@ -1038,10 +1058,33 @@ impl CanvasView {
         self.bubble_runtime.pending_history_before = Some((bubbles, revision));
     }
 
-    pub(super) fn try_undo_bubbles_history(&mut self) -> bool {
+    /// Runs one undo or redo of the bubble history as the user asked for it: first the hosting
+    /// tab hands over ALL its own still-debounced drafts (`CanvasHooks::flush_bubble_text_drafts`
+    /// with `BubbleDraftScope::All`), then [`Self::try_undo_bubbles_history`] /
+    /// [`Self::try_redo_bubbles_history`] commits every pending edit as its own entry and steps.
+    /// So the step never skips an edit that is not in history yet. `now_s` is the egui time the
+    /// drafts are stamped with. Returns whether an entry was applied.
+    pub(super) fn run_bubble_history_step(&mut self, project: &ProjectData, hooks: &mut dyn CanvasHooks, step: BubbleHistoryStep, now_s: f64) -> bool {
+        hooks.flush_bubble_text_drafts(self, project, BubbleDraftScope::All, now_s);
+        match step {
+            BubbleHistoryStep::Undo => self.try_undo_bubbles_history(project),
+            BubbleHistoryStep::Redo => self.try_redo_bubbles_history(project),
+        }
+    }
+
+    /// Undoes the newest bubble history entry in the model and re-projects the runtime from it.
+    ///
+    /// An edit of this canvas that has not reached the model yet (a queued or debounced upsert)
+    /// is committed FIRST through [`Self::commit_pending_bubble_edits_before_history`], so it
+    /// becomes its own history entry and this undo reverts exactly that edit (redo restores it).
+    /// `project` is the fallback source of a bubble's `extra` for that commit. Returns `true` when
+    /// an entry was undone; `false` without a model, on a poisoned lock, on an empty history or
+    /// when the snapshot could not be applied (logged).
+    pub(super) fn try_undo_bubbles_history(&mut self, project: &ProjectData) -> bool {
         let Some(model) = self.bubble_runtime.bubbles_model.as_ref().map(Arc::clone) else {
             return false;
         };
+        self.commit_pending_bubble_edits_before_history(project);
         let Ok(mut locked) = model.lock() else {
             runtime_log::log_warn(
                 "[canvas::bubble_runtime] failed to lock BubblesModel for undo operation",
@@ -1071,10 +1114,18 @@ impl CanvasView {
         }
     }
 
-    pub(super) fn try_redo_bubbles_history(&mut self) -> bool {
+    /// Redoes the newest undone bubble history entry and re-projects the runtime from it.
+    ///
+    /// A not-yet-committed edit of this canvas is committed first, exactly as for undo: it is a new
+    /// edit, so recording it truncates the redo branch and the redo then finds nothing (`false`)
+    /// while the runtime and the model both keep the edit. Dropping the edit instead (the snapshot
+    /// apply clears every pending queue) would lose typed text silently. Same return contract as
+    /// [`Self::try_undo_bubbles_history`].
+    pub(super) fn try_redo_bubbles_history(&mut self, project: &ProjectData) -> bool {
         let Some(model) = self.bubble_runtime.bubbles_model.as_ref().map(Arc::clone) else {
             return false;
         };
+        self.commit_pending_bubble_edits_before_history(project);
         let Ok(mut locked) = model.lock() else {
             runtime_log::log_warn(
                 "[canvas::bubble_runtime] failed to lock BubblesModel for redo operation",
@@ -1105,7 +1156,50 @@ impl CanvasView {
         }
     }
 
+    /// Writes every edit of this canvas still waiting for the model (queued upserts, debounced text
+    /// upserts, focused bubbles) through the regular model path before a history step, so the step
+    /// never discards it: `apply_bubbles_history_snapshot` clears those queues. The write stages
+    /// its own history `before` (one entry for the batch); the history step's finalize records it.
+    /// A drag gesture in progress does not hold the other bubbles back (unlike the per-frame and
+    /// persistence-point flushes): only the dragged bubble waits.
+    ///
+    /// No file I/O and no saver barrier: the model hands its snapshot to the coalescing bubbles
+    /// saver, which persists whatever state the history step leaves. NOT committed: the dragged
+    /// bubble (the step cancels its gesture) and a bubble whose paste still waits for the
+    /// clipboard; the snapshot apply then resets both from the restored model record, so the
+    /// runtime never keeps an edit that will not be written. A no-op when nothing is pending.
+    fn commit_pending_bubble_edits_before_history(&mut self, project: &ProjectData) {
+        if self.bubble_runtime.pending_upsert.is_empty() && self.bubble_runtime.pending_text_upsert.is_empty() {
+            return;
+        }
+        let debounced: Vec<i64> = self.bubble_runtime.pending_text_upsert.keys().copied().collect();
+        for bid in debounced {
+            self.commit_text_upsert_now(bid);
+        }
+        self.flush_bubble_upserts(project, UpsertFlushScope::HistoryCommit);
+    }
+
+    /// Re-projects the runtime onto `bubbles` (the model state a history step produced, at model
+    /// `revision`): drops every pending queue and gesture, removes bubbles absent from the snapshot
+    /// and upserts every bubble whose fingerprint differs. Callers commit pending edits first
+    /// (`commit_pending_bubble_edits_before_history`); whatever is still queued here is discarded.
     fn apply_bubbles_history_snapshot(&mut self, bubbles: &[Bubble], revision: u64) {
+        // Bubbles whose uncommitted runtime edit is dropped below (queued upsert, debounced text,
+        // dragged, pending paste): forget the model record they reflect, so the loop re-projects
+        // them from the snapshot. Otherwise an unchanged record is skipped and the runtime keeps an
+        // edit no queue will ever write.
+        let runtime = &self.bubble_runtime;
+        let dropped: Vec<i64> = runtime
+            .pending_upsert
+            .iter()
+            .chain(runtime.pending_text_upsert.keys())
+            .copied()
+            .chain(runtime.positional_drag_bubble_ids())
+            .chain(runtime.pending_bubble_paste.map(|paste| paste.bid))
+            .collect();
+        for bid in dropped {
+            self.bubble_runtime.runtime_fingerprints.remove(&bid);
+        }
         self.bubble_runtime.pending_delete.clear();
         self.bubble_runtime.pending_merge = None;
         self.bubble_runtime.pending_translate.clear();
@@ -2176,6 +2270,10 @@ impl CanvasView {
         match scope {
             UpsertFlushScope::Regular => self.is_bubble_locally_locked(bid),
             UpsertFlushScope::Everything => self.bubble_runtime.pending_bubble_paste.is_some_and(|pending| pending.bid == bid),
+            UpsertFlushScope::HistoryCommit => {
+                self.bubble_runtime.pending_bubble_paste.is_some_and(|pending| pending.bid == bid)
+                    || self.bubble_runtime.positional_drag_bubble_ids().any(|dragged| dragged == bid)
+            }
         }
     }
 
@@ -2194,7 +2292,9 @@ impl CanvasView {
         // per frame. The pending ids stay queued; the gesture-end handlers re-insert the dragged id
         // into `pending_upsert`, so the final position is committed on release. Text upserts use
         // their own time-based debounce and do not overlap a drag in practice.
-        if self.bubble_runtime.positional_drag_gesture_active() {
+        // The history commit writes around the drag instead: `upsert_held_back` keeps only the
+        // dragged bubble, since the history step that follows cancels the gesture anyway.
+        if scope != UpsertFlushScope::HistoryCommit && self.bubble_runtime.positional_drag_gesture_active() {
             return;
         }
         let mut pending: Vec<i64> = self.bubble_runtime.pending_upsert.iter().copied().collect();
@@ -2253,7 +2353,7 @@ impl CanvasView {
         // full flush adopts it only when every change up to its own writes was already pulled.
         let adopt_revision = match scope {
             UpsertFlushScope::Regular => true,
-            UpsertFlushScope::Everything => in_sync_before,
+            UpsertFlushScope::Everything | UpsertFlushScope::HistoryCommit => in_sync_before,
         };
         if had_success && adopt_revision {
             self.bubble_runtime.synced_bubbles_revision = locked.revision();
@@ -2678,6 +2778,16 @@ enum UpsertFlushScope {
     Regular,
     /// A persistence point (`flush_all_bubble_edits_now`): only a pending paste waits.
     Everything,
+    /// The commit before an undo / redo (`commit_pending_bubble_edits_before_history`): a pending
+    /// paste and the bubbles a running drag moves wait; a drag does not stop the other writes.
+    HistoryCommit,
+}
+
+/// Which way a user-requested bubble history step goes (`run_bubble_history_step`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BubbleHistoryStep {
+    Undo,
+    Redo,
 }
 
 #[cfg(test)]
@@ -3199,7 +3309,7 @@ pub(super) mod tests {
 
         // Exactly one undoable entry: undo restores the pre-gesture anchor, and a second undo
         // finds nothing (the whole drag collapsed into a single history op).
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&project));
         let undone_u = model
             .lock()
             .expect("lock model")
@@ -3209,10 +3319,10 @@ pub(super) mod tests {
             (undone_u - 0.30).abs() < 1e-4,
             "undo must restore the pre-gesture anchor: {undone_u}"
         );
-        assert!(!canvas.try_undo_bubbles_history());
+        assert!(!canvas.try_undo_bubbles_history(&project));
 
         // Redo returns to the committed final position.
-        assert!(canvas.try_redo_bubbles_history());
+        assert!(canvas.try_redo_bubbles_history(&project));
         let redone_u = model
             .lock()
             .expect("lock model")
@@ -3256,9 +3366,9 @@ pub(super) mod tests {
         assert_eq!(model.lock().expect("lock model").revision(), revision_after);
 
         // One undo entry for the flush: undo restores the empty text, a second undo finds nothing.
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&project));
         assert_eq!(model_text(&model), "");
-        assert!(!canvas.try_undo_bubbles_history());
+        assert!(!canvas.try_undo_bubbles_history(&project));
     }
 
     /// The live text of bubble 1 in the runtime, the state an undo must have reverted.
@@ -3477,7 +3587,7 @@ pub(super) mod tests {
         canvas.flush_bubble_upserts_to_model(&project);
         assert_eq!(model_text(), "typed");
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&project));
         assert_eq!(model_text(), "pulled");
         assert_eq!(runtime_text(&canvas), "pulled");
 
@@ -3496,12 +3606,132 @@ pub(super) mod tests {
         canvas.commit_text_upsert_now(1);
         canvas.flush_bubble_upserts_to_model(&project);
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&project));
         assert_eq!(runtime_text(&canvas), "pulled");
-        assert!(canvas.try_redo_bubbles_history());
+        assert!(canvas.try_redo_bubbles_history(&project));
         assert_eq!(runtime_text(&canvas), "typed");
         assert_eq!(model.lock().expect("lock model").with_bubble(1, |b| b.text.clone()).as_deref(), Some("typed"));
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&project));
+        assert_eq!(runtime_text(&canvas), "pulled");
+    }
+
+    /// An edit still inside its debounce window (focused field, not yet in the model) is committed
+    /// as its own history entry by the undo, which then reverts exactly it; redo brings it back.
+    #[test]
+    fn undo_commits_a_debounced_edit_as_its_own_entry_and_reverts_it() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+        let model_text = || model.lock().expect("lock model").with_bubble(1, |b| b.text.clone()).expect("bubble 1 exists");
+
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "typed".to_string();
+        canvas.schedule_text_upsert(1, 0.0);
+        canvas.bubble_runtime.focused_bubbles.insert(1);
+        assert_eq!(model_text(), "pulled", "the edit is still debounced");
+
+        assert!(canvas.try_undo_bubbles_history(&project), "the committed edit is undoable");
+        assert_eq!(model_text(), "pulled");
+        assert_eq!(runtime_text(&canvas), "pulled");
+        assert!(!canvas.has_pending_bubble_edits(), "nothing left to write back over the undo");
+        assert!(!canvas.try_undo_bubbles_history(&project), "the edit was exactly one entry");
+
+        assert!(canvas.try_redo_bubbles_history(&project));
+        assert_eq!(model_text(), "typed");
+        assert_eq!(runtime_text(&canvas), "typed");
+    }
+
+    /// An undo after an earlier committed edit and a newer debounced one reverts only the newer.
+    #[test]
+    fn undo_with_a_debounced_edit_on_top_of_a_flushed_one_reverts_only_the_debounced_one() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+        let model_text = || model.lock().expect("lock model").with_bubble(1, |b| b.text.clone()).expect("bubble 1 exists");
+
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "first".to_string();
+        canvas.commit_text_upsert_now(1);
+        canvas.flush_bubble_upserts_to_model(&project);
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "second".to_string();
+        canvas.schedule_text_upsert(1, 0.0);
+
+        assert!(canvas.try_undo_bubbles_history(&project));
+        assert_eq!(model_text(), "first");
+        assert_eq!(runtime_text(&canvas), "first");
+        assert!(canvas.try_undo_bubbles_history(&project));
+        assert_eq!(runtime_text(&canvas), "pulled");
+    }
+
+    /// A debounced edit before a redo is a new edit: it is committed, truncates the redo branch,
+    /// and the redo finds nothing while the runtime and the model keep the edit.
+    #[test]
+    fn redo_commits_a_debounced_edit_and_truncates_the_redo_branch() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+        let model_text = || model.lock().expect("lock model").with_bubble(1, |b| b.text.clone()).expect("bubble 1 exists");
+
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "first".to_string();
+        canvas.commit_text_upsert_now(1);
+        canvas.flush_bubble_upserts_to_model(&project);
+        assert!(canvas.try_undo_bubbles_history(&project));
+        assert_eq!(runtime_text(&canvas), "pulled");
+
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "other".to_string();
+        canvas.schedule_text_upsert(1, 0.0);
+        assert!(!canvas.try_redo_bubbles_history(&project), "the new edit abandoned the redoable future");
+        assert_eq!(model_text(), "other");
+        assert_eq!(runtime_text(&canvas), "other");
+        assert!(!canvas.has_pending_bubble_edits());
+        assert!(canvas.try_undo_bubbles_history(&project));
+        assert_eq!(runtime_text(&canvas), "pulled");
+    }
+
+    /// L1: an undo during another bubble's drag still commits the debounced text of bubble 1 as
+    /// its own entry and reverts it; the dragged bubble 2 is the only one held back, and the
+    /// cancelled drag's uncommitted position is reset from the model instead of lingering.
+    #[test]
+    fn an_undo_during_a_drag_commits_the_other_bubbles_and_resets_the_dragged_one() {
+        let project = empty_project();
+        let model = test_model(vec![text_bubble_record(1, 0, 0.30, 0.30, Side::Left), text_bubble_record(2, 0, 0.30, 0.60, Side::Left)]);
+        let mut canvas = CanvasView::default();
+        canvas.set_bubbles_model(Arc::clone(&model));
+        canvas.sync_runtime_from_model_or_project(&project);
+        let model_text = |bid: i64| model.lock().expect("lock model").with_bubble(bid, |b| b.text.clone()).expect("bubble exists");
+        let model_u = |bid: i64| model.lock().expect("lock model").with_bubble(bid, |b| b.img_u).expect("bubble exists");
+
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "typed".to_string();
+        canvas.schedule_text_upsert(1, 0.0);
+        canvas.bubble_runtime.aside_drag_state = Some(AsideDragState {
+            bid: 2,
+            target: super::super::types::AsideDragTarget::BubbleBody,
+            last_pointer_pos: egui::pos2(0.0, 0.0),
+            moved: true,
+        });
+        canvas.move_bubble_anchor_impl(2, 0.70, 0.60, true, true);
+
+        assert!(canvas.try_undo_bubbles_history(&project), "bubble 1's text was committed, then undone");
+        assert_eq!(model_text(1), "");
+        assert_eq!(runtime_text(&canvas), "");
+        assert!((model_u(2) - 0.30).abs() < 1e-4, "the drag never reached the model");
+        let runtime_u = canvas.bubble_runtime.runtime_bubbles[&2].img_u;
+        assert!((runtime_u - 0.30).abs() < 1e-4, "the cancelled drag is reset from the model: {runtime_u}");
+        assert!(canvas.bubble_runtime.aside_drag_state.is_none());
+        assert!(!canvas.has_pending_bubble_edits());
+
+        assert!(canvas.try_redo_bubbles_history(&project));
+        assert_eq!(model_text(1), "typed");
+        assert_eq!(runtime_text(&canvas), "typed");
+    }
+
+    /// Without a pending edit an undo records nothing extra and the model revision moves only by the
+    /// undo's own reset.
+    #[test]
+    fn undo_without_a_pending_edit_is_unchanged() {
+        let (mut canvas, model, project) = canvas_with_one_bubble("pulled");
+        let revision = model.lock().expect("lock model").revision();
+        assert!(!canvas.try_undo_bubbles_history(&project), "a fresh canvas has nothing to undo");
+        assert_eq!(model.lock().expect("lock model").revision(), revision, "nothing pending: nothing written");
+
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "typed".to_string();
+        canvas.commit_text_upsert_now(1);
+        canvas.flush_bubble_upserts_to_model(&project);
+        let after_flush = model.lock().expect("lock model").revision();
+        assert!(canvas.try_undo_bubbles_history(&project));
+        assert_eq!(model.lock().expect("lock model").revision(), after_flush + 1, "only the undo's reset writes the model");
         assert_eq!(runtime_text(&canvas), "pulled");
     }
 
@@ -3520,10 +3750,10 @@ pub(super) mod tests {
         assert!(canvas.paste_copied_whole_bubble_into_bid(&project, 1, 0.0));
         assert_eq!(model.lock().expect("lock model").with_bubble(1, |b| b.text.clone()).as_deref(), Some("pasted"));
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&project));
         assert_eq!(runtime_text(&canvas), "pulled");
         assert_eq!(canvas.bubble_runtime.runtime_bubbles[&1].original_text, "");
-        assert!(canvas.try_redo_bubbles_history());
+        assert!(canvas.try_redo_bubbles_history(&project));
         assert_eq!(runtime_text(&canvas), "pasted");
         assert_eq!(canvas.bubble_runtime.runtime_bubbles[&1].original_text, "pasted original");
     }
@@ -3531,14 +3761,14 @@ pub(super) mod tests {
     /// A machine translation result writes the model directly: undo reaches the runtime as well.
     #[test]
     fn undo_of_a_machine_translation_result_reaches_the_runtime() {
-        let (mut canvas, _model, _project) = canvas_with_one_bubble("pulled");
+        let (mut canvas, _model, project) = canvas_with_one_bubble("pulled");
 
         assert!(canvas.apply_machine_translation_result(1, "translated".to_string()));
         assert_eq!(runtime_text(&canvas), "translated");
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&project));
         assert_eq!(runtime_text(&canvas), "pulled");
-        assert!(canvas.try_redo_bubbles_history());
+        assert!(canvas.try_redo_bubbles_history(&project));
         assert_eq!(runtime_text(&canvas), "translated");
     }
 
@@ -3607,9 +3837,9 @@ pub(super) mod tests {
         assert_eq!(left.bubble_runtime.runtime_bubbles[&1].text, "newer", "the left canvas shows the newest text on return");
 
         // At most one undo entry per canvas flush: the active canvas undoes its one write.
-        assert!(active.try_undo_bubbles_history());
+        assert!(active.try_undo_bubbles_history(&project));
         assert_eq!(model_text(), "older");
-        assert!(!active.try_undo_bubbles_history());
+        assert!(!active.try_undo_bubbles_history(&project));
     }
 
     /// `has_pending_bubble_edits` sees a queued or debounced edit until a flush wrote it, sees a
@@ -3924,11 +4154,11 @@ pub(super) mod tests {
 
         // Exactly two mutations are undoable, restored in reverse order; the earlier no-op
         // captures added nothing.
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&project));
         assert!((anchor(&model) - 0.60).abs() < 1e-4);
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&project));
         assert!((anchor(&model) - 0.40).abs() < 1e-4);
-        assert!(!canvas.try_undo_bubbles_history());
+        assert!(!canvas.try_undo_bubbles_history(&project));
     }
 
     #[test]

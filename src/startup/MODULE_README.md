@@ -102,7 +102,13 @@ the prefix their mode needs, see "Run modes"):
    it owns the log, and the worker's stderr reaches it through the client's drain thread. Every
    other service mode appends to the current `last.log` without rotating and leaves the memory
    log closed, so a service run never pushes the previous session's logs into `previous`; only
-   the main run rotates both).
+   the main run rotates both). Every file log of the process belongs to its log slot
+   (`ms_log::log_slot`, an OS lock held for the process lifetime): the first process on a data
+   directory owns `last.log` & co., a concurrent one writes `last.2.log` & co. and rotates or
+   appends only those; with every slot held the process runs without file logs (stderr line).
+   `--continue-update` (spawned by the old process while it exits on unix) first waits up to
+   10 s for slot 1 (`take_main_log_slot_for_continued_update`, before any window), so the
+   updated session keeps the main names; past the wait it logs into the next free slot.
 2. Usage error (`decide`'s first rule, reported by `exit_with_usage_error`): before any other
    action, because several service flags act on an installed copy immediately.
    `--ignore-installed` with a flag that manages an installed copy (`args::INSTALLED_COPY_FLAGS` — visible `--update` and the hidden
@@ -117,7 +123,8 @@ the prefix their mode needs, see "Run modes"):
    (`ms_os_integration::windows::elevation::run_elevated_helper`) runs and exits with its code
    before any other side effect; off Windows the pair exits 2 with an "unsupported" diagnostic.
 4. Stale scratch sweep (worker); Linux desktop entry (worker, not under `--ignore-installed`);
-   IPC studio version; isolated backend socket name under `--ignore-installed`; trace init.
+   IPC studio version; isolated backend socket name under `--ignore-installed`; trace init
+   (`--trace`; rotated in the main run, appended in a service run, per `startup_logging`).
    Step 4 is `init_minimal`.
 5. Windows service flags: Start Menu shortcut, `--uninstall` (and its elevated continuation,
    which keeps the normal log init: its parent is not writing the same `last.log` in the common

@@ -25,7 +25,8 @@ Key functions:
 - ThumbRuntime::request_model_clean_thumb() / model_clean_thumb(): revision-keyed,
   stale-while-revalidate thumbnails of the model's clean overlays.
 - ThumbRuntime::poll(): drains worker events, uploads textures, returns layer scans.
-- scan_layer_counts(): merges saved/unsaved `layers.json` into per-page layer counts.
+- scan_layer_counts(): merges saved/unsaved `layers.json` into per-page layer counts
+  (`tree` plus the `surfaces` side table: transformation layers count as layers).
 
 Notes:
 The worker mirrors the thumbnail thread of `src/tabs/characters.rs`. Cache key
@@ -1219,7 +1220,9 @@ fn thumbnail_dimensions(width: u32, height: u32, long_side_px: u32) -> Option<(u
 }
 
 /// Reads the saved and unsaved `layers.json` manifests and returns the layer
-/// count (`tree.len()`) per page index. Unsaved page entries override saved ones
+/// count per page index: `tree.len()` plus the page's transformation layers (the schema v5
+/// `surfaces` side table), because the page manager counts a transformation layer as a layer and
+/// the in-memory count (`crate::resident_layer_counts`) sees each one as a doc node. Unsaved page entries override saved ones
 /// (page-granular staging, matching how the layer loader resolves pages). A
 /// missing manifest contributes nothing; a corrupt one is logged and skipped.
 fn scan_layer_counts(saved_manifest: &Path, unsaved_manifest: &Path) -> HashMap<usize, usize> {
@@ -1229,7 +1232,8 @@ fn scan_layer_counts(saved_manifest: &Path, unsaved_manifest: &Path) -> HashMap<
             Ok(Some(manifest)) => {
                 for page in &manifest.pages {
                     // Later (unsaved) entries replace earlier (saved) ones per page.
-                    counts.insert(page.img_idx, page.tree.len());
+                    // A surface record is one doc node on load (inert ones included).
+                    counts.insert(page.img_idx, page.tree.len() + page.surfaces.len());
                 }
             }
             Ok(None) => {}
@@ -1387,6 +1391,52 @@ mod tests {
         // alpha must not be flattened to opaque.
         assert!(decoded.rgba[3] < 255);
         assert!(downscale_rgba(&RgbaImage::new(0, 0), THUMB_LONG_SIDE_PX).is_err());
+    }
+
+    /// A page with N ordinary layers and M transformation layers counts N+M both from disk
+    /// (`scan_layer_counts`, `tree` + `surfaces`) and once resident (`resident_layer_counts`,
+    /// every doc node), so the card's count does not jump when the page loads. One surface is
+    /// inert (unknown mapping kind): it is still a node on load, so it still counts.
+    #[test]
+    fn transformation_layers_count_on_disk_and_in_memory_alike() {
+        let dir = scratch_dir("layer_count_surfaces");
+        let saved = dir.join("saved");
+        let unsaved = dir.join("unsaved");
+        std::fs::create_dir_all(&saved).expect("create saved dir");
+        for uid in ["r1", "r2"] {
+            let file = saved.join(ms_models::layer_model::persist::base_file_name(0, uid));
+            RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(&file).expect("write raster png");
+        }
+        let raster = |uid: &str, z: u32| {
+            format!(
+                r#"{{"uid":"{uid}","name":"{uid}","kind":"raster","z":{z},"visible":true,"opacity":1.0,"transform":{{"cx":2.0,"cy":2.0,"rotation":0.0,"scale":1.0}},"base_file":"{}","image_size":[4,4]}}"#,
+                ms_models::layer_model::persist::base_file_name(0, uid)
+            )
+        };
+        let surface = |uid: &str, z: u32, mapping: &str| {
+            format!(
+                r#"{{"uid":"{uid}","name":"{uid}","z":{z},"visible":true,"outline_px":[[0.0,0.0],[100.0,0.0],[100.0,100.0],[0.0,100.0]],"mapping":{mapping},"transform_kind":"raster"}}"#
+            )
+        };
+        let homography = r#"{"kind":"homography","quad_px":[[0.0,0.0],[100.0,0.0],[100.0,100.0],[0.0,100.0]],"uv_size":[100.0,100.0]}"#;
+        let manifest = format!(
+            r#"{{"schema_version":5,"pages":[{{"img_idx":0,"tree":[{},{}],"surfaces":[{},{},{}]}}]}}"#,
+            raster("r1", 0),
+            raster("r2", 1),
+            surface("s1", 2, homography),
+            surface("s2", 3, homography),
+            surface("s3", 4, r#"{"kind":"cylinder","radius":3.0}"#)
+        );
+        std::fs::write(saved.join(crate::LAYERS_MANIFEST_FILE), manifest).expect("write layers manifest");
+
+        let on_disk = scan_layer_counts(&saved.join(crate::LAYERS_MANIFEST_FILE), &unsaved.join(crate::LAYERS_MANIFEST_FILE));
+        assert_eq!(on_disk.get(&0), Some(&5), "2 layers + 3 transformation layers on disk");
+
+        let payload = ms_models::layer_model::layer_doc::LayerDoc::decode_page_payload(0, &saved, None, None, &HashMap::from([(0, [400, 400])])).expect("decode page");
+        let mut doc = ms_models::layer_model::layer_doc::LayerDoc::new();
+        doc.insert_decoded_page(0, payload);
+        assert_eq!(crate::resident_layer_counts(&doc).get(&0), Some(&5), "the resident count agrees");
+        std::fs::remove_dir_all(&dir).expect("remove scratch dir");
     }
 
     /// Scratch directory unique to this test process and `name`.

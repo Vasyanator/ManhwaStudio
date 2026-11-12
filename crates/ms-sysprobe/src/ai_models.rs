@@ -209,13 +209,13 @@ pub struct PaddleOcrModelPaths {
 /// returns their resolved on-disk paths.
 ///
 /// `model_key` is a PaddleOCR language key (see `registry::PADDLE_LANGUAGES` / the alias
-/// map in `paddle_language_spec`); unknown keys resolve to the default language
-/// rather than failing.
+/// map in `paddle_language_spec`).
 ///
 /// # Errors
-/// [`ModelEnsureError`]; worker thread only (may download).
+/// [`ModelEnsureError`]; worker thread only (may download). An unknown `model_key` is
+/// `Failed` naming it (logged), before anything is fetched.
 pub fn ensure_paddle_ocr_full(models_root: &Path, model_key: &str, ctx: &mut EnsureCtx<'_>) -> Result<PaddleOcrModelPaths, ModelEnsureError> {
-    let spec = paddle_language_spec(model_key);
+    let spec = paddle_language_spec(model_key).map_err(UnknownModelKey::into_ensure_error)?;
     ensure_main_repo_entry(models_root, spec.entry, ctx)?;
     Ok(PaddleOcrModelPaths {
         det: models_root.join(registry::PADDLE_DET_ONNX),
@@ -290,13 +290,14 @@ pub fn ensure_lama_mpe(models_root: &Path, ctx: &mut EnsureCtx<'_>) -> Result<Pa
     Ok(models_root.join(registry::LAMA_MPE_REMOTE))
 }
 
-/// Ensures the LaMa-v2 config plus the checkpoint `model_file_name` (unknown names map to the
-/// default checkpoint) and returns the checkpoint path.
+/// Ensures the LaMa-v2 config plus the checkpoint `model_file_name` and returns the checkpoint
+/// path.
 ///
 /// # Errors
-/// [`ModelEnsureError`]; worker thread only (may download).
+/// [`ModelEnsureError`]; worker thread only (may download). A name that is not a LaMa-v2
+/// checkpoint is `Failed` naming it (logged), before anything is fetched.
 pub fn ensure_lama_model(models_root: &Path, model_file_name: &str, ctx: &mut EnsureCtx<'_>) -> Result<PathBuf, ModelEnsureError> {
-    let (entry, remote) = canonical_lama_checkpoint(model_file_name);
+    let (entry, remote) = canonical_lama_checkpoint(model_file_name).map_err(UnknownModelKey::into_ensure_error)?;
     ensure_main_repo_entry(models_root, entry, ctx)?;
     Ok(models_root.join(remote))
 }
@@ -905,11 +906,72 @@ fn is_nonempty_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn paddle_language_spec(model_key: &str) -> PaddleLanguageSpec {
+/// A persisted model key that no mapping of this resolver knows: refused, never replaced by a
+/// default (`CLAUDE.md` §14), so a run cannot silently use a model the user did not choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnknownModelKey {
+    /// A PaddleOCR language key outside `PADDLE_LANGUAGES` and its aliases.
+    PaddleLanguage(String),
+    /// A LaMa-v2 checkpoint file name outside the main repository's checkpoints.
+    LamaCheckpoint(String),
+}
+
+impl UnknownModelKey {
+    /// Logs the refusal and turns it into the localized ensure failure naming the bad value.
+    fn into_ensure_error(self) -> ModelEnsureError {
+        match self {
+            Self::PaddleLanguage(value) => {
+                ms_log::runtime_log::log_error(format!("[ai-models] refused unknown PaddleOCR language key: key={value:?} (known: the PaddleOCR language table and its legacy aliases)"));
+                ModelEnsureError::Failed(tf!("ai_models.unknown_paddle_language_error", key = value))
+            }
+            Self::LamaCheckpoint(value) => {
+                ms_log::runtime_log::log_error(format!("[ai-models] refused unknown LaMa-v2 checkpoint name: name={value:?} (known: best.ckpt, lama_large_512px.ckpt, anime-manga-big-lama.pt, 1anime-manga-big-lama.pt)"));
+                ModelEnsureError::Failed(tf!("ai_models.unknown_lama_checkpoint_error", name = value))
+            }
+        }
+    }
+}
+
+/// The canonical PaddleOCR language key (`PADDLE_LANGUAGES`) that a persisted key selects: the
+/// key itself, or an alias some earlier build stored (the PaddleOCR model names of the first 3.x
+/// builds, the bare language codes of the 3.x panel's normalizer and of the 2.x panel). Case and
+/// surrounding whitespace are ignored. `None` for any other key: callers keep such a value and
+/// refuse to run it, never substitute a default (`CLAUDE.md` §14).
+///
+/// The one alias table: the OCR panel normalizes its selection through this, and
+/// [`ensure_paddle_ocr_full`] resolves through it.
+#[must_use]
+pub fn canonical_paddle_language_key(model_key: &str) -> Option<&'static str> {
     let canonical = match model_key.trim().to_ascii_lowercase().as_str() {
+        // Model names that no longer have a recognizer of their own.
         "japan_v5" | "chinese_cht_v5" => "chinese_v5",
         "cyrillic_v3" => "eslav_v5",
         "devanagari_v3" => "hindi_v3",
+        // Bare language codes of older panels (3.x normalizer, 2.x language list).
+        "korean" | "ko" => "korean_v5",
+        "ch" | "japan" | "chinese_cht" => "chinese_v5",
+        "en" => "english_v5",
+        "latin" => "latin_v5",
+        "eslav" => "eslav_v5",
+        "thai" | "th" => "thai_v5",
+        "greek" | "el" => "greek_v5",
+        "arabic" => "arabic_v3",
+        "hindi" => "hindi_v3",
+        "telugu" | "te" => "telugu_v3",
+        "tamil" | "ta" => "tamil_v3",
+        // Per-language codes of the 2.x panel (`paddle.langs`), each mapped to the recognizer of
+        // its script by PaddleOCR's own grouping: `paddleocr/_utils/langs.py` (`LATIN_LANGS`,
+        // `ARABIC_LANGS`, `ESLAV_LANGS`, `CYRILLIC_LANGS`, `DEVANAGARI_LANGS`) as used by
+        // `paddleocr/_pipelines/ocr.py` `_get_ocr_model_names`, PaddleOCR commit
+        // `dab3fe35379033fdcb2d0e9572fac0b36c9a9ebf`. `ku` is in both the Latin and the Arabic
+        // group; PaddleOCR tests Latin first, and so does this table. The Cyrillic group has no
+        // recognizer of its own here and follows the `cyrillic_v3` alias above. `ka` (Georgian)
+        // has no recognizer at all and stays unknown.
+        "af" | "az" | "bs" | "cs" | "cy" | "da" | "de" | "es" | "et" | "fr" | "french" | "ga" | "german" | "hr" | "hu" | "id" | "is" | "it" | "ku" | "la" | "lt" | "lv" | "mi" | "ms" | "mt" | "nl" | "no" | "oc" | "pi" | "pl" | "pt" | "ro" | "rs_latin" | "sk" | "sl" | "sq" | "sv" | "sw" | "tl" | "tr" | "uz" | "vi" => "latin_v5",
+        "ar" | "fa" | "ug" | "ur" => "arabic_v3",
+        "ru" | "be" | "uk" => "eslav_v5",
+        "rs_cyrillic" | "bg" | "mn" | "abq" | "ady" | "kbd" | "ava" | "dar" | "inh" | "che" | "lbe" | "lez" | "tab" => "eslav_v5",
+        "hi" | "mr" | "ne" | "bh" | "mai" | "ang" | "bho" | "mah" | "sck" | "new" | "gom" | "sa" | "bgc" => "hindi_v3",
         "english_v5" => "english_v5",
         "latin_v5" => "latin_v5",
         "eslav_v5" => "eslav_v5",
@@ -921,35 +983,124 @@ fn paddle_language_spec(model_key: &str) -> PaddleLanguageSpec {
         "hindi_v3" => "hindi_v3",
         "telugu_v3" => "telugu_v3",
         "tamil_v3" => "tamil_v3",
-        _ => "korean_v5",
+        _ => return None,
     };
-    PADDLE_LANGUAGES
-        .iter()
-        .copied()
-        .find(|spec| spec.key == canonical)
-        .unwrap_or(PADDLE_LANGUAGES[0])
+    PADDLE_LANGUAGES.iter().find(|spec| spec.key == canonical).map(|spec| spec.key)
+}
+
+/// The Paddle language a persisted key selects (see [`canonical_paddle_language_key`]).
+///
+/// # Errors
+/// [`UnknownModelKey::PaddleLanguage`] for a key outside the table and its aliases; nothing is
+/// defaulted.
+fn paddle_language_spec(model_key: &str) -> Result<PaddleLanguageSpec, UnknownModelKey> {
+    canonical_paddle_language_key(model_key)
+        .and_then(|canonical| PADDLE_LANGUAGES.iter().copied().find(|spec| spec.key == canonical))
+        .ok_or_else(|| UnknownModelKey::PaddleLanguage(model_key.to_string()))
 }
 
 /// The registry entry and the repository path of the LaMa-v2 checkpoint named
-/// `model_file_name`; an unknown name selects the default checkpoint.
-fn canonical_lama_checkpoint(model_file_name: &str) -> (&'static MainRepoEntry, &'static str) {
+/// `model_file_name` (surrounding whitespace ignored).
+///
+/// # Errors
+/// [`UnknownModelKey::LamaCheckpoint`] for a name that is not one of the four checkpoints;
+/// nothing is defaulted.
+fn canonical_lama_checkpoint(model_file_name: &str) -> Result<(&'static MainRepoEntry, &'static str), UnknownModelKey> {
     match model_file_name.trim() {
-        "best.ckpt" => (&registry::LAMA_BEST, registry::LAMA_BEST_REMOTE),
-        "lama_large_512px.ckpt" => (&registry::LAMA_LARGE_512PX, registry::LAMA_LARGE_512PX_REMOTE),
-        "1anime-manga-big-lama.pt" => (&registry::LAMA_1ANIME_MANGA_BIG, registry::LAMA_1ANIME_MANGA_BIG_REMOTE),
-        _ => (&registry::LAMA_ANIME_MANGA_BIG, registry::LAMA_ANIME_MANGA_BIG_REMOTE),
+        "best.ckpt" => Ok((&registry::LAMA_BEST, registry::LAMA_BEST_REMOTE)),
+        "lama_large_512px.ckpt" => Ok((&registry::LAMA_LARGE_512PX, registry::LAMA_LARGE_512PX_REMOTE)),
+        "anime-manga-big-lama.pt" => Ok((&registry::LAMA_ANIME_MANGA_BIG, registry::LAMA_ANIME_MANGA_BIG_REMOTE)),
+        "1anime-manga-big-lama.pt" => Ok((&registry::LAMA_1ANIME_MANGA_BIG, registry::LAMA_1ANIME_MANGA_BIG_REMOTE)),
+        _ => Err(UnknownModelKey::LamaCheckpoint(model_file_name.to_string())),
     }
+}
+
+/// Test-only: takes the process-wide locale lock and installs the embedded English catalog, for a
+/// test that asserts on `tf!` text. Nothing else in this crate's test binary installs a catalog, so
+/// without it `tf!` answers the bare key and an interpolated value never appears.
+#[cfg(test)]
+pub(crate) fn english_locale_for_test() -> std::sync::MutexGuard<'static, ()> {
+    let guard = ms_config::locale_store::GLOBAL_LOCALE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let tag = ms_i18n::LocaleTag::parse("en").unwrap_or_else(|err| panic!("the `en` tag parses: {err:?}"));
+    ms_i18n::set_locale(&tag).unwrap_or_else(|err| panic!("the embedded English catalog installs: {err:?}"));
+    guard
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MangaOcrOnnxModel, manga_ocr_model_from_key, paddle_language_spec};
+    use super::{MangaOcrOnnxModel, ModelEnsureError, PADDLE_LANGUAGES, UnknownModelKey, canonical_lama_checkpoint, manga_ocr_model_from_key, paddle_language_spec, registry};
 
     #[test]
     fn paddle_aliases_map_to_local_dirs() {
-        assert_eq!(paddle_language_spec("cyrillic_v3").key, "eslav_v5");
-        assert_eq!(paddle_language_spec("devanagari_v3").dir_name, "hindi");
-        assert_eq!(paddle_language_spec("unknown").dir_name, "korean");
+        assert_eq!(paddle_language_spec("cyrillic_v3").map(|spec| spec.key), Ok("eslav_v5"));
+        assert_eq!(paddle_language_spec("devanagari_v3").map(|spec| spec.dir_name), Ok("hindi"));
+        assert_eq!(paddle_language_spec(" Korean ").map(|spec| spec.key), Ok("korean_v5"));
+        assert_eq!(paddle_language_spec("chinese_cht").map(|spec| spec.key), Ok("chinese_v5"));
+        assert_eq!(paddle_language_spec("te").map(|spec| spec.key), Ok("telugu_v3"));
+    }
+
+    #[test]
+    fn the_public_alias_table_answers_canonical_keys_or_none() {
+        assert_eq!(super::canonical_paddle_language_key(" JAPAN_v5 "), Some("chinese_v5"));
+        assert_eq!(super::canonical_paddle_language_key("en"), Some("english_v5"));
+        assert_eq!(super::canonical_paddle_language_key("klingon"), None);
+    }
+
+    /// A sample of the 2.x per-language codes, one or more per PaddleOCR script group.
+    #[test]
+    fn legacy_2x_language_codes_map_to_the_recognizer_of_their_script() {
+        for (code, expected) in [
+            ("fr", Some("latin_v5")),
+            ("german", Some("latin_v5")),
+            ("rs_latin", Some("latin_v5")),
+            ("ku", Some("latin_v5")),
+            ("vi", Some("latin_v5")),
+            ("fa", Some("arabic_v3")),
+            ("ur", Some("arabic_v3")),
+            ("ru", Some("eslav_v5")),
+            ("uk", Some("eslav_v5")),
+            ("bg", Some("eslav_v5")),
+            ("rs_cyrillic", Some("eslav_v5")),
+            ("mr", Some("hindi_v3")),
+            ("sa", Some("hindi_v3")),
+            ("ka", None),
+        ] {
+            assert_eq!(super::canonical_paddle_language_key(code), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn every_paddle_language_key_maps_to_itself() {
+        for spec in &PADDLE_LANGUAGES {
+            assert_eq!(paddle_language_spec(spec.key).map(|found| found.key), Ok(spec.key));
+        }
+    }
+
+    #[test]
+    fn unknown_paddle_language_is_refused_naming_the_value() {
+        assert_eq!(paddle_language_spec("unknown"), Err(UnknownModelKey::PaddleLanguage("unknown".to_string())));
+        assert_eq!(paddle_language_spec(""), Err(UnknownModelKey::PaddleLanguage(String::new())));
+        // `ka` (Georgian) was listed by the 2.x panel but never had a recognizer.
+        assert!(paddle_language_spec("ka").is_err());
+        let _locale = super::english_locale_for_test();
+        let ModelEnsureError::Failed(text) = UnknownModelKey::PaddleLanguage("klingon".to_string()).into_ensure_error() else {
+            panic!("an unknown key must be a failure, not a cancel");
+        };
+        assert!(text.contains("klingon"), "the message must name the bad value: {text}");
+    }
+
+    #[test]
+    fn lama_checkpoints_map_and_unknown_names_are_refused() {
+        assert_eq!(canonical_lama_checkpoint(" best.ckpt ").map(|(_, remote)| remote), Ok(registry::LAMA_BEST_REMOTE));
+        assert_eq!(canonical_lama_checkpoint("anime-manga-big-lama.pt").map(|(_, remote)| remote), Ok(registry::LAMA_ANIME_MANGA_BIG_REMOTE));
+        assert_eq!(canonical_lama_checkpoint("1anime-manga-big-lama.pt").map(|(_, remote)| remote), Ok(registry::LAMA_1ANIME_MANGA_BIG_REMOTE));
+        assert_eq!(canonical_lama_checkpoint("lama_large_512px.ckpt").map(|(_, remote)| remote), Ok(registry::LAMA_LARGE_512PX_REMOTE));
+        assert_eq!(canonical_lama_checkpoint("big-lama.pt").map(|_| ()), Err(UnknownModelKey::LamaCheckpoint("big-lama.pt".to_string())));
+        let _locale = super::english_locale_for_test();
+        let ModelEnsureError::Failed(text) = UnknownModelKey::LamaCheckpoint("big-lama.pt".to_string()).into_ensure_error() else {
+            panic!("an unknown name must be a failure, not a cancel");
+        };
+        assert!(text.contains("big-lama.pt"), "the message must name the bad value: {text}");
     }
 
     #[test]

@@ -9,6 +9,8 @@ of the model manager are both this `install`.
 Key items:
 - `install()` + `Waifu2xInstallProgress` / `Waifu2xInstallError`.
 - `delete()`: the generation and the download staging.
+- `remove_legacy_leftovers()`: what builds before the generation layout left in the root
+  (`LEGACY_ROOT_ARCHIVES`, `LEGACY_TEMP_DIR`), run by every `install`.
 
 Notes:
 - The archive goes through `ms_download::fetch_verified` against the pinned size and sha256 (retry
@@ -17,13 +19,17 @@ Notes:
   older generations go only after the switch. A `.part` survives a failure or cancel; a stale
   `.staging/` is deleted.
 - One busy key per root serializes `install` and `delete`.
+- Legacy leftovers: only the exact names `Lin.zip`, `Win.zip` (regular files) and `temp_images`
+  (a directory) directly in the root, never through a link (the root or the entry being a link
+  leaves it in place, logged). This platform's archive at the pinned size is hashed: a match is
+  adopted as the download (moved into `.download/`), anything else is deleted.
 - `DeleteError::Busy` comes back at once; `install` waits instead, because an implicit install is
   answered just as well by the install that holds the key.
 - Worker threads only.
 */
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,6 +37,7 @@ use ms_download::busy::{BusyGuard, dest_key};
 use ms_download::resumable::{RangeFetcher, ResumableFetch, RetryPolicy, StreamEvent, UreqFetcher};
 use ms_download::{DownloadError, Expected, FileEvent, FileRequest, fetch_verified};
 use ms_platform::Unavailable;
+use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
@@ -44,6 +51,14 @@ const LOG_TAG: &str = "[waifu2x-package]";
 /// The download staging directory under the root: the archive's `.part`, its identity sidecar and
 /// the verified archive until it is unpacked. Owned by the package alone.
 const STAGING_DIR: &str = ".download";
+
+/// Package archives that builds before the generation layout left directly in the root (the
+/// pinned archive names of the Linux and Windows packages).
+const LEGACY_ROOT_ARCHIVES: [&str; 2] = ["Lin.zip", "Win.zip"];
+
+/// The image scratch folder of the former Python upscaler, directly in the root. Nothing reads it
+/// any more.
+const LEGACY_TEMP_DIR: &str = "temp_images";
 
 /// One step of an [`install`], in order of appearance. `Downloading` with `total` 0 means the
 /// transfer has not reported a size yet.
@@ -109,7 +124,9 @@ fn busy_key(root: &Path) -> String {
 
 /// Makes this platform's package the active generation under `root`. An active generation of this
 /// pin is kept without a request; another install of the same root is waited for first (`cancel`
-/// ends the wait). Bumps `store_revision` after a publish. Blocking, worker threads only.
+/// ends the wait). Legacy leftovers of the root are removed first ([`remove_legacy_leftovers`]; a
+/// pinned archive among them is adopted instead of downloaded). Bumps `store_revision` after a
+/// publish or a removal. Blocking, worker threads only.
 ///
 /// # Errors
 /// [`Waifu2xInstallError`], `Unavailable` before anything is touched.
@@ -123,9 +140,16 @@ pub fn install(root: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(Waifu2
 pub(super) fn install_with(fetcher: &dyn RangeFetcher, retry: &RetryPolicy<'_>, package: &Waifu2xPackage, root: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(Waifu2xInstallProgress)) -> Result<(), Waifu2xInstallError> {
     let download_error = |source| Waifu2xInstallError::Download { url: package.url, source };
     let _guard = BusyGuard::acquire_waiting(&busy_key(root), cancel, retry, &mut || progress(Waifu2xInstallProgress::Downloading { done: 0, total: 0 })).map_err(download_error)?;
-    if probe_package(root, package).is_available() {
+    let available = probe_package(root, package).is_available();
+    let cleaned = remove_legacy_leftovers(root, package, !available, cancel, progress)?;
+    if available {
+        if cleaned {
+            store_revision::bump();
+        }
         return Ok(());
     }
+    // An adopted archive sits at the download destination now: `fetch_verified` keeps it without a
+    // request (hashing it once more) and drops a stale `.part` of it.
     let archive_path = download_package(fetcher, retry, cancel, package, root, progress)?;
     extract_package(&archive_path, root, &generation_name(package), cancel, progress)?;
     if let Err(err) = fs::remove_file(&archive_path) {
@@ -133,6 +157,123 @@ pub(super) fn install_with(fetcher: &dyn RangeFetcher, retry: &RetryPolicy<'_>, 
     }
     store_revision::bump();
     Ok(())
+}
+
+/// Removes the legacy leftovers ([`LEGACY_ROOT_ARCHIVES`], [`LEGACY_TEMP_DIR`]) directly in `root`,
+/// and returns whether anything changed on disk.
+///
+/// This platform's archive with exactly the pinned size is hashed first: when `adopt` is set and it
+/// matches the pin it is moved to `<root>/.download/<archive>` (the download destination) instead of
+/// being deleted; otherwise it is deleted like the others. An entry is left in place, with a logged
+/// warning, when the root or the entry is a link or reparse point
+/// (`external::refuse_symlinked_store`, the rule every store delete uses), when its kind is not the
+/// expected one (an archive that is not a regular file, a `temp_images` that is not a directory),
+/// when it cannot be read for hashing, or when its removal fails: none of that blocks the install.
+///
+/// # Errors
+/// Only [`Waifu2xInstallError::Cancelled`], when `cancel` is set while hashing.
+pub(super) fn remove_legacy_leftovers(root: &Path, package: &Waifu2xPackage, adopt: bool, cancel: &AtomicBool, progress: &mut dyn FnMut(Waifu2xInstallProgress)) -> Result<bool, Waifu2xInstallError> {
+    let mut changed = false;
+    for name in LEGACY_ROOT_ARCHIVES.iter().copied().chain(std::iter::once(LEGACY_TEMP_DIR)) {
+        let path = root.join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                ms_log::runtime_log::log_warn(format!("{LOG_TAG} cannot inspect the legacy waifu2x leftover '{}', left in place: {error}", path.display()));
+                continue;
+            }
+        };
+        if let Err(error) = refuse_symlinked_store(root, Path::new(name)) {
+            ms_log::runtime_log::log_warn(format!("{LOG_TAG} legacy waifu2x leftover '{}' left in place: {error}", path.display()));
+            continue;
+        }
+        let removed = if name == LEGACY_TEMP_DIR {
+            if !metadata.is_dir() {
+                ms_log::runtime_log::log_warn(format!("{LOG_TAG} '{}' is not a directory; not a legacy leftover, left in place", path.display()));
+                continue;
+            }
+            fs::remove_dir_all(&path)
+        } else {
+            if !metadata.is_file() {
+                ms_log::runtime_log::log_warn(format!("{LOG_TAG} '{}' is not a regular file; not a legacy leftover, left in place", path.display()));
+                continue;
+            }
+            if name == package.archive && metadata.len() == package.size {
+                match check_against_pin(&path, package, cancel, progress)? {
+                    PinCheck::Matches if adopt => {
+                        let download_dir = root.join(STAGING_DIR);
+                        let target = download_dir.join(package.archive);
+                        match fs::create_dir_all(&download_dir).and_then(|()| fs::rename(&path, &target)) {
+                            Ok(()) => {
+                                changed = true;
+                                ms_log::runtime_log::log_info(format!("{LOG_TAG} adopted the legacy waifu2x archive '{}' as '{}' (matches the pin)", path.display(), target.display()));
+                            }
+                            Err(error) => ms_log::runtime_log::log_warn(format!("{LOG_TAG} failed to adopt the legacy waifu2x archive '{}' as '{}', it will be downloaded: {error}", path.display(), target.display())),
+                        }
+                        continue;
+                    }
+                    PinCheck::Matches => {}
+                    PinCheck::Differs => ms_log::runtime_log::log_info(format!("{LOG_TAG} the legacy waifu2x archive '{}' does not match the pin; removing it", path.display())),
+                    PinCheck::Unreadable(error) => {
+                        ms_log::runtime_log::log_warn(format!("{LOG_TAG} cannot hash the legacy waifu2x archive '{}', left in place: {error}", path.display()));
+                        continue;
+                    }
+                }
+            }
+            fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => {
+                changed = true;
+                ms_log::runtime_log::log_info(format!("{LOG_TAG} removed the legacy waifu2x leftover '{}'", path.display()));
+            }
+            Err(error) => ms_log::runtime_log::log_warn(format!("{LOG_TAG} failed to remove the legacy waifu2x leftover '{}': {error}", path.display())),
+        }
+    }
+    Ok(changed)
+}
+
+/// What [`check_against_pin`] found.
+enum PinCheck {
+    /// The file hashes to the package's sha256.
+    Matches,
+    /// It hashes to something else.
+    Differs,
+    /// It could not be opened or read.
+    Unreadable(io::Error),
+}
+
+/// Hashes the file at `path` and compares it with `package.sha256`, reporting `Verifying` progress
+/// against `package.size` (the caller checked the length).
+///
+/// # Errors
+/// [`Waifu2xInstallError::Cancelled`] when `cancel` is set (checked per read).
+fn check_against_pin(path: &Path, package: &Waifu2xPackage, cancel: &AtomicBool, progress: &mut dyn FnMut(Waifu2xInstallProgress)) -> Result<PinCheck, Waifu2xInstallError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => return Ok(PinCheck::Unreadable(error)),
+    };
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 128 * 1024];
+    let mut done: u64 = 0;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Waifu2xInstallError::Cancelled);
+        }
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Ok(PinCheck::Unreadable(error)),
+        };
+        // `read <= buffer.len()` by the `Read` contract, so the slice is always present.
+        hasher.update(buffer.get(..read).unwrap_or_default());
+        done = done.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        progress(Waifu2xInstallProgress::Verifying { done, total: package.size });
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    Ok(if actual.eq_ignore_ascii_case(package.sha256) { PinCheck::Matches } else { PinCheck::Differs })
 }
 
 /// Makes `<root>/.download/<archive>` present and verified, and returns its path.

@@ -50,6 +50,8 @@ pub enum MaintenanceHolder {
     PythonDependencies,
     /// The launcher's PyTorch upgrade.
     TorchUpgrade,
+    /// The launcher's Python environment console (held while its shell runs).
+    PythonConsole,
 }
 
 impl MaintenanceHolder {
@@ -59,6 +61,7 @@ impl MaintenanceHolder {
         match self {
             Self::PythonDependencies => t!("ai_backend.supervisor.maintenance_holder_python_dependencies_label").to_string(),
             Self::TorchUpgrade => t!("ai_backend.supervisor.maintenance_holder_torch_upgrade_label").to_string(),
+            Self::PythonConsole => t!("ai_backend.supervisor.maintenance_holder_python_console_label").to_string(),
         }
     }
 }

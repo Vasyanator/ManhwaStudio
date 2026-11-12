@@ -124,6 +124,17 @@ sys-locale.workspace = true
 ms-native-runtime = { path = "../ms-native-runtime" }
 ms-onnx-runtime = { path = "../ms-onnx-runtime" }
 
+# The Python console's shell runs in its own process group; ending a session signals the whole
+# group (`kill(-pgid, ...)`, `waitid`, `pages/shell_tree.rs`) so nothing it started outlives the
+# backend maintenance lease.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# Windows half of `pages/shell_tree.rs`: the console's shell runs in a kill-on-close job object
+# that is terminated and queried (active processes) when a session ends.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
 # `DownloadError` of the waifu2x install error test (`new_project/waifu2x.rs`).
 ms-download = { path = "../ms-download" }

@@ -229,6 +229,9 @@ impl OcrEngine {
 #[derive(Debug, Clone)]
 pub struct OcrRuntimeOptions {
     pub manga_model: String,
+    /// PaddleOCR language: canonical (`ms_sysprobe::ai_models::canonical_paddle_language_key`)
+    /// when known, as built by `tab::ocr_flow::build_ocr_runtime_options`; an unknown value is
+    /// carried unchanged and refused by the model ensure before any backend request.
     pub paddle_lang: String,
     pub paddle_vl_script: String,
     /// Selected PaddleOCR-VL weights (`paddle_vl_model` on the wire, `key()` form).

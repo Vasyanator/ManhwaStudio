@@ -169,6 +169,13 @@ fn volume_and_index(path: &Path) -> Result<(u32, u64), std::io::Error> {
 /// directory seen before. A root that is itself a link is walked, being the caller's own choice. A
 /// root inside another one is walked once, as part of the outer one.
 ///
+/// Link rule: a linked model file (users keep large weights on another drive) IS counted, at the
+/// size of its target. Files are deduplicated by [`PhysicalFileId`] (unix: device + inode; Windows:
+/// volume serial + file index; elsewhere, or when Windows answers no index, the canonical path), so
+/// a target reached by several links, by a link chain, through a linked directory or also directly
+/// counts once. Directories are deduplicated the same way, which is what makes the walk cycle-safe:
+/// a directory already entered is never listed again, whatever path leads back to it.
+///
 /// An absent root is skipped. A subdirectory that cannot be read or vanishes during the walk is
 /// skipped too (logged when it is not a plain disappearance): the number is an estimate of a live
 /// tree, never a reason to show nothing. Blocking, worker threads only; `cancel` is polled per
@@ -534,6 +541,29 @@ mod tests {
         let usage = scan_of(&[root.path()]);
         assert_eq!(usage.total_bytes, 13);
         assert_eq!(usage.linked_outside_bytes, 3);
+    }
+
+    /// The user's layout: model files linked to another drive, reached once directly through a
+    /// link, once through a chain of links, and once through a linked directory that also links back
+    /// into the root (a cycle). Every target counts once, at its own size.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_model_files_count_once_however_they_are_reached() {
+        let (root, drive) = (temp_root(), temp_root());
+        put(root.path(), "FLUX.2-klein-9B/config.json", 7);
+        let weights = put(drive.path(), "flux9b/transformer.safetensors", 9000);
+        let encoder = put(drive.path(), "flux9b/encoder.safetensors", 900);
+        symlink(&weights, &root.path().join("FLUX.2-klein-9B/transformer.safetensors"));
+        symlink(&encoder, &root.path().join("FLUX.2-klein-9B/encoder.safetensors"));
+        // A chain: link -> link -> file.
+        symlink(&root.path().join("FLUX.2-klein-9B/transformer.safetensors"), &root.path().join("FLUX.2-klein-9B/chained.safetensors"));
+        // The whole folder on the other drive, linked as a directory, which links back to the root.
+        symlink(&drive.path().join("flux9b"), &root.path().join("flux9b_dir"));
+        symlink(root.path(), &drive.path().join("flux9b/back_to_root"));
+
+        let usage = scan_of(&[root.path()]);
+        assert_eq!(usage.total_bytes, 9907, "each physical file once");
+        assert_eq!(usage.linked_outside_bytes, 9900, "the linked weights lie outside the root");
     }
 
     /// Removal refuses a path behind a link, so a scan must not offer one.

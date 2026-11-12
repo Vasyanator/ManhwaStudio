@@ -14,7 +14,9 @@ Main responsibilities:
 
 Key functions:
 - spawn_overlay_prepare_thread()
-- spawn_canvas_settings_saver_thread()
+- spawn_canvas_settings_saver_thread() / persist_canvas_settings_request(): one saver per canvas;
+  each write stores the shared model's newest snapshot read under the document lock, so savers of
+  different canvases never leave an older snapshot on disk
 - spawn_overlay_autosave_thread()
 - OverlayAutosaveControl::{pause_blocking, request_flush_and_stop, request_stop_now}
 - build_overlay_prepared_tiles_parallel()
@@ -38,11 +40,12 @@ Notes:
 
 use super::OVERLAY_TILE_SIDE;
 use super::helpers::rgba_from_overlay_tile;
-use super::settings::{save_canvas_settings_to_project_file, save_canvas_settings_to_user_file};
+use super::settings::{newest_shared_canvas_settings, save_newest_canvas_settings_to_project_file, save_newest_canvas_settings_to_user_file};
 use super::types::{
     CanvasSettingsSaveRequest, OverlayPrepareRequest, OverlayPrepareResult, OverlayPreparedTile,
 };
 use ms_models::autosave_gate::AutosaveGate;
+use ms_models::bubbles_model::SharedCanvasSettings;
 use ms_models::clean_overlays_model::{CleanOverlaysModel, OverlaySaveSnapshot};
 use ms_log::runtime_log;
 #[cfg(test)]
@@ -520,26 +523,39 @@ pub(super) fn spawn_canvas_settings_saver_thread()
                 };
                 latest = request;
             }
-            if let Err(err) = save_canvas_settings_to_project_file(
-                &latest.project_settings_file,
-                &latest.snapshot,
-            ) {
-                runtime_log::log_error(format!(
-                    "[canvas::settings] failed to persist project canvas settings; path={}; error={err}",
-                    latest.project_settings_file.display()
-                ));
-            }
-            if let Err(err) =
-                save_canvas_settings_to_user_file(&latest.user_settings_file, &latest.snapshot)
-            {
-                runtime_log::log_error(format!(
-                    "[canvas::settings] failed to persist user canvas settings; path={}; error={err}",
-                    latest.user_settings_file.display()
-                ));
-            }
+            persist_canvas_settings_request(&latest);
         }
     });
     (tx, handle)
+}
+
+/// The snapshot `request` stores into `target_file`: the bound model's newest, else its own.
+fn newest_canvas_settings(request: &CanvasSettingsSaveRequest, target_file: &Path) -> SharedCanvasSettings {
+    newest_shared_canvas_settings(request.bubbles_model.as_deref(), &request.snapshot, target_file)
+}
+
+/// Writes one (coalesced) canvas settings request to the title's `settings.json` and to
+/// `user_config`, logging each failure.
+///
+/// Ordering across canvases: every `CanvasView` has its own saver thread, so requests of two
+/// canvases reach disk in no particular order. Each half therefore writes the snapshot
+/// [`newest_shared_canvas_settings`] reads INSIDE that document's serialized read-modify-write: the
+/// document lock orders the writers, and a writer that runs later reads a model snapshot at least
+/// as new, so the last write is always the newest published state (every later publish queues
+/// another request). Lock order: document lock, then the `BubblesModel` mutex for one clone.
+fn persist_canvas_settings_request(request: &CanvasSettingsSaveRequest) {
+    if let Err(err) = save_newest_canvas_settings_to_project_file(&request.project_settings_file, || newest_canvas_settings(request, &request.project_settings_file)) {
+        runtime_log::log_error(format!(
+            "[canvas::settings] failed to persist project canvas settings; path={}; error={err}",
+            request.project_settings_file.display()
+        ));
+    }
+    if let Err(err) = save_newest_canvas_settings_to_user_file(&request.user_settings_file, || newest_canvas_settings(request, &request.user_settings_file)) {
+        runtime_log::log_error(format!(
+            "[canvas::settings] failed to persist user canvas settings; path={}; error={err}",
+            request.user_settings_file.display()
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -547,6 +563,7 @@ mod tests {
     use super::*;
     use crate::helpers::rgba_from_overlay_tile;
     use ms_models::clean_overlays_model::save_overlay_snapshots_to;
+    use serde_json::Value;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Self-contained sequential reference for `build_overlay_prepared_tiles_parallel`.
@@ -1011,5 +1028,82 @@ mod tests {
         );
         assert_eq!(control.wait_for_pass(&mut due_now()), None, "the worker exits after stop-now");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A canvas settings request as canvas `show_bubbles` would queue it, writing into `dir`.
+    fn settings_request(dir: &Path, show_bubbles: bool, model: Option<&Arc<Mutex<ms_models::bubbles_model::BubblesModel>>>) -> CanvasSettingsSaveRequest {
+        CanvasSettingsSaveRequest {
+            project_settings_file: dir.join("settings.json"),
+            user_settings_file: dir.join("user_config.json"),
+            snapshot: SharedCanvasSettings { show_bubbles, cache_pages: show_bubbles, ..SharedCanvasSettings::default() },
+            bubbles_model: model.map(Arc::clone),
+        }
+    }
+
+    /// `(canvas.show_bubbles, canvas.cache_pages)` of the project file and `Canvas.cache_pages` of
+    /// the user file in `dir`.
+    fn written_settings(dir: &Path) -> (Value, Value, Value) {
+        let read = |name: &str| -> Value {
+            let raw = std::fs::read_to_string(dir.join(name)).unwrap_or_else(|err| panic!("{name} was not written: {err}"));
+            serde_json::from_str(&raw).unwrap_or_else(|err| panic!("{name} is not JSON: {err}"))
+        };
+        let project = read("settings.json");
+        let user = read("user_config.json");
+        (project["canvas"]["show_bubbles"].clone(), project["canvas"]["cache_pages"].clone(), user["Canvas"]["cache_pages"].clone())
+    }
+
+    /// S-110: two canvases of one session publish in turn; their savers run in the reverse order
+    /// (the older request reaches the disk last). The files keep the newer, last published state.
+    #[test]
+    fn an_older_settings_request_written_last_keeps_the_newer_snapshot() {
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("test temp dir could not be created: {err}"));
+        let model = crate::bubble_runtime::tests::test_model(Vec::new());
+        let shared: &Arc<Mutex<ms_models::bubbles_model::BubblesModel>> = &model;
+
+        // Canvas A publishes `false`, then canvas B publishes `true` (the newest state).
+        let older = settings_request(dir.path(), false, Some(shared));
+        shared.lock().unwrap_or_else(PoisonError::into_inner).set_canvas_settings(older.snapshot.clone());
+        let newer = settings_request(dir.path(), true, Some(shared));
+        shared.lock().unwrap_or_else(PoisonError::into_inner).set_canvas_settings(newer.snapshot.clone());
+
+        // B's saver runs first, A's saver last.
+        persist_canvas_settings_request(&newer);
+        persist_canvas_settings_request(&older);
+
+        assert_eq!(written_settings(dir.path()), (Value::Bool(true), Value::Bool(true), Value::Bool(true)));
+    }
+
+    /// S-110, L3: the snapshot is read INSIDE the file lock. The test holds the title file's
+    /// document lock while the saver starts, publishes a newer snapshot only then, and releases
+    /// the lock: a saver that read the model before taking the lock would write the older one.
+    /// (The sleep only gives the saver time to reach the lock; a slow start makes the test weaker,
+    /// never wrong.)
+    #[test]
+    fn a_settings_write_reads_the_model_inside_the_file_lock() {
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("test temp dir could not be created: {err}"));
+        let model = crate::bubble_runtime::tests::test_model(Vec::new());
+        let shared: &Arc<Mutex<ms_models::bubbles_model::BubblesModel>> = &model;
+        let older = settings_request(dir.path(), false, Some(shared));
+        shared.lock().unwrap_or_else(PoisonError::into_inner).set_canvas_settings(older.snapshot.clone());
+        let doc = ms_docstore::DocRef::new(&older.project_settings_file, ms_docstore::DocKind::ProjectSettings);
+
+        let saver = ms_docstore::with_lock(&doc, |_locked| {
+            let saver = std::thread::spawn(move || persist_canvas_settings_request(&older));
+            std::thread::sleep(Duration::from_millis(200));
+            shared.lock().unwrap_or_else(PoisonError::into_inner).set_canvas_settings(SharedCanvasSettings::default());
+            saver
+        });
+        assert!(saver.join().is_ok(), "the saver thread finished");
+
+        assert_eq!(written_settings(dir.path()), (Value::Bool(true), Value::Bool(true), Value::Bool(true)));
+    }
+
+    /// Without a bound model a request writes the snapshot it carries, as before.
+    #[test]
+    fn a_settings_request_without_a_model_writes_its_own_snapshot() {
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("test temp dir could not be created: {err}"));
+        persist_canvas_settings_request(&settings_request(dir.path(), true, None));
+        persist_canvas_settings_request(&settings_request(dir.path(), false, None));
+        assert_eq!(written_settings(dir.path()), (Value::Bool(false), Value::Bool(false), Value::Bool(false)));
     }
 }

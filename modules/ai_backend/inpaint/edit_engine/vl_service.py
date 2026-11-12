@@ -509,7 +509,7 @@ class VlEditService(EditServiceCore):
         return paired.plan_pair(self._large, pipeline, encoder if need.counted else None, shape, model_options.device, steps, VL_PAIR, encodes=need.encodes)
 
     def large_model_profiles(self, params: dict[str, Any], shape: RequestShape, *, format: str | None, steps: Steps) -> dict[str, Any]:
-        """`large_models.profiles` for a run: the pipeline's pickers with the encoder's admission claimed (`paired.PairedReport.to_wire`).
+        """`large_models.profiles` for a run: the pipeline's pickers, each row the run of its cell with the encoder beside the pipeline (`paired.PairedReport.to_wire`).
 
         `encoder` is `null` only when the selected encoder is neither installed nor
         resident. Read-only.

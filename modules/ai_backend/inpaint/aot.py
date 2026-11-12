@@ -10,12 +10,12 @@ Main responsibilities:
 - run inpainting requests and expose health/unload hooks.
 
 Notes:
-- The working-size fit (`resize_keepasp`: INTER_LINEAR image, INTER_NEAREST
-  mask), the per-axis reflect pad to at least 128 px and the inside-mask
-  composite in `_inpaint_locked` are this service's own; they are NOT
-  `mask_region.py`'s geometry (INTER_AREA fit, coverage mask, square
-  multiple-of-`mod` pad), so routing through it would change AOT's pixels.
-  `test_aot_geometry.py` pins them.
+- The working-size geometry is `mask_region.py`'s, called the way ZITS calls
+  it: `fit_working` (INTER_AREA fit, coverage mask), `pad_square_mod` cropped
+  to the per-axis `extent_mod`, `Padding.crop`, `restore_and_composite`
+  (outside the mask byte-equal). Only the pad parameters are AOT's own
+  (`_PAD_MOD`, `_MIN_WORKING_SIZE`, the generator's real input constraints).
+  `test_aot_geometry.py` pins the contract.
 - Decoding tries cv2 first; a `cv2.error` is logged and the PIL fallback decides.
 """
 
@@ -25,6 +25,7 @@ import functools
 import io
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -93,6 +94,15 @@ def _np():
 _TORCH_RUNTIME = _maybe_torch()
 #: Owner name of this service's leases in the residency arbiter (owner rule).
 _LEASE_OWNER = "inpaint.aot"
+#: Each working side is a multiple of 4: the generator downsamples twice by
+#: stride 2 and upsamples twice by exactly x2, so any other side comes back
+#: floored to a multiple of 4 (measured: 130 -> 128) and misaligned with its input.
+_PAD_MOD = 4
+#: Smallest working side. The AOT blocks reflection-pad by up to 16 px at 1/4
+#: resolution, which needs a side > 64 (68 at mod 4; 64 raises in
+#: `ReflectionPad2d`); 128 is the floor the ported legacy tool ran with, kept so
+#: small regions get as much mirrored context as before.
+_MIN_WORKING_SIZE = 128
 
 if _TORCH_RUNTIME is not None:
     _ModuleBase = _TORCH_RUNTIME.nn.Module
@@ -368,34 +378,6 @@ class AOTGenerator(_ModuleBase):
         return torch.clip(x, -1, 1)
 
 
-def resize_keepasp(im, new_shape=640, scaleup=True, interpolation=None, stride=None):
-    cv2 = _cv2_required()
-    shape = im.shape[:2]  # (h, w)
-    if new_shape is not None:
-        if not isinstance(new_shape, tuple):
-            new_shape = (new_shape, new_shape)
-    else:
-        new_shape = shape
-
-    r = min(new_shape[0] / shape[0], new_shape[1] / shape[1])
-    if not scaleup:
-        r = min(r, 1.0)
-
-    new_unpad = int(round(shape[1] * r)), int(round(shape[0] * r))  # (w, h)
-
-    if stride is not None:
-        w, h = new_unpad
-        new_w = w + (stride - (w % stride)) if w % stride != 0 else w
-        new_h = h + (stride - (h % stride)) if h % stride != 0 else h
-        new_unpad = (new_w, new_h)
-
-    if shape[::-1] != new_unpad:
-        if interpolation is None:
-            interpolation = cv2.INTER_LINEAR
-        im = cv2.resize(im, new_unpad, interpolation=interpolation)
-    return im
-
-
 def load_aot_model(model_path: str, device: str) -> AOTGenerator:
     torch = _torch()
     model = AOTGenerator(in_ch=4, out_ch=3, ch=32)
@@ -572,54 +554,40 @@ class AotInpaintService:
         inpaint_size: int,
         device: str,
     ) -> np.ndarray:
+        """Fit, pad, run AOT, crop, resize back and composite inside the mask; answers (H, W, 3) uint8.
+
+        `image_rgb` (H, W, 3) uint8 and `mask_u8` (H, W) uint8 (non-zero =
+        inpaint). The network sees the top-left per-axis extent
+        (`mask_region.extent_mod` with `_PAD_MOD` / `_MIN_WORKING_SIZE`) of the
+        mirrored square pad; every pixel outside the source mask is returned
+        byte-equal. An empty mask returns a copy without running the network.
+        Raises `ValueError` for a malformed image or mask (`mask_region`).
+        """
+        from .mask_region import Padding, extent_mod, fit_working, pad_square_mod, restore_and_composite
+
         np = _np()
         torch = _torch()
-        cv2 = _cv2_required()
 
-        if image_rgb.ndim != 3 or image_rgb.shape[2] != 3:
-            raise ValueError("Ожидается RGB изображение (H, W, 3)")
-        if mask_u8.ndim != 2:
-            raise ValueError("Ожидается маска (H, W)")
-        if tuple(mask_u8.shape[:2]) != tuple(image_rgb.shape[:2]):
-            raise ValueError("Размер маски не совпадает с изображением")
-        if not np.any(mask_u8 > 0):
-            return image_rgb.copy()
+        started = time.perf_counter()
+        fitted = fit_working(image_rgb, mask_u8, inpaint_size)
+        # The coverage mask is empty exactly when the source mask is: nothing to inpaint.
+        if not np.any(fitted.mask):
+            return np.ascontiguousarray(image_rgb.copy())
+        work_h, work_w = int(fitted.image.shape[0]), int(fitted.image.shape[1])
+        square_image, _ = pad_square_mod(fitted.image, _PAD_MOD, _MIN_WORKING_SIZE)
+        # The mask mirrors like the image: a padded pixel is known exactly when its mirrored
+        # source is, so masked content never becomes known context (`mask_region` notes).
+        square_mask, _ = pad_square_mod(fitted.mask, _PAD_MOD, _MIN_WORKING_SIZE)
+        extent_h, extent_w = extent_mod(work_h, work_w, _PAD_MOD, _MIN_WORKING_SIZE)
+        # AOT is fully convolutional and needs no square: it runs on the per-axis extent only.
+        img = np.ascontiguousarray(square_image[:extent_h, :extent_w])
+        mask = np.ascontiguousarray(square_mask[:extent_h, :extent_w])
 
-        img_orig = np.ascontiguousarray(image_rgb.astype(np.uint8))
-        mask_orig = np.where(mask_u8 >= 127, 1, 0).astype(np.uint8)[..., None]
-        im_h0, im_w0 = img_orig.shape[:2]
-
-        new_shape = inpaint_size if max(im_h0, im_w0) > inpaint_size else None
-        img = resize_keepasp(img_orig, new_shape, stride=None)
-        mask = resize_keepasp(
-            np.ascontiguousarray(mask_u8.astype(np.uint8)),
-            new_shape,
-            interpolation=cv2.INTER_NEAREST,
-            stride=None,
-        )
-
-        im_h, im_w = img.shape[:2]
-        pad_bottom = max(0, 128 - im_h)
-        pad_right = max(0, 128 - im_w)
-        if pad_bottom > 0 or pad_right > 0:
-            img = cv2.copyMakeBorder(img, 0, pad_bottom, 0, pad_right, cv2.BORDER_REFLECT)
-            mask = cv2.copyMakeBorder(mask, 0, pad_bottom, 0, pad_right, cv2.BORDER_REFLECT)
-
-        img_t = torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).unsqueeze(0).float()
-        img_t = img_t / 127.5 - 1.0
-        mask_t = (
-            torch.from_numpy(np.ascontiguousarray(mask))
-            .unsqueeze(0)
-            .unsqueeze(0)
-            .float()
-            / 255.0
-        )
-        mask_t = (mask_t >= 0.5).float()
-
+        img_t = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
+        mask_t = torch.from_numpy((mask > 0).astype(np.float32)).unsqueeze(0).unsqueeze(0)
         if device != "cpu":
             img_t = img_t.to(device)
             mask_t = mask_t.to(device)
-
         img_t = img_t * (1 - mask_t)
 
         with torch.no_grad():
@@ -627,17 +595,16 @@ class AotInpaintService:
 
         out = (out_t.detach().cpu().squeeze(0).permute(1, 2, 0).numpy() + 1.0) * 127.5
         out = np.clip(np.round(out), 0, 255).astype(np.uint8)
-
-        if pad_bottom > 0:
-            out = out[:-pad_bottom, :, :]
-        if pad_right > 0:
-            out = out[:, :-pad_right, :]
-
-        if out.shape[0] != im_h0 or out.shape[1] != im_w0:
-            out = cv2.resize(out, (im_w0, im_h0), interpolation=cv2.INTER_LINEAR)
-
-        composed = out * mask_orig + img_orig * (1 - mask_orig)
-        return np.ascontiguousarray(np.clip(composed, 0, 255).astype(np.uint8))
+        if out.shape[:2] != (extent_h, extent_w):
+            raise RuntimeError(f"AOT answered {out.shape[1]}x{out.shape[0]} for a {extent_w}x{extent_h} input")
+        padding = Padding(bottom=extent_h - work_h, right=extent_w - work_w)
+        result = restore_and_composite(np.ascontiguousarray(padding.crop(out)), image_rgb, mask_u8)
+        log.info(
+            "AOT inpaint done: source %dx%d, working %dx%d, extent %dx%d, device %s, %.2f s",
+            image_rgb.shape[1], image_rgb.shape[0], work_w, work_h, extent_w, extent_h, device,
+            time.perf_counter() - started,
+        )
+        return result
 
     def _decode_image_rgb(self, image_bytes: bytes) -> np.ndarray:
         np = _np()
@@ -692,13 +659,6 @@ def _maybe_cv2():
         return cv2
     except Exception:
         return None
-
-
-def _cv2_required():
-    cv2 = _maybe_cv2()
-    if cv2 is None:
-        raise RuntimeError("Для /inpaint/aot требуется пакет opencv-python (cv2).")
-    return cv2
 
 
 def _decode_image_any(image_bytes: bytes) -> np.ndarray:

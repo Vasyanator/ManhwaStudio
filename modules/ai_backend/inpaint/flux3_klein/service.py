@@ -764,7 +764,7 @@ class Flux3KleinService(EditServiceCore):
         return paired.plan_pair(self._large, pipeline, encoder if need.counted else None, shape, model_options.device, steps, FLUX3_PAIR, encodes=need.encodes)
 
     def large_model_profiles(self, params: dict[str, Any], shape: RequestShape, *, format: str | None, steps: Steps) -> dict[str, Any]:
-        """`large_models.profiles` for a FLUX.3 run: the PIPELINE's pickers with the text encoder's admission claimed (`plan_profiles(...).to_wire()`).
+        """`large_models.profiles` for a FLUX.3 run: the PIPELINE's pickers, each row the run of its cell with the text encoder beside the pipeline (`plan_profiles(...).to_wire()`).
 
         The answer is FLUX.2's shape (`paired.PairedReport.to_wire`): `selected`
         is the pipeline's plan (each forecast carries `host_baseline`); the

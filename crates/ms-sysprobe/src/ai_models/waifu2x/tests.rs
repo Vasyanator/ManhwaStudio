@@ -4,7 +4,8 @@ File: crates/ms-sysprobe/src/ai_models/waifu2x/tests.rs
 Purpose:
 Tests of the waifu2x package over a temp root and the scripted fetcher: the pin table, the
 resumable download, the generation switch and its failure points, the probe, and the delete with
-its hook, busy key, link refusal and the download staging it removes.
+its hook, busy key, link refusal and the download staging it removes, and the cleanup and
+adoption of the legacy root leftovers.
 
 Notes:
 - No network, no real package: `package_for` pins an in-memory zip, and no library is ever loaded.
@@ -23,7 +24,7 @@ use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 use zip::write::SimpleFileOptions;
 
-use super::install::{delete_package, download_package, extract_package, install_with, publish_generation};
+use super::install::{delete_package, download_package, extract_package, install_with, publish_generation, remove_legacy_leftovers};
 use super::{ACTIVE_MARKER, PLATFORM_PACKAGE, Waifu2xInstallError, Waifu2xInstallProgress, Waifu2xPackage, Waifu2xProbeState, generation_name, legacy_tree_present, package, probe, probe_package};
 use crate::ai_models::external::{DeleteError, DeleteTarget};
 use crate::ai_models::store_revision;
@@ -456,4 +457,112 @@ fn a_linked_component_refuses_the_delete_and_its_target_survives() {
     let refused = delete_package(&linked_root, &package, None);
     assert!(matches!(refused, Err(DeleteError::Symlinked { .. })), "{refused:?}");
     assert!(outside.path().join(&generation).join("Lin/lib.so").is_file());
+}
+
+#[test]
+fn install_adopts_a_pinned_legacy_archive_and_removes_the_other_leftovers() {
+    let root = temp_root();
+    let body = zip_bytes(&[("Lin/lib.so", b"library"), ("Lin/models-cunet/model.bin", b"weights")]);
+    let package = package_for(&body, None);
+    fs::write(root.path().join("Lin.zip"), &body).unwrap_or_else(|err| panic!("{err}"));
+    fs::write(root.path().join("Win.zip"), b"other platform").unwrap_or_else(|err| panic!("{err}"));
+    fs::create_dir_all(root.path().join("temp_images/in")).unwrap_or_else(|err| panic!("{err}"));
+    fs::write(root.path().join("temp_images/in/page.png"), b"png").unwrap_or_else(|err| panic!("{err}"));
+    fs::write(root.path().join("notes.txt"), b"keep").unwrap_or_else(|err| panic!("{err}"));
+    let fetcher = ScriptedFetcher::new(&body, &[]);
+    let mut steps = Vec::new();
+    install_with(&fetcher, &instant_retry(), &package, root.path(), &AtomicBool::new(false), &mut |step| steps.push(step)).unwrap_or_else(|err| panic!("{err}"));
+
+    assert!(fetcher.offsets().is_empty(), "the adopted archive needs no request");
+    assert!(probe_package(root.path(), &package).is_available());
+    for leftover in ["Lin.zip", "Win.zip", "temp_images"] {
+        assert!(!root.path().join(leftover).exists(), "{leftover} must go");
+    }
+    assert!(root.path().join("notes.txt").is_file(), "only the known names are touched");
+    assert!(steps.iter().any(|step| matches!(step, Waifu2xInstallProgress::Verifying { .. })), "{steps:?}");
+}
+
+#[test]
+fn a_legacy_archive_that_differs_from_the_pin_is_deleted_and_downloaded() {
+    let root = temp_root();
+    let body = zip_bytes(&[("Lin/lib.so", b"library"), ("Lin/models-cunet/model.bin", b"weights")]);
+    let package = package_for(&body, None);
+    // Same size, other bytes: hashed, then deleted.
+    let mut wrong = body.clone();
+    if let Some(first) = wrong.first_mut() {
+        *first ^= 0xff;
+    }
+    fs::write(root.path().join("Lin.zip"), &wrong).unwrap_or_else(|err| panic!("{err}"));
+    let fetcher = ScriptedFetcher::new(&body, &[]);
+    install_with(&fetcher, &instant_retry(), &package, root.path(), &AtomicBool::new(false), &mut no_progress).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(fetcher.offsets(), vec![0]);
+    assert!(!root.path().join("Lin.zip").exists());
+    assert!(probe_package(root.path(), &package).is_available());
+}
+
+#[test]
+fn leftovers_go_even_when_the_package_is_already_active() {
+    let root = temp_root();
+    let body = zip_bytes(&[("Lin/lib.so", b"library"), ("Lin/models-cunet/model.bin", b"weights")]);
+    let package = package_for(&body, None);
+    install_by_hand(root.path(), &package);
+    // A pinned archive is not adopted when nothing needs it.
+    fs::write(root.path().join("Lin.zip"), &body).unwrap_or_else(|err| panic!("{err}"));
+    let before = store_revision::current();
+    let fetcher = ScriptedFetcher::new(&body, &[]);
+    install_with(&fetcher, &instant_retry(), &package, root.path(), &AtomicBool::new(false), &mut no_progress).unwrap_or_else(|err| panic!("{err}"));
+    assert!(fetcher.offsets().is_empty());
+    assert!(!root.path().join("Lin.zip").exists());
+    assert!(!root.path().join(".download/Lin.zip").exists());
+    assert!(store_revision::current() > before);
+}
+
+#[test]
+fn a_cancel_while_hashing_a_legacy_archive_keeps_it() {
+    let root = temp_root();
+    let body = vec![3_u8; 4096];
+    let package = package_for(&body, None);
+    fs::write(root.path().join("Lin.zip"), &body).unwrap_or_else(|err| panic!("{err}"));
+    let cancelled = remove_legacy_leftovers(root.path(), &package, true, &AtomicBool::new(true), &mut no_progress);
+    assert!(matches!(cancelled, Err(Waifu2xInstallError::Cancelled)), "{cancelled:?}");
+    assert!(root.path().join("Lin.zip").is_file());
+}
+
+#[test]
+fn leftovers_of_an_unexpected_kind_stay() {
+    let root = temp_root();
+    let package = package_for(b"x", Some(NEW_SHA));
+    fs::create_dir_all(root.path().join("Win.zip")).unwrap_or_else(|err| panic!("{err}"));
+    fs::write(root.path().join("temp_images"), b"a file").unwrap_or_else(|err| panic!("{err}"));
+    let changed = remove_legacy_leftovers(root.path(), &package, true, &AtomicBool::new(false), &mut no_progress).unwrap_or_else(|err| panic!("{err}"));
+    assert!(!changed);
+    assert!(root.path().join("Win.zip").is_dir());
+    assert!(root.path().join("temp_images").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_legacy_leftovers_and_a_linked_root_are_left_alone() {
+    let (holder, outside) = (temp_root(), temp_root());
+    let package = package_for(b"x", Some(NEW_SHA));
+    fs::create_dir_all(outside.path().join("images")).unwrap_or_else(|err| panic!("{err}"));
+    fs::write(outside.path().join("images/page.png"), b"png").unwrap_or_else(|err| panic!("{err}"));
+    fs::write(outside.path().join("Win.zip"), b"zip").unwrap_or_else(|err| panic!("{err}"));
+    let root = holder.path().join("waifu2x");
+    fs::create_dir_all(&root).unwrap_or_else(|err| panic!("{err}"));
+    std::os::unix::fs::symlink(outside.path().join("images"), root.join("temp_images")).unwrap_or_else(|err| panic!("{err}"));
+    std::os::unix::fs::symlink(outside.path().join("Win.zip"), root.join("Win.zip")).unwrap_or_else(|err| panic!("{err}"));
+    let changed = remove_legacy_leftovers(&root, &package, true, &AtomicBool::new(false), &mut no_progress).unwrap_or_else(|err| panic!("{err}"));
+    assert!(!changed);
+    assert!(fs::symlink_metadata(root.join("temp_images")).is_ok_and(|meta| meta.file_type().is_symlink()));
+    assert!(outside.path().join("images/page.png").is_file());
+    assert!(outside.path().join("Win.zip").is_file());
+
+    // The root itself as a link: its real leftovers are not reached through it.
+    fs::write(outside.path().join("Lin.zip"), b"legacy").unwrap_or_else(|err| panic!("{err}"));
+    let linked_root = holder.path().join("linked");
+    std::os::unix::fs::symlink(outside.path(), &linked_root).unwrap_or_else(|err| panic!("{err}"));
+    let changed = remove_legacy_leftovers(&linked_root, &package, true, &AtomicBool::new(false), &mut no_progress).unwrap_or_else(|err| panic!("{err}"));
+    assert!(!changed);
+    assert!(outside.path().join("Lin.zip").is_file());
 }

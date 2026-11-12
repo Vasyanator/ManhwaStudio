@@ -45,7 +45,6 @@ from typing import TYPE_CHECKING, Any
 from ...runtime.large_models import paired
 from ...runtime.large_models.degrade import FailureKind
 from ...runtime.large_models.manager import LargeModelManager, LargeModelRefused, PhaseContext
-from ...runtime.large_models.planner import PlanRefusal
 from ...runtime.large_models.spec import RequestShape
 from ...runtime.large_models.tiers import Steps
 from ...runtime.torch_device import clear_torch_cache, resolve_discrete_backend_device
@@ -127,9 +126,8 @@ def _layout(encoded: EncodedPrompt, plan: VlPlan, target_grid: tuple[int, int]) 
 
 
 def _refused_on_host(report: paired.PairedReport) -> bool:
-    """Whether a step of the two-handle planning was refused on host memory, as `_admit_locked` would be."""
-    parts = (report.alone, report.encoder, report.combined)
-    return any(part is not None and isinstance(part.selected, PlanRefusal) and part.selected.shortest_resource == "host" for part in parts)
+    """Whether the run's two admissions are refused on host memory, as `_admit_locked` would be (`paired.PairedReport.refused_on`)."""
+    return report.refused_on("host")
 
 
 class Qwen21EditService(VlEditService):

@@ -3,7 +3,7 @@ File: crates/ms-launcher/src/pages/env_maintenance.rs
 
 Purpose:
 The ONE place where a launcher job that modifies the program's Python environment (the
-dependencies repair, the PyTorch upgrade) enters maintenance: it composes the process-wide
+dependencies repair, the PyTorch upgrade, a Python console session) enters maintenance: it composes the process-wide
 environment-job slot (`ms_installer::python_deps`) and the AI backend's maintenance lease
 (`ms_settings_ui::ai_backend_maintenance`) in a fixed order around the job.
 
@@ -110,6 +110,7 @@ pub(crate) fn holder_for(kind: EnvJobKind) -> MaintenanceHolder {
     match kind {
         EnvJobKind::DependencyRepair => MaintenanceHolder::PythonDependencies,
         EnvJobKind::TorchUpgrade => MaintenanceHolder::TorchUpgrade,
+        EnvJobKind::PythonConsole => MaintenanceHolder::PythonConsole,
     }
 }
 
@@ -145,9 +146,10 @@ where
     start_with(kind, || try_begin_env_job(kind), move || backend.acquire_maintenance(holder), thread_name, repaint, work)
 }
 
-/// [`start_env_job`] with the slot and lease steps injected (tests use their own slot and a fake
-/// lease). `begin` runs on the calling thread, `acquire` on the job thread.
-fn start_with<L, T, B, A, W>(
+/// [`start_env_job`] with the slot and lease steps injected (tests here and in
+/// `python_console.rs` use their own slot and a fake lease). `begin` runs on the calling thread,
+/// `acquire` on the job thread.
+pub(super) fn start_with<L, T, B, A, W>(
     kind: EnvJobKind,
     begin: B,
     acquire: A,
@@ -359,6 +361,7 @@ mod tests {
     fn every_job_kind_maps_to_its_own_lease_holder_and_busy_text() {
         assert_eq!(holder_for(EnvJobKind::DependencyRepair), MaintenanceHolder::PythonDependencies);
         assert_eq!(holder_for(EnvJobKind::TorchUpgrade), MaintenanceHolder::TorchUpgrade);
+        assert_eq!(holder_for(EnvJobKind::PythonConsole), MaintenanceHolder::PythonConsole);
         let busy = EnvJobBusy { running: EnvJobKind::TorchUpgrade };
         assert_eq!(busy_message(busy), MaintenanceRefusal::AlreadyHeld(MaintenanceHolder::TorchUpgrade).user_message());
     }

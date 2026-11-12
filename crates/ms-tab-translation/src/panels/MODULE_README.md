@@ -180,8 +180,15 @@ record shows it (`SentPanelTexts`: arrived, bubble gone, a newer write, or a sho
   while one export is in flight. ImageBubbles are gated by the `include_image_bubbles`
   option: when enabled, each text area contributes one line `{translation}` (plus ` - {description}`
   when `use_character_names` is on and the description is non-empty); area 0 reads the legacy
-  fields, later areas read `extra["text_areas"]`. The MiniJinja path simply includes/excludes image
-  bubbles by the same option (their serialized `extra` already exposes `text_areas`).
+  fields, later areas read `extra["text_areas"]`. The MiniJinja path includes/excludes image and
+  hint bubbles by the same options and hands the template the rest in the same reading order as
+  the plain path (`compare_bubbles` with the canvas' `BubbleOrderMode`). Each `bubble` is
+  `template_bubble_value`: every stored `extra` key under its own name, overlaid by named fields
+  at their EFFECTIVE values (absent keys read as the panels' defaults; derived `page_number`,
+  `character_label`, and `areas` from `ms_canvas::parse_image_text_areas`). The variable names are
+  a user contract (saved templates): add, never rename or remove; the help text
+  `translation.composition.template_variables_help` lists exactly them, guarded by a test against
+  the en and ru catalogs.
   Hint bubbles are gated by `include_hint_bubbles` and formatted as
   `{hint_extra_sep}{hint_wrap}{line}{hint_wrap}{hint_extra_sep}` from `Bubble.text`, bypassing the
   source mode, `ignore_translated_lines`, the replica prefix and character names entirely.
@@ -191,7 +198,7 @@ record shows it (`SentPanelTexts`: arrived, bubble gone, a newer write, or a sho
   (the separator lives in the prefix / suffix, escapes decoded). The defaults (`After`, `" - "`,
   `""`) are the historical `"{line} - {name}"` and must stay byte-identical; they are mirrored in
   `ms_config::project_config_defaults` (guarded by a test). These options are plain-path only (the
-  MiniJinja template sees raw bubble fields) and do not apply to an image bubble's description.
+  MiniJinja template formats names itself) and do not apply to an image bubble's description.
   The sub-options are drawn indented under the checkbox and only while it is on.
   The plain path runs in two passes: a formatting pass turning each bubble into a `ComposedItem`,
   then the pure `emit_composition_items` applying the limit, character merging and the hint
@@ -243,8 +250,9 @@ record shows it (`SentPanelTexts`: arrived, bubble gone, a newer write, or a sho
 - `bubbles.rs` must write bubble text through `CanvasView` APIs and footer fields through the
   parent tab patch queue; it must not mutate `ProjectData` directly.
 - A panel text draft is the user's newest edit until it is sent: a canvas merge takes the drafts of
-  its two bubbles first (`flush_text_updates_of`, through the tab's
-  `CanvasHooks::flush_bubble_text_drafts_before_merge`), since the panel draws after the merge.
+  its two bubbles first, and an undo / redo takes all of them (`flush_text_drafts`, through the
+  tab's `CanvasHooks::flush_bubble_text_drafts`), since the panel draws after the merge and its
+  debounce would otherwise land a draft after the history step.
 - The image controls show the user's newest value per key: the queued footer patch, else the patch
   flushed on this frame (`footer_patches_in_flight`; the record is a frame behind), else the record
   (`image_control_source`), and queue only a value that differs from what they showed.

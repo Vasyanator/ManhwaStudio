@@ -239,7 +239,14 @@ use serde_json::{Map, Value, json};
 /// 32: new `user_config` section `Telemetry` (`enabled` boolean, default true; `install_sent`
 /// boolean, `last_daily` "YYYY-MM-DD", `last_monthly` "YYYY-MM", written only by the Rust launch
 /// counter, `ms_config::telemetry`). Rust-only; the backend keeps the section as it is.
-pub const PROTOCOL_VERSION: u32 = 32;
+/// 33: two-handle [`METHOD_LARGE_MODELS_PROFILES`] answers (FLUX.2 / FLUX.3 klein, Fibo, Qwen
+/// Image): `selected`, `recommended` and `formats` are the pipeline planned alone (what a run
+/// admits first; before: re-planned with the encoder's claim), and every `vram.steps` /
+/// `ram.steps` row is the run of its cell: `fits` both handles', `device_peak` / `host_peak` /
+/// `total_s` that run's figure (the selected row equals `run`). «Не больше половины» (`half`), when
+/// chosen explicitly, bounds both handles together (before: each handle on its own half); an
+/// unknown `paddle_lang` is refused instead of defaulting to `korean_v5`.
+pub const PROTOCOL_VERSION: u32 = 33;
 
 // ============================================================================
 // FRAME SIZE GUARDS

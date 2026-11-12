@@ -58,8 +58,9 @@ only; requests carry absolute paths.
   `FileNotFoundError` naming it). The network is tracked code (`modules/lama_mpe.py`,
   `modules/ffc.py`). Tests: `test_lama_mpe.py`.
 - `aot.py`: `AotInpaintService` — AOT-GAN (`inpaint.aot`) with the ported generator; weights
-  `ManhwaStudio_AI_Models/Torch/AOT/inpainting.ckpt`. Its working-size geometry is its own, NOT
-  `mask_region.py`'s (header). Tests: `test_aot_geometry.py`.
+  `ManhwaStudio_AI_Models/Torch/AOT/inpainting.ckpt`. Working-size geometry from `mask_region.py`
+  on the per-axis extent, with the generator's own pad rule (multiple of 4, at least 128; header).
+  Tests: `test_aot_geometry.py`.
 - `zits/`, `zits_pp/`: `ZitsInpaintService` / `ZitsPpInpaintService` — ZITS (`inpaint.zits`, the
   authors' four HR Places2 checkpoints) and ZITS++ (`inpaint.zits_pp`, the 512 model), structure-first
   mask inpainting from `model_files` roles Rust sends per request; final pixels composited inside the
@@ -67,7 +68,7 @@ only; requests carry absolute paths.
 - `lsm_hawp/`: the LSM-HAWP wireframe detector vendored from DQiaole/ZITS_inpainting (Apache-2.0), the
   ONE line prior of ZITS and ZITS++ (`lsm_hawp/MODULE_README.md`).
 - `mask_region.py`: working-size geometry of the mask-only inpainters that answer final pixels (ZITS,
-  ZITS++): fit, square multiple-of-`mod` mirror pad, per-axis extent, structure crop, restore and
+  ZITS++, AOT): fit, square multiple-of-`mod` mirror pad, per-axis extent, structure crop, restore and
   composite (outside the mask byte-equal). One mask rule: non-zero means inpaint. Tests:
   `test_mask_region.py`.
 - `region_imaging.py`: the region editors' wire codecs (strict L8 mask, RGB decode, solid-mask check,

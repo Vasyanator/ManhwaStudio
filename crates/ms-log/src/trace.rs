@@ -3,10 +3,13 @@ FILE OVERVIEW: crates/ms-log/src/trace.rs
 Opt-in detailed execution tracing, gated behind the app's `--trace` CLI flag.
 
 Main responsibilities:
-- `init_trace`: when enabled, rotates `trace-last.log -> trace-previous.log`,
-  creates a fresh `trace-last.log`, spawns an async writer thread (mirroring the
-  design of `runtime_log.rs`) and flips the global enabled flag. When disabled it
-  is a cheap no-op and tracing stays off.
+- `init_trace`: when enabled, rotates `trace-last.log -> trace-previous.log` of this
+  process's log slot (a second app process on the same directory writes `trace-last.2.log`,
+  see `log_slot.rs`), creates a fresh `trace-last.log`, spawns an async writer thread
+  (mirroring the design of `runtime_log.rs`) and flips the global enabled flag. When disabled
+  it is a cheap no-op and tracing stays off.
+- `init_trace_appending`: the same without the rotation, for service runs.
+- `trace_log_files`: the paths of the pair this process writes.
 - `trace_enabled`: inline atomic check; near-zero cost when tracing is off.
 - `mod cat`: the set of trace categories (`&'static str`) used to tag events.
 - `trace_log!` / `trace_scope!`: the two macros instrumenters call (see below).
@@ -45,7 +48,8 @@ Categories (`crate::trace::cat::*`):
 - STARTUP     — application startup / initialization steps.
 */
 
-use crate::rotating::{self, RotationNames};
+use crate::log_slot::LogFiles;
+use crate::rotating::{self, PairOpen, RotationNames};
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,6 +61,7 @@ use web_time::{Instant, SystemTime, UNIX_EPOCH};
 const TRACE_LOG: RotationNames = RotationNames { last: "trace-last.log", previous: "trace-previous.log", dir_label: "trace dir", file_label: "trace log" };
 
 static TRACE_TX: OnceLock<Sender<String>> = OnceLock::new();
+static TRACE_FILES: OnceLock<LogFiles> = OnceLock::new();
 static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -82,9 +87,36 @@ pub mod cat {
 }
 
 /// Initialize tracing. When `enabled` is false this is a cheap no-op and tracing
-/// stays disabled. When true: rotates trace logs, spawns the writer thread and
-/// flips the global enabled flag.
+/// stays disabled. When true: rotates the trace pair of this process's log slot
+/// (`trace-last.log` -> `trace-previous.log`, or the `.N` pair of a second process, see
+/// `log_slot`), spawns the writer thread and flips the global enabled flag. A second call
+/// (of this or [`init_trace_appending`]) only re-enables the flag.
+///
+/// # Errors
+/// No free log slot or the rotation failed (`rotating::open_in_process_slot`), or the writer
+/// thread failed to spawn; tracing stays disabled.
 pub fn init_trace(log_dir: &Path, enabled: bool) -> Result<(), String> {
+    init_trace_with(log_dir, enabled, PairOpen::Rotate)
+}
+
+/// Like [`init_trace`], but APPENDS to the current `trace-last.log` of this process's slot
+/// instead of rotating it: for a service run that is no session of its own (the same rule as
+/// `runtime_log::init_session_logs_appending`).
+///
+/// # Errors
+/// As [`init_trace`], with the append open instead of the rotation.
+pub fn init_trace_appending(log_dir: &Path, enabled: bool) -> Result<(), String> {
+    init_trace_with(log_dir, enabled, PairOpen::Append)
+}
+
+/// The paths of the trace pair this process writes, once tracing was initialized; else `None`.
+#[must_use]
+pub fn trace_log_files() -> Option<&'static LogFiles> {
+    TRACE_FILES.get()
+}
+
+/// The shared once-per-process init of [`init_trace`] / [`init_trace_appending`].
+fn init_trace_with(log_dir: &Path, enabled: bool, how: PairOpen) -> Result<(), String> {
     if !enabled {
         return Ok(());
     }
@@ -98,11 +130,13 @@ pub fn init_trace(log_dir: &Path, enabled: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let last_path = rotating::rotate_pair(log_dir, &TRACE_LOG)?;
-    let tx = rotating::spawn_line_writer(last_path, "trace-writer").map_err(|err| format!("failed to spawn trace writer thread: {err}"))?;
+    let files = rotating::open_in_process_slot(log_dir, &TRACE_LOG, how)?;
+    let tx = rotating::spawn_line_writer(files.last.clone(), "trace-writer").map_err(|err| format!("failed to spawn trace writer thread: {err}"))?;
 
-    // Cannot fail: INIT_LOCK is held and TRACE_TX was checked empty above.
+    // Cannot fail: INIT_LOCK is held and TRACE_TX was checked empty above; TRACE_FILES is set
+    // only here, under the same lock.
     let _ = TRACE_TX.set(tx);
+    let _ = TRACE_FILES.set(files);
     TRACE_ENABLED.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -229,7 +263,7 @@ mod tests {
     fn rotation_creates_dir_and_empty_last_without_previous() {
         let tmp = TempDir::new("trace-fresh");
         let dir = tmp.0.join("nested");
-        rotating::rotate_pair(&dir, &TRACE_LOG).unwrap_or_else(|err| panic!("{err}"));
+        rotating::rotate_pair(&dir, &TRACE_LOG, 1).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(read(&dir.join("trace-last.log")), "");
         assert!(!dir.join("trace-previous.log").exists());
     }
@@ -241,7 +275,7 @@ mod tests {
         fs::create_dir_all(dir).unwrap_or_else(|err| panic!("{err}"));
         fs::write(dir.join("trace-previous.log"), "oldest\n").unwrap_or_else(|err| panic!("{err}"));
         fs::write(dir.join("trace-last.log"), "run one\n").unwrap_or_else(|err| panic!("{err}"));
-        rotating::rotate_pair(dir, &TRACE_LOG).unwrap_or_else(|err| panic!("{err}"));
+        rotating::rotate_pair(dir, &TRACE_LOG, 1).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(read(&dir.join("trace-previous.log")), "run one\n");
         assert_eq!(read(&dir.join("trace-last.log")), "");
     }
@@ -250,9 +284,9 @@ mod tests {
     fn second_rotation_moves_first_run_lines_into_previous() {
         let tmp = TempDir::new("trace-twice");
         let dir = &tmp.0;
-        rotating::rotate_pair(dir, &TRACE_LOG).unwrap_or_else(|err| panic!("{err}"));
+        rotating::rotate_pair(dir, &TRACE_LOG, 1).unwrap_or_else(|err| panic!("{err}"));
         fs::write(dir.join("trace-last.log"), "first run\n").unwrap_or_else(|err| panic!("{err}"));
-        rotating::rotate_pair(dir, &TRACE_LOG).unwrap_or_else(|err| panic!("{err}"));
+        rotating::rotate_pair(dir, &TRACE_LOG, 1).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(read(&dir.join("trace-previous.log")), "first run\n");
         assert_eq!(read(&dir.join("trace-last.log")), "");
     }
@@ -263,7 +297,7 @@ mod tests {
         fs::create_dir_all(&tmp.0).unwrap_or_else(|err| panic!("{err}"));
         let blocker = tmp.0.join("file");
         fs::write(&blocker, "x").unwrap_or_else(|err| panic!("{err}"));
-        let err = rotating::rotate_pair(&blocker.join("dir"), &TRACE_LOG).err().unwrap_or_default();
+        let err = rotating::rotate_pair(&blocker.join("dir"), &TRACE_LOG, 1).err().unwrap_or_default();
         assert!(err.starts_with("failed to create trace dir '"), "{err}");
     }
 
@@ -271,7 +305,7 @@ mod tests {
     fn writer_appends_one_line_per_message() {
         let tmp = TempDir::new("trace-writer");
         let dir = &tmp.0;
-        rotating::rotate_pair(dir, &TRACE_LOG).unwrap_or_else(|err| panic!("{err}"));
+        rotating::rotate_pair(dir, &TRACE_LOG, 1).unwrap_or_else(|err| panic!("{err}"));
         let path = dir.join("trace-last.log");
         let (tx, rx) = mpsc::channel::<String>();
         for line in ["alpha", "beta"] {

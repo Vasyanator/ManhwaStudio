@@ -2,25 +2,20 @@
 File: modules/ai_backend/inpaint/test_aot_geometry.py
 
 Purpose:
-Characterization tests of `aot.py`'s own working-size geometry and decoding,
-run through `AotInpaintService._inpaint_locked` with a stub network (no
-weights, CPU only).
+Contract tests of `aot.py`'s working-size geometry and decoding, run through
+`AotInpaintService._inpaint_locked` with a stub network (no weights, CPU
+only), plus the generator's real input-size constraints on random weights.
 
 Main responsibilities:
-- the fit: a larger image is resized with the aspect kept by `INTER_LINEAR`
-  (mask `INTER_NEAREST`), a smaller one is left at its size;
-- the pad: each axis below 128 px is reflect-padded at the bottom / right on
-  its own (no square, no multiple), and the padding is cropped off the answer;
-- the network input: the image in [-1, 1] zeroed inside the binary mask;
+- the geometry is `mask_region.py`'s: the network input is the top-left
+  `extent_mod(_PAD_MOD, _MIN_WORKING_SIZE)` extent of `pad_square_mod` over
+  `fit_working`'s image and coverage mask, zeroed inside the mask;
+- shapes: every working side is a multiple of `_PAD_MOD` and at least
+  `_MIN_WORKING_SIZE`, and the answer has the source size;
 - the composite: outside the mask byte-equal to the source, inside the
-  network answer resized back with `INTER_LINEAR`; an empty mask skips the
-  network;
+  network answer; an empty mask skips the network; a malformed mask raises;
+- `_PAD_MOD` / `_MIN_WORKING_SIZE` satisfy the real `AOTGenerator`;
 - decoding: a `cv2.error` is logged and the PIL fallback decides.
-
-Notes:
-These pin AOT's CURRENT pixels. They differ from `mask_region.py` (INTER_AREA
-fit, coverage mask, square multiple-of-`mod` pad), which is why AOT is not
-routed through it.
 """
 
 from __future__ import annotations
@@ -35,7 +30,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from modules.ai_backend.inpaint import aot
+from modules.ai_backend.inpaint import aot, mask_region
 
 #: The stub network's constant answer, in the model's [-1, 1] range.
 _STUB_VALUE = 0.5
@@ -78,8 +73,19 @@ def _png(array: np.ndarray, mode: str) -> bytes:
         return buffer.getvalue()
 
 
-class AotFitAndPadTests(unittest.TestCase):
-    def test_a_larger_image_is_fitted_by_inter_linear_and_padded_per_axis(self) -> None:
+def _expected_network_input(image: np.ndarray, mask: np.ndarray, inpaint_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The (image, mask) tensors `mask_region`'s geometry gives the network, built from its public functions."""
+    fitted = mask_region.fit_working(image, mask, inpaint_size)
+    square_image, _ = mask_region.pad_square_mod(fitted.image, aot._PAD_MOD, aot._MIN_WORKING_SIZE)
+    square_mask, _ = mask_region.pad_square_mod(fitted.mask, aot._PAD_MOD, aot._MIN_WORKING_SIZE)
+    extent_h, extent_w = mask_region.extent_mod(fitted.image.shape[0], fitted.image.shape[1], aot._PAD_MOD, aot._MIN_WORKING_SIZE)
+    mask_t = torch.from_numpy((square_mask[:extent_h, :extent_w] > 0).astype(np.float32))[None, None]
+    img_t = torch.from_numpy(np.ascontiguousarray(square_image[:extent_h, :extent_w])).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
+    return img_t * (1 - mask_t), mask_t
+
+
+class AotGeometryTests(unittest.TestCase):
+    def test_the_network_input_is_mask_regions_fit_and_pad(self) -> None:
         image = _image(300, 200)
         mask = np.zeros((300, 200), dtype=np.uint8)
         mask[40:90, 30:120] = 255
@@ -87,34 +93,43 @@ class AotFitAndPadTests(unittest.TestCase):
 
         self.assertEqual(len(network.calls), 1)
         img_t, mask_t = network.calls[0]
-        # 300x200 fitted into 128 -> 128x85, then the width alone is padded to 128.
+        # 300x200 fitted into 128 -> 128x85; the width is padded to the 128 floor.
         self.assertEqual(tuple(img_t.shape), (1, 3, 128, 128))
-        self.assertEqual(tuple(mask_t.shape), (1, 1, 128, 128))
-
-        working = cv2.resize(image, (85, 128), interpolation=cv2.INTER_LINEAR)
-        working_mask = cv2.resize(mask, (85, 128), interpolation=cv2.INTER_NEAREST)
-        padded = cv2.copyMakeBorder(working, 0, 0, 0, 43, cv2.BORDER_REFLECT)
-        padded_mask = cv2.copyMakeBorder(working_mask, 0, 0, 0, 43, cv2.BORDER_REFLECT)
-        expected_mask = torch.from_numpy((padded_mask >= 128).astype(np.float32))[None, None]
+        expected_img, expected_mask = _expected_network_input(image, mask, 128)
         self.assertTrue(torch.equal(mask_t, expected_mask))
-        expected_img = torch.from_numpy(padded).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
-        self.assertTrue(torch.equal(img_t, expected_img * (1 - expected_mask)))
+        self.assertTrue(torch.equal(img_t, expected_img))
 
-    def test_an_image_within_the_size_is_neither_resized_nor_padded(self) -> None:
-        image = _image(200, 150, seed=1)
-        mask = np.zeros((200, 150), dtype=np.uint8)
-        mask[10:20, 10:20] = 255
-        _out, network = _run(image, mask, 2048)
-        self.assertEqual(tuple(network.calls[0][0].shape), (1, 3, 200, 150))
-
-    def test_both_axes_below_128_are_padded_independently(self) -> None:
-        image = _image(100, 60, seed=2)
-        mask = np.zeros((100, 60), dtype=np.uint8)
-        mask[5:15, 5:15] = 255
+    def test_a_long_image_runs_on_its_per_axis_extent_not_the_square(self) -> None:
+        image = _image(300, 1000, seed=6)
+        mask = np.zeros((300, 1000), dtype=np.uint8)
+        mask[100:120, 400:700] = 255
         out, network = _run(image, mask, 2048)
-        self.assertEqual(tuple(network.calls[0][0].shape), (1, 3, 128, 128))
-        # The padding is cropped off: the answer has the source size.
-        self.assertEqual(out.shape, (100, 60, 3))
+        # 300 and 1000 are multiples of 4 above the floor: no resize, no pad.
+        self.assertEqual(tuple(network.calls[0][0].shape), (1, 3, 300, 1000))
+        self.assertEqual(out.shape, image.shape)
+
+    def test_every_working_side_is_a_padded_multiple_of_the_mod(self) -> None:
+        for height, width in ((100, 60), (130, 201), (257, 333), (5, 3)):
+            with self.subTest(size=(height, width)):
+                image = _image(height, width, seed=height)
+                mask = np.zeros((height, width), dtype=np.uint8)
+                mask[: max(1, height // 3), : max(1, width // 3)] = 255
+                out, network = _run(image, mask, 2048)
+                _, _, net_h, net_w = network.calls[0][0].shape
+                for side, source in ((net_h, height), (net_w, width)):
+                    self.assertEqual(side % aot._PAD_MOD, 0)
+                    self.assertGreaterEqual(side, max(aot._MIN_WORKING_SIZE, source))
+                # The padding is cropped off: the answer has the source size.
+                self.assertEqual(out.shape, (height, width, 3))
+
+    def test_a_tiny_masked_pixel_survives_the_downscale(self) -> None:
+        # The coverage rule: any working pixel touching a masked source pixel is masked.
+        image = _image(1000, 1000, seed=7)
+        mask = np.zeros((1000, 1000), dtype=np.uint8)
+        mask[501, 333] = 255
+        out, network = _run(image, mask, 256)
+        self.assertGreater(int(network.calls[0][1].sum()), 0)
+        self.assertEqual(int(out[501, 333, 0]), _STUB_BYTE)
 
 
 class AotCompositeTests(unittest.TestCase):
@@ -127,14 +142,45 @@ class AotCompositeTests(unittest.TestCase):
         self.assertEqual(out.dtype, np.uint8)
         inside = mask > 0
         np.testing.assert_array_equal(out[~inside], image[~inside])
-        # A constant answer stays constant through the INTER_LINEAR resize back.
+        # A constant answer stays constant through the resize back.
         self.assertTrue(np.all(out[inside] == _STUB_BYTE))
+
+    def test_the_answer_equals_mask_regions_restore_and_composite(self) -> None:
+        image = _image(130, 201, seed=8)
+        mask = np.zeros((130, 201), dtype=np.uint8)
+        mask[20:70, 50:150] = 255
+        out, _network = _run(image, mask, 2048)
+        expected = mask_region.restore_and_composite(np.full_like(image, _STUB_BYTE), image, mask)
+        np.testing.assert_array_equal(out, expected)
 
     def test_an_empty_mask_skips_the_network(self) -> None:
         image = _image(64, 64, seed=4)
         out, network = _run(image, np.zeros((64, 64), dtype=np.uint8), 2048)
         self.assertEqual(network.calls, [])
         np.testing.assert_array_equal(out, image)
+
+    def test_a_mismatched_mask_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            _run(_image(64, 64), np.zeros((64, 63), dtype=np.uint8), 2048)
+
+
+class AotGeneratorConstraintTests(unittest.TestCase):
+    """`_PAD_MOD` / `_MIN_WORKING_SIZE` against the real generator (random weights)."""
+
+    def test_the_pad_parameters_satisfy_the_generator(self) -> None:
+        torch.manual_seed(0)
+        model = aot.AOTGenerator().eval()
+        side = aot._MIN_WORKING_SIZE
+        with torch.no_grad():
+            # A mod-aligned input comes back at its own size.
+            out = model(torch.zeros(1, 3, side, side + aot._PAD_MOD), torch.zeros(1, 1, side, side + aot._PAD_MOD))
+            self.assertEqual(tuple(out.shape[2:]), (side, side + aot._PAD_MOD))
+            # An unaligned one does not: the reason for `_PAD_MOD`.
+            out = model(torch.zeros(1, 3, side + 2, side), torch.zeros(1, 1, side + 2, side))
+            self.assertNotEqual(tuple(out.shape[2:]), (side + 2, side))
+            # Below the reflection-pad limit the generator refuses: the reason for a floor.
+            with self.assertRaises(RuntimeError):
+                model(torch.zeros(1, 3, 64, 64), torch.zeros(1, 1, 64, 64))
 
 
 class AotDecodeTests(unittest.TestCase):

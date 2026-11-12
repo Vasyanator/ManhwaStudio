@@ -32,7 +32,8 @@ opens SEVERAL handles (FLUX.2: pipeline + text encoder) implements
 steps: Steps) -> dict` and composes the whole answer itself (one
 `ProfilesReport.to_dict()`-shaped dict; a pipeline + text-encoder service
 builds it with `runtime.large_models.paired.plan_pair(...).to_wire()`: the
-pipeline planned with the encoder's admission claimed, plus the additive
+pipeline planned alone, the encoder beside it and every picker row the run
+of its cell, plus the additive
 `encoder` / `encoder_formats` keys); when present it is preferred, and
 `large_model_inputs` / `large_model_name` are not called.
 

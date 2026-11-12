@@ -16,7 +16,6 @@ Exports:
 - `otsu_threshold`: the Otsu threshold of a `u8` sample set, `None` when no split exists.
 - `upscale_replicate` / `downscale_box`: integer-factor pixel replication and box-average
   downscale of interleaved 1..=4-channel `u8` rasters; an exact (bit-for-bit) inverse pair.
-- `box_blur_u8`: clamp-to-edge separable box blur of a single-channel `u8` plane, O(w*h).
 - `rgba_over_white_to_rgb`: straight RGBA8 composited over opaque white into RGB8 (PDF image
   streams, JPEG saves).
 - `squared_distance_to_mask` / `squared_distance_with_costs` + `EDT_COST_INF` / `EDT_MAX_DIMENSION`: the exact
@@ -33,7 +32,6 @@ Level 0 crate: std + `thiserror` only, GUI-free and wasm-safe. Callers own outpu
 #![warn(clippy::pedantic)]
 
 mod alpha;
-mod blur;
 mod distance;
 mod fill;
 mod morph;
@@ -42,7 +40,6 @@ mod polygon;
 mod scale;
 
 pub use alpha::rgba_over_white_to_rgb;
-pub use blur::box_blur_u8;
 pub use distance::{EDT_COST_INF, EDT_MAX_DIMENSION, squared_distance_to_mask, squared_distance_with_costs};
 pub use fill::fill_enclosed;
 pub use morph::dilate_square;
@@ -130,11 +127,5 @@ pub enum RasterError {
         height: usize,
         /// The largest accepted width or height.
         max: usize,
-    },
-    /// The blur radius is so large that the exact window sum does not fit in `u64`.
-    #[error("blur radius {radius} is too large")]
-    RadiusTooLarge {
-        /// The rejected radius.
-        radius: usize,
     },
 }

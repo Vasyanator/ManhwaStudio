@@ -62,7 +62,8 @@ walk: `Planned(plan, forecast, fit, full_forecast, relaxed, same_as_vram, same_a
 The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only):
 - «Видеопамять»: `MAX` «Максимум скорости» (everything on the card, kept between runs), `PHASE`
   «Только текущий этап» (the card holds what the current phase needs), `HALF` «Не больше
-  половины» (at most half of the usable card; the DiT juggled), `MIN` «Минимум» (no DiT block
+  половины» (at most half of the usable card for the whole model, both handles of a pair
+  together; the DiT juggled), `MIN` «Минимум» (no DiT block
   kept on the card: `k = 0`).
 - «Оперативная память»: `KEEP` «Держать модели в памяти» (parked parts in RAM, also between
   runs), `RUN` «Только на время задачи» (RAM during the run only), `MIN` «Минимум, читать с
@@ -146,11 +147,13 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   pipeline phases that bound the run, the `rest` phase whose weights sit beside the encode, the
   encoder's phase), `HandleRequest`, `EncoderNeed` (`counted`), THE run forecast (`run_forecast` ->
   `RunForecast`, `to_wire`), the combined VRAM-axis ceiling
-  (`encode_moment_device`, `combined_device_peak`, `encoder_device_cap`, `combined_ceilings`, `live_ceilings`,
+  (`encode_moment_device`, `combined_device_peak`, `encoder_device_cap`, the pair's share
+  `step_share_ceiling` / `share_requested`, `combined_ceilings`, `pair_ceilings`
+  (THE chain building: `live_ceilings` and FLUX.2's offline `forecast_memory`), `live_ceilings`,
   `encoder_cap_beside`), `reservation_of` / `host_baseline` / `with_host_baseline`, and
   `plan_pair` -> `PairedReport` (`to_wire`: the two-handle `large_models.profiles` answer with
-  its `run` object; `run()`: the run's forecast over the admitted plans). Read-only over the
-  manager (`profiles` only).
+  its `run` object; `run()`: the run's forecast over the admitted plans; `refused_on`; one
+  `PairCell` per picker row in `PairCells`). Read-only over the manager (`profiles` only).
 - `run_report.py`: the per-run memory record (protocol 31, `ipc/PROTOCOL.md` §5.10 "Memory
   record"): `RecordScope` (the request boundary that finishes the record with the terminal
   outcome), `EncoderCount` / `encoder_count` (what the forecast counts of the encoder, as
@@ -172,10 +175,12 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   real arbiter and small pool, fake probes over the fake transports' byte pools): the manager
   contracts below.
 - `test_paired.py` (pure: synthetic forecasts, a scripted manager): the two-handle contracts for
-  both phase bindings, the `plan_pair` call sequence and the wire's refusal merge.
+  both phase bindings, the `plan_pair` call sequence, the picker rows, the pair's half on a
+  12 GiB card and the wire's refusal merge.
   `test_manager.py` `BaselineTests` pins the baseline / room contract over the real manager
   (two other large handles resident, a busy handle that is not reclaimable, `plan_pair`'s run
-  figure with a resident encoder).
+  figure with a resident encoder); `PairedPlanningTests` the pair's half and the picker rows over
+  the real manager (the toy as pipeline, its `enc` alone as the encoder registration).
 - `test_run_report.py`: the verdict table, the sampler, and `RunRecorder` over `test_manager`'s
   real-manager rig with a scripted allocator (success, memory failure, cancel, other holdings,
   a concurrent lease, a host run device); the record's shape against the Rust consumer's
@@ -366,10 +371,30 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   the pipeline's reservation leaves, capped (`acquire(..., device_cap_bytes=)`) so that a lower
   VRAM step never forecasts more device bytes for the two handles together than a higher one
   (the ceiling chain is planned before the pipeline holds a reservation; a host run device has
-  no ceiling). The two-handle `profiles` answer is the pipeline planned alone, the encoder beside
-  it, the pipeline again with the encoder's claim (`selected` + `encoder`, each forecast with
-  its `host_baseline`; a refused encoder refuses `selected`); the encoder is left out only when
+  no ceiling). «Не больше половины» requested EXPLICITLY bounds the MODEL: the pair together
+  stays within half of the usable card (`ProfilesReport.device_usable`; the HALF ceiling is that
+  share, `share_requested`). It is a user limit: «Авто» that the planner resolves to HALF for the
+  pipeline imposes no pair share on the encoder, so the default admits what it admitted before.
+  The two-handle `profiles` answer is the pipeline planned alone (its steps are the highlighted
+  ones) and the encoder beside it, exactly a run's two admissions (`selected` + `encoder`, each
+  forecast with its `host_baseline`; a refused encoder refuses `selected`); every picker row is
+  the run of its concrete cell (the pipeline for the cell, the encoder beside it under the run's
+  ceiling; the row of the selection reuses the run's plans, so it shows `run`); the pipeline is
+  never planned with the encoder's claim. A row keeps the pipeline's `same_as` only when the
+  named row shows the same pair verdict and figures, and an axis' `recommended` (the pipeline's
+  «Авто») is cleared when its row's run is refused. The encoder is left out only when
   `EncoderNeed.counted` is false. A model binds it through its own `PairPhases`.
+- **Known gaps of the pair rule.** (1) The ceilings from a higher step's combined peak subtract
+  only the pipeline's resting weights: an encoder admitted for «Авто» / «Максимум» that resolves
+  to «Максимум» keeps its weights beside every pipeline phase and can lift the run's device peak
+  above such a ceiling. (2) A pipeline admitted at
+  another RAM step than its ceilings were planned for gets no encoder ceiling, the share
+  included (`encoder_cap_beside` logs it). (3) Qwen Image retries a host-refused admission
+  without its KV cache (`inpaint/qwen_image21/service.py`); `_plan_pair` repeats that retry for
+  the selection only, so a non-selected picker row refused on host shows "does not fit" where a
+  run of that cell would retry and be admitted (a per-cell retry needs a model hook in
+  `plan_pair`). Fixing (1) needs the encoder's retained bytes capped apart from its peak (a
+  second cap through `acquire`).
 - **One owner of the run's forecast (`paired.run_forecast`).** The figure of one run of two
   handles is computed there and nowhere else: the wire `run` object of `large_models.profiles`
   (the client shows it verbatim), the observers' `forecast_run_*` keys, the calibration tool's
@@ -378,7 +403,8 @@ The two axes (`tiers.VramStep`, `tiers.RamStep`; each also `AUTO`, request only)
   «Максимум» stays on the card after its release; `0` when it parks or drops), and the encode
   moment only when the run encodes; host: the pipeline's peak plus the encoder's growth above
   the baseline (counted once); times added. The wire figure is over the plans a run admits
-  (`alone` + the encoder beside it), never over the `combined` re-plan.
+  (`alone` + the encoder beside it); every picker row's figure is the same function over that
+  row's two plans.
 - **Sysmem spill** (NVIDIA Windows only, `memory_budget.detect_sysmem_spill`): checked after every
   phase; a spilled phase keeps its result and degrades the remaining phases
   (`Session.hints` gets `nvidia_sysmem_fallback`).

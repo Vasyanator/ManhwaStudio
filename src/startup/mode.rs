@@ -187,11 +187,13 @@ pub(super) enum StartupLogging {
     /// No file log at all: a process that runs next to the app that started it (the elevated
     /// registration helper, the sd.cpp worker) and reports through its result file / stderr.
     Skip,
-    /// Append to the CURRENT `last.log`, rotate nothing and leave the memory log closed: a service
+    /// Append to the CURRENT `last.log` (and, with `--trace`, `trace-last.log`) of this process's
+    /// log slot (`ms_log::log_slot`), rotate nothing and leave the memory log closed: a service
     /// run is no session of its own, so it must not push the previous session's `last.log` /
     /// `memory-last.log` into `previous` (run-dev runs `--check-venv` right before every start).
     Append,
-    /// A new session: rotate `last.log` and `memory-last.log` into their `previous` files.
+    /// A new session: rotate `last.log`, `memory-last.log` (and, with `--trace`,
+    /// `trace-last.log`) of this process's log slot into their `previous` files.
     Rotate,
 }
 

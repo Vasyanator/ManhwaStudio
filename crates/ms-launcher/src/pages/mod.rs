@@ -14,7 +14,9 @@ Main responsibilities:
 - register the settings page's Python dependencies tab (native only: the installer it drives
   does not exist on web);
 - register the environment-job composition (`env_maintenance`) and the shared install console
-  (`install_console`) used by the settings tabs that change the Python environment (native only).
+  (`install_console`) used by the settings tabs that change the Python environment, and the
+  Python console session (`python_console`) that runs as one such job, with its shell's
+  process tree (`shell_tree`) (native only).
 */
 
 pub mod base;
@@ -27,6 +29,13 @@ pub mod import_page;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod install_console;
 pub mod open_page;
+// The Python environment console's session (an environment job for as long as its shell runs);
+// native only: there is no OS shell on web.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod python_console;
+// The console shell as the root of its own process tree (unix process group / Windows job).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod shell_tree;
 // The Python dependencies tab drives the installer's scan and repair; native only, like it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod python_deps;

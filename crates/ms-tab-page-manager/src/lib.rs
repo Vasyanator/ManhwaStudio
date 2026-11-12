@@ -187,7 +187,8 @@ pub struct PageManagerTabState {
     /// Live layer counts of pages resident in the shared `LayerDoc` (fresher
     /// than the manifest, overrides it per page).
     resident_layer_counts: HashMap<usize, usize>,
-    /// Layer counts scanned from `layers.json` on the worker.
+    /// Layer counts scanned from `layers.json` on the worker (`tree` + `surfaces` per page, the
+    /// same rule as [`resident_layer_counts`]).
     manifest_layer_counts: HashMap<usize, usize>,
     /// Current manifest-scan epoch; results from older epochs are dropped.
     scan_epoch: u64,
@@ -509,11 +510,7 @@ impl PageManagerTabState {
             let version = guard.version();
             if self.layer_doc_version_seen != Some(version) {
                 self.layer_doc_version_seen = Some(version);
-                self.resident_layer_counts = guard
-                    .resident_pages()
-                    .into_iter()
-                    .filter_map(|idx| Some((idx, guard.page(idx)?.nodes.len())))
-                    .collect();
+                self.resident_layer_counts = resident_layer_counts(&guard);
             }
         }
     }
@@ -722,4 +719,12 @@ impl PageManagerTabState {
             orphans = self.unassigned_cleans().len()
         ));
     }
+}
+
+/// Layer count of every page resident in `doc`: all of the page's nodes, transformation layers
+/// (surface nodes) included. The page manager counts a transformation layer as a layer; the disk
+/// scan (`thumbs::scan_layer_counts`) follows the same rule with the manifest's `tree` plus its
+/// `surfaces` side table, so a page's count does not change when it becomes resident.
+fn resident_layer_counts(doc: &LayerDoc) -> HashMap<usize, usize> {
+    doc.resident_pages().into_iter().filter_map(|idx| Some((idx, doc.page(idx)?.nodes.len()))).collect()
 }

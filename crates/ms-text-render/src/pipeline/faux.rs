@@ -28,9 +28,11 @@ Degrade of an unserviceable real style (predicates: `font_registry`'s header):
   `FauxBoldParams::default()` (the `<b=default>` strength: 3 % of the em, sharp,
   `outward_only == false`).
 - Never silent: one `runtime_log::log_warn` plus one user-visible
-  `RenderedTextImage.warnings` entry each (deferred until the kept run, see the pool
-  header). Loading the family's own Italic/Bold FILE, or explicit faux parameters, still
-  wins over the synthesized default.
+  `RenderedTextImage.warnings` entry each. The search for a real face sees every font of
+  the render: the selected file, the bundled faces of its family and every inline
+  `<font=...>` font, all loaded before the whole-overlay decision runs. So the family's
+  own Italic/Bold file, selected or referenced inline, or explicit faux parameters, still
+  win over the synthesized default.
 
 Advance and bounds:
 - The horizontal pen step grows by `2*outer_delta + expand_px`, where `outer_delta`

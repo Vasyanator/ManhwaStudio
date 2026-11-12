@@ -16,7 +16,10 @@ Main responsibilities:
   keeps the Idle/Preparing/Choice/Running state machine around it). The install runs as an
   environment job (`env_maintenance.rs`: slot + backend lease), its progress in `install_console.rs`;
   a Base -> Full upgrade persists `General.ai_install_type` as the job's last step (job thread);
-- host a background-driven shell console for the detected Python environment;
+- host a shell console for the detected Python environment. It runs only after the user presses
+  Start, as one environment job for the whole time its shell runs (`python_console.rs`: slot +
+  backend lease, shell spawned on the job thread); Stop, closing the page and the shell's own
+  exit end it;
 - keep `pip` console commands usable via the active env or `uv pip` fallback;
 - notify the launcher runtime when the projects root changes so dependent pages refresh;
 - host the System registration tab (`system_registration.rs`, Windows / Linux) and recheck
@@ -26,7 +29,8 @@ Main responsibilities:
 
 Notes:
 Config edits stay synchronous because they are tiny, but the Python environment console runs in
-background worker threads so the launcher UI never blocks on shell I/O.
+background worker threads (the session's job thread and the shell's I/O threads) so the launcher
+UI never blocks on the backend stop, the shell spawn or shell I/O.
 
 The tab set, ordering, tab labels, and the shared General/AiBackend/Tutorials sections come from the
 shared section registry (`ms_settings_ui::settings_shared`): `active_tab` is a `SettingsSectionId`, the tab
@@ -71,6 +75,10 @@ use ms_installer::torch::{
 use ms_installer::python_deps::{EnvJobBusy, EnvJobKind, running_env_job};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pages::{env_maintenance::{self, EnvJobHandle, EnvJobPoll}, install_console::InstallProgressView};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pages::python_console::{ConsoleSession, ConsoleSessionEnd, ConsoleSessionPoll, ConsoleShell, PythonConsoleEvent};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pages::shell_tree::{ShellTree, TreeKiller};
 use crate::pages::base::{self, PageNavAction};
 use crate::state::LauncherHost;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -121,7 +129,7 @@ use std::path::PathBuf;
 use std::path::Path;
 // Process spawning for the native Python console; unavailable on web.
 #[cfg(not(target_arch = "wasm32"))]
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 // `Sender` is used only by the native console channels.
 #[cfg(not(target_arch = "wasm32"))]
@@ -158,10 +166,11 @@ const TAB_LABEL_PADDING: f32 = 12.0;
 // content column with a block of `CONSOLE_MIN_HEIGHT + CONSOLE_BOTTOM_BLOCK_RESERVE`.
 #[cfg(not(target_arch = "wasm32"))]
 const CONSOLE_MIN_HEIGHT: f32 = 320.0;
-// Height budgeted for the pinned bottom block: gap above the row (12) + command row
+// Height budgeted for the pinned bottom block: gap above the Start / Stop row (12) + that row
+// (40) + gap (6) + up to three 12 pt notice / error lines + gap (10) + command row
 // (`CONSOLE_INPUT_ROW_HEIGHT`) + gap (6) + up to two 12 pt hint lines + item spacing, with slack.
 #[cfg(not(target_arch = "wasm32"))]
-const CONSOLE_BOTTOM_BLOCK_RESERVE: f32 = 120.0;
+const CONSOLE_BOTTOM_BLOCK_RESERVE: f32 = 220.0;
 #[cfg(not(target_arch = "wasm32"))]
 const CONSOLE_INPUT_ROW_HEIGHT: f32 = 56.0;
 #[cfg(not(target_arch = "wasm32"))]
@@ -171,29 +180,30 @@ const CONSOLE_INPUT_ROWS: usize = 2;
 const TORCH_CONSOLE_ID: &str = "launcher.settings.torch_upgrade.console";
 // The Python-environment console spawns a native OS shell; it has no web
 // equivalent, so its state types are compiled out on wasm.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
-enum PythonConsoleEvent {
-    Output(String),
-    Error(String),
-}
-
+/// The OS shell of a console session: owned by the session's job thread
+/// (`python_console::run_session`) through the `ConsoleShell` seam.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct PythonConsoleRuntime {
-    child: Child,
+    /// The shell, root of its own process tree (`shell_tree::ShellTree`): its `Drop` ends the
+    /// tree, so a runtime dropped on any path (an early error, a panic unwind) leaves nothing
+    /// running.
+    tree: ShellTree,
     command_tx: Sender<String>,
-    event_rx: Receiver<PythonConsoleEvent>,
-    terminated: bool,
 }
 
+/// The console tab's view state. The shell runs only while `session` is `Some` and started;
+/// the session is an environment job (slot + backend lease), so the tab does not start it by
+/// itself: the user presses Start.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 struct PythonConsoleState {
     output: String,
     input: String,
-    runtime: Option<PythonConsoleRuntime>,
-    attempted_start: bool,
+    session: Option<ConsoleSession>,
+    /// Why the last Start was refused or the last session never ran (shown under the button);
+    /// cleared by the next Start.
+    error: Option<String>,
     /// Layout mode of the last drawn frame (`Some(true)` = pinned to the content column,
     /// `Some(false)` = scrolled fallback for a short window); only used to log mode changes once.
     last_layout_pinned: Option<bool>,
@@ -426,17 +436,15 @@ impl SettingsPageState {
             .set_projects_root(&projects_root.to_string_lossy());
     }
 
-    /// Terminates and resets the Python-environment console.
+    /// Ends and resets the Python-environment console: dropping the session ends it (its job
+    /// thread kills the shell, then releases the backend lease and the env-job slot).
     ///
     /// Native only. On web there is no console to close, so the web twin is a
     /// no-op that keeps the launcher's call site target-agnostic.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn close_python_console(&mut self) {
-        if let Some(runtime) = self.python_console.runtime.as_mut() {
-            runtime.terminate();
-        }
-        self.python_console.runtime = None;
-        self.python_console.attempted_start = false;
+        self.python_console.session = None;
+        self.python_console.error = None;
         self.python_console.input.clear();
         self.python_console.output.clear();
     }
@@ -862,6 +870,11 @@ impl SettingsPageState {
         if self.log_save.busy() {
             return;
         }
+        // Checked before the dialog: without a session log there is nothing to save.
+        if session_log_path(kind).is_none() {
+            self.log_save.status = Some(no_session_log_status());
+            return;
+        }
         let label = match kind {
             LogKind::Current => "current",
             LogKind::Previous => "previous",
@@ -919,11 +932,10 @@ impl SettingsPageState {
     /// Copies the `kind` log into `target` on the `launcher-save-log` worker.
     #[cfg(not(target_arch = "wasm32"))]
     fn spawn_log_copy(&mut self, kind: LogKind, target: SaveTarget) {
-        let source_name = match kind {
-            LogKind::Current => "last.log",
-            LogKind::Previous => "previous.log",
+        let Some(source_path) = session_log_path(kind) else {
+            self.log_save.status = Some(no_session_log_status());
+            return;
         };
-        let source_path = config::data_dir().join(source_name);
         let (tx, rx) = mpsc::channel();
         let spawned = thread::Builder::new().name("launcher-save-log".to_string()).spawn(move || {
             if tx.send(copy_log_to_target(&source_path, target)).is_err() {
@@ -1443,16 +1455,17 @@ impl SettingsPageState {
     }
 
     /// Renders the interactive Python-environment console tab into the whole available rect
-    /// of `ui`: the hint line and the command row are laid out bottom-up (pinned to the bottom),
-    /// the output frame fills the remaining height and scrolls its text inside, sticking to
-    /// the bottom.
+    /// of `ui`: the hint line, the command row and the Start / Stop row with its notice are laid
+    /// out bottom-up (pinned to the bottom), the output frame fills the remaining height and
+    /// scrolls its text inside, sticking to the bottom. The command row accepts input only
+    /// while a session's shell runs.
     ///
     /// Native only: it spawns and talks to an OS shell. The web twin renders an
     /// "unavailable on web" notice.
     #[cfg(not(target_arch = "wasm32"))]
     fn show_python_environment_tab(&mut self, ui: &mut Ui) {
-        self.ensure_python_console_started(ui);
         self.poll_python_console(ui);
+        let shell_running = self.python_console.session.as_ref().is_some_and(|session| session.is_started() && !session.is_stopping());
 
         let area = ui.available_rect_before_wrap();
         let mut bottom_ui = ui.new_child(
@@ -1468,17 +1481,21 @@ impl SettingsPageState {
         let row_size = egui::vec2(bottom_ui.available_width(), CONSOLE_INPUT_ROW_HEIGHT);
         bottom_ui.allocate_ui_with_layout(row_size, Layout::left_to_right(Align::Center), |ui| {
             let input_width = (ui.available_width() - 112.0).max(260.0);
-            let response = ui.add_sized(
+            let response = ui.add_enabled_ui(shell_running, |ui| {
+                ui.add_sized(
                 [input_width, CONSOLE_INPUT_ROW_HEIGHT],
                 TextEdit::multiline(&mut self.python_console.input)
                     .id_salt("launcher.settings.console_input")
                     .desired_rows(CONSOLE_INPUT_ROWS)
                     .font(TextStyle::Monospace)
                     .hint_text(t!("launcher.settings.console_command_placeholder")),
-            );
+                )
+            })
+            .inner;
             let submit_from_button =
-                theme::launcher_button(ui, t!("launcher.settings.console_send_button"), egui::vec2(100.0, 40.0), true).clicked();
-            let submit_from_key = response.has_focus()
+                theme::launcher_button(ui, t!("launcher.settings.console_send_button"), egui::vec2(100.0, 40.0), shell_running).clicked();
+            let submit_from_key = shell_running
+                && response.has_focus()
                 && ui.input(|input| {
                     input.key_pressed(Key::Enter)
                         && !input.modifiers.ctrl
@@ -1493,6 +1510,8 @@ impl SettingsPageState {
                 response.request_focus();
             }
         });
+        bottom_ui.add_space(10.0);
+        self.draw_python_console_controls(&mut bottom_ui);
         bottom_ui.add_space(12.0);
 
         // Whatever the bottom block left above it is the output frame. If the area is shorter
@@ -1541,74 +1560,82 @@ impl SettingsPageState {
         ));
     }
 
+    /// The Start / Stop row of the console (button plus the notice that the AI backend is
+    /// stopped while the console runs) and the last refusal, drawn into the bottom-up block
+    /// (added bottom first, so the error line sits under the notice and the button above).
     #[cfg(not(target_arch = "wasm32"))]
-    fn ensure_python_console_started(&mut self, ui: &Ui) {
-        if self.python_console.runtime.is_some() || self.python_console.attempted_start {
-            return;
+    fn draw_python_console_controls(&mut self, ui: &mut Ui) {
+        if let Some(error) = &self.python_console.error {
+            ui.label(theme::status(error, STATUS_ERROR));
         }
-
-        self.python_console.attempted_start = true;
-        self.python_console
-            .output
-            .push_str(t!("launcher.settings.console_starting_status"));
-
-        match PythonConsoleRuntime::spawn(config::program_dir()) {
-            Ok(runtime) => {
-                runtime_log::log_info("[launcher-settings] python console started");
-                self.python_console.runtime = Some(runtime);
+        ui.label(theme::footer(t!("launcher.settings.console_backend_stopped_hint")));
+        ui.add_space(6.0);
+        let stopping = self.python_console.session.as_ref().is_some_and(ConsoleSession::is_stopping);
+        let (label, start) = match &self.python_console.session {
+            None => (t!("launcher.settings.console_start_button"), true),
+            Some(_) => (t!("launcher.settings.console_stop_button"), false),
+        };
+        let row_size = egui::vec2(ui.available_width(), 40.0);
+        let clicked = ui
+            .allocate_ui_with_layout(row_size, Layout::left_to_right(Align::Center), |ui| {
+                theme::launcher_button(ui, label, egui::vec2(180.0, 40.0), !stopping).clicked()
+            })
+            .inner;
+        if clicked {
+            if start {
+                self.start_python_console(ui);
+            } else if let Some(session) = self.python_console.session.as_mut() {
+                runtime_log::log_info("[launcher-settings] python console stop requested");
+                session.stop();
                 ui.ctx().request_repaint();
-            }
-            Err(err) => {
-                runtime_log::log_error(format!(
-                    "[launcher-settings] failed to start python console: {err}"
-                ));
-                self.python_console
-                    .output
-                    .push_str(&tf!("launcher.settings.console_start_error", err = err));
             }
         }
     }
 
+    /// Starts a console session as an environment job: a busy slot (another job changes the
+    /// environment) is refused here with that job's name and nothing starts; otherwise the
+    /// job thread takes the backend lease and then spawns the shell. Never blocks.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_python_console(&mut self, ui: &Ui) {
+        self.python_console.error = None;
+        let app_dir = config::program_dir();
+        match ConsoleSession::start(&self.ai_backend, ui.ctx().clone(), move |event_tx| PythonConsoleRuntime::spawn(app_dir, event_tx)) {
+            Ok(session) => {
+                runtime_log::log_info("[launcher-settings] python console session started (waiting for the backend lease)");
+                self.python_console.output.push_str(t!("launcher.settings.console_starting_status"));
+                self.python_console.session = Some(session);
+            }
+            // Logged where it arose (the slot's busy warning, the spawn error).
+            Err(err) => self.python_console.error = Some(err.user_message()),
+        }
+        ui.ctx().request_repaint();
+    }
+
+    /// Appends the session's output and, once it ended, its end line; the ended session is
+    /// dropped (its lease and slot are already released when the end is visible).
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_python_console(&mut self, ui: &Ui) {
-        let Some(runtime) = self.python_console.runtime.as_mut() else {
+        let Some(session) = self.python_console.session.as_mut() else {
             return;
         };
-
+        let output = &mut self.python_console.output;
         let mut received_any = false;
-        while let Ok(event) = runtime.event_rx.try_recv() {
+        let polled = session.poll(|text| {
             received_any = true;
-            match event {
-                PythonConsoleEvent::Output(text) => self.python_console.output.push_str(&text),
-                PythonConsoleEvent::Error(text) => {
-                    self.python_console.output.push_str(&text);
-                }
+            output.push_str(text);
+        });
+        if let ConsoleSessionPoll::Finished(end) = polled {
+            self.python_console.session = None;
+            received_any = true;
+            match end {
+                Ok(ConsoleSessionEnd::Cancelled | ConsoleSessionEnd::Stopped) => output.push_str(t!("launcher.settings.console_stopped_status")),
+                Ok(ConsoleSessionEnd::StartFailed(err)) => output.push_str(&tf!("launcher.settings.console_start_error", err = err)),
+                Ok(ConsoleSessionEnd::Exited(status)) => output.push_str(&tf!("launcher.settings.shell_finished_status", status = status)),
+                Ok(ConsoleSessionEnd::WaitFailed(err)) => output.push_str(&tf!("launcher.settings.shell_status_error", err = err)),
+                // The lease was refused or the job thread died: the shell never ran or is gone.
+                Err(err) => self.python_console.error = Some(err.user_message()),
             }
         }
-
-        if !runtime.terminated {
-            match runtime.child.try_wait() {
-                Ok(Some(status)) => {
-                    runtime.terminated = true;
-                    self.python_console
-                        .output
-                        .push_str(&tf!("launcher.settings.shell_finished_status", status = status));
-                    received_any = true;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    runtime.terminated = true;
-                    self.python_console
-                        .output
-                        .push_str(&tf!("launcher.settings.shell_status_error", err = err));
-                    runtime_log::log_error(format!(
-                        "[launcher-settings] failed to poll python console process: {err}"
-                    ));
-                    received_any = true;
-                }
-            }
-        }
-
         if received_any {
             ui.ctx().request_repaint();
         }
@@ -1626,19 +1653,13 @@ impl SettingsPageState {
             .output
             .push_str(&format!("> {command}\n"));
 
-        let Some(runtime) = self.python_console.runtime.as_mut() else {
+        let Some(session) = self.python_console.session.as_ref().filter(|session| session.is_started()) else {
             self.python_console
                 .output
                 .push_str(t!("launcher.settings.shell_not_started"));
             return;
         };
-        if runtime.terminated {
-            self.python_console
-                .output
-                .push_str(t!("launcher.settings.shell_already_finished"));
-            return;
-        }
-        if let Err(err) = runtime.send_command(command) {
+        if let Err(err) = session.send(command) {
             self.python_console
                 .output
                 .push_str(&tf!("launcher.settings.shell_send_error", err = err));
@@ -1652,14 +1673,23 @@ impl SettingsPageState {
 
 }
 
-// Only needed to tear down the native Python console; no drop work on web.
+/// This process's own log file of `kind`: the slot's `last*.log` / `previous*.log`
+/// (`ms_log::runtime_log::session_log_files`; a second running process has its own pair, so it
+/// saves ITS logs, never the first process's). `None` when the session log was never started.
 #[cfg(not(target_arch = "wasm32"))]
-impl Drop for SettingsPageState {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.python_console.runtime.as_mut() {
-            runtime.terminate();
-        }
-    }
+fn session_log_path(kind: LogKind) -> Option<PathBuf> {
+    let files = runtime_log::session_log_files()?;
+    Some(match kind {
+        LogKind::Current => files.last.clone(),
+        LogKind::Previous => files.previous.clone(),
+    })
+}
+
+/// The status shown (and the line logged) when "Save log" finds no session log.
+#[cfg(not(target_arch = "wasm32"))]
+fn no_session_log_status() -> String {
+    runtime_log::log_warn("[launcher-settings] save log: the session log was never started, nothing to save");
+    t!("launcher.settings.log_not_started_error").to_owned()
 }
 
 /// Copies the log at `source` to `target`'s write path, then commits the target (only after
@@ -1748,7 +1778,14 @@ fn console_output_layout_job(ui: &Ui, output: &str, wrap_width: f32) -> egui::te
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PythonConsoleRuntime {
-    fn spawn(app_dir: PathBuf) -> Result<Self, String> {
+    /// Starts the shell in `app_dir` with its I/O threads (output and I/O errors go to
+    /// `event_tx`) and queues the bootstrap (UTF-8, cd, environment activation). Blocking
+    /// (process spawn, environment detection): runs on the console session's job thread. A
+    /// shell started but not bootstrapped is killed and reaped before the error returns.
+    ///
+    /// # Errors
+    /// The localized reason the shell could not be started or bootstrapped.
+    fn spawn(app_dir: PathBuf, event_tx: Sender<PythonConsoleEvent>) -> Result<Self, String> {
         let mut command = build_python_console_shell_command();
         apply_hidden_process_flags(&mut command);
         command
@@ -1757,34 +1794,36 @@ impl PythonConsoleRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = command
-            .spawn()
+        let mut tree = ShellTree::spawn(command)
             .map_err(|err| tf!("launcher.settings.shell_start_env_error", err = err))?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            t!("launcher.settings.shell_no_stdin").to_string()
-        })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| t!("launcher.settings.shell_no_stdout").to_string())?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            t!("launcher.settings.shell_no_stderr").to_string()
-        })?;
-
+        // `Stdio::piped()` above makes all three present; still answered as an error, after
+        // the shell is ended, so a missing pipe never leaves a running shell behind.
+        let pipes = match tree.take_stdio() {
+            (Some(stdin), Some(stdout), Some(stderr)) => Ok((stdin, stdout, stderr)),
+            (None, _, _) => Err(t!("launcher.settings.shell_no_stdin").to_string()),
+            (_, None, _) => Err(t!("launcher.settings.shell_no_stdout").to_string()),
+            (_, _, None) => Err(t!("launcher.settings.shell_no_stderr").to_string()),
+        };
         let (command_tx, command_rx) = mpsc::channel::<String>();
-        let (event_tx, event_rx) = mpsc::channel::<PythonConsoleEvent>();
+        let runtime = Self { tree, command_tx };
+        let (stdin, stdout, stderr) = match pipes {
+            Ok(pipes) => pipes,
+            Err(err) => {
+                let status = runtime.end_tree();
+                runtime_log::log_info(format!("[launcher-settings] python console shell ended after a missing pipe: {status}"));
+                return Err(err);
+            }
+        };
 
         spawn_console_writer_thread(stdin, command_rx, event_tx.clone());
         spawn_console_reader_thread(stdout, event_tx.clone(), false);
-        spawn_console_reader_thread(stderr, event_tx.clone(), true);
+        spawn_console_reader_thread(stderr, event_tx, true);
 
-        let runtime = Self {
-            child,
-            command_tx,
-            event_rx,
-            terminated: false,
-        };
-        runtime.bootstrap(app_dir)?;
+        if let Err(err) = runtime.bootstrap(app_dir) {
+            let status = runtime.end_tree();
+            runtime_log::log_info(format!("[launcher-settings] python console shell ended after a failed bootstrap: {status}"));
+            return Err(err);
+        }
         Ok(runtime)
     }
 
@@ -1824,17 +1863,25 @@ impl PythonConsoleRuntime {
             .send(command)
             .map_err(|err| tf!("launcher.settings.shell_channel_closed_error", err = err))
     }
+}
 
-    fn terminate(&mut self) {
-        if self.terminated {
-            return;
-        }
-        if let Err(err) = self.child.kill() {
-            runtime_log::log_warn(format!(
-                "[launcher-settings] failed to kill python console process: {err}"
-            ));
-        }
-        self.terminated = true;
+#[cfg(not(target_arch = "wasm32"))]
+impl ConsoleShell for PythonConsoleRuntime {
+    fn send(&self, command: String) -> Result<(), String> {
+        self.send_command(command)
+    }
+
+    fn has_exited(&mut self) -> Result<bool, String> {
+        self.tree.has_exited()
+    }
+
+    fn end_tree(self) -> String {
+        // Runs on the session's job thread; bounded (see `ShellTree::end`).
+        self.tree.end()
+    }
+
+    fn killer(&self) -> Option<TreeKiller> {
+        Some(self.tree.killer())
     }
 }
 

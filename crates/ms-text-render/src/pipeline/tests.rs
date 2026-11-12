@@ -2438,6 +2438,107 @@ fn inline_height_span_grows_only_the_gap_above_its_own_line() {
     );
 }
 
+/// Baseline-to-baseline advances between consecutive ink bands of a render of
+/// `text` under `params` (inline tags on, wide box). Every text here uses
+/// glyphs without descenders, so each band's bottom row IS that line's baseline.
+fn baseline_advances(params: &TextRenderParams, text: &str) -> Vec<usize> {
+    let mut params = params.clone();
+    params.enable_inline_style_tags = true;
+    params.width_px = 512;
+    params.text = text.to_string();
+    let rendered = render_text_to_image(&params, None)
+        .unwrap_or_else(|error| panic!("render_next should render {text:?}: {error}"));
+    let bands = ink_row_bands(&rendered);
+    bands.windows(2).map(|pair| pair[1].1 - pair[0].1).collect()
+}
+
+/// `base_params` with the layer's global line spacing set to `px` + `percent`.
+fn spaced_params(px: f32, percent: f32) -> TextRenderParams {
+    let mut params = base_params();
+    params.line_spacing_px = px;
+    params.line_spacing_percent = percent;
+    params
+}
+
+/// The three global spacings every inline-size case is checked under:
+/// (px, % of the layer font size).
+const GLOBAL_SPACINGS: [(f32, f32); 3] = [(0.0, 0.0), (0.0, 100.0), (20.0, 0.0)];
+
+/// User-reported: an inline `<size>` tag ANYWHERE in the text used to drop the
+/// layer's global line spacing on EVERY gap (the stacker switched to
+/// cosmic-text's spacing-free `run.line_y`). A size equal to the layer size
+/// changes nothing visible, so it must give exactly the untagged advances.
+#[test]
+fn an_inline_size_equal_to_the_layer_size_keeps_the_global_line_spacing() {
+    for (px, percent) in GLOBAL_SPACINGS {
+        let params = spaced_params(px, percent);
+        let plain = baseline_advances(&params, "H H\nH H\nH H");
+        assert_eq!(plain.len(), 2, "three lines at ({px}px, {percent}%): {plain:?}");
+        for tagged in ["H <size=36>H</size>\nH H\nH H", "H H\nH H\nH <size=36>H</size>"] {
+            assert_eq!(
+                baseline_advances(&params, tagged),
+                plain,
+                "{tagged:?} at ({px}px, {percent}%) must space like the untagged text"
+            );
+        }
+    }
+}
+
+/// A larger inline size grows its line box, and the global spacing still adds
+/// on top as a whole-text rule on the LAYER font size: 100 % of a 36 px layer
+/// is 36 px for every gap, not 100 % of the 48 px span.
+#[test]
+fn an_inline_size_larger_than_the_layer_still_gets_the_global_percent_spacing() {
+    let text = "H <size=48>H</size>\nH H\nH H";
+    let tight = baseline_advances(&spaced_params(0.0, 0.0), text);
+    let spaced = baseline_advances(&spaced_params(0.0, 100.0), text);
+    assert_eq!(tight.len(), 2, "three lines expected: {tight:?}");
+    for (gap, (t, s)) in tight.iter().zip(&spaced).enumerate() {
+        assert_eq!(
+            s - t,
+            36,
+            "gap {gap}: 100% minus 0% must be the layer size ({tight:?} vs {spaced:?})"
+        );
+    }
+    let px = baseline_advances(&spaced_params(20.0, 0.0), text);
+    for (gap, (t, p)) in tight.iter().zip(&px).enumerate() {
+        assert_eq!(p - t, 20, "gap {gap}: 20px minus 0px ({tight:?} vs {px:?})");
+    }
+}
+
+/// A per-line `<line-spacing>` tag is ABSOLUTE (`0px + 200 %` of 36 px = 72 px of
+/// extra spacing below its line) with or without an inline size elsewhere; it
+/// used to compose as a delta from the global value the size branch had lost.
+#[test]
+fn a_line_spacing_tag_stays_absolute_beside_an_inline_size() {
+    let params = spaced_params(0.0, 100.0);
+    let untagged = baseline_advances(&params, "<line-spacing=0,200>H H</line-spacing>\nH H\nH H");
+    let sized = baseline_advances(
+        &params,
+        "<line-spacing=0,200>H H</line-spacing>\nH H\nH <size=36>H</size>",
+    );
+    assert_eq!(untagged, vec![108, 72], "reference without any size tag");
+    assert_eq!(sized, untagged, "an inline size must not change the stacking");
+}
+
+/// The rotated path (any non-zero `global_rotation_deg`) stacks lines through
+/// the same owner and must agree with its own untagged render.
+///
+/// No `TextLayoutMode::Formula` twin: on the formula / shape / custom-line paths
+/// a glyph is placed by its curve transform (`FormulaGlyphTransform`), and the
+/// stacked baseline only reaches the seed's `origin_y` (subpixel cache key), so
+/// line spacing is not observable in their ink — lines there are separated by the
+/// user's `line` expression.
+#[test]
+fn an_inline_size_keeps_the_global_line_spacing_under_a_global_rotation() {
+    let mut rotated = spaced_params(0.0, 100.0);
+    rotated.global_rotation_deg = 0.001;
+    let plain = baseline_advances(&rotated, "H H\nH H\nH H");
+    let sized = baseline_advances(&rotated, "H <size=36>H</size>\nH H\nH H");
+    assert_eq!(plain.len(), 2, "three rotated lines: {plain:?}");
+    assert_eq!(sized, plain, "rotated: an inline size must keep the spacing");
+}
+
 /// The room grows by the glyphs' REAL INK rise, not by the face `ascent`.
 ///
 /// A face's `ascent` includes headroom far above the ink of most lines, so
@@ -4660,25 +4761,6 @@ fn a_trailing_line_feed_changes_nothing_in_any_layout_mode() {
 // every test of this binary).
 // ---------------------------------------------------------------------------
 
-/// Copy of `bytes` (a plain sfnt, not a collection) with the big-endian `u16` at
-/// `offset` inside table `tag` replaced by `value`. Test-only font surgery: fontdb
-/// and the shapers do not verify table checksums, so the copy stays loadable.
-fn with_table_u16(bytes: &[u8], tag: &[u8; 4], offset: usize, value: u16) -> Vec<u8> {
-    let read_u16 = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
-    let read_u32 =
-        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-    let table_count = usize::from(read_u16(4));
-    let record = (0..table_count)
-        .map(|index| 12 + 16 * index)
-        .find(|record| &bytes[*record..*record + 4] == tag)
-        .unwrap_or_else(|| panic!("the fixture must carry a {:?} table", String::from_utf8_lossy(tag)));
-    let table_offset =
-        usize::try_from(read_u32(record + 8)).expect("a table offset fits in usize");
-    let mut patched = bytes.to_vec();
-    patched[table_offset + offset..table_offset + offset + 2].copy_from_slice(&value.to_be_bytes());
-    patched
-}
-
 /// A one-font provider resolving `params.font_name` to `bytes`.
 fn provider_over(params: &TextRenderParams, bytes: &[u8]) -> FontContentSet {
     FontContentSet::new(vec![FontContent {
@@ -4726,7 +4808,7 @@ fn a_same_face_font_left_by_an_earlier_render_never_draws_for_another() {
     // Same names, weight, style and stretch; `head.unitsPerEm` (offset 18) set to
     // 4096 — twice Arimo's 2048 — so every glyph of this copy draws at half size:
     // visibly another font (the precondition below proves it).
-    let half_size = with_table_u16(&regular, b"head", 18, 4096);
+    let half_size = crate::test_fixtures::with_table_u16(&regular, b"head", 18, 4096);
 
     let mut params = base_params();
     params.text = "Hamburgefonts".to_string();
@@ -4780,7 +4862,7 @@ fn a_bold_sibling_left_by_an_earlier_render_does_not_change_the_faux_choice() {
     let regular = std::fs::read(test_font_path()).expect("the tracked caller fixture must be readable");
     // The same family declared at `OS/2.usWeightClass` (offset 4) 700: a byte-distinct
     // Bold sibling of the upright-only fixture.
-    let bold_sibling = with_table_u16(&regular, b"OS/2", 4, 700);
+    let bold_sibling = crate::test_fixtures::with_table_u16(&regular, b"OS/2", 4, 700);
 
     let mut plain = base_params();
     plain.text = "Hamburgefonts".to_string();
@@ -4817,63 +4899,82 @@ fn a_bold_sibling_left_by_an_earlier_render_does_not_change_the_faux_choice() {
     );
 }
 
-/// Render admission with a FONT PLAN: a layer whose inline `<font=…>` is a sibling
-/// of its selected font (selected Regular + inline Bold of the same family) must be
-/// placed on an admitting system up front — no run is ever discarded — and every
-/// repeated render (a live edit) must equal the fresh render, including after a
-/// history that left the sibling in a parked system. The faux-bold request makes
-/// the difference visible: on a fresh system the selected font's bold decision is
-/// taken before the inline sibling loads, so it is synthesized.
-#[test]
-fn a_layer_with_a_same_family_inline_font_is_planned_without_an_aborted_run() {
-    use crate::font_system_pool::FontSystemPool;
-
+/// Selected Regular + an inline `<font=…>` naming `sibling` (a byte-distinct face of
+/// the SAME family) on the text `Ham<font=sibling>burg</font>efonts`, 48 px.
+fn same_family_inline_case(sibling: &[u8]) -> (TextRenderParams, FontContentSet) {
     let regular = std::fs::read(test_font_path()).expect("the tracked caller fixture must be readable");
-    let bold_sibling = with_table_u16(&regular, b"OS/2", 4, 700);
     let mut params = base_params();
-    params.text = "Ham<font=bold-sibling>burg</font>efonts".to_string();
+    params.text = "Ham<font=sibling>burg</font>efonts".to_string();
     params.enable_inline_style_tags = true;
-    params.force_bold = true;
     params.font_size_px = 48.0;
     params.width_px = 640;
-    let provider = FontContentSet::new(vec![
-        FontContent {
-            name: params.font_name.clone(),
-            original_name: params.font_name.clone(),
-            data: Arc::new(regular.clone()),
-            face_index: 0,
-            content_id: font_content_id(&regular),
-            custom_kerning: None,
-        },
-        FontContent {
-            name: "bold-sibling".to_string(),
-            original_name: "bold-sibling".to_string(),
-            data: Arc::new(bold_sibling.clone()),
-            face_index: 0,
-            content_id: font_content_id(&bold_sibling),
-            custom_kerning: None,
-        },
-    ]);
-    let render = |pool: &FontSystemPool, params: &TextRenderParams| {
-        super::render_text_pass_in(pool, params, &provider, None, None)
-            .unwrap_or_else(|err| panic!("render on a private pool failed: {err}"))
+    let content = |name: &str, bytes: &[u8]| FontContent {
+        name: name.to_string(),
+        original_name: name.to_string(),
+        data: Arc::new(bytes.to_vec()),
+        face_index: 0,
+        content_id: font_content_id(bytes),
+        custom_kerning: None,
     };
+    let provider = FontContentSet::new(vec![
+        content(&params.font_name, &regular),
+        content("sibling", sibling),
+    ]);
+    (params, provider)
+}
+
+/// Renders `params` through `provider` on `pool`.
+fn render_with(
+    pool: &crate::font_system_pool::FontSystemPool,
+    params: &TextRenderParams,
+    provider: &FontContentSet,
+) -> RenderedTextImage {
+    super::render_text_pass_in(pool, params, provider, None, None)
+        .unwrap_or_else(|err| panic!("render on a private pool failed: {err}"))
+}
+
+/// The fixture as a Bold face of its own family (`OS/2.usWeightClass` = 700). The
+/// fixture is a variable font (`wght` axis), so a glyph drawn from this face at
+/// weight 700 takes the axis' bold instance: visibly another face than the Regular.
+fn bold_sibling_of_the_fixture() -> Vec<u8> {
+    let regular = std::fs::read(test_font_path()).expect("the tracked caller fixture must be readable");
+    crate::test_fixtures::with_table_u16(&regular, b"OS/2", 4, 700)
+}
+
+/// Render admission with a FONT PLAN: a layer whose inline `<font=…>` is a sibling
+/// of its selected font (selected Regular + inline Bold of the same family) loads
+/// both before its first font-dependent decision, so it is placed on an admitting
+/// system up front — no run is ever discarded — and keeps REUSING its warm system:
+/// every repeated render (a live edit) equals the fresh render, including after a
+/// history that left the sibling in a parked system, and no system is built for it.
+#[test]
+fn a_layer_with_a_same_family_inline_font_reuses_its_warm_system() {
+    use crate::font_system_pool::FontSystemPool;
+
+    let (mut params, provider) = same_family_inline_case(&bold_sibling_of_the_fixture());
+    params.force_bold = true;
 
     let fresh_pool = FontSystemPool::new();
-    let fresh = render(&fresh_pool, &params);
+    let fresh = render_with(&fresh_pool, &params, &provider);
     assert_eq!(fresh_pool.discarded_runs(), 0, "a fresh pool never discards a run");
 
     let pool = FontSystemPool::new();
     // History: the sibling as a selected font leaves it in a parked system.
     let mut sibling_alone = base_params();
-    sibling_alone.font_name = "bold-sibling".to_string();
-    let _history_render = render(&pool, &sibling_alone);
+    sibling_alone.font_name = "sibling".to_string();
+    let _history_render = render_with(&pool, &sibling_alone, &provider);
+    assert_eq!(pool.parked_systems(), 1, "precondition: one warm system holds the sibling");
     for edit in 0..3 {
-        let live = render(&pool, &params);
+        let live = render_with(&pool, &params, &provider);
         assert_eq!(
             render_fingerprint(&live),
             render_fingerprint(&fresh),
             "live edit {edit} must equal the fresh render"
+        );
+        assert_eq!(
+            pool.parked_systems(),
+            1,
+            "live edit {edit} must run on the warm system, not on a freshly built one"
         );
     }
     assert_eq!(
@@ -4881,4 +4982,169 @@ fn a_layer_with_a_same_family_inline_font_is_planned_without_an_aborted_run() {
         0,
         "the font plan must place every render on an admitting system without an aborted run"
     );
+}
+
+/// The user's rule (S-152): bold requested with synthetic OFF looks for a REAL
+/// face first, and an inline `<font=…>` Bold of the selected family IS one. The
+/// whole overlay is drawn with it — no faux thickening, no degrade warning — so it
+/// equals the render whose SELECTED font is that Bold face, and differs from the
+/// faux render (the output before fonts were loaded first).
+#[test]
+fn a_bold_request_uses_a_same_family_inline_bold_face_instead_of_faux() {
+    use crate::font_system_pool::FontSystemPool;
+
+    let bold_sibling = bold_sibling_of_the_fixture();
+    let (plain, provider) = same_family_inline_case(&bold_sibling);
+    let mut real = plain.clone();
+    real.force_bold = true;
+    let mut faux = real.clone();
+    faux.faux_bold = Some(FauxBoldParams::default());
+    let mut bold_selected = real.clone();
+    bold_selected.font_name = "sibling".to_string();
+
+    let real_render = render_with(&FontSystemPool::new(), &real, &provider);
+    let bold_selected_render = render_with(&FontSystemPool::new(), &bold_selected, &provider);
+    let faux_render = render_with(&FontSystemPool::new(), &faux, &provider);
+    assert!(
+        real_render.warnings.is_empty(),
+        "a real Bold face exists, so nothing may be synthesized or warned: {:?}",
+        real_render.warnings
+    );
+    assert_eq!(
+        render_fingerprint(&real_render),
+        render_fingerprint(&bold_selected_render),
+        "the whole overlay must be drawn with the real Bold face"
+    );
+    assert_ne!(
+        render_fingerprint(&real_render),
+        render_fingerprint(&faux_render),
+        "the real face must not be the faux synthesis on the Regular"
+    );
+}
+
+/// The italic analogue: an inline `<font=…>` Italic of the selected family serves
+/// a real italic request — no synthesized slant, no warning. The sibling is the
+/// fixture flagged italic in `OS/2.fsSelection` (offset 62) AND drawn at half size
+/// (`head.unitsPerEm` 4096), so a dropped italic request (the text staying in the
+/// Regular) is visible: the render must equal the one with the Italic face selected
+/// and differ from the plain one.
+#[test]
+fn an_italic_request_uses_a_same_family_inline_italic_face_instead_of_faux() {
+    use crate::font_system_pool::FontSystemPool;
+    use crate::test_fixtures::with_table_u16;
+
+    let regular = std::fs::read(test_font_path()).expect("the tracked caller fixture must be readable");
+    let italic_sibling = with_table_u16(&with_table_u16(&regular, b"OS/2", 62, 0x0001), b"head", 18, 4096);
+    let (plain, provider) = same_family_inline_case(&italic_sibling);
+    let mut real = plain.clone();
+    real.force_italic = true;
+    let mut faux = real.clone();
+    faux.faux_italic_slant_deg = Some(SYNTHESIZED_ITALIC_SLANT_DEG);
+    let mut italic_selected = real.clone();
+    italic_selected.font_name = "sibling".to_string();
+
+    let real_render = render_with(&FontSystemPool::new(), &real, &provider);
+    let italic_selected_render = render_with(&FontSystemPool::new(), &italic_selected, &provider);
+    let plain_render = render_with(&FontSystemPool::new(), &plain, &provider);
+    let faux_render = render_with(&FontSystemPool::new(), &faux, &provider);
+    assert!(
+        real_render.warnings.is_empty(),
+        "a real Italic face exists, so nothing may be synthesized or warned: {:?}",
+        real_render.warnings
+    );
+    assert_eq!(
+        render_fingerprint(&real_render),
+        render_fingerprint(&italic_selected_render),
+        "the whole overlay must be drawn with the real Italic face"
+    );
+    assert_ne!(
+        render_fingerprint(&real_render),
+        render_fingerprint(&plain_render),
+        "the italic request must not be dropped (the plain text stays in the Regular)"
+    );
+    assert_ne!(
+        render_fingerprint(&real_render),
+        render_fingerprint(&faux_render),
+        "the real face must not be the faux slant on the Regular"
+    );
+}
+
+/// Ink rows of the first text line (the first ink band) of `image`.
+fn first_line_rows(image: &RenderedTextImage) -> (u32, &[u8]) {
+    let bands = ink_row_bands(image);
+    let (top, bottom) = *bands.first().expect("the render must ink a first line");
+    let row_bytes = image.width as usize * 4;
+    (image.width, &image.rgba[top * row_bytes..(bottom + 1) * row_bytes])
+}
+
+/// Synthetic ON still means synthesized on the selected face, even when a real
+/// same-family Bold is loaded for an inline span: the first line (no inline span)
+/// is identical to the render whose inline font is the selected Regular itself (no
+/// sibling anywhere), thickened, and nothing warns.
+#[test]
+fn synthetic_bold_stays_faux_beside_a_same_family_inline_bold_face() {
+    use crate::font_system_pool::FontSystemPool;
+
+    let regular = std::fs::read(test_font_path()).expect("the tracked caller fixture must be readable");
+    let (mut faux, with_sibling) = same_family_inline_case(&bold_sibling_of_the_fixture());
+    faux.text = "Hamburgefonts\n<font=sibling>H</font>".to_string();
+    faux.force_bold = true;
+    faux.faux_bold = Some(FauxBoldParams::default());
+    let (_, without_sibling) = same_family_inline_case(&regular);
+    let mut plain = faux.clone();
+    plain.force_bold = false;
+    plain.faux_bold = None;
+
+    let beside_sibling = render_with(&FontSystemPool::new(), &faux, &with_sibling);
+    let no_sibling = render_with(&FontSystemPool::new(), &faux, &without_sibling);
+    let plain_render = render_with(&FontSystemPool::new(), &plain, &with_sibling);
+    assert!(beside_sibling.warnings.is_empty(), "explicit faux never warns: {:?}", beside_sibling.warnings);
+    assert_eq!(
+        first_line_rows(&beside_sibling),
+        first_line_rows(&no_sibling),
+        "synthetic bold must keep the selected Regular, not switch to the real sibling face"
+    );
+    assert_ne!(
+        first_line_rows(&beside_sibling),
+        first_line_rows(&plain_render),
+        "synthetic bold must thicken"
+    );
+}
+
+/// Every font load re-points the generic default families at the face it loaded,
+/// and the inline fonts load after the selected one: the render must hand the
+/// generics back to the SELECTED face, or text matched through a generic family
+/// would shape in the last inline font's family. Observed on the parked system,
+/// which keeps the defaults the render left.
+#[test]
+fn the_selected_font_owns_the_default_families_after_inline_fonts_load() {
+    use crate::font_system_pool::{FontSystemPool, RenderFontPlan};
+    use cosmic_text::{Family, fontdb};
+
+    let regular = std::fs::read(test_font_path()).expect("the tracked caller fixture must be readable");
+    let other_family = crate::font_ligature_patch::test_fixture::bytes();
+    let family_of = |bytes: &[u8]| {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(bytes.to_vec());
+        db.faces()
+            .next()
+            .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
+            .expect("a fixture face with a family name")
+    };
+    let selected_family = family_of(&regular);
+    assert_ne!(
+        selected_family,
+        family_of(&other_family),
+        "precondition: the inline font must be of another family"
+    );
+    let (params, provider) = same_family_inline_case(&other_family);
+
+    let pool = FontSystemPool::new();
+    let _render = render_with(&pool, &params, &provider);
+    let sans_serif = pool.with_leased(
+        super::ellipsis_ligature_mode(&params),
+        &RenderFontPlan::default(),
+        |system, _cache| system.db().family_name(&Family::SansSerif).to_string(),
+    );
+    assert_eq!(sans_serif, selected_family, "the generics must name the selected font");
 }

@@ -112,7 +112,10 @@ that path to Python with `--socket`. There is no free-port reservation and no HT
   `take_title_kind_change`), the layout preset picker (`canvas_layout_presets.rs`) applies and
   edits presets and stores the selection (`canvas.layout_preset`, written by the same saver
   through `save_layout_preset_selection`). The pane never derives the kind or the selection from
-  the values. The first-open prompt's choice reaches the pane through
+  the values. The saver writes the canvas values through ms-canvas'
+  `save_newest_canvas_settings_to_*` (the model's newest snapshot under the file lock, ordered
+  with every canvas' saver), so `publish_canvas_settings` must set `BubblesModel` BEFORE it queues
+  the request. The first-open prompt's choice reaches the pane through
   `SettingsTabState::apply_title_kind_layout`, which applies that kind's preset with its
   EFFECTIVE (override-aware) values. Before drawing, the pane re-reads `BubblesModel`'s canvas
   snapshot when its canvas revision moved (`refresh_canvas_settings_from_model`): canvases
@@ -257,7 +260,7 @@ model-limit slider; its persistence writers (`save_ai_runtime` / `save_onnx_buil
   hand through: `crates/ms-models/src/bubbles_model.rs` (struct + `Default`), `crates/ms-project/src/lib.rs::CanvasSettings`
   (struct + `Default`) and its loader `canvas_settings_from_config`, the `canvas_snapshot` bridges in `src/studio.rs`,
   the two writers in `crates/ms-canvas/src/settings.rs`
-  (`save_canvas_settings_to_project_file` / `save_canvas_settings_to_user_file`),
+  (`save_newest_canvas_settings_to_project_file` / `save_newest_canvas_settings_to_user_file`),
   `CanvasView::apply_canvas_snapshot` / `canvas_snapshot` plus the `CanvasState` field in
   `crates/ms-canvas/src/types.rs`, and finally the widget here. The struct literals carry no
   `..Default::default()`, so the compiler flags every construction site.

@@ -4,7 +4,7 @@
 Generic, GUI-free raster primitives that the project implements exactly ONCE: the even-odd polygon
 scanline rasterizer, the square (Chebyshev) binary dilation, the enclosed-hole fill of a binary
 mask, the Otsu threshold, integer-factor
-replicate upscale / box downscale of interleaved `u8` rasters, the `u8` box blur, the flattening
+replicate upscale / box downscale of interleaved `u8` rasters, the flattening
 of straight RGBA8 over opaque white to RGB8 and the exact Euclidean distance transform. Every crate
 that needs one of these rules calls this owner; a second implementation anywhere is a defect.
 
@@ -30,8 +30,6 @@ caller-specific Otsu default) are thin adapters at the call site, never variants
 - `scale.rs`: `upscale_replicate` / `downscale_box`, integer-factor nearest upscale and
   box-average downscale of interleaved 1..=4-channel `u8` rasters (the cloud image-edit pipeline
   in `ms-ai-api` sends `k*W x k*H` and maps the answer back with them).
-- `blur.rs`: `box_blur_u8`, the clamp-to-edge separable box blur of a single-channel plane (the
-  image-edit mask feather).
 - `alpha.rs`: `rgba_over_white_to_rgb`, straight RGBA8 over opaque white appended as RGB8 (the
   typing tab's PDF image streams; JPEG saves of alpha-less outputs).
 - `distance.rs`: `squared_distance_to_mask` / `squared_distance_with_costs` + `EDT_COST_INF` / `EDT_MAX_DIMENSION`,
@@ -63,11 +61,6 @@ caller-specific Otsu default) are thin adapters at the call site, never variants
   premultiplication). `downscale_box` rounds the block mean half up and rejects sizes that are
   not multiples of `factor` (`NotDivisible`, never a silent crop), so
   `downscale_box(upscale_replicate(x, k), k) == x` bit for bit; tests pin that round trip.
-- `box_blur_u8` reads out-of-bounds samples from the nearest edge pixel, divides by `(2r+1)^2`
-  always and rounds once (half up) from exact `u64` sums: a constant plane stays constant, a
-  pixel farther than `r` from every nonzero pixel stays 0, radius 0 is the identity, the output
-  has the input's length. O(w*h) for any radius; `RadiusTooLarge` only when the exact sum cannot
-  fit in `u64`. Tests pin it against a brute-force 2-D reference.
 - `rgba_over_white_to_rgb` APPENDS to `dst` (row-by-row streaming through one buffer) and rounds
   each component as `(c*a + 255*(255-a) + 127) / 255`; that rounding is a byte-level output
   contract (PDF/JPEG bytes), pinned by an exhaustive 256x256 test against the reference formula.
@@ -94,9 +87,8 @@ caller-specific Otsu default) are thin adapters at the call site, never variants
 - To change what counts as enclosed, edit `fill.rs`; autoclean's candidate A and the area
   editor's fill both follow it.
 - To change the threshold rule, edit `otsu.rs`; the classic detector and the glyph mask use it.
-- To change integer scaling or the blur, edit `scale.rs` / `blur.rs`; the image-edit pipeline's
-  bit-exact "untouched outside the mask" guarantee depends on the round trip and on the blur's
-  zero-stays-zero reach, so keep those tests green.
+- To change integer scaling, edit `scale.rs`; the cloud image-edit pipeline's exact-size mapping
+  depends on the bit-exact round trip, so keep that test green.
 - To change alpha flattening, edit `alpha.rs`; any rounding change alters exported PDF bytes.
 - To change the distance transform, edit `distance.rs`; any arithmetic change alters rendered
   glow / dry-media pixels and the region feather, so both characterization digests must be

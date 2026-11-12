@@ -11,6 +11,9 @@ Main responsibilities:
 - expose `runtime_log` (structured session logging), `trace` (opt-in trace events) and
   `memory_log` (record-agnostic memory entries); the private `rotating` module is the one
   owner of their rotation and writer threads;
+- expose `log_slot`, the one owner of which files a process writes when several app
+  processes share one log directory (an OS lock per slot; slot 1 = the unsuffixed names, a
+  second process `last.2.log`, ...);
 - export the `trace_log!` / `trace_scope!` macros at the crate root via `#[macro_export]`.
 
 Contract:
@@ -23,6 +26,7 @@ Contract:
 
 #![warn(clippy::all)]
 
+pub mod log_slot;
 pub mod memory_log;
 mod rotating;
 pub mod runtime_log;

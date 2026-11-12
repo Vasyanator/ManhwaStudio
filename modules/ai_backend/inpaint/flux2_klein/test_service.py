@@ -746,7 +746,7 @@ class LockOrderTests(_RunCase):
 
 
 class LargeModelProfilesTests(_RunCase):
-    """`large_model_profiles`: the pipeline's pickers planned with the encoder's admission claimed."""
+    """`large_model_profiles`: the pipeline planned alone, the encoder beside its reservation (as a run admits them), each picker row the run of its cell."""
 
     def _profiles(self, **overrides: object) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
         from modules.ai_backend.runtime.large_models.tiers import AUTO_STEPS
@@ -769,13 +769,11 @@ class LargeModelProfilesTests(_RunCase):
         super().setUp()
         self.encoder_does_not_fit = False
 
-    def test_the_pipeline_is_planned_with_the_encoders_claim(self) -> None:
+    def test_the_encoder_is_planned_beside_the_pipelines_claim(self) -> None:
         answer, calls = self._profiles()
-        self.assertEqual([model for model, _kwargs in calls], ["flux2_klein", "flux2_klein_text_encoder", "flux2_klein"])
-        first, encoder, combined = (kwargs for _model, kwargs in calls)
-        self.assertNotIn("claimed_device_bytes", first)
+        self._assert_encoder_counted(answer, calls)
+        encoder = next(kwargs for model, kwargs in calls if model == "flux2_klein_text_encoder")
         self.assertGreater(encoder["claimed_device_bytes"] + encoder["claimed_host_bytes"], 0, "the encoder plans on what the pipeline left")
-        self.assertGreater(combined["claimed_device_bytes"] + combined["claimed_host_bytes"], 0, "the pipeline answer counts the encoder")
         self.assertEqual(answer["model"], "flux2_klein")
         self.assertTrue(answer["selected"]["fits"])
         self.assertTrue(answer["encoder"]["fits"])
@@ -808,7 +806,11 @@ class LargeModelProfilesTests(_RunCase):
         self.assertTrue(any(sum(held) > 0 for key, held in self.held().items() if key.startswith("flux2_klein_text_encoder:")))
 
     def _assert_encoder_counted(self, answer: dict[str, Any], calls: list[tuple[str, dict[str, Any]]]) -> None:
-        self.assertEqual([model for model, _kwargs in calls], ["flux2_klein", "flux2_klein_text_encoder", "flux2_klein"])
+        self.assertEqual(calls[0][0], "flux2_klein")
+        self.assertNotIn("claimed_device_bytes", calls[0][1])
+        self.assertIn("flux2_klein_text_encoder", [model for model, _kwargs in calls])
+        pipelines = [kwargs for model, kwargs in calls if model == "flux2_klein"]
+        self.assertTrue(all(not kwargs.get("claimed_device_bytes") and not kwargs.get("claimed_host_bytes") for kwargs in pipelines), "the pipeline is never planned with the encoder's claim (a run never is)")
         self.assertTrue(answer["encoder"]["fits"])
         self.assertEqual([row["id"] for row in answer["encoder_formats"]], ["bf16"])
 
@@ -891,8 +893,8 @@ class LargeModelProfilesTests(_RunCase):
         with patch.object(self.large, "profiles", spy):
             answer = self.service.large_model_profiles(self.params(prompt="a cat"), shape, format=None, steps=Steps(VramStep.PHASE, RamStep.KEEP))
         encoder_calls = [kwargs for model, kwargs in calls if model.startswith("flux2_klein_text_encoder")]
-        # The MAX cell of the chain (no ceiling of its own), then the selected PHASE cell under its ceiling.
-        self.assertEqual([kwargs["steps"] for kwargs in encoder_calls], [Steps(VramStep.MAX, RamStep.KEEP), Steps(VramStep.PHASE, RamStep.KEEP)])
+        # The MAX cell of the chain (no ceiling of its own), then the selected PHASE cell under its ceiling (the picker rows follow).
+        self.assertEqual([kwargs["steps"] for kwargs in encoder_calls[:2]], [Steps(VramStep.MAX, RamStep.KEEP), Steps(VramStep.PHASE, RamStep.KEEP)])
         self.assertIsNone(encoder_calls[0]["device_cap_bytes"])
         self.assertIsInstance(encoder_calls[1]["device_cap_bytes"], int)
         self.assertTrue(answer["encoder"]["fits"])

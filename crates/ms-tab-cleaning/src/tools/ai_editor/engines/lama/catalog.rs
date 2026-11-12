@@ -126,8 +126,8 @@ impl LamaModelSpec {
     }
 }
 
-/// File name selected when nothing is persisted yet, and the fallback for a persisted name
-/// that is not in the catalog.
+/// File name selected when nothing is persisted yet. Never a substitute for a persisted name the
+/// catalog does not know: such a name is kept and refused (`LamaSettings::spec`).
 pub(super) const DEFAULT_LAMA_MODEL_FILENAME: &str = "anime-manga-big-lama.pt";
 
 /// The four offered checkpoints, in picker order.
@@ -191,22 +191,14 @@ pub(in crate::tools::ai_editor::engines) fn default_lama_model_filename() -> &'s
 
 /// Resolves a file name to its catalog entry, `None` when it is not offered.
 ///
-/// The name is trimmed because it may come from a hand-edited settings file.
+/// The name is trimmed because it may come from a hand-edited settings file. No other alias
+/// exists: every name the picker ever persisted is a current catalog file name (the downloader's
+/// own table in `ms_sysprobe::ai_models` has no alias either).
 #[must_use]
 pub(super) fn lama_model_spec_by_name(model_name: &str) -> Option<&'static LamaModelSpec> {
     LAMA_MODEL_SPECS
         .iter()
         .find(|spec| spec.file_name == model_name.trim())
-}
-
-/// The catalog entry a persisted name selects, falling back to the default rather than
-/// leaving the engine without a model.
-#[must_use]
-pub(super) fn lama_model_spec_or_default(model_name: &str) -> &'static LamaModelSpec {
-    lama_model_spec_by_name(model_name).unwrap_or_else(|| {
-        lama_model_spec_by_name(DEFAULT_LAMA_MODEL_FILENAME)
-            .unwrap_or(&LAMA_MODEL_SPECS[0])
-    })
 }
 
 /// Ensures `spec`'s checkpoint is on disk, downloading it through `ai_models` when missing
@@ -307,10 +299,9 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), total, "two entries share a file name");
         assert_eq!(default_lama_model_filename(), "anime-manga-big-lama.pt");
-        assert_eq!(
-            lama_model_spec_or_default("nothing like it").file_name,
-            "anime-manga-big-lama.pt",
-            "an unknown persisted name must fall back to the default, not leave no model"
+        assert!(
+            lama_model_spec_by_name("nothing like it").is_none(),
+            "an unknown persisted name resolves to nothing, never to the default"
         );
     }
 

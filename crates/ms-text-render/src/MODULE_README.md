@@ -28,8 +28,12 @@ Render flow:
    trimming, sentence newlines — in that order, so the expanded `...` is visible to
    sentence detection and wrapping), applies preprocess effects, parses inline tags and
    resolves the render's fonts (the font plan).
-2. Under a leased pooled `FontSystem`, `font_registry.rs` registers the selected and
-   inline faces; the text is shaped once and the fallback diagnostic is collected.
+2. Under a leased pooled `FontSystem`, `font_registry.rs` registers the selected font
+   and then every inline face of the font plan, BEFORE the first font-dependent decision
+   (real/faux choice, wrap, shaping); the text is shaped once and the fallback
+   diagnostic is collected. The wrap measurement therefore sees the inline fonts and
+   their custom kerning too, so line breaks match the drawn text and do not depend on
+   pool history.
 3. `wrap/` builds the layout text (horizontal, vertical, shape-aware; hyphenation).
 4. `pipeline/` routes by `TextLayoutMode`: `Normal` -> horizontal path,
    `Formula` / `Shape` / `CustomRasterLines` / `CustomVectorLines` -> `formula::render`,
@@ -76,7 +80,8 @@ keep their behaviour.
 - `drawn_lines.rs`: raster line tracing and vector line normalization for custom lines.
 - `characterization.rs` (`cfg(test)`): shared axes and bit-exact compare of the recorded
   pair-advance matrices.
-- `test_fixtures.rs` (`cfg(test)`): path of the tracked caller-font fixture.
+- `test_fixtures.rs` (`cfg(test)`): path of the tracked caller-font fixture and the
+  font-surgery helper that derives its siblings (`with_table_u16`).
 - `wrap/`, `layout/`, `formula/`, `effects/`: see each `MODULE_README.md`.
 - `../examples/`: renderer diagnostics (`render_gallery` golden harness,
   `text_render_test`, `test_text_shape`); see `../examples/MODULE_README.md`.
@@ -119,8 +124,10 @@ Fonts:
   adopted, not loaded twice (`resident_face_ids`). Detail: `font_registry.rs` header.
 - UNSERVICEABLE-ATTRS GUARD: no attrs modification (style / stretch / weight) reaches the
   shaper unless the family has a face serving it (`family_has_matching_face`,
-  `family_has_face_of_requested_weight`); an unservable real italic / bold degrades to
-  faux with a warning (`pipeline/faux.rs`). FAKE-ITALIC SEAM: `glyph_blit::raster_physical`
+  `family_has_face_of_requested_weight`) among the faces the render sees — the selected
+  file, the bundled base and every inline `<font=…>` font, all loaded before the decision;
+  an unservable real italic / bold degrades to faux with a warning (`pipeline/faux.rs`).
+  Synthetic switched on (faux params present) always synthesizes on the selected face. FAKE-ITALIC SEAM: `glyph_blit::raster_physical`
   strips cosmic-text's `FAKE_ITALIC`. Residual: a rare-plane CJK glyph inside a real-bold
   run stays tofu (`font_base.rs`).
 - ELLIPSIS PATCH: with `replace_ellipsis_with_dots && force_remove_ellipsis_glyph`, the
@@ -133,18 +140,22 @@ Fonts:
 - FONTSYSTEM POOL: `render_text_to_image` runs inside `FontSystemPool::with_leased`,
   which must preserve BYTE-IDENTICAL output across reuse: loads go through the
   per-system `FontFaceCache` (keyed by content id), default families are set every render
-  and restored to the captured pristine names for a nameless face, and a render is only
-  leased a system that ADMITS its whole font plan (no earlier caller face sharing a match
-  name with a font this render loads), else a fresh one; a load the plan missed restarts
-  the run (`RENDER_RESTART_ERROR`), so the leased body is repeatable and logs only from
-  the kept run. A system that ends up with an ambiguous family (two contents declaring
-  one face, or a displaced bundle) is tainted and dropped. The pool is partitioned by
-  `EllipsisLigatureMode` and bounded (`MAX_CACHED_FILES`, `MAX_CACHED_FONT_BYTES`,
-  `MAX_POOLED_SYSTEMS`, `MAX_POOLED_SYSTEMS_PER_MODE`; over budget the WHOLE system is
-  dropped). Residual: cosmic-text's final whole-database pass can still reach a caller
-  font of an unrelated family an earlier render left. Remaining cost: a selected font plus
-  an inline sibling of its family builds a fresh system per render. No panic while
-  leased (it leaks one system). Full protocol: `font_system_pool.rs` header.
+  and restored to the captured pristine names for a nameless face (re-applied for the
+  selected face after the inline loads), and a render is only leased a system that ADMITS
+  its whole font plan (no earlier caller face OUTSIDE the plan sharing a match name with a
+  font this render loads), else a fresh one. ORDER: the render loads its whole plan
+  (selected font, then every inline font of the parsed text) right after the lease starts,
+  checks for a refusal once, and only then makes a font-dependent decision; a resident
+  planned font is therefore the render's own, and a selected font with an inline sibling
+  of its family reuses its warm system. A load the plan missed restarts the run
+  (`RENDER_RESTART_ERROR`, a safety net), so the leased body is repeatable and logs
+  nothing before that check. A system that ends up with an ambiguous family (two contents
+  declaring one face, or a displaced bundle) is tainted and dropped. The pool is
+  partitioned by `EllipsisLigatureMode` and bounded (`MAX_CACHED_FILES`,
+  `MAX_CACHED_FONT_BYTES`, `MAX_POOLED_SYSTEMS`, `MAX_POOLED_SYSTEMS_PER_MODE`; over
+  budget the WHOLE system is dropped). Residual: cosmic-text's final whole-database pass
+  can still reach a caller font of an unrelated family an earlier render left. No panic
+  while leased (it leaks one system). Full protocol: `font_system_pool.rs` header.
 
 Geometry and placement:
 - HANGING PUNCTUATION IS A WEIGHT: `TextRenderParams.hanging_punctuation` is a strength

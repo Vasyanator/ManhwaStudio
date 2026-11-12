@@ -13,7 +13,9 @@ tab, bottom hint, Hangul keyboard). Tabs customize it only through `CanvasHooks`
 - The public surface the tabs consume: `CanvasView`, `CanvasHooks`, the DTOs of `types.rs`,
   `ViewTransform`, `pixel_grid` (the PS editor paints the same grid), `input` (zoom laws and
   `ZoomDrag` shared with other viewers), `pixel_inspection_recommended_for`,
-  `parse_image_text_areas` / `ImageTextArea`, `save_canvas_settings_to_{user,project}_file`, the
+  `parse_image_text_areas` / `ImageTextArea`, the ordered (and only) settings writers
+  `save_newest_canvas_settings_to_{user,project}_file` + `newest_shared_canvas_settings` (every
+  shared-canvas-settings saver; lock order on their declarations), the
   settings conversions, `declare_ribbon_tab` / `dock_area_rect` / `CANVAS_RIBBON_TAB*`, the overlay
   autosave worker. Keep additions deliberate.
 
@@ -47,7 +49,9 @@ report memory snapshots and may be evicted; CPU overlay images stay owned by the
 - `settings.rs` — canvas settings runtime, the project -> `CanvasState` -> `SharedCanvasSettings`
   conversions and the title / user persistence split.
 - `workers.rs` — overlay prepare, settings saver and overlay autosave threads
-  (`OverlayAutosaveControl`).
+  (`OverlayAutosaveControl`). Settings savers (one per canvas) write the shared model's NEWEST
+  canvas snapshot read under each document's lock, so the file never ends older than the last
+  publish of any canvas.
 - `input.rs` — the canvas' side of `ms-input`: declarations, targets and priorities, contexts, view
   id, chip labels, zoom laws, `ZoomDrag`; its header documents how a frame is applied.
 - `touch.rs` — the canvas side of finger gestures (surface + holes, navigation, tap, long-press,
@@ -64,7 +68,7 @@ Declared in `lib.rs`; every method has a no-op / `false` / empty default. The ON
 | Area | Methods |
 |---|---|
 | Page overlays | `draw_canvas_mask_overlay_on_page`, `draw_canvas_overlay_on_page`, `draw_canvas_overlay_top_left` (tab panels + panel dock) |
-| Bubble cards | `has_bubble_header`, `build_bubble_header`, `readonly_aside_header_width_hint`, `build_bubble_footer`, `on_bubble_action`, `on_bubble_merge_refused`, `flush_bubble_text_drafts_before_merge` |
+| Bubble cards | `has_bubble_header`, `build_bubble_header`, `readonly_aside_header_width_hint`, `build_bubble_footer`, `on_bubble_action`, `on_bubble_merge_refused`, `flush_bubble_text_drafts` |
 | Bubble visibility / status | `should_hide_on_top_bubble`, `should_hide_aside_bubble_line`, `bubble_status_style` |
 | Page context menu | `draw_canvas_page_context_menu`, `suppress_canvas_page_context_menu`, `page_menu_create_bubble_shortcut` (the tab's create-bubble binding text; the canvas names no tab action) |
 | Gestures / scrollbar | `on_page_click`, `canvas_scrollbar_marks` |
@@ -142,13 +146,17 @@ Declared in `lib.rs`; every method has a no-op / `false` / empty default. The ON
   edits yet).
 - Undo / redo: `ActionHistory<BubbleSnapshotOp>`, full `Arc<Vec<Bubble>>` before / after snapshots
   reversed by `BubblesModel::reset`, one op per gesture; positional writes of a drag are held until
-  release. Mechanics: `bubble_runtime.rs` header.
+  release. An undo / redo first takes the tab's own debounced drafts
+  (`flush_bubble_text_drafts`, scope `All`) and commits the canvas' not-yet-written edits as their
+  own entry, so undo reverts exactly the just-typed edit; only a running drag's bubble and a
+  pending paste are dropped (and reset from the snapshot). No disk write is forced. Mechanics:
+  `bubble_runtime.rs` header.
 - Merge (`bubble_merge.rs`): an editable canvas' menu offers, for a `Text` bubble, the nearest
   `Text` bubble before / after it in `CanvasState::bubble_order_mode` order (`ms_project::bubble_order`,
   pages crossed). A transient conflict (`merge_conflict`) disables it. Each text field joins on a
   new line; the kept bubble keeps id, geometry, type and `extra`. The menu only queues
   `pending_merge`; `apply_pending_actions` drains it after the scene pass, re-validates, pulls the
-  tab's debounced drafts (`flush_bubble_text_drafts_before_merge`), takes ONE history capture,
+  tab's debounced drafts (`flush_bubble_text_drafts`), takes ONE history capture,
   writes one `BubblesModel::merge_into` and reports `Delete` for the absorbed id; a refusal goes to
   `on_bubble_merge_refused`. One undo restores both. Why not upsert + delete: its file header.
 

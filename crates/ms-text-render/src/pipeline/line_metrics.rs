@@ -40,9 +40,11 @@ grows but never shrinks. The vertical path reads the same entries as column gaps
 keeps the plain `compute_line_extra_spacing_table` (a vertical cell is sized by its own
 scaled ink extent, the cell WIDTH, not the gap).
 Every consumer of `line_baseline_advance_table` passes `compute_horizontal_line_baselines`
-the REAL default extra line spacing, never `table.first()`: grow room landing in entry 0
-would otherwise be subtracted from every later gap in the `has_inline_size_overrides`
-branch, breaking the grow-only rule when `<size>` and a tall `<stretching>` are mixed.
+the REAL default extra line spacing, never `table.first()`. Both baseline branches add
+that default once per gap and the telescoping sum subtracts it again, so for every gap the
+table covers the stacked advance is the table entry itself; the default only spaces a gap
+the table does not cover (and grow room in entry 0 must never be mistaken for it).
+An inline `<size>` changes the line BOX (cosmic-text's `run.line_y`), never the spacing.
 */
 
 use crate::inline_styles::InlineStyleSpan;
@@ -272,11 +274,11 @@ pub(crate) fn line_baseline_advance_table(
 ///
 /// `line_advance_table` must come from [`line_baseline_advance_table`] — entry
 /// `i` is the extra advance of the gap BELOW line `i`, so it shifts lines `i+1..`
-/// and never line `i` itself. `default_extra_line_spacing_px` is the value the
-/// uniform ladder in [`horizontal_run_baseline_y`] already contains; it cancels
-/// out of the telescoping sum there, and only matters in the
-/// `has_inline_size_overrides` branch, which replaces the ladder with
-/// cosmic-text's own `run.line_y`.
+/// and never line `i` itself. `default_extra_line_spacing_px` is the GLOBAL extra
+/// spacing (`line_spacing_px + font_size * spacing% / 100`) that BOTH branches of
+/// [`horizontal_run_baseline_y`] already add per gap; the telescoping sum adds
+/// only `table[i] - default` on top, so a `<line-spacing>` line ends up with its
+/// absolute table value whichever branch runs.
 pub(crate) fn compute_horizontal_line_baselines(
     buffer: &Buffer,
     base_line_height_px: f32,
@@ -313,8 +315,12 @@ pub(crate) fn compute_horizontal_line_baselines(
 /// Baseline of one layout run BEFORE the per-gap advance corrections.
 ///
 /// With no inline `<size>` tag this is the uniform ladder
-/// `anchor + i * (base_line_height + extra)`; when a `<size>` tag exists the
-/// shaper owns the line box and cosmic-text's own `run.line_y` is used instead.
+/// `anchor + i * (base_line_height + extra)`. When a `<size>` tag exists the
+/// shaper owns the line BOX (each line as tall as its largest span, from
+/// cosmic-text's own `run.line_y`), but cosmic-text is fed spacing-free metrics,
+/// so the global `extra_line_spacing_px` is still added once per gap: line
+/// spacing is a whole-text rule on the LAYER font size, and an inline size never
+/// suspends it.
 pub(crate) fn horizontal_run_baseline_y(
     run: &LayoutRun<'_>,
     line_idx: usize,
@@ -324,7 +330,7 @@ pub(crate) fn horizontal_run_baseline_y(
     has_inline_size_overrides: bool,
 ) -> f32 {
     if has_inline_size_overrides {
-        run.line_y
+        run.line_y + line_idx as f32 * extra_line_spacing_px
     } else {
         anchor_y + line_idx as f32 * base_line_height_px + line_idx as f32 * extra_line_spacing_px
     }

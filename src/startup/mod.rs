@@ -34,7 +34,9 @@ table-tested) -> match on the `RunMode`:
 
 Key items: `run_native`, `init_minimal`, `run_main`, `HOST_VERSION`, `launcher_host` and the
 one file-log init (`init_startup_logging_best_effort`, right after the mode decision: rotation in
-the main run only, appending in the other service modes, nothing for the helper and the worker).
+the main run only, appending in the other service modes, nothing for the helper and the worker;
+the trace log in `init_minimal` follows the same decision). Every file log of the process lives
+in its `ms_log::log_slot` (a second process on the same data directory writes `last.2.log` & co.).
 
 Submodules: `mode` (the run-mode decision), `routing` (where the main window starts, update
 routing), `service_flags` (usage-error report, the registration helper, `--check-venv`),
@@ -113,7 +115,22 @@ pub(crate) fn run_native() -> anyhow::Result<()> {
     //   `memory-last.log` away (run-dev runs `--check-venv` before every start).
     // - Only the main run (update preludes, test launcher, main window) rotates.
     // The CLI is parsed before this; a clap usage error exits there without touching the logs.
-    init_startup_logging_best_effort(startup_logging(&cli, &mode));
+    // Every log of this process (session, memory, trace) goes to the files of its log slot
+    // (`ms_log::log_slot`): a second app process on the same data directory gets
+    // `last.2.log` / `trace-last.2.log` / ... instead of rotating the first one's files.
+    let logging = startup_logging(&cli, &mode);
+    let waited_for_main_slot = take_main_log_slot_for_continued_update(&cli, logging);
+    init_startup_logging_best_effort(logging);
+    if let Some(waited) = waited_for_main_slot
+        && let Some(slot) = ms_log::log_slot::process_slot()
+        && slot.index() > 1
+    {
+        runtime_log::log_info(format!(
+            "[startup] --continue-update: the main log slot was still held after waiting {} ms for the previous process to exit; this session logs into slot {}",
+            waited.as_millis(),
+            slot.index()
+        ));
+    }
     match mode {
         // Decided FIRST (top of the precedence): several service flags below (Start Menu
         // shortcut, uninstall, update continuation) act on an installed copy immediately, so an
@@ -135,12 +152,12 @@ pub(crate) fn run_native() -> anyhow::Result<()> {
         RunMode::Service(ServiceMode::SdCppWorker) => anyhow::bail!("the Stable-Diffusion.cpp worker is not available on Android"),
         #[cfg(target_os = "windows")]
         RunMode::Service(ServiceMode::WindowsStartMenuShortcut { install_dir, continuation }) => {
-            init_minimal(&cli);
+            init_minimal(&cli, logging);
             run_windows_start_menu_shortcut(&install_dir, continuation)
         }
         #[cfg(target_os = "windows")]
         RunMode::Service(ServiceMode::WindowsUninstall { continuation, signal_file }) => {
-            init_minimal(&cli);
+            init_minimal(&cli, logging);
             run_windows_uninstall(continuation, signal_file.as_deref())
         }
         // Off Windows `decide` turns every Windows-only flag into a usage error, so these modes
@@ -157,7 +174,7 @@ pub(crate) fn run_native() -> anyhow::Result<()> {
         // plus a printed backtrace-style message. It runs after the full seeding on purpose:
         // `venv_check` reads `General.ai_install_type`, which the startup auto-detection fills.
         RunMode::Service(ServiceMode::CheckVenv) => {
-            init_minimal(&cli);
+            init_minimal(&cli, logging);
             init_full(&cli)?;
             std::process::exit(run_check_venv_flow(&config::program_dir()));
         }
@@ -170,7 +187,7 @@ pub(crate) fn run_native() -> anyhow::Result<()> {
             Ok(())
         }
         RunMode::Main(run) => {
-            init_minimal(&cli);
+            init_minimal(&cli, logging);
             let services = init_full(&cli)?;
             run_main(&cli, run, services)
         }
@@ -180,8 +197,9 @@ pub(crate) fn run_native() -> anyhow::Result<()> {
 /// The process-wide side effects every mode past the registration helper needs, in order:
 /// stale scratch sweep (worker), Linux desktop entry (worker, not under `--ignore-installed`),
 /// the IPC studio version, the isolated backend socket name (`--ignore-installed`), trace init.
-/// Touches no owned document.
-fn init_minimal(cli: &Cli) {
+/// The trace log follows `logging` like the session log: rotated in the main run, appended in
+/// a service run, never opened for `Skip`. Touches no owned document.
+fn init_minimal(cli: &Cli, logging: StartupLogging) {
     // Deletes single-image scratch sessions left behind by crashed runs. Lock-guarded, so a
     // session of another running instance is never touched; fire-and-forget on a worker.
     spawn_stale_scratch_sweep();
@@ -209,8 +227,21 @@ fn init_minimal(cli: &Cli) {
             "[startup] --ignore-installed: isolated backend socket name '{socket_name}'"
         ));
     }
-    if let Err(err) = trace::init_trace(&config::data_dir(), cli.trace) {
+    let trace_init = match logging {
+        StartupLogging::Rotate => trace::init_trace(&config::data_dir(), cli.trace),
+        // A service run is no session of its own: rotating would push the running session's
+        // `trace-last.log` into `trace-previous.log`.
+        StartupLogging::Append => trace::init_trace_appending(&config::data_dir(), cli.trace),
+        // No mode that reaches here skips its file logs today (the helper and the sd.cpp worker
+        // exit before `init_minimal`); a skipped run opens no trace file either.
+        StartupLogging::Skip if cli.trace => Err("this run opens no file log".to_string()),
+        StartupLogging::Skip => Ok(()),
+    };
+    if let Err(err) = trace_init {
         eprintln!("failed to initialize tracing: {err}");
+    }
+    if let Some(files) = trace::trace_log_files() {
+        runtime_log::log_info(format!("trace log file: last='{}'", files.last.display()));
     }
     trace_log!(
         trace::cat::STARTUP,
@@ -362,25 +393,30 @@ fn wait_for_settings_writes_after_window() {
 /// Opens the file logs as `logging` says ([`StartupLogging`], decided by
 /// `mode::startup_logging`), and logs where their files are. Called ONCE per process, by
 /// `run_native` right after the mode decision, so no later window re-opens or re-announces them.
+/// The files are those of this process's log slot (`ms_log::log_slot`, taken by the first init):
+/// slot 1 owns `last.log` & co.; while another app process holds it, this one writes
+/// `last.2.log` & co. (each slot rotates only its own pair).
 /// - `Rotate` (main run): the session log (`last.log` -> `previous.log`) and the memory log
-///   (`memory-last.log` -> `memory-previous.log`).
-/// - `Append` (other service modes): only the session log, appended to the current `last.log`;
-///   the memory log stays closed (no service mode runs a large model) and untouched.
+///   (`memory-last.log` -> `memory-previous.log`) of the slot.
+/// - `Append` (other service modes): only the session log, appended to the slot's current
+///   `last.log`; the memory log stays closed (no service mode runs a large model) and untouched.
 /// - `Skip`: nothing, and the runtime root is not resolved here either.
 ///
-/// A session-log failure is printed to stderr and startup continues without any file log (the
-/// memory log is then not opened either); a memory-log failure is a WARN in `last.log` and only
-/// the memory entries are lost.
+/// A session-log failure (including "every log slot is held by another process") is printed
+/// to stderr and startup continues without any file log (the memory log is then not opened
+/// either); a memory-log failure is a WARN in `last.log` and only the memory entries are lost.
 fn init_startup_logging_best_effort(logging: StartupLogging) {
     match logging {
-        StartupLogging::Skip => {}
+        StartupLogging::Skip => return,
         StartupLogging::Append => {
             let log_dir = config::data_dir();
             if let Err(err) = runtime_log::init_session_logs_appending(&log_dir) {
                 eprintln!("[runtime-log] failed to initialize logging: {err}");
                 return;
             }
-            runtime_log::log_info(format!("session log file (service run, appending, no rotation): last='{}'", log_dir.join("last.log").display()));
+            if let Some(files) = runtime_log::session_log_files() {
+                runtime_log::log_info(format!("session log file (service run, appending, no rotation): last='{}'", files.last.display()));
+            }
         }
         StartupLogging::Rotate => {
             let log_dir = config::data_dir();
@@ -391,13 +427,63 @@ fn init_startup_logging_best_effort(logging: StartupLogging) {
             if let Err(err) = ms_log::memory_log::init_memory_log(&log_dir) {
                 runtime_log::log_warn(format!("[startup] memory log unavailable, memory forecast entries are dropped this session: {err}"));
             }
-            runtime_log::log_info(format!(
-                "session log files: last='{}', previous='{}', memory last='{}', memory previous='{}'",
-                log_dir.join("last.log").display(),
-                log_dir.join("previous.log").display(),
-                log_dir.join("memory-last.log").display(),
-                log_dir.join("memory-previous.log").display()
-            ));
+            if let Some(session) = runtime_log::session_log_files() {
+                let memory = ms_log::memory_log::memory_log_files();
+                runtime_log::log_info(format!(
+                    "session log files: last='{}', previous='{}', memory last='{}', memory previous='{}'",
+                    session.last.display(),
+                    session.previous.display(),
+                    memory.map_or_else(|| "-".to_string(), |files| files.last.display().to_string()),
+                    memory.map_or_else(|| "-".to_string(), |files| files.previous.display().to_string())
+                ));
+            }
         }
+    }
+    log_slot_facts();
+}
+
+/// How long `--continue-update` waits for the previous process to release the main log slot.
+const CONTINUE_UPDATE_MAIN_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// For `--continue-update` (the same session continued by a new process: on unix the old process
+/// spawns it and then exits), takes this process's log slot waiting up to
+/// [`CONTINUE_UPDATE_MAIN_SLOT_WAIT`] for slot 1, so the session keeps `last.log` instead of
+/// landing in `last.2.log` because the old process is still exiting. Runs in `run_native` before
+/// any window exists, so the bounded block delays no frame. Returns the wait bound when it
+/// applied (for the INFO line after logging is open), `None` otherwise. A failure is only
+/// printed: the normal log init that follows retries and reports it.
+fn take_main_log_slot_for_continued_update(cli: &Cli, logging: StartupLogging) -> Option<std::time::Duration> {
+    match logging {
+        StartupLogging::Skip => return None,
+        StartupLogging::Append | StartupLogging::Rotate => {}
+    }
+    if !cli.continue_update {
+        return None;
+    }
+    if let Err(err) = ms_log::log_slot::acquire_process_slot_waiting_for_main(&config::data_dir(), CONTINUE_UPDATE_MAIN_SLOT_WAIT) {
+        eprintln!("[runtime-log] failed to take a log slot: {err}");
+    }
+    Some(CONTINUE_UPDATE_MAIN_SLOT_WAIT)
+}
+
+/// Logs the facts of this process's log slot that a reader of the files needs: that another app
+/// process holds the main names (this one writes the `.N` files), or that the slot is held
+/// WITHOUT a lock (a file system without file locks), in which case two processes may rotate
+/// each other's logs again.
+fn log_slot_facts() {
+    let Some(slot) = ms_log::log_slot::process_slot() else {
+        return;
+    };
+    if slot.index() > 1 {
+        runtime_log::log_info(format!(
+            "[startup] another app process is writing the logs in '{}'; this process writes its own files with the suffix '.{}' (log slot {} of {})",
+            slot.log_dir().display(),
+            slot.index(),
+            slot.index(),
+            ms_log::log_slot::MAX_LOG_SLOTS
+        ));
+    }
+    if let Some(warning) = slot.lock_warning() {
+        runtime_log::log_warn(format!("[startup] log slot lock unavailable: {warning}"));
     }
 }

@@ -641,7 +641,11 @@ pub(super) fn build_ocr_runtime_options(ocr_options: &OcrPanelOptions, ocr_sourc
     let surya_is_active = ocr_options.engine == OcrEngine::Surya;
     OcrRuntimeOptions {
         manga_model: ocr_options.manga_model.clone(),
-        paddle_lang: ocr_options.paddle_lang.clone(),
+        // The one point that turns the stored selection into the key every route uses (native,
+        // the backend header, the model ensure): canonical when known or a legacy alias, else kept
+        // unchanged so `ensure_paddle_ocr_full` refuses it naming the value, before any request.
+        paddle_lang: ms_sysprobe::ai_models::canonical_paddle_language_key(&ocr_options.paddle_lang)
+            .map_or_else(|| ocr_options.paddle_lang.clone(), str::to_string),
         paddle_vl_script: ocr_options.paddle_vl_script.clone(),
         paddle_vl_model: ocr_options.paddle_vl_model,
         easy_langs: ocr_options.easy_langs.clone(),
@@ -789,4 +793,22 @@ pub(super) fn build_bubble_original_text(
     }
     let separator = if join_newlines { "\n" } else { " " };
     lines.join(separator)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_ocr_runtime_options;
+    use crate::neurolate::NeurolateSettings;
+    use crate::panels::ocr::OcrPanelOptions;
+
+    /// Every route reads the PaddleOCR key from these options: a legacy alias arrives canonical,
+    /// an unknown value arrives unchanged (the model ensure refuses it), never a default.
+    #[test]
+    fn the_paddle_key_is_canonical_when_known_and_unchanged_otherwise() {
+        for (stored, expected) in [("cyrillic_v3", "eslav_v5"), (" fr ", "latin_v5"), ("korean_v5", "korean_v5"), ("klingon", "klingon")] {
+            let panel = OcrPanelOptions { paddle_lang: stored.to_string(), ..OcrPanelOptions::default() };
+            let options = build_ocr_runtime_options(&panel, "ko", &NeurolateSettings::default(), None);
+            assert_eq!(options.paddle_lang, expected, "{stored:?}");
+        }
+    }
 }

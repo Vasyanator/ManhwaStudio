@@ -70,7 +70,9 @@ Page load (`ensure_page_loaded` = `decode_page_payload` + `insert_decoded_page`)
   (`write_page_text_payload` always writes the page's full text set; inline image overlays use
   `is_image: true` with `render_data: Null`) and IGNORES `text_info.json`; a page with none reads it
   (migration on read) and goes inline on its first flush. Legacy `TextGroup` bands are flattened
-  into per-text bands on read, keeping the page-Y visual order.
+  into per-text bands on read, keeping the page-Y visual order. The read re-ranks every node to a
+  unique Z ordered by `ordering::composite_rank` (equal Z: raster below text below surface), so a
+  reloaded page shows the order the disk-side composites draw; the first flush persists it.
 - The text node carries `text_layer_idx` (authoritative, so a flush persists it for new overlays),
   the PS pin meta and the PS-owned pin / z / group fields, preserved across a flush.
 
@@ -122,7 +124,7 @@ use serde_json::Value;
 
 use super::history::{AppliedStep, HistoryEntry, LayerEditError, NodeGeometry, ZSlot, new_layer_history};
 use super::manifest::{CenteringFrameRec, DeformRec, SurfaceBindingRec, SurfaceRec, TextCentersRec, TransformRec};
-use super::ordering::Band;
+use super::ordering::{Band, CompositeKind, composite_rank};
 use super::persist::{self, BandRef, GroupMeta, GroupingEdit, RasterLayerOut, SurfacesEdit};
 use super::surface::SurfaceBody;
 use super::saver::{
@@ -989,8 +991,8 @@ impl LayerDoc {
             });
         }
 
-        // Rasters first, then texts, then a STABLE sort by z: this keeps a raster before a text at the
-        // same z, matching the live render tiebreak.
+        // Rasters first, then texts; the final order comes from the unified-Z re-rank below, which takes
+        // its equal-Z tiebreak from `ordering::composite_rank` (raster below text below surface).
         ms_log::trace_log!(
             cat::PERSIST,
             "decode_page_payload page={} text_nodes={} inline_built={} migrated={}",
@@ -1059,20 +1061,24 @@ impl LayerDoc {
         // movable. The doc flush then persists each text pinned at its own Z (see `write_page_text` +
         // `write_page_text_payload`), so groups dissolve on the next save. Idempotent: once every node has
         // a distinct Z this is a stable no-op re-rank.
+        //
+        // Band Z and kind come from the composite order's one owner, `ordering::composite_rank` (raster
+        // below text below transformation layer at an equal Z), so a page with equal-Z data from an
+        // older build, or a legacy text without a band (`fallback_text_z`, the same past-the-top key
+        // `ordering::band_z` gives it), reads in the order every disk-side composite draws it. The
+        // unique Z written below persists that order on the page's next flush (the load writes nothing).
+        let node_rank = |n: &LayerNode| {
+            let kind = match n.kind {
+                NodeKind::Raster => CompositeKind::Raster,
+                NodeKind::Text => CompositeKind::Text,
+                NodeKind::Surface => CompositeKind::Surface,
+            };
+            composite_rank(n.z, kind)
+        };
         nodes.sort_by(|a, b| {
-            a.z.cmp(&b.z)
-                // Same band Z: a text BELOW a raster (the rank this re-rank has always applied; note it
-                // is the reverse of the live render's `(z, kind)` tiebreak), a transformation layer
-                // above both...
-                .then_with(|| {
-                    let rank = |n: &LayerNode| match n.kind {
-                        NodeKind::Text => 0_u8,
-                        NodeKind::Raster => 1,
-                        NodeKind::Surface => 2,
-                    };
-                    rank(a).cmp(&rank(b))
-                })
-                // ...then by text-group (`layer_idx`) so a degenerate equal-band-Z manifest with MULTIPLE
+            node_rank(a)
+                .cmp(&node_rank(b))
+                // Same rank: then by text-group (`layer_idx`) so a degenerate equal-band-Z manifest with MULTIPLE
                 // groups still reproduces the old `(layer_idx, page-Y)` sub-order exactly (insurance; not
                 // user-reachable since distinct groups normally carry distinct band Z)...
                 .then_with(|| a.text_layer_idx.cmp(&b.text_layer_idx))

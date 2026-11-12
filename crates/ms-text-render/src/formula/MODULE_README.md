@@ -172,8 +172,9 @@ the line paths.
   `default_extra_line_spacing_px` is threaded down to
   `render_text_with_formula_layout_once` / `detect_shape_layout_fallback_reason` as
   an explicit parameter. Do not re-derive it as `line_extra_spacing_table.first()`:
-  entry 0 can carry the grow-only inline height room, which would then be
-  subtracted from every later gap in the `has_inline_size_overrides` branch.
+  entry 0 can carry the grow-only inline height room, and the default spaces every
+  gap the table does not cover. Here the stacked baseline reaches only the seed's
+  `origin_y` (subpixel key); glyphs are placed by the curve transform.
 - Rotated raster output must keep `RenderedTextImage.rgba` in unmultiplied RGBA order
   with a valid `width * height * 4` buffer.
 - `TextRenderParams.raster_transform` (vector mesh warp) IS honored on BOTH functions

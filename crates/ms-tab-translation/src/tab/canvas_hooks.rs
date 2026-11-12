@@ -9,8 +9,8 @@ canvas toasts and the image-bubble file helpers.
 Key functions:
 - impl CanvasHooks for TranslationTabState: draw_canvas_overlay_top_left (polling, flushes,
   pending Composition rebuild, then the panel dock), build_bubble_footer, bubble_status_style,
-  on_bubble_action, on_bubble_merge_refused, flush_bubble_text_drafts_before_merge (hands the
-  bubbles panel's debounced drafts to a merge), draw_canvas_page_context_menu, canvas_scrollbar_marks, mask / page overlays.
+  on_bubble_action, on_bubble_merge_refused, flush_bubble_text_drafts (hands the bubbles panel's
+  debounced drafts to a merge or an undo / redo), draw_canvas_page_context_menu, canvas_scrollbar_marks, mask / page overlays.
 - TranslationTabState::build_image_bubble_footer_controls (values via image_footer_shown_state:
   queued patch, then the patch in flight, then the record) / build_hint_bubble_footer_controls.
 - TranslationTabState::push_toast / draw_toast / draw_startup_page_load_toast.
@@ -36,7 +36,7 @@ Notes:
 */
 
 use ms_widgets::bubble_status::{BubbleBorderStyle, BubbleStatusContext, evaluate_bubble_status_rules};
-use ms_canvas::{BubbleAction, BubbleClass, BubbleMergeRefusal, CanvasHooks, CanvasScrollbarContext, CanvasUiStatus, CanvasView};
+use ms_canvas::{BubbleAction, BubbleClass, BubbleDraftScope, BubbleMergeRefusal, CanvasHooks, CanvasScrollbarContext, CanvasUiStatus, CanvasView};
 use ms_project::{Bubble, ProjectData};
 use crate::panels::bubbles::{ImageBubbleFilePick, ImageBubbleSave, ImageBubbleSource, bubble_extra_bool, bubble_extra_string, default_image_crop_rect, image_control_source, keep_footer_override_while_queued};
 use ms_widgets::panel_dock::PanelDockState;
@@ -616,10 +616,11 @@ impl CanvasHooks for TranslationTabState {
         self.push_toast(ctx, text.to_string(), severity, 4.0);
     }
 
-    /// The bubbles panel's still-debounced texts of the two bubbles go to the canvas now: the
-    /// panel is drawn after the merge drain, so a draft left there would overwrite the merge.
-    fn flush_bubble_text_drafts_before_merge(&mut self, canvas: &mut CanvasView, project: &ProjectData, bubble_ids: [i64; 2], now_s: f64) {
-        self.bubbles_panel.flush_text_updates_of(canvas, project.bubbles.as_slice(), &bubble_ids, now_s);
+    /// The bubbles panel's still-debounced texts of the bubbles `scope` names go to the canvas now:
+    /// for a merge (the panel is drawn after the merge drain, so a draft left there would overwrite
+    /// the merge) and before an undo / redo (the draft becomes its own history entry).
+    fn flush_bubble_text_drafts(&mut self, canvas: &mut CanvasView, project: &ProjectData, scope: BubbleDraftScope<'_>, now_s: f64) {
+        self.bubbles_panel.flush_text_drafts(canvas, project.bubbles.as_slice(), scope, now_s);
     }
 
     fn draw_canvas_page_context_menu(

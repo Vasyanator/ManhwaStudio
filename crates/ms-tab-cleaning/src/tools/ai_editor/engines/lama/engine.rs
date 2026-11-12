@@ -243,7 +243,10 @@ impl LamaEngine {
         if self.unload_rx.is_some() {
             return;
         }
-        let method = self.settings.spec().method;
+        // An unknown selection names no method; the button is disabled then.
+        let Some(method) = self.settings.spec().map(|spec| spec.method) else {
+            return;
+        };
         let (tx, rx) = mpsc::channel();
         self.unload_rx = Some((method, rx));
         thread::spawn(move || {
@@ -262,8 +265,9 @@ impl LamaEngine {
         let mut changed = false;
         let mut refresh_requested = false;
         // The caption is resolved from the CURRENT selection before the closure below
-        // borrows `self.settings` mutably.
-        let selected_text = self.settings.spec().display_name();
+        // borrows `self.settings` mutably. An unknown persisted name is shown as it is
+        // (user data, not a UI literal), with the error line below the picker.
+        let selected_text = self.settings.spec().map_or_else(|| self.settings.model.clone(), |spec| spec.display_name().to_string());
         let Self { settings, model_list, .. } = self;
         ui.horizontal(|ui| {
             ui.label(t!("cleaning.tools.lama.model_label"));
@@ -283,6 +287,9 @@ impl LamaEngine {
                     }
                 });
         });
+        if lama_model_spec_by_name(&settings.model).is_none() {
+            ui.colored_label(ms_theme::status::ERROR, tf!("ai_models.unknown_lama_checkpoint_error", name = settings.model));
+        }
         ui.horizontal(|ui| {
             ui.small(lama_model_status_text(&settings.model, model_list));
             if ui
@@ -438,22 +445,26 @@ impl AiEngine for LamaEngine {
         let (mut changed, refresh_requested) = self.draw_model_picker(ui);
         // Re-read AFTER the picker: the selection may have changed one line above, and the
         // parameters shown must be the new model's.
+        // An unknown selection has no method, so neither parameters nor an unload button.
         let spec = self.settings.spec();
-        egui::CollapsingHeader::new(t!("cleaning.tools.lama.params_heading"))
-            .id_salt("cleaning_lama_engine_params")
-            .default_open(true)
-            .show(ui, |ui| {
-                changed |= self.draw_method_parameters(ui, spec);
-            });
+        if let Some(spec) = spec {
+            egui::CollapsingHeader::new(t!("cleaning.tools.lama.params_heading"))
+                .id_salt("cleaning_lama_engine_params")
+                .default_open(true)
+                .show(ui, |ui| {
+                    changed |= self.draw_method_parameters(ui, spec);
+                });
+        }
 
         ui.separator();
         let unload_busy = self.unload_rx.is_some();
-        let unload_clicked = ui
-            .add_enabled(
+        let unload_clicked = spec.is_some_and(|spec| {
+            ui.add_enabled(
                 !unload_busy,
                 egui::Button::new(spec.method.unload_button_label()).small(),
             )
-            .clicked();
+            .clicked()
+        });
         if let Some(status) = self.unload_status.as_ref() {
             ui.small(status);
         }
@@ -523,7 +534,10 @@ impl AiEngine for LamaEngine {
         }
 
         let settings = self.settings.normalized();
-        let spec = settings.spec();
+        let Some(spec) = settings.spec() else {
+            ms_log::runtime_log::log_error(format!("[cleaning] LaMa run refused: unknown model name {:?} in the engine settings", settings.model));
+            return Err(tf!("ai_models.unknown_lama_checkpoint_error", name = settings.model));
+        };
         let mask = mask.clone();
         let region = request.region;
         self.run_rx = Some(EngineRunJob::spawn(move |downloads| run_lama(&region, &mask, spec, &settings, downloads)));

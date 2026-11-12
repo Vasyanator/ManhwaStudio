@@ -41,7 +41,8 @@ state arrives.
   `tar + zstd` archive creation for `.mschapter` export.
 - `settings_page.rs`: launcher settings tabs, AI package probes, `General.ai_install_type` reconciliation, PyTorch/full-dependency upgrade
   flow (an environment job `EnvJobKind::TorchUpgrade` through `env_maintenance`; the choice is disabled while another
-  environment job runs; its choice step draws the installer's shared `ms_installer::torch::draw_torch_choice`), and a background-driven Python environment console. The tab set, ordering, tab labels, and
+  environment job runs; its choice step draws the installer's shared `ms_installer::torch::draw_torch_choice`), and the Python environment console view
+  (its session is `python_console.rs`; the tab never starts it by itself: Start / Stop buttons and a notice that the AI backend is stopped meanwhile). The tab set, ordering, tab labels, and
   the shared General/AiBackend/Tutorials sections come from the shared section registry
   (`crate::settings_shared`): `active_tab` is a `SettingsSectionId`, the vertical tab sidebar (`show_sidebar`, left of the
   section content, below the title; tabs in their own `ScrollArea`, "Save log" pinned under it)
@@ -66,6 +67,24 @@ state arrives.
   runs `work(&PythonEnvJob)`, releases lease then slot, sends the result and wakes the GUI.
   `EnvJobHandle::poll` answers `Running` / `Finished(Result<T, EnvJobError>)`; a refused lease is
   `EnvJobError::Maintenance`, a thread that died without a result `EnvJobError::WorkerLost`.
+- `python_console.rs` (native only): one Python environment console session as ONE environment
+  job (`EnvJobKind::PythonConsole`) for the whole time its shell runs, because any command may
+  change the environment. `ConsoleSession::start` takes the slot on the GUI thread (busy ->
+  refused, naming the running job); the job thread takes the backend lease, then spawns the shell
+  (`ConsoleShell`, implemented by `settings_page.rs`), forwards commands, and on Stop, a dropped
+  `ConsoleSession` (page close, launcher exit, app exit) or the shell's own exit ends the shell's
+  process tree; `env_maintenance` then releases the lease, then the slot. Dropping the session
+  also kills the tree at once from the GUI thread (`TreeKiller`, non-blocking), because the
+  process may exit before the job thread runs again.
+- `shell_tree.rs` (native only): `ShellTree`, the console shell as the root of its own process
+  tree (unix: own process group; Windows: a kill-on-close job object). `end` signals the tree
+  (unix SIGTERM, bounded wait, SIGKILL, bounded wait; Windows `TerminateJobObject`, bounded wait
+  for zero active processes) and reaps the shell; its `Drop` does the same when `end` was not
+  called (panic unwind), so the lease is never released over a running tree. Limits: a process
+  that leaves the group (`setsid`) escapes; one owned by another user (`sudo`) cannot be
+  signalled (EPERM) and survives, logged after the bounded waits; on Windows a process the
+  shell starts before its job assignment escapes. The Windows job code mirrors
+  `ms_sysprobe::python_manager`'s, whose job cannot be terminated or queried from outside.
 - `install_console.rs` (native only): `InstallProgressView`, the shared stage / overall progress
   bars and installer console fed by `InstallEvent`s (`apply` hands non-progress events back);
   drawn by the Torch upgrade and by every other tab that runs an installer worker.

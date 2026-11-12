@@ -10,7 +10,9 @@ under (MAX, KEEP), the no-encoder case, the attention-mask row, `fits` on
 unknown / tiny memory, `calibrated`, MIN uses less VRAM than MAX), the combined
 VRAM-axis ceiling chain and its monotonicity for both handles together, «Энкодер
 на CPU» (`EncoderOnCpuTests`: no VRAM step puts the encoder on the card, the RAM
-step keeps or releases it), a
+step keeps or releases it), «Не больше половины» over both handles equal to the
+live answer (`PairHalfTests`) and only when requested explicitly (`AutoAdmitsTests`: «Авто» admits
+as before the pair rule and as the step pair it resolves to), a
 host run device (`cpu`: planned on the host alone, no VRAM figures), and a GGUF
 transformer format (planned in the request's format; its unmeasured `gguf`
 compute path makes the forecast an estimate, never an error).
@@ -226,6 +228,72 @@ class CombinedCeilingTests(unittest.TestCase):
 
     def test_max_plans_nothing(self) -> None:
         self.assertEqual(memory.combined_ceilings(RamStep.KEEP, lambda _cell, _ceiling: self.fail("planned"), until=VramStep.MAX), {VramStep.MAX: None})
+
+
+class PairHalfTests(unittest.TestCase):
+    """S-104 offline: an explicit «Не больше половины» bounds pipeline + encoder together in `forecast_memory` as in the live answer, and «Авто» agrees with the live answer too (klein 9B sizes, an empty 16 GiB card)."""
+
+    CARD_BYTES = 16 * GIB
+    CARD = {"vram_total": CARD_BYTES, "vram_free": CARD_BYTES, "ram_total": 128 * GIB, "ram_free": 32 * GIB}
+
+    def test_the_offline_half_is_the_live_one(self) -> None:
+        from modules.ai_backend.inpaint.flux2_klein import large_model
+
+        from ._test_fixtures import _RoomyProbes
+        from .test_characterization import _fresh_service
+
+        tables = load_tables(REFERENCE_DEVICE_CLASS)
+        with _golden_environment() as paths, patch.object(memory, "_tables_for", lambda _device: tables):
+            for request in (Steps(VramStep.HALF, RamStep.KEEP), Steps(VramStep.HALF, RamStep.RUN), AUTO_STEPS):
+                with self.subTest(request=request.label):
+                    params = {**paths, "prompt": "a cat", "encoder_on_cpu": False, "vram_step": request.vram.value, "ram_step": request.ram.value}
+                    normalized = svc.normalize_flux2_klein_params(params)
+                    offline = memory.forecast_memory(normalized, 512, 512, memory=self.CARD, device="cuda:0")
+                    service, _large = _fresh_service(_RoomyProbes(device_total=self.CARD_BYTES, host_available=32 * GIB), tables)
+                    options = large_model.pipeline_options(normalized, guidance=False)
+                    shape = large_model.request_shape(512, 512, with_reference=False, max_sequence_length=options.max_sequence_length, steps=options.steps)
+                    live = service.large_model_profiles(params, shape, format=None, steps=request)["run"]
+                    self.assertEqual((offline["vram_step_effective"], offline["ram_step_effective"]), (live["vram"], live["ram"]))
+                    self.assertEqual(live["vram"], "half", "this card lands every request on HALF")
+                    self.assertEqual(offline["vram_bytes"], live["device_peak"], "one chain building, one figure")
+                    if request.vram is VramStep.HALF:
+                        self.assertLessEqual(offline["vram_bytes"], self.CARD_BYTES // 2, "the explicit half bounds the pair together")
+
+
+class AutoAdmitsTests(unittest.TestCase):
+    """«Не больше половины» is a user limit: «Авто» admits whatever it admitted before the pair rule, and whatever the explicit step pair it resolves to admits (klein 9B sizes, live answers)."""
+
+    #: (VRAM GiB, free RAM GiB) -> whether «Авто»/«Авто» and «Авто»/«Держать» fit before the pair
+    #: rule (recorded on the parent commit with the reviewer's probe, the same shape and tables).
+    BEFORE: dict[tuple[int, int], tuple[bool, bool]] = {
+        (12, 16): (True, False), (12, 24): (True, False), (16, 16): (True, False), (16, 20): (True, False), (16, 24): (True, True),
+        (16, 32): (True, True), (24, 20): (True, True), (24, 48): (True, True), (32, 64): (True, True),
+    }
+
+    def test_auto_fits_as_before_and_as_its_explicit_pair(self) -> None:
+        from modules.ai_backend.inpaint.flux2_klein import large_model
+
+        from ._test_fixtures import _RoomyProbes
+        from .test_characterization import _fresh_service
+
+        tables = load_tables(REFERENCE_DEVICE_CLASS)
+        shape = large_model.request_shape(512, 512, with_reference=False, max_sequence_length=512, steps=4)
+        with _golden_environment() as paths:
+            params = {**paths, "prompt": "a cat", "encoder_on_cpu": False}
+            for (vram_gib, ram_gib), before in self.BEFORE.items():
+                for request, fitted in zip((AUTO_STEPS, Steps(VramStep.AUTO, RamStep.KEEP)), before, strict=True):
+                    with self.subTest(card=vram_gib, ram=ram_gib, request=request.label):
+                        def answer(steps: Steps) -> dict[str, object]:
+                            service, _large = _fresh_service(_RoomyProbes(device_total=vram_gib * GIB, host_available=ram_gib * GIB), tables)
+                            return service.large_model_profiles(params, shape, format=None, steps=steps)
+
+                        auto = answer(request)
+                        self.assertEqual(auto["selected"]["fits"], fitted, "as before the pair rule")
+                        run = auto["run"]
+                        if run["vram"] is not None:
+                            explicit = answer(Steps(VramStep(run["vram"]), RamStep(run["ram"])))
+                            if explicit["selected"]["fits"]:
+                                self.assertTrue(auto["selected"]["fits"], "the explicit pair «Авто» resolves to admits")
 
 
 class EncoderOnCpuTests(unittest.TestCase):

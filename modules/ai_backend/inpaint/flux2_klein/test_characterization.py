@@ -823,8 +823,8 @@ class ProfilesGoldenTests(_ManagedRunFixture):
     """GOLDEN: today's live `large_model_profiles` answers and the encoder ceiling a run admits with.
 
     Pins the two-handle composition (pipeline alone, encoder beside its
-    reservation under the combined VRAM-axis ceiling, pipeline again with the
-    encoder's claim; the encoder rule `EncoderNeed.counted`; the refusal merge;
+    reservation under the combined VRAM-axis ceiling and the pair's half, every
+    picker row the run of its cell; the encoder rule `EncoderNeed.counted`; the refusal merge;
     `host_baseline`) over a REAL manager with fake budgets. Expected to change
     only with a deliberate behaviour or calibration change: regenerate with
     `--write-profiles-golden` and review the diff; never edit the JSON by hand.

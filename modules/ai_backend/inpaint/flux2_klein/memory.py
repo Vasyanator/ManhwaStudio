@@ -18,7 +18,9 @@ Main responsibilities:
 - `FLUX2_PAIR` - FLUX.2's `paired.PairPhases` (denoise + decode bound the
   run, the encoder runs beside the denoise state), and the combined VRAM-axis
   rule bound to it (`combined_device_peak`, `encoder_device_cap`; the chain
-  `combined_ceilings` re-exported from `paired`), shared by `forecast_memory`,
+  `combined_ceilings` re-exported from `paired`; `forecast_memory` builds it
+  through `paired.pair_ceilings`, the live chain's builder, so the pair's
+  «Не больше половины» is the same here), shared by `forecast_memory`,
   the run's encoder admission and `large_model_profiles` (both through
   `paired`);
 - `forecast_memory` - the forecast of one run of both handles: the pipeline
@@ -74,7 +76,7 @@ from ...runtime.large_models.inventory import ComponentInventory, build_inventor
 from ...runtime.large_models.planner import Budgets, Planned, PlanRefusal, plan
 from ...runtime.large_models.spec import LargeModelSpec
 from ...runtime.large_models import paired
-from ...runtime.large_models.paired import PairPhases, combined_ceilings
+from ...runtime.large_models.paired import PairPhases, combined_ceilings  # `combined_ceilings`: re-exported (module header)
 from ...runtime.large_models.tiers import Limits, RamStep, Steps, VramStep
 from ...runtime.memory_budget import DeviceBudget, HostBudget
 from ...runtime.residency.footprint import is_device_accounted
@@ -286,17 +288,22 @@ def forecast_memory(
             claimed_host = part.guarded.host_peak if part.guarded is not None else 0
             return _plan_part(encoder_spec, encoder_options, shape, steps_, _budgets(memory, host_device=host_device, claimed_device=claimed, claimed_host=claimed_host, device_cap=cap), tables)
 
-        def combined_at(cell: Steps, ceiling: int | None) -> int | None:
-            part = _plan_part(pipeline_spec, options, shape, cell, _budgets(memory), tables)
-            if not part.fits or part.full is None:
-                return None
-            beside = encoder_beside(part, cell, encoder_device_cap(ceiling, part.full))
-            return combined_device_peak(part.full, beside.full) if beside.fits else None
+        parts: dict[Steps, _Part] = {}
+
+        def pipeline_at(cell: Steps) -> Forecast | None:
+            parts[cell] = _plan_part(pipeline_spec, options, shape, cell, _budgets(memory), tables)
+            return parts[cell].full if parts[cell].fits else None
+
+        def encoder_at(cell: Steps, cap: int | None) -> Forecast | None:
+            beside = encoder_beside(parts[cell], cell, cap)
+            return beside.full if beside.fits else None
 
         cap = None
         if not host_device and pipeline.steps is not None and pipeline.full is not None:
-            ceiling = combined_ceilings(pipeline.steps.ram, combined_at, until=pipeline.steps.vram)[pipeline.steps.vram]
-            cap = encoder_device_cap(ceiling, pipeline.full)
+            # The live chain's building (`paired.pair_ceilings`): the pair's half included, the
+            # share taken of the card the planner sees (`Budgets.device_usable`, no user cap here).
+            ceilings = paired.pair_ceilings(pipeline.steps.ram, until=pipeline.steps.vram, phases=FLUX2_PAIR, usable=_budgets(memory).device_usable(None), requested=chosen, pipeline_at=pipeline_at, encoder_at=encoder_at)
+            cap = encoder_device_cap(ceilings[pipeline.steps.vram], pipeline.full)
         encoder = encoder_beside(pipeline, chosen, cap)
 
     def phase(full: Forecast | None, name: str) -> tuple[int, int]:

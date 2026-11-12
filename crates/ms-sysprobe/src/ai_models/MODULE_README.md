@@ -132,7 +132,10 @@ that are not file lists of a catalog: `reline.rs` (a third party's live model li
   a model is a checkpoint file directly in it.
 - `waifu2x.rs` + `waifu2x/install.rs`: the pin table, `probe` (every target), and on native builds
   `install` (fetch, unpack through `.staging/`, rename to `gen-<sha256 prefix>/`, atomic `active`
-  switch, older generations last) and `delete`. `ms-launcher` keeps the controller and `libloading`.
+  switch, older generations last) and `delete`. Every `install` first removes the pre-generation
+  leftovers of the root (`Lin.zip`, `Win.zip`, `temp_images`, exact names, never through a link),
+  adopting this platform's archive into `.download/` when it hashes to the pin.
+  `ms-launcher` keeps the controller and `libloading`.
 - The external modules read no config: callers pass the root (`ms_config::side_models_dir()`, the
   Reline root, `<data_dir>/waifu2x`).
 - Threading: none of it may run on the GUI thread; the OCR download controller in
@@ -211,7 +214,8 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
 - `disk_usage.rs`: `scan` over the roots (each physical file once, `PhysicalFileId`: device + inode
   on unix, volume serial + file index on Windows, so a hard link counts once there too; links
   followed to measure, after the real trees, so `linked_outside_bytes` is what lies outside every
-  root), `LEGACY_LEFTOVER_GLOBS` (the one list of what the former Python downloader leaves),
+  root; a linked file IS counted, once however many links, chains or linked directories reach it;
+  directories dedupe the same way, which ends cycles), `LEGACY_LEFTOVER_GLOBS` (the one list of what the former Python downloader leaves),
   `remove_leftovers`. Edit when a leftover name changes. A leftover is never reported through a
   link, and no delete goes through one.
 - `seed.rs` + `seed/tests.rs`: seed by pin, the stat-only `reusable_bytes` and `nothing_to_fetch`.
@@ -240,8 +244,10 @@ offset, attempt, delay and error. Everything else is permanent and ends the down
 - Leaves that later packages add stay out until their model exists: no stubs, no unused
   `Artifact` or `ModelRuntime` variants. `Artifact::Reline` and `Artifact::Waifu2x` are one leaf
   each, named after the store: the model list of a store is not registry data.
-- `paddle_language_spec` and `canonical_lama_checkpoint` map an unknown key to a default
-  (accepted behaviour, inherited); only the registry's typed entries are exact.
+- `paddle_language_spec` and `canonical_lama_checkpoint` never default: a key outside the table
+  and its legacy aliases (names some earlier build stored) is refused at run start
+  (`ensure_paddle_ocr_full` / `ensure_lama_model`: `Failed` naming the value, logged). A former
+  key is kept as an explicit alias, never by a fallback.
 - The catalog (with `easyocr.rs` for EasyOCR) is the ONLY owner of source, revision, file
   list and directory of these models; no other crate or the backend spells them.
   `baberu_files` uses the same `const` path strings as the `BABERU_OCR` file table.

@@ -473,6 +473,13 @@ class ProfilesReport:
     resolves to with the other axis fixed; `recommended` what «Авто» on both
     resolves to. `vram_applicable` is `False` on a host run device (`cpu` /
     `mps`): `vram_rows` is then empty and the RAM rows alone choose.
+    `device_usable` is the usable size of the card the step shares are taken
+    of (`Budgets.device_usable` under the user's VRAM cap, bytes; `None` on a
+    host run device or in a stand-in): `paired` caps a two-handle model's pair
+    at a step's share of it. Not on the wire. `vram_rows_ram` /
+    `ram_rows_vram`: the step of the other axis the VRAM rows / RAM rows are
+    planned at (the selected one, else the requested one, `keep` / `max` for
+    «Авто»).
     """
 
     model: str
@@ -490,6 +497,9 @@ class ProfilesReport:
     device: Mapping[str, int | None]
     formats: tuple[FormatRow, ...]
     vram_applicable: bool = True
+    device_usable: int | None = None
+    vram_rows_ram: RamStep = RamStep.KEEP
+    ram_rows_vram: VramStep = VramStep.MAX
 
     def to_dict(self) -> dict[str, Any]:
         """The wire shape (`selected`, `vram`, `ram`, `learned_floor`, `limits`, `formats`, `suggestions`); forecasts are the full ones (every activation).
@@ -1504,6 +1514,9 @@ class LargeModelManager:
             device={"total": dev.total, "free": dev.headroom(), "reserve": dev.reserve},
             formats=tuple(rows),
             vram_applicable=vram_applicable,
+            device_usable=inputs.budgets.device_usable(limits.vram_cap) if vram_applicable else None,
+            vram_rows_ram=ram_fixed,
+            ram_rows_vram=vram_fixed,
         )
 
     def limits(self) -> Limits:

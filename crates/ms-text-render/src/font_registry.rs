@@ -735,7 +735,12 @@ pub fn family_has_face_of_requested_weight(font_system: &FontSystem, attrs: &Att
 /// NO family name, RESTORES the system's pristine defaults (captured at creation
 /// in `font_cache`) so matching falls back to what a fresh `FontSystem` would use
 /// instead of a prior render's family that still lingers in the reused db.
-fn apply_default_families(
+///
+/// Every [`load_font_content`] calls it for the face it loaded, so a render that
+/// loads inline fonts after its selected font calls it AGAIN for the selected
+/// face once the last inline font is loaded (`pipeline::render_text_pass_in`);
+/// otherwise the generics would name the last inline font's family.
+pub(crate) fn apply_default_families(
     font_system: &mut FontSystem,
     font_cache: &FontFaceCache,
     selected: &RegisteredFontFace,
@@ -766,6 +771,11 @@ pub fn normalize_inline_font_label(label: &str) -> String {
 /// faces. Unknown names and load failures become warnings, not errors. When render
 /// admission refuses a font (`FontFaceCache::render_rejected`), the build stops at
 /// once and the caller must abandon the render (the lease reruns it).
+///
+/// The render calls it right after loading its selected font, with every label of
+/// the PARSED text, before any font-dependent decision; each load re-points the
+/// generic default families, so the caller re-applies the selected face's
+/// afterwards ([`apply_default_families`]).
 pub fn build_inline_font_registry(
     font_system: &mut FontSystem,
     font_cache: &mut FontFaceCache,

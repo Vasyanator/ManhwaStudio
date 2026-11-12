@@ -41,7 +41,8 @@ status lines. Nothing here is behind a fold except the parameters, which open by
   submodule pulls in with `use super::*;`, and the constants (call timeout, selection rule,
   parameter ranges). No logic. The mask tint is `ms_theme::canvas::MASK_TINT`.
 - `catalog.rs`: `LamaMethod`, `LamaModelSpec`, the four entries, the default, the name → spec
-  resolution and the ensure-before-run path. Edit here to offer another checkpoint, to change
+  resolution (no fallback: an unknown persisted name is kept, shown raw in the picker with the
+  `ai_models.unknown_lama_checkpoint_error` line, and `start` refuses it) and the ensure-before-run path. Edit here to offer another checkpoint, to change
   which method one runs, or to change whether it can refine.
 - `scan.rs`: the presence scan of BOTH model directories (a worker) and the one status line it
   feeds. Informational only — the picker always offers the full catalog.
@@ -113,11 +114,9 @@ status lines. Nothing here is behind a fold except the parameters, which open by
 
 ## Editing map
 - To offer another checkpoint, or to change a method / refine flag: `catalog.rs` (and add the
-  display key to all five `crates/ms-i18n/locales/*.json`). Remember `ai_models.rs`'s own
-  `canonical_lama_model_file`, which maps a v2 download request to a known file name and
-  SUBSTITUTES the default for anything it does not know: a new checkpoint added only here would
-  silently download the default instead. `catalog.rs` refuses an unknown name before it gets
-  that far, which is what keeps the substitution invisible today.
+  display key to all five `crates/ms-i18n/locales/*.json`). Remember `ms_sysprobe::ai_models`'s
+  own `canonical_lama_checkpoint`, which maps a v2 download request to a main-repository file and
+  REFUSES any name it does not know: a new v2 checkpoint added only here fails its download.
 - To change what travels on the wire, or the request header of either method: `wire.rs`.
 - To add or re-range a parameter: the constants in `mod.rs` plus `LamaSettings` in `settings.rs`
   plus `draw_method_parameters` in `engine.rs`.

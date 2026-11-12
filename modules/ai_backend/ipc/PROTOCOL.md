@@ -9,7 +9,7 @@ This document is the single source of truth. Both sides are implemented purely
 from it. The Python constants live in `protocol.py`; the Rust side mirrors the
 same string/number values. Any field listed here is part of the contract.
 
-- **Protocol version:** `31` (`PROTOCOL_VERSION`). This is the ONLY compatibility
+- **Protocol version:** `33` (`PROTOCOL_VERSION`). This is the ONLY compatibility
   gate between the two halves: it is compared in the `hello` handshake and lives in
   `protocol.py` mirrored by `crates/ms-backend-ipc/src/protocol.rs`. It MUST be bumped in BOTH
   files on ANY change to this contract, not only on one judged breaking — a new method,
@@ -1378,8 +1378,12 @@ present).
 Notes:
 - **Two step axes.** «Видеопамять» `vram_step`:
   `max` (the whole model on the card, kept between runs), `phase` (only the
-  current stage on the card), `half` (at most half of the usable card, the rest
-  copied in per step), `min` (almost nothing kept on the card). «Оперативная
+  current stage on the card), `half` (at most half of the usable card for the
+  whole model — v33: requested explicitly, a two-handle model's pipeline and
+  text encoder TOGETHER, their run's `device_peak` included (before, each
+  handle on its own half); `auto` resolving to `half` limits only the
+  pipeline —
+  the rest copied in per step), `min` (almost nothing kept on the card). «Оперативная
   память» `ram_step`: `keep` (parts not on the card stay in RAM, also between
   runs), `run` (in RAM during the run only), `min` (read from disk on every use).
   Each also takes `auto` (the default when absent or `null`): the first step
@@ -1441,7 +1445,17 @@ Notes:
   `same_as` names the step above whose plan this one repeats on this card (the
   UI shows "= «…»"); `below_floor` marks a step faster than the learned floor;
   `recommended` is what `auto` on that axis resolves to with the other axis
-  fixed. Forecasts here are the full ones (every activation counted).
+  fixed. Forecasts here are the full ones (every activation counted). For a
+  two-handle model (v33) every row is the RUN of its cell (the pipeline planned
+  for that step pair, the text encoder beside it under the device ceiling a run
+  gives it): `fits` is both handles', `device_peak` / `host_peak` / `total_s`
+  that run's `run`-style figure, so the row of the selected pair shows `run`;
+  a row's `same_as` is kept only when the named row shows the same `fits` and
+  figures; `selected`, the `recommended` steps and `formats[].fits_best` are the
+  pipeline's own (a run admits the pipeline first), and an axis' `recommended`
+  is `null` when its row's run does not fit. Before v33 the rows,
+  `selected` and `recommended` came from a re-plan of the pipeline with the
+  encoder's admission claimed, which a run never does.
 - Meaning of a forecast's `host_peak` (v24): the backend's RSS with NO
   large-pool model loaded (every large handle's bytes taken out: other models',
   this model's own and, for a two-handle model, the other handle's; small-pool
@@ -1512,7 +1526,7 @@ Notes:
 - **`large_models.profiles` with `model: "flux3_klein"`** (v24: two handles,
   FLUX.2's answer shape) plans the PIPELINE registration
   `flux3_klein.ae_<ae_dtype>` the params select (DiT + AE; the answer's
-  `model`) with the text encoder's admission claimed, exactly as FLUX.2 below:
+  `model`) and its text encoder as a run admits them, exactly as FLUX.2 below:
   the encoder (`flux3_klein_text_encoder.<encoder_mode>`, in the selected
   `text_encoder_format`; v28: `vl_refs` when `region_to_encoder` /
   `references_to_encoder` leaves an image for the encoder after the presence rule over
@@ -1568,10 +1582,10 @@ Notes:
 - **`large_models.profiles` with `model: "flux2_klein"`** plans the registration
   the request's `dtype` selects: the answer's `model` is `flux2_klein` for
   `bfloat16` and `flux2_klein.float16` for `float16`. The pickers are the
-  PIPELINE's (transformer + VAE), planned with the text encoder's admission
-  claimed (the encoder planned on what the pipeline leaves, under the same
-  device ceiling, as a run admits it); `selected` stays the PIPELINE's plan (the
-  encoder enters it only as a claim); the run's total memory is `run` (v31;
+  PIPELINE's (transformer + VAE), each row the run of its cell (the encoder
+  planned on what the pipeline leaves, under the same device ceiling, as a run
+  admits it; v33, see `vram` / `ram` above); `selected` stays the PIPELINE's
+  plan alone; the run's total memory is `run` (v31;
   before, the client summed `selected` + `encoder`). The answer adds `encoder: object|null` — the
   encoder's `selected`; since v21 `null` means "the encoder is not needed AND not
   resident": every prompt the run needs (the prompt, plus `""` under

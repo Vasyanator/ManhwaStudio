@@ -24,6 +24,8 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Bubbles and Composition panels update on their own** — while open, they follow every change of the chapter's bubbles (undo, canvas edits, merging, machine translation and OCR results), with no click on «Refresh». A bubble's character, order and page filters in the Bubbles panel now follow too.
 - **Switching the model in the AI region editor keeps your work** — a painted mask, drawn marks and their undo history stay when you pick another model, also while results are waiting to be applied: the next generation of the other model is added to the same list, and the variant switcher names the model once the frame holds results of several. Only models with a different number of mask layers stay unavailable, and no model can be switched while a generation is running.
 - **One «Post-processing» for every model, shown after a generation** — the region editor's «Post-processing» section belongs to the editor rather than to each model, so its settings apply to every model and to every variant in the frame; values you had tuned for a model are carried over once. After a generation the panel scrolls to the section, opens it and briefly highlights it in yellow.
+- **Spellcheck dictionaries** — downloaded dictionaries are pinned to a fixed upstream version and checked by size and checksum before use.
+- **AOT in the region editor** — AOT prepares the image the same way as ZITS (area downscaling, a mask that keeps thin strokes, sizes aligned to the network): its results change slightly and no longer have a sub-pixel shift.
 
 ### Behaviour changes
 
@@ -37,6 +39,9 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Memory forecast of FLUX and the other large models** — the RAM / VRAM line in «Memory and speed» now shows exactly the forecast the run is checked against. The VRAM figure is usually lower than before (the text encoder's and the model's peaks no longer add up, as they never occur together), but with «Maximum speed» it is higher by the size of the text encoder kept on the card, which was missing before.
 - **Downloads and certificate errors** — a model, runtime or chapter download that fails on an invalid TLS certificate now reports the error at once instead of retrying for several minutes. Model downloads also honour `NO_PROXY` next to `HTTP_PROXY` / `HTTPS_PROXY`.
 - **File dialogs on Linux** — open / save / folder dialogs go through the desktop portal via the system D-Bus library and fall back to `zenity` when the portal is unavailable.
+- **«At most half» for large models** — when chosen explicitly, «At most half» of video memory now limits the whole model (pipeline and text encoder together), not each part separately; «Auto» works as before. The «Video memory» / «RAM» pickers now show for every step exactly what a run at that step would use, and never recommend a step that would be refused.
+- **MiniJinja templates in Composition** — templates get the bubbles in the reading order set by the «Sort» switch, and every bubble field has a value even when it was never set (a missing known-character flag reads as true, a missing side or type as an empty string, a missing line number as 0; coordinates print in short form). New variables: page number, ready-made character label, image-bubble text areas, image source, hint visibility and bubble geometry. The help lists exactly what templates can use.
+- **Python environment console** — the console in the launcher settings starts only with «Start console». While it runs, the AI backend is stopped and dependency repair or a PyTorch upgrade cannot run at the same time; «Stop console» (or leaving the settings) stops everything started from it, for example a running `pip`, and brings the backend back.
 
 ### Fixes
 
@@ -65,6 +70,16 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Deleting downloaded models** — deleting a model also removes the files of its earlier versions, and deleting a waifu2x download that was stopped halfway now actually removes it.
 - **Python environment repair** — the environment check and the update no longer install a second `onnxruntime` next to an installed GPU build (on Windows a CPU-only `onnxruntime` is no longer joined by the DirectML build), and a brief network error while upgrading pip no longer fails the update.
 - **Log of the previous session** — the environment check run before every start (and other service modes) no longer pushes the previous session's `last.log` and `memory-last.log` out; it adds its lines to the current log.
+- **Line spacing with a size tag** — line spacing (px and %) now applies to the whole text even when a fragment has its own `<size>` tag; before, any inline size silently removed the spacing from every line.
+- **Real bold and italic faces** — with bold or italic on and «Force» off, the font's real Bold / Italic face is used when the text references it through an inline font tag, instead of a synthesized style with a warning; such layers also no longer rebuild their fonts on every edit.
+- **Text and images at the same height on old chapters** — on pages saved by older versions, a text layer and an image layer at the same position in the layer order now show in the same order (text on top) in the editor and in export.
+- **Undo right after typing** — pressing Undo shortly after editing a bubble's text, also in the Bubbles panel, now undoes exactly that edit (Redo brings it back) instead of losing it; an undo during a drag keeps what was typed in other bubbles.
+- **Canvas settings saving** — with several tabs or the Settings pane changing canvas settings, the title's settings file can no longer end up with an older version of them.
+- **Page manager layer count** — transformation layers are counted on every page, also on pages not yet opened, so a page's count no longer changes when it loads.
+- **Hugging Face access hint** — its links open in the system browser, and if opening fails the hint says why.
+- **Logs of a second running copy** — a second copy of the program started from the same folder writes its own log files (`last.2.log` and so on) instead of overwriting the running copy's logs; an update restart waits for the old copy and keeps the usual names; «Save log» saves this copy's own log.
+- **Unknown OCR language or LaMa model** — an unknown PaddleOCR language or LaMa model in the settings is kept and shown as unknown in its panel instead of silently becoming another model, and running with it is refused with a message naming it; language codes saved by version 2 still work.
+- **waifu2x after an update from an old version** — installing it removes the leftover old archives and temporary folder and reuses a matching old archive instead of downloading it again.
 
 ### Technical
 
@@ -101,6 +116,8 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Панели «Пузыри» и «Компоновка» обновляются сами** — пока панель открыта, она следует за любым изменением пузырей главы (отмена, правки на холсте, объединение, результаты машинного перевода и распознавания), нажимать «Обновить» не нужно. На панели пузырей теперь обновляются и персонаж, порядок и фильтр по странице.
 - **Смена модели в ИИ-редакторе области сохраняет работу** — нарисованная маска, метки и история их отмены остаются при выборе другой модели, в том числе пока результаты ждут применения: следующая генерация другой модели добавляется в тот же список, а переключатель вариантов подписывает модель, когда в рамке есть результаты нескольких. Недоступны только модели с другим числом слоёв маски, а во время генерации модель сменить нельзя.
 - **Одна «Постобработка» для всех моделей и подсказка после генерации** — раздел «Постобработка» принадлежит редактору области, а не каждой модели, поэтому его настройки действуют на все модели и на все варианты в рамке; настроенные ранее для модели значения переносятся один раз. После генерации панель прокручивается к разделу, раскрывает его и ненадолго подсвечивает жёлтым.
+- **Словари проверки орфографии** — скачиваемые словари закреплены за конкретной версией источника и проверяются по размеру и контрольной сумме перед использованием.
+- **AOT в редакторе области** — AOT готовит изображение так же, как ZITS (уменьшение по площади, маска, сохраняющая тонкие штрихи, размеры, кратные требованиям сети): результат немного меняется и больше не сдвинут на долю пикселя.
 
 ### Изменения поведения
 
@@ -114,6 +131,9 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Прогноз памяти FLUX и других больших моделей** — строка RAM / VRAM в «Память и скорость» теперь показывает ровно тот прогноз, с которым сверяется запуск. VRAM обычно ниже прежнего (пики текстового энкодера и модели больше не складываются: они никогда не бывают одновременно), но при «Максимум скорости» выше на размер оставленного на видеокарте энкодера, которого раньше в прогнозе не было.
 - **Загрузки и ошибки сертификата** — загрузка модели, рантайма или главы, упавшая на недействительном TLS-сертификате, теперь сразу сообщает об ошибке, а не повторяет попытки несколько минут. Загрузка моделей также учитывает `NO_PROXY` рядом с `HTTP_PROXY` / `HTTPS_PROXY`.
 - **Диалоги файлов в Linux** — окна открытия, сохранения и выбора папки работают через портал рабочего стола с помощью системной библиотеки D-Bus, а если портала нет, через `zenity`.
+- **«Не больше половины» для больших моделей** — если выбрать его явно, «Не больше половины» видеопамяти теперь ограничивает всю модель (пайплайн и текстовый энкодер вместе), а не каждую часть отдельно; «Авто» работает как раньше. Выбор «Видеопамять» / «Оперативная память» показывает для каждого шага ровно то, что займёт запуск на этом шаге, и никогда не рекомендует шаг, который будет отклонён.
+- **Шаблоны MiniJinja в компоновке** — шаблон получает пузыри в порядке чтения, заданном переключателем «Сортировка», и у каждого поля пузыря есть значение, даже если оно не задавалось (отсутствующий признак известного персонажа читается как true, отсутствующие сторона или тип — как пустая строка, номер реплики — как 0; координаты печатаются коротко). Новые переменные: номер страницы, готовая подпись персонажа, текстовые области ImageBubble, источник изображения, видимость подсказки и геометрия пузыря. Подсказка перечисляет ровно то, что доступно шаблону.
+- **Консоль окружения Python** — консоль в настройках лаунчера запускается только кнопкой «Запустить консоль». Пока она работает, ИИ-бэкенд остановлен, а восстановление зависимостей или обновление PyTorch одновременно не запускаются; «Остановить консоль» (или выход из настроек) останавливает всё, что из неё запущено, например выполняющийся `pip`, и возвращает бэкенд.
 
 ### Исправления
 
@@ -142,6 +162,16 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Удаление скачанных моделей** — удаление модели убирает и файлы её прежних версий, а удаление остановленной на полпути загрузки waifu2x теперь действительно её удаляет.
 - **Восстановление Python-окружения** — проверка окружения и обновление больше не ставят второй `onnxruntime` рядом с установленной GPU-сборкой (в Windows к CPU-сборке `onnxruntime` больше не добавляется сборка DirectML), а кратковременный сбой сети при обновлении pip больше не обрывает обновление.
 - **Лог прошлого сеанса** — проверка окружения перед каждым запуском (и другие служебные режимы) больше не вытесняет `last.log` и `memory-last.log` прошлого сеанса, а дописывает свои строки в текущий лог.
+- **Межстрочный интервал с тегом размера** — межстрочный интервал (px и %) теперь действует на весь текст, даже если у фрагмента свой тег `<size>`; раньше любой инлайн-размер молча убирал интервал со всех строк.
+- **Настоящие жирный и курсив** — при включённом жирном или курсиве и выключенном «Принудительно» используется настоящее начертание Bold / Italic шрифта, если текст ссылается на него инлайн-тегом шрифта, а не синтетическое с предупреждением; такие слои больше не пересобирают шрифты при каждой правке.
+- **Текст и изображения на одной высоте в старых главах** — на страницах, сохранённых старыми версиями, текстовый слой и слой изображения на одном месте в порядке слоёв теперь показываются одинаково (текст сверху) в редакторе и при экспорте.
+- **Отмена сразу после ввода** — отмена вскоре после правки текста пузыря, в том числе в панели пузырей, теперь отменяет именно эту правку (повтор возвращает её), а не теряет её; отмена во время перетаскивания не теряет набранное в других пузырях.
+- **Сохранение настроек ленты** — когда настройки холста меняют несколько вкладок или панель «Настройки», в файле настроек тайтла больше не может остаться их более старая версия.
+- **Счётчик слоёв в менеджере страниц** — слои трансформации учитываются на всех страницах, в том числе ещё не открытых, поэтому число слоёв страницы больше не меняется при её загрузке.
+- **Подсказка о доступе к Hugging Face** — ссылки открываются в системном браузере, а если открыть не удалось, подсказка показывает причину.
+- **Логи второй запущенной копии** — вторая копия программы, запущенная из той же папки, пишет свои файлы логов (`last.2.log` и т. д.) и не затирает логи уже работающей копии; перезапуск после обновления дожидается старой копии и сохраняет обычные имена; «Сохранить лог» сохраняет лог именно этой копии.
+- **Неизвестный язык OCR или модель LaMa** — неизвестный язык PaddleOCR или модель LaMa в настройках сохраняется и показывается в панели как неизвестный, а не молча заменяется другой моделью; запуск с ним отклоняется с сообщением, где указано это значение; коды языков, сохранённые версией 2, по-прежнему работают.
+- **waifu2x после обновления со старой версии** — установка удаляет оставшиеся старые архивы и временную папку и использует подходящий старый архив вместо повторной загрузки.
 
 ### Техническое
 

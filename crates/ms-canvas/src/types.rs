@@ -653,6 +653,16 @@ pub enum BubbleMergeDirection {
     Next,
 }
 
+/// Which of the tab's own still-debounced bubble text drafts `CanvasHooks::flush_bubble_text_drafts`
+/// must hand to the canvas now.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum BubbleDraftScope<'a> {
+    /// Only these bubbles' drafts (a merge: `[kept, absorbed]`).
+    Bubbles(&'a [i64]),
+    /// Every draft the tab holds (an undo / redo, which must not skip an edit not yet in history).
+    All,
+}
+
 /// Why a merge the menu queued did nothing. Nothing changed and the request is not retried: the
 /// user can choose it again. The menu computed the request earlier, so any of these can
 /// legitimately happen at drain time (`CanvasHooks::on_bubble_merge_refused`).
@@ -892,11 +902,17 @@ pub(crate) struct OverlayPreparedPage {
     pub(crate) next_upload_tile: usize,
 }
 
-#[derive(Clone)]
+/// One canvas settings write queued to a `CanvasView`'s settings saver (`workers.rs`).
+///
+/// `snapshot` is what the canvas published. With `bubbles_model` bound, the saver writes the
+/// model's NEWEST shared snapshot instead, read under each target document's lock, so the savers
+/// of several canvases of one session never leave an older snapshot on disk; `snapshot` is then
+/// only the fallback for a poisoned model lock.
 pub(crate) struct CanvasSettingsSaveRequest {
     pub(crate) project_settings_file: PathBuf,
     pub(crate) user_settings_file: PathBuf,
     pub(crate) snapshot: ms_models::bubbles_model::SharedCanvasSettings,
+    pub(crate) bubbles_model: Option<Arc<std::sync::Mutex<ms_models::bubbles_model::BubblesModel>>>,
 }
 
 #[derive(Debug, Clone, Copy)]

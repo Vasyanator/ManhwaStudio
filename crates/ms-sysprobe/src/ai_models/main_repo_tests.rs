@@ -518,13 +518,23 @@ fn ensure_lama_model_requests_the_config_then_the_named_checkpoint() {
         ("anime-manga-big-lama.pt", "anime-manga-big-lama.pt"),
         ("1anime-manga-big-lama.pt", "1anime-manga-big-lama.pt"),
         (" best.ckpt ", "best.ckpt"),
-        ("unknown.ckpt", "anime-manga-big-lama.pt"),
     ] {
         let (root, result, urls) = record_urls(&[], |root, ctx| ensure_lama_model(root, name, ctx));
         let checkpoint = format!("Torch/LaMa/models/{file}");
         assert_eq!(result.map(PathBuf::into_os_string), Ok(root.path().join(&checkpoint).into_os_string()), "{name}");
         assert_eq!(urls, resolve_urls(&["Torch/LaMa/config.yaml", &checkpoint]), "{name}");
     }
+}
+
+#[test]
+fn unknown_model_keys_are_refused_before_any_request() {
+    let _locale = super::english_locale_for_test();
+    let (_root, result, urls) = record_urls(&[], |root, ctx| ensure_lama_model(root, "unknown.ckpt", ctx));
+    assert!(matches!(&result, Err(ModelEnsureError::Failed(text)) if text.contains("unknown.ckpt")), "{result:?}");
+    assert!(urls.is_empty(), "{urls:?}");
+    let (_root, result, urls) = record_urls(&[], |root, ctx| ensure_paddle_ocr_full(root, "klingon_v5", ctx));
+    assert!(matches!(&result, Err(ModelEnsureError::Failed(text)) if text.contains("klingon_v5")), "{result:?}");
+    assert!(urls.is_empty(), "{urls:?}");
 }
 
 /// Writes `bytes` to the repository path `remote` under `root`, creating its directories.

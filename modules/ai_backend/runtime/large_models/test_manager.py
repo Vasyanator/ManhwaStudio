@@ -32,7 +32,10 @@ reload after a degrade retry, units re-read from disk, an explicit
 `placements` from
 the ledger; health / status / profiles shapes; the baseline RSS without any
 large-pool holding and the host room independent of it (`BaselineTests`,
-also the paired run figure counting a resident encoder once); the store (old profile floors
+also the paired run figure counting a resident encoder once); the two-handle
+planning (`PairedPlanningTests`: «Не больше половины» bounds the pair together,
+the run's encoder cap equals the profiles', every picker row is the run of its
+cell); the store (old profile floors
 and keep policy ignored); the Linux OOM backstop.
 
 Notes:
@@ -1249,6 +1252,102 @@ class BaselineTests(unittest.TestCase):
         self.assertTrue(rig.manager.unload_key(encoder_key))
         cold = plan_pair(rig.manager, pipeline, encoder, SHAPE, "cuda:0", PHASE_KEEP, phases)
         self.assertEqual(resident.run().host_peak, cold.run().host_peak, "residency changes nothing in the run figure")
+
+
+
+@unittest.skipIf(torch is None, "torch not installed")
+class PairedPlanningTests(unittest.TestCase):
+    """`paired.plan_pair` over the REAL manager: the pair's half (S-104) and picker rows that are runs (S-131).
+
+    The toy model plays both handles (the pipeline's phases `denoise` / `decode`,
+    the encoder's `encode`; the encoder may run on the CPU).
+    """
+
+    def setUp(self) -> None:
+        from .paired import HandleRequest, PairPhases
+
+        self.rig = _Rig(self)
+        # Half the card holds the whole DiT (+ 1 KiB): a HALF pipeline keeps it resident,
+        # leaving the encoder almost nothing of the pair's half.
+        self.rig.probes.device_total = 2 * (self.rig.peaks()[PHASE_KEEP] + 1024)
+        self.phases = PairPhases(pipeline=("denoise", "decode"), rest="denoise", encode="encode")
+        self.pipeline = HandleRequest("toy", {}, "f32")
+        self.rig.manager.register(self._encoder_spec(), model="toy_encoder")
+        self.encoder = HandleRequest("toy_encoder", {}, "f32")
+
+    def _encoder_spec(self) -> LargeModelSpec:
+        """The toy's `enc` alone as a second registration: the pair's text encoder handle (device or CPU)."""
+        fx, path = self.rig.fx, self.rig.paths["enc"]
+        component = ComponentSpec("enc", Role.ENCODER, lambda options, weight_format: [path], fx.toy_block_of, exec_devices_allowed=frozenset({ExecDevice.RUN_DEVICE, ExecDevice.CPU}), build_meta=lambda options, weight_format: fx.build_toy_meta(2))
+        return LargeModelSpec(
+            family="toy",
+            components=(component,),
+            phases=(PhaseSpec("encode", frozenset({"enc"}), "enc", lambda shape, options: PhaseWork(tokens=0, passes=1)),),
+            formats=lambda options: {"f32": FormatInfo(True, None, 0, "native", 1)},
+        )
+
+    def _plan(self, steps: Steps, **kwargs: Any) -> Any:
+        from .paired import plan_pair
+
+        return plan_pair(self.rig.manager, self.pipeline, self.encoder, SHAPE, "cuda:0", steps, self.phases, **kwargs)
+
+    def test_half_bounds_the_pair_together(self) -> None:
+        from .paired import reservation_of, run_forecast
+
+        half = self.rig.probes.device_total // 2
+        report = self._plan(HALF_KEEP)
+        assert isinstance(report.alone.selected, Planned) and report.encoder is not None and isinstance(report.encoder.selected, Planned)
+        self.assertEqual(report.alone.device_usable, self.rig.probes.device_total, "no reserve, no cap")
+        run = report.run()
+        assert run is not None
+        self.assertLessEqual(run.device_peak, half, "pipeline + encoder within half the card")
+        claim = reservation_of(report.alone.selected.forecast)
+        own_half = self.rig.manager.profiles("toy_encoder", {}, SHAPE, device="cuda:0", format="f32", steps=HALF_KEEP, claimed_device_bytes=claim[0], claimed_host_bytes=claim[1])
+        assert isinstance(own_half.selected, Planned)
+        per_handle = run_forecast(report.alone.selected.full_forecast, own_half.selected.full_forecast, self.phases, encodes=True).device_peak
+        self.assertGreater(per_handle, half, "the encoder on a half of its own would overrun the pair's half")
+
+    def test_the_admitted_encoder_gets_the_same_cap(self) -> None:
+        """The run path (`live_ceilings` + `encoder_cap_beside` over an admitted pipeline) caps the encoder as `plan_pair` does."""
+        from .paired import encoder_cap_beside, encoder_device_cap, live_ceilings
+
+        alone = self.rig.manager.profiles("toy", {}, SHAPE, device="cuda:0", format="f32", steps=HALF_KEEP)
+        ceilings = live_ceilings(self.rig.manager, alone, self.encoder, SHAPE, "cuda:0", self.phases, until=VramStep.MIN)
+        assert ceilings is not None and isinstance(alone.selected, Planned)
+        self.assertEqual(ceilings[1][VramStep.HALF], self.rig.probes.device_total // 2)
+        with self.rig.acquire(HALF_KEEP) as session:
+            self.assertEqual(encoder_cap_beside(ceilings, session, self.phases, owner="toy"), encoder_device_cap(self.rig.probes.device_total // 2, session.forecast, self.phases))
+
+    def test_the_highlighted_rows_are_the_run(self) -> None:
+        cards = {"half card": self.rig.probes.device_total, "ample card": 4 * self.rig.peaks()[MAX_KEEP]}
+        for card, total in cards.items():
+            self.rig.probes.device_total = total
+            for steps in (AUTO_STEPS, HALF_KEEP, PHASE_RUN, Steps(VramStep.AUTO, RamStep.RUN), Steps(VramStep.HALF, RamStep.AUTO)):
+                with self.subTest(card=card, steps=steps.label):
+                    wire = self._plan(steps).to_wire()
+                    run = wire["run"]
+                    self.assertIsNotNone(run["vram"], "the pipeline plans")
+                    if wire["encoder"]["fits"]:
+                        self.assertEqual((wire["selected"]["vram"], wire["selected"]["ram"]), (run["vram"], run["ram"]), "the highlighted pair is the run's")
+                    vram_row = next(row for row in wire["vram"]["steps"] if row["id"] == run["vram"])
+                    ram_row = next(row for row in wire["ram"]["steps"] if row["id"] == run["ram"])
+                    self.assertEqual((vram_row["device_peak"], ram_row["host_peak"]), (run["device_peak"], run["host_peak"]))
+                    self.assertEqual((vram_row["total_s"], vram_row["fits"]), (run["time"]["total_s"], wire["encoder"]["fits"]))
+
+    def test_every_row_is_the_run_of_its_cell(self) -> None:
+        """Every row but the highlighted one (that one is the run of the request itself: `test_the_highlighted_rows_are_the_run`)."""
+        wire = self._plan(AUTO_STEPS).to_wire()
+        selected = Steps(VramStep(wire["run"]["vram"]), RamStep(wire["run"]["ram"]))
+        for axis, peak, cell_of in (("vram", "device_peak", lambda step: Steps(VramStep(step), selected.ram)), ("ram", "host_peak", lambda step: Steps(selected.vram, RamStep(step)))):
+            for row in wire[axis]["steps"]:
+                if cell_of(row["id"]) == selected:
+                    continue
+                with self.subTest(axis=axis, step=row["id"]):
+                    explicit = self._plan(cell_of(row["id"]), pickers=False)
+                    run = explicit.run()
+                    self.assertEqual(row["fits"], run is not None)
+                    if run is not None:
+                        self.assertEqual(row[peak], getattr(run, peak))
 
 
 def _hint(nbytes: int) -> Any:

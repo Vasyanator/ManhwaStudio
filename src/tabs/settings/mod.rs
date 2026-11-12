@@ -18,7 +18,9 @@ Main types:
   `apply_title_kind_layout`. The preset picker itself is `canvas_layout_presets.rs`.
 - The canvas pane re-reads `BubblesModel`'s canvas snapshot whenever its canvas revision moved
   (`refresh_canvas_settings_from_model`), so a value a canvas changed itself (the ribbon dock
-  tab's «show bubbles» / opacity) is never overwritten by the pane's next publish.
+  tab's «show bubbles» / opacity) is never overwritten by the pane's next publish. Its saver writes
+  the canvas values through ms-canvas' ordered `save_newest_canvas_settings_to_*` (the model's
+  newest snapshot under the file lock), so it and the canvas savers never leave an older one.
 
 Section identity is the cross-surface `crate::settings_shared::SettingsSectionId`; the
 tab bar and studio section order come from `settings_shared::sections_for(Studio)` and
@@ -46,7 +48,10 @@ mod typesetting;
 
 use crate::ai_backend_supervisor::AiBackendHandle;
 use crate::bubble_status::BubbleStatusCondition;
-use crate::canvas::{save_canvas_settings_to_project_file, save_canvas_settings_to_user_file};
+use crate::canvas::{
+    newest_shared_canvas_settings, save_newest_canvas_settings_to_project_file,
+    save_newest_canvas_settings_to_user_file,
+};
 use crate::config;
 use ms_input::InputRouter;
 use crate::memory_manager::{MemoryManager, MemoryProfile};
@@ -512,6 +517,7 @@ impl SettingsTabState {
         self.canvas_settings_runtime = Some(spawn_canvas_settings_save_worker(
             self.user_settings_file.clone(),
             project_settings_file,
+            self.bubbles_model.clone(),
             predecessor,
         ));
     }
@@ -844,9 +850,16 @@ fn join_canvas_settings_saver(thread: JoinHandle<()>) {
 /// failed word-list write on `word_failures` so the GUI retries it with the next save.
 /// `predecessor` is a previous binding's saver, already told to stop: the new thread joins it
 /// before its first save, so the old binding's final write never lands after a newer one.
+///
+/// The canvas values are written through the ordered `save_newest_canvas_settings_to_*` writers:
+/// each stores `bubbles_model`'s newest shared snapshot, read under the target file's lock, so this
+/// saver and every canvas' saver never leave an older snapshot on disk. The pane's own edit is in
+/// that snapshot because `publish_canvas_settings` sets the model BEFORE queueing the request;
+/// without a model (or with a poisoned lock) the request's snapshot is written.
 fn spawn_canvas_settings_save_worker(
     user_settings_file: PathBuf,
     project_settings_file: PathBuf,
+    bubbles_model: Option<Arc<Mutex<BubblesModel>>>,
     predecessor: Option<JoinHandle<()>>,
 ) -> CanvasSettingsRuntime {
     let (tx, rx) = mpsc::channel::<Option<CanvasSettingsSaveRequest>>();
@@ -863,9 +876,9 @@ fn spawn_canvas_settings_save_worker(
         };
         run_canvas_settings_saver(&rx, |latest| {
             if !project_settings_file.as_os_str().is_empty() {
-                if let Err(err) =
-                    save_canvas_settings_to_project_file(&project_settings_file, &latest.snapshot)
-                {
+                if let Err(err) = save_newest_canvas_settings_to_project_file(&project_settings_file, || {
+                    newest_shared_canvas_settings(bubbles_model.as_deref(), &latest.snapshot, &project_settings_file)
+                }) {
                     runtime_log::log_error(format!(
                         "[settings] failed to persist project canvas settings {}; error={err}",
                         project_settings_file.display()
@@ -893,9 +906,9 @@ fn spawn_canvas_settings_save_worker(
                 }
             }
 
-            if let Err(err) =
-                save_canvas_settings_to_user_file(&user_settings_file, &latest.snapshot)
-            {
+            if let Err(err) = save_newest_canvas_settings_to_user_file(&user_settings_file, || {
+                newest_shared_canvas_settings(bubbles_model.as_deref(), &latest.snapshot, &user_settings_file)
+            }) {
                 runtime_log::log_error(format!(
                     "[settings] failed to persist user canvas settings {}; error={err}",
                     user_settings_file.display()
@@ -1400,6 +1413,34 @@ mod spellcheck_words_save_tests {
         assert_eq!(state.record_prompt_kind(ComicType::Custom), None);
         assert_eq!(state.kind, Some(ComicType::Custom));
         assert_eq!((state.take_kind_change(), state.take_unsaved_kind()), (None, None), "the prompt saves and hands over the kind itself");
+    }
+
+    /// S-110: the pane's saver writes the shared model's newest canvas settings, not the older
+    /// snapshot its request carries (another canvas published after the pane queued the save), to
+    /// both the title file and `user_config`. Scratch files only.
+    #[test]
+    fn the_pane_saver_writes_the_models_newest_canvas_settings() {
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("test temp dir could not be created: {err}"));
+        let project_file = dir.path().join("settings.json");
+        let user_file = dir.path().join("user_config.json");
+        let older = SharedCanvasSettings { show_bubbles: false, cache_pages: false, ..SharedCanvasSettings::default() };
+        let mut model = BubblesModel::new_with_staging_probe(Vec::new(), dir.path().join("bubbles.json"), dir.path().join("unsaved_bubbles.json"), older.clone(), None, false);
+        // The newer publish (show / cache back on) lands in the model after the pane queued `older`.
+        model.set_canvas_settings(SharedCanvasSettings::default());
+        let model = Arc::new(Mutex::new(model));
+
+        let runtime = spawn_canvas_settings_save_worker(user_file.clone(), project_file.clone(), Some(Arc::clone(&model)), None);
+        assert!(runtime.tx.send(Some(CanvasSettingsSaveRequest { snapshot: older, ..request(None, None) })).is_ok(), "the saver is running");
+        join_canvas_settings_saver(stop_canvas_settings_saver(runtime));
+
+        let read = |path: &Path| -> Value {
+            let raw = std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{} was not written: {err}", path.display()));
+            serde_json::from_str(&raw).unwrap_or_else(|err| panic!("{} is not JSON: {err}", path.display()))
+        };
+        let project = read(&project_file);
+        assert_eq!(project["canvas"]["show_bubbles"], Value::Bool(true));
+        assert_eq!(project["canvas"]["cache_pages"], Value::Bool(true));
+        assert_eq!(read(&user_file)["Canvas"]["cache_pages"], Value::Bool(true));
     }
 
     /// A value a canvas published itself (the ribbon dock tab's «show bubbles») reaches the pane's

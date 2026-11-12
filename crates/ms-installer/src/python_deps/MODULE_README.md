@@ -99,7 +99,7 @@ non-blocking and GUI-safe. PyTorch itself is `torch/`'s, the spec grammar
   first, then lease; `ms-launcher/src/pages/env_maintenance.rs`). Errors are typed; no
   launcher text is built here.
 - The environment-job slot admits one job at a time process-wide (dependency repair, Torch
-  upgrade): `try_begin` never blocks, a refusal names the holder, and dropping the
+  upgrade, a launcher Python console session for as long as its shell runs): `try_begin` never blocks, a refusal names the holder, and dropping the
   `PythonEnvJob` (also by unwinding) frees it and, in the same critical section, advances the
   end generation (`env_job_generation`), the one signal that the environment may have changed.
 - `cv2` cleanup (`conflicting_module_distributions`, run by `install_missing_static_dependencies`

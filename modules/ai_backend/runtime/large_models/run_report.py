@@ -377,7 +377,7 @@ def encoder_count(manager: LargeModelManager, pipeline: HandleRequest, encoder: 
     if not need.counted or opens_session:
         return EncoderCount(need, key)
     try:
-        report = plan_pair(manager, pipeline, encoder, shape, device, steps, pair, encodes=need.encodes)
+        report = plan_pair(manager, pipeline, encoder, shape, device, steps, pair, encodes=need.encodes, pickers=False)
     except Exception:  # noqa: BLE001 - the record must never break the run it measures (module notes)
         _ONCE.warning(f"encoder-count:{owner}", "memory record (%s): the encoder's forecast could not be planned; it is left out of the record", owner, exc_info=True)
         return EncoderCount(need, key)

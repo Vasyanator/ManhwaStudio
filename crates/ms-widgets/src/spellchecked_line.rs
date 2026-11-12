@@ -19,17 +19,18 @@ Key structures:
 - `SpellcheckedTextEdit`
 - `SpellcheckService`
 - `DictionarySpec` / `dictionary_spec` — таблица «язык вёрстки → словарь»
-  (on-disk stem + verified `.aff`/`.dic` URL'ы).
+  (on-disk stem + `.aff`/`.dic` pinned to an upstream commit with size + sha256).
 
 Notes:
 - Проверка использует pure-Rust crate `zspell`, совместимый с Hunspell
   словарями `.aff` + `.dic`.
 - Словари читаются из app-local папки `spell_check`; GUI-поток не делает
   файловых и сетевых операций.
-- Downloads use `ms_download::fetch_small` (retry, `Range` resume, timeouts,
-  size cap) and publish each file through `ms_atomic_file` (temp + fsync + rename
-  + directory fsync), `.dic` last; no cancel,
-  because the worker lives for the whole process.
+- Downloads use `ms_download::fetch_verified` with the pinned size + sha256 (retry,
+  `Range` resume from `<file>.part`, timeouts; a mismatching body is discarded and
+  never published) and publish each file by fsync + rename + directory fsync, `.dic`
+  last; no cancel, because the worker lives for the whole process. Files already on
+  disk are not re-verified: the folder also holds user-supplied dictionaries.
 - Активный словарь следует за ЯЗЫКОМ ВЁРСТКИ (как переносы и покрытие шрифта), а
   не за языком интерфейса. Воркер сравнивает `text_language()` каждый батч
   (паттерн `panel/facade.rs`) и докачивает словарь нового языка. Скачивание
@@ -87,18 +88,45 @@ enum ScriptGroup {
     Cyrillic,
 }
 
+/// One pinned upstream dictionary file: its raw URL at a fixed commit and the exact
+/// size and lowercase sha256 of its bytes there. A download is published only when it
+/// matches both (`ms_download::Expected::SizeSha256`).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct PinnedDictionaryFile<'a> {
+    url: &'a str,
+    size: u64,
+    sha256: &'a str,
+}
+
 /// Provenance of one language's Hunspell dictionary.
 ///
 /// `stem` is OUR on-disk file stem (`<stem>.aff` + `<stem>.dic`), chosen by this
 /// module and independent of the upstream filename. It must keep
 /// `infer_script_group` correct (a stem typo would silently disable checking for
-/// that language); the unit tests enforce this. `aff_url`/`dic_url` are the exact
-/// verified upstream sources (200 for both, declared `SET UTF-8`).
+/// that language); the unit tests enforce this. `aff`/`dic` are the upstream files
+/// pinned to one commit of their repository (both declare `SET UTF-8`; checked when
+/// the pins were taken).
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-struct DictionarySpec {
-    stem: &'static str,
-    aff_url: &'static str,
-    dic_url: &'static str,
+struct DictionarySpec<'a> {
+    stem: &'a str,
+    aff: PinnedDictionaryFile<'a>,
+    dic: PinnedDictionaryFile<'a>,
+}
+
+// Pinned upstream commits (moving a pin: change the commit here AND every size + sha256
+// of that source in `dictionary_spec`, recomputed from the files at the new commit).
+// Macros, not `const`s, because `concat!` takes only literals.
+/// `LibreOffice/dictionaries` at commit `c0865a85eb67dc377f2cf8e8fe2c4fa9e53f0dcb` (`master`, 2026-11-12).
+macro_rules! libreoffice_dictionaries_base {
+    () => {
+        "https://raw.githubusercontent.com/LibreOffice/dictionaries/c0865a85eb67dc377f2cf8e8fe2c4fa9e53f0dcb/"
+    };
+}
+/// `wooorm/dictionaries` at commit `8cfea406b505e4d7df52d5a19bce525df98c54ab` (`main`, 2026-11-12).
+macro_rules! wooorm_dictionaries_base {
+    () => {
+        "https://raw.githubusercontent.com/wooorm/dictionaries/8cfea406b505e4d7df52d5a19bce525df98c54ab/dictionaries/"
+    };
 }
 
 // Upstream dictionary bases. Two are needed:
@@ -111,65 +139,39 @@ struct DictionarySpec {
 //       `SET ISO8859-2`. This module reads dictionary bodies with
 //       `read_to_string`, which rejects non-UTF-8 bytes, so those files cannot be
 //       loaded as-is. The wooorm copies declare `SET UTF-8`.
-// `concat!` needs literal arguments, so the base is inlined per URL rather than
-// referenced through a `const`.
 
 /// Returns the dictionary provenance for `language`. Pure and total: an
 /// exhaustive `match` maps every `TextLanguage` to a spec with a unique on-disk
-/// stem and verified https `.aff`/`.dic` URLs. Never panics. The unit tests
-/// assert totality, stem uniqueness, URL shape, and stem→script agreement.
-fn dictionary_spec(language: TextLanguage) -> DictionarySpec {
-    // LibreOffice-hosted entry: `path` is the repo-relative path without extension.
-    macro_rules! lo {
-        ($stem:literal, $path:literal) => {
+/// stem and commit-pinned https `.aff`/`.dic` files with their size and sha256.
+/// Never panics. The unit tests assert totality, stem uniqueness, URL shape, pin
+/// shape, and stem→script agreement.
+fn dictionary_spec(language: TextLanguage) -> DictionarySpec<'static> {
+    // One entry: `$base` is a pinned-base macro, `$path` the repo-relative path without
+    // extension, then the `.aff` and `.dic` size + sha256 at that commit.
+    macro_rules! pinned {
+        ($base:ident, $stem:literal, $path:literal, $aff_size:literal, $aff_sha:literal, $dic_size:literal, $dic_sha:literal) => {
             DictionarySpec {
                 stem: $stem,
-                aff_url: concat!(
-                    "https://raw.githubusercontent.com/LibreOffice/dictionaries/master/",
-                    $path,
-                    ".aff"
-                ),
-                dic_url: concat!(
-                    "https://raw.githubusercontent.com/LibreOffice/dictionaries/master/",
-                    $path,
-                    ".dic"
-                ),
-            }
-        };
-    }
-    // wooorm-hosted entry (see the two-source rationale above).
-    macro_rules! wm {
-        ($stem:literal, $path:literal) => {
-            DictionarySpec {
-                stem: $stem,
-                aff_url: concat!(
-                    "https://raw.githubusercontent.com/wooorm/dictionaries/main/dictionaries/",
-                    $path,
-                    ".aff"
-                ),
-                dic_url: concat!(
-                    "https://raw.githubusercontent.com/wooorm/dictionaries/main/dictionaries/",
-                    $path,
-                    ".dic"
-                ),
+                aff: PinnedDictionaryFile { url: concat!($base!(), $path, ".aff"), size: $aff_size, sha256: $aff_sha },
+                dic: PinnedDictionaryFile { url: concat!($base!(), $path, ".dic"), size: $dic_size, sha256: $dic_sha },
             }
         };
     }
     match language {
         // `ru_RU` stem is kept exactly as-is so existing installs are not re-downloaded.
-        TextLanguage::Ru => lo!("ru_RU", "ru_RU/ru_RU"),
-        TextLanguage::Uk => lo!("uk_UA", "uk_UA/uk_UA"),
-        TextLanguage::Be => lo!("be_BY", "be_BY/be-official"),
-        TextLanguage::Sr => lo!("sr_RS", "sr/sr"),
-        TextLanguage::Pl => wm!("pl_PL", "pl/index"),
-        TextLanguage::Cs => lo!("cs_CZ", "cs_CZ/cs_CZ"),
-        TextLanguage::Sk => lo!("sk_SK", "sk_SK/sk_SK"),
-        TextLanguage::Sl => wm!("sl_SI", "sl/index"),
-        TextLanguage::Hr => lo!("hr_HR", "hr_HR/hr_HR"),
-        TextLanguage::Es => lo!("es_ES", "es/es_ES"),
-        TextLanguage::Fr => wm!("fr_FR", "fr/index"),
-        TextLanguage::Pt => lo!("pt_PT", "pt_PT/pt_PT"),
-        TextLanguage::En => lo!("en_US", "en/en_US"),
+        TextLanguage::Ru => pinned!(libreoffice_dictionaries_base, "ru_RU", "ru_RU/ru_RU", 71_236, "38ce7d4af78e211e9bafe4bf7e3d6a2c420591136cb738ec6648f8fdf6524cd7", 3_473_191, "f6047416a0204adbecf3a451b874ec8a97ee37e2cbc714466ef04d8dbcc0d6fc"),
+        TextLanguage::Uk => pinned!(libreoffice_dictionaries_base, "uk_UA", "uk_UA/uk_UA", 211_759, "2219dd15e9802adebc45722c60943b1472640260491af38dd3e43b07e75585e6", 8_919_324, "2e5a9e67be63bdb089b3459addb5d71113319d13768e277bcae20f3cc1ad5a93"),
+        TextLanguage::Be => pinned!(libreoffice_dictionaries_base, "be_BY", "be_BY/be-official", 184_150, "0a7f8246a352e7eea61f88d44a200a277a8a5dd5b06f1d7725f16138d1b751c1", 10_607_006, "86237db80ddf5dc68d4319abed4de709a2096835042b332cf323207c13e869cd"),
+        TextLanguage::Sr => pinned!(libreoffice_dictionaries_base, "sr_RS", "sr/sr", 901_060, "068bd94a48136ceb577a5a794097024af6ab7fbd82a6f75cad0531cc3bb92e0a", 5_878_745, "48f4590eb63c2337a53c5a3b89b9071a80ee0d13d786c639a66744ce53803c20"),
+        TextLanguage::Pl => pinned!(wooorm_dictionaries_base, "pl_PL", "pl/index", 268_824, "de7b54a8fa37562d58b481cf3d87a63e3dcc2d74021f6403eb0e4f5df9ecc225", 4_683_579, "74b6155391025419967c26913541b55b36d58e80b1028037d4a0b8ddcb18d0b7"),
+        TextLanguage::Cs => pinned!(libreoffice_dictionaries_base, "cs_CZ", "cs_CZ/cs_CZ", 111_575, "7ecb20620ecd46ebd9c36f3f33e69dd4eda385cba5b2bb4e6bc396d910e297f7", 3_656_362, "d8e8c88c006fdae72dac8c85df11b0c99a773e05a4ab0fcbe92244876668ca74"),
+        TextLanguage::Sk => pinned!(libreoffice_dictionaries_base, "sk_SK", "sk_SK/sk_SK", 225_271, "af67bbe8ea9dea74968ec01acd266b3f74177ca087ee6eb7898c576e0aef7a3d", 3_362_212, "3e3dbd5c6af8431a3a47652c69692f3f86d0cd82deb4418e49a057a33ef56063"),
+        TextLanguage::Sl => pinned!(wooorm_dictionaries_base, "sl_SI", "sl/index", 15_054, "511043a4f9c64a966599e3d53fa1f4e9a172a87de4a7a0c2cf327098a3a605d1", 3_084_448, "5bac615dbd301ddbefbdaafdae242a89e46605916d77958df22778e770a95b9e"),
+        TextLanguage::Hr => pinned!(libreoffice_dictionaries_base, "hr_HR", "hr_HR/hr_HR", 95_802, "b33461b41ec30851f901af70dc44a2be6d3ad90196ff2d5b01e60695d8182465", 731_819, "9c517653968a69389ee240b658b12c9db3ea00ce5415086ab76ade5a725e469d"),
+        TextLanguage::Es => pinned!(libreoffice_dictionaries_base, "es_ES", "es/es_ES", 169_202, "e73a9bf8e1383f4986a5dc9e2fbed49371c0c61f511c626d15586bd433c1cad9", 715_989, "6975dddec3d5d2c676069537bc67b4b5f786c65c5d4cf6703a82acf779ac9ec1"),
+        TextLanguage::Fr => pinned!(wooorm_dictionaries_base, "fr_FR", "fr/index", 199_870, "05a735d34c912e4e381ff08ee7c747923ccf5cf9dca81d8467982fa1ca51c2b7", 1_229_133, "984e933237bc1224a48f42828233be9b03228260ef67aa8e2bdddcd03a26230d"),
+        TextLanguage::Pt => pinned!(libreoffice_dictionaries_base, "pt_PT", "pt_PT/pt_PT", 95_089, "975a209fcc892cb382fa5f34a28c391a39668661ce373ae071287809c5fcae24", 1_485_977, "e29ba2d7aa8a2ad43e9cb46ac6473064b661545c87002aea90e18899d98d3cc9"),
+        TextLanguage::En => pinned!(libreoffice_dictionaries_base, "en_US", "en/en_US", 3_205, "e746c882dd6f303c2c46e7452804b9201115a6942cfeb15f18f8edf774d2e24e", 551_762, "f0b1a234bd178bdd01875b2a392a9647f888b8fe879f79c52aae62c2759b3647"),
     }
 }
 
@@ -1157,84 +1159,88 @@ fn infer_script_group(stem: &str) -> Option<ScriptGroup> {
     None
 }
 
-/// Largest accepted `.aff` / `.dic` body. The biggest shipped dictionaries are a few MiB;
-/// the cap only stops a wrong URL from filling memory.
+/// Log prefix of the dictionary download.
 #[cfg(not(target_arch = "wasm32"))]
-const DICTIONARY_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const DICTIONARY_LOG_TAG: &str = "[widgets::spellchecked_line]";
 
 /// Downloads a language's Hunspell dictionary described by `spec` into
 /// `root_dir`, writing `<stem>.aff` and `<stem>.dic`.
 ///
-/// Both bodies are fetched before either file is written, and each file is
-/// published atomically (temp, fsync, rename), `.dic` LAST: discovery pairs files
-/// by stem, so no failure or crash can leave a pair that looks complete but is not
-/// (a lone `.aff` is ignored and replaced by the next download).
+/// Each file is fetched into `<file>.part` (resumed across runs), checked against its
+/// pinned size + sha256 and only then renamed into place, `.dic` LAST: discovery pairs
+/// files by stem, so no failure or crash can leave a pair that looks complete but is
+/// not (a lone `.aff` is ignored, and the next download keeps it when it matches the pin).
 ///
 /// There is no cancel: the caller is the process-lifetime spellcheck worker, which
 /// is never stopped; the download only bounds its time through the retry budget and
 /// the connect / read timeouts of `ms_download`.
 ///
 /// # Errors
-/// Returns an error string (no network, HTTP failure, a non-UTF-8 body, or a write
-/// failure) without writing a partial/fake dictionary. Runs only on the background
-/// spellcheck worker thread; on wasm the download layer is unavailable and this
-/// returns an error.
-fn download_dictionary(root_dir: &Path, spec: DictionarySpec) -> Result<(), String> {
-    runtime_log::log_info(format!(
-        "[widgets::spellchecked_line] downloading '{}' dictionary into '{}'",
-        spec.stem,
-        root_dir.display()
-    ));
-
-    let aff_content = download_text_file(spec.aff_url)?;
-    let dic_content = download_text_file(spec.dic_url)?;
-    write_text_file_atomic(&root_dir.join(format!("{}.aff", spec.stem)), &aff_content)?;
-    write_text_file_atomic(&root_dir.join(format!("{}.dic", spec.stem)), &dic_content)?;
-    runtime_log::log_info(format!("[widgets::spellchecked_line] downloaded '{}' dictionary", spec.stem));
-    Ok(())
-}
-
-/// Downloads a UTF-8 text file into a `String` through `ms_download::fetch_small`
-/// (transient failures retried with capped backoff and `Range` resume, 15 s connect /
-/// 60 s read timeouts, [`DICTIONARY_MAX_BYTES`] cap).
-///
-/// On wasm there is no synchronous HTTP client here, so dictionary download is
-/// unavailable and this returns an error instead of a fake empty file.
+/// Returns an error string (no network, HTTP failure, a body that does not match the
+/// pin, or a write failure) without publishing a partial or unverified file. Runs only
+/// on the background spellcheck worker thread; on wasm the download layer is
+/// unavailable and this returns an error.
 #[cfg(not(target_arch = "wasm32"))]
-fn download_text_file(url: &str) -> Result<String, String> {
-    use ms_download::resumable::{RetryPolicy, UreqFetcher};
-    use std::sync::atomic::AtomicBool;
-
-    // Never set: the spellcheck worker lives as long as the process (see `download_dictionary`).
-    let never_cancelled = AtomicBool::new(false);
-    let fetcher = UreqFetcher::new(None);
-    let request = ms_download::SmallRequest { url, max_bytes: DICTIONARY_MAX_BYTES };
-    let body = ms_download::fetch_small(&fetcher, &RetryPolicy::standard(), &never_cancelled, &request, "[widgets::spellchecked_line]", url)
-        .map_err(|err| format!("download failed for '{url}': {err}"))?;
-    String::from_utf8(body).map_err(|err| format!("the body of '{url}' is not UTF-8: {err}"))
+fn download_dictionary(root_dir: &Path, spec: DictionarySpec<'_>) -> Result<(), String> {
+    let fetcher = ms_download::resumable::UreqFetcher::new(None);
+    download_dictionary_with(&fetcher, &ms_download::resumable::RetryPolicy::standard(), root_dir, spec)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn download_text_file(_url: &str) -> Result<String, String> {
+fn download_dictionary(_root_dir: &Path, _spec: DictionarySpec<'_>) -> Result<(), String> {
     Err(t!("widgets.spellchecked_line.dictionary_download_unavailable_web").to_string())
+}
+
+/// [`download_dictionary`] over an injected HTTP seam and retry schedule (tests use an
+/// in-memory fetcher and a schedule that never sleeps).
+#[cfg(not(target_arch = "wasm32"))]
+fn download_dictionary_with(
+    fetcher: &dyn ms_download::resumable::RangeFetcher,
+    retry: &ms_download::resumable::RetryPolicy<'_>,
+    root_dir: &Path,
+    spec: DictionarySpec<'_>,
+) -> Result<(), String> {
+    runtime_log::log_info(format!("{DICTIONARY_LOG_TAG} downloading '{}' dictionary into '{}'", spec.stem, root_dir.display()));
+    // `.aff` first: the `.dic` published last is what makes the pair discoverable.
+    for (extension, file) in [("aff", spec.aff), ("dic", spec.dic)] {
+        fetch_pinned_dictionary_file(fetcher, retry, &root_dir.join(format!("{}.{extension}", spec.stem)), file)?;
+    }
+    runtime_log::log_info(format!("{DICTIONARY_LOG_TAG} downloaded '{}' dictionary", spec.stem));
+    Ok(())
+}
+
+/// Makes `dest` hold exactly the pinned `file` (an existing matching `dest` is kept),
+/// staging in `<dest>.part` and verifying size + sha256 before the rename.
+///
+/// # Errors
+/// The failing URL and the `ms_download` error (a mismatch deletes the `.part`).
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_pinned_dictionary_file(
+    fetcher: &dyn ms_download::resumable::RangeFetcher,
+    retry: &ms_download::resumable::RetryPolicy<'_>,
+    dest: &Path,
+    file: PinnedDictionaryFile<'_>,
+) -> Result<(), String> {
+    use ms_download::resumable::ResumableFetch;
+    use ms_download::{Expected, FileRequest, fetch_verified};
+
+    let Some(name) = dest.file_name() else {
+        return Err(format!("invalid dictionary path '{}'", dest.display()));
+    };
+    let mut part_name = name.to_os_string();
+    part_name.push(".part");
+    let part = dest.with_file_name(part_name);
+    // Never set: the spellcheck worker lives as long as the process (see `download_dictionary`).
+    let never_cancelled = AtomicBool::new(false);
+    let log_context = format!("file={}", dest.display());
+    let engine = ResumableFetch { fetcher, retry, cancel: &never_cancelled, log_tag: DICTIONARY_LOG_TAG, log_context: &log_context };
+    let request = FileRequest { url: file.url, part: &part, dest, expected: Expected::SizeSha256 { size: file.size, sha256: file.sha256 } };
+    // No UI shows this download's progress; the engine logs its own retries.
+    fetch_verified(&engine, &request, &mut |_event| {}).map(|_size| ()).map_err(|err| format!("download failed for '{}': {err}", file.url))
 }
 
 fn write_text_file(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|err| format!("failed to write '{}': {err}", path.display()))
-}
-
-/// Publishes `content` at `path` atomically through `ms_atomic_file` with
-/// `Durability::ContentsAndDirectory`: written to the hidden sibling `.<name>.<pid>.tmp`
-/// (its extension is `tmp`, so `discover_dictionary_files` never pairs it), fsynced, renamed
-/// over `path`, and on unix the directory is fsynced so the rename survives a crash. A failed
-/// attempt removes its temp file; the parent directory must exist. A file that already holds
-/// exactly `content` is kept (fsynced, not rewritten).
-///
-/// # Errors
-/// The failed step with the path and the I/O error.
-fn write_text_file_atomic(path: &Path, content: &str) -> Result<(), String> {
-    ms_atomic_file::write_atomic(path, content.as_bytes(), ms_atomic_file::Durability::ContentsAndDirectory)
-        .map_err(|err| format!("failed to write '{}': {err}", path.display()))
 }
 
 fn project_spellcheck_settings_slot() -> &'static Mutex<Option<PathBuf>> {
@@ -1585,7 +1591,7 @@ mod tests {
                 language.tag()
             );
 
-            for url in [spec.aff_url, spec.dic_url] {
+            for url in [spec.aff.url, spec.dic.url] {
                 assert!(
                     url.starts_with("https://"),
                     "non-https url for '{}': {url}",
@@ -1593,16 +1599,16 @@ mod tests {
                 );
             }
             assert!(
-                spec.aff_url.ends_with(".aff"),
-                "aff_url must end in .aff for '{}': {}",
+                spec.aff.url.ends_with(".aff"),
+                "aff url must end in .aff for '{}': {}",
                 spec.stem,
-                spec.aff_url
+                spec.aff.url
             );
             assert!(
-                spec.dic_url.ends_with(".dic"),
-                "dic_url must end in .dic for '{}': {}",
+                spec.dic.url.ends_with(".dic"),
+                "dic url must end in .dic for '{}': {}",
                 spec.stem,
-                spec.dic_url
+                spec.dic.url
             );
         }
         assert_eq!(stems.len(), TextLanguage::all().len());
@@ -1777,36 +1783,111 @@ mod tests {
         Ok(())
     }
 
-    /// A downloaded dictionary file replaces an existing one atomically, leaves no temp
-    /// file, and the temp name is one discovery never pairs.
+    /// In-memory server for several URLs (full answers, and ranges from an offset).
+    #[cfg(not(target_arch = "wasm32"))]
+    struct MapFetcher {
+        bodies: HashMap<&'static str, &'static [u8]>,
+        requested: Mutex<Vec<String>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl ms_download::resumable::RangeFetcher for MapFetcher {
+        fn fetch(&self, url: &str, offset: u64) -> Result<ms_download::resumable::FetchResponse, ms_download::resumable::FetchError> {
+            use ms_download::resumable::{FetchError, FetchResponse, FetchStatus};
+            let permanent = |detail: String| FetchError::Permanent { detail, status: None };
+            self.requested.lock().map_err(|err| permanent(err.to_string()))?.push(url.to_string());
+            let body = self.bodies.get(url).ok_or_else(|| permanent(format!("404 {url}")))?;
+            let start = usize::try_from(offset).map_err(|err| permanent(err.to_string()))?;
+            let rest = body.get(start..).ok_or_else(|| permanent("offset past the body".to_string()))?;
+            let total = u64::try_from(body.len()).map_err(|err| permanent(err.to_string()))?;
+            let status = if offset > 0 { FetchStatus::Partial } else { FetchStatus::Full };
+            Ok(FetchResponse { status, total_len: Some(total), identity: None, content_type: None, body: Box::new(std::io::Cursor::new(rest.to_vec())) })
+        }
+    }
+
+    /// A retry schedule without retries or sleeps.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn no_retry() -> ms_download::resumable::RetryPolicy<'static> {
+        ms_download::resumable::RetryPolicy { max_retries: 0, first_delay: Duration::ZERO, max_delay: Duration::ZERO, retry_after_cap: Duration::ZERO, wait_slice: Duration::from_millis(1), sleep: &|_| {} }
+    }
+
+    /// A test spec: `.aff` = "abc", `.dic` = "hello world" (sha256 of each written out).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_spec() -> DictionarySpec<'static> {
+        DictionarySpec {
+            stem: "xx_XX",
+            aff: PinnedDictionaryFile { url: "https://example.invalid/xx.aff", size: 3, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+            dic: PinnedDictionaryFile { url: "https://example.invalid/xx.dic", size: 11, sha256: "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9" },
+        }
+    }
+
+    /// Bodies matching the pins are published as a discoverable pair, `.aff` fetched first,
+    /// and no staging file stays behind.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn atomic_dictionary_write_replaces_and_leaves_no_temp() -> Result<(), String> {
+    fn pinned_dictionary_download_publishes_verified_pair() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
-        let dic = dir.path().join("xx_XX.dic");
-        std::fs::write(&dic, "old").map_err(|err| err.to_string())?;
-        write_text_file_atomic(&dic, "1\nword\n")?;
-        assert_eq!(std::fs::read_to_string(&dic).map_err(|err| err.to_string())?, "1\nword\n");
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path()).map_err(|err| err.to_string())?.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| ms_atomic_file::is_temp_artifact(path)).collect();
-        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
-        // A crash leftover of the write (hidden `.tmp` sibling) is never paired as a dictionary.
-        std::fs::write(dir.path().join(format!(".xx_XX.dic.{}.tmp", std::process::id())), "1\nword\n").map_err(|err| err.to_string())?;
-        // A lone `.aff` (the state between the two renames) is not a dictionary.
-        std::fs::remove_file(&dic).map_err(|err| err.to_string())?;
-        write_text_file_atomic(&dir.path().join("xx_XX.aff"), "SET UTF-8\n")?;
+        let spec = test_spec();
+        let fetcher = MapFetcher { bodies: HashMap::from([(spec.aff.url, b"abc".as_slice()), (spec.dic.url, b"hello world".as_slice())]), requested: Mutex::new(Vec::new()) };
+        download_dictionary_with(&fetcher, &no_retry(), dir.path(), spec)?;
+        assert_eq!(fs::read(dir.path().join("xx_XX.aff")).map_err(|err| err.to_string())?, b"abc");
+        assert_eq!(fs::read(dir.path().join("xx_XX.dic")).map_err(|err| err.to_string())?, b"hello world");
+        let requested = fetcher.requested.lock().map_err(|err| err.to_string())?.clone();
+        assert_eq!(requested, vec![spec.aff.url.to_string(), spec.dic.url.to_string()]);
+        let files = discover_dictionary_files(dir.path());
+        assert_eq!(files.iter().map(|files| files.stem.as_str()).collect::<Vec<_>>(), vec!["xx_XX"]);
+        let names: Vec<_> = fs::read_dir(dir.path()).map_err(|err| err.to_string())?.filter_map(Result::ok).map(|entry| entry.file_name()).collect();
+        assert_eq!(names.len(), 2, "only the published pair may remain: {names:?}");
+        Ok(())
+    }
+
+    /// A `.dic` whose bytes differ from the pin (same size) is never published: the pair
+    /// stays undiscoverable and its staging file is removed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pinned_dictionary_download_refuses_a_mismatching_body() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let spec = test_spec();
+        let fetcher = MapFetcher { bodies: HashMap::from([(spec.aff.url, b"abc".as_slice()), (spec.dic.url, b"HELLO WORLD".as_slice())]), requested: Mutex::new(Vec::new()) };
+        let err = download_dictionary_with(&fetcher, &no_retry(), dir.path(), spec).expect_err("hash mismatch");
+        assert!(err.contains(spec.dic.url), "{err}");
+        assert!(!dir.path().join("xx_XX.dic").exists());
+        assert!(!dir.path().join("xx_XX.dic.part").exists());
         assert!(discover_dictionary_files(dir.path()).is_empty());
         Ok(())
     }
 
-    /// A write into a missing directory fails with the path and creates nothing.
+    /// An already-matching `.aff` (a lone one left by an earlier failure) is kept without a
+    /// request; only the `.dic` is fetched.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn atomic_dictionary_write_reports_failure() -> Result<(), String> {
+    fn pinned_dictionary_download_keeps_a_matching_file() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
-        let path = dir.path().join("missing").join("xx_XX.dic");
-        let err = write_text_file_atomic(&path, "x").expect_err("missing parent");
-        assert!(err.contains("xx_XX.dic"), "{err}");
-        assert!(!dir.path().join("missing").exists());
+        let spec = test_spec();
+        fs::write(dir.path().join("xx_XX.aff"), b"abc").map_err(|err| err.to_string())?;
+        let fetcher = MapFetcher { bodies: HashMap::from([(spec.dic.url, b"hello world".as_slice())]), requested: Mutex::new(Vec::new()) };
+        download_dictionary_with(&fetcher, &no_retry(), dir.path(), spec)?;
+        let requested = fetcher.requested.lock().map_err(|err| err.to_string())?.clone();
+        assert_eq!(requested, vec![spec.dic.url.to_string()]);
         Ok(())
+    }
+
+    /// Every shipped pin names a fixed commit (no branch), a positive size and a
+    /// 64-hex lowercase sha256.
+    #[test]
+    fn every_dictionary_is_pinned_to_a_commit_with_size_and_sha256() {
+        for language in TextLanguage::all() {
+            let spec = dictionary_spec(language);
+            for file in [spec.aff, spec.dic] {
+                assert!(
+                    file.url.starts_with(libreoffice_dictionaries_base!()) || file.url.starts_with(wooorm_dictionaries_base!()),
+                    "url not under a pinned base: {}",
+                    file.url
+                );
+                assert!(!file.url.contains("/master/") && !file.url.contains("/main/"), "branch url: {}", file.url);
+                assert!(file.size > 0, "zero size pin: {}", file.url);
+                assert!(file.sha256.len() == 64 && file.sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "bad sha256 pin: {}", file.url);
+            }
+        }
     }
 }

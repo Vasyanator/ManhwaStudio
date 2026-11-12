@@ -111,8 +111,8 @@ use super::extra_info::ExtraInfoAccumulator;
 use super::fallback_diag::collect_font_fallback_report;
 use super::font_provider::{FontContent, FontProvider};
 use super::font_registry::{
-    CustomKerningMap, InlineFontRegistry, build_inline_font_registry, load_font_content,
-    normalize_inline_font_label,
+    CustomKerningMap, InlineFontRegistry, apply_default_families, build_inline_font_registry,
+    load_font_content, normalize_inline_font_label,
 };
 use super::font_ligature_patch::EllipsisLigatureMode;
 use super::font_system_pool::{
@@ -774,11 +774,12 @@ fn render_text_pass_in(
             params.font_name
         )
     })?;
-    // Each planned inline font is resolved ONCE here and served to the inline
+    // Every inline `<font=…>` label of the PARSED text (normalized, each once). The
+    // render loads all of them right after its selected font, so the plan below is
+    // exactly what it loads. Each is resolved ONCE here and served to the inline
     // registry through `PlannedFonts`, so the provider (which may read or compile a
-    // font) is not asked twice. The plan is a superset of what the render loads: a
-    // span dropped by the text remap still has its font resolved (and planned).
-    let planned_inline = parsed_inline_styles
+    // font) is not asked twice.
+    let inline_font_labels: Vec<String> = parsed_inline_styles
         .as_ref()
         .map(|parsed| {
             collect_requested_inline_font_labels(parsed.spans.as_slice())
@@ -786,10 +787,13 @@ fn render_text_pass_in(
                 .map(|label| normalize_inline_font_label(label))
                 .collect::<BTreeSet<_>>()
                 .into_iter()
-                .filter_map(|label| fonts.resolve(&label).map(|content| (label, content)))
-                .collect::<BTreeMap<_, _>>()
+                .collect()
         })
         .unwrap_or_default();
+    let planned_inline = inline_font_labels
+        .iter()
+        .filter_map(|label| fonts.resolve(label).map(|content| (label.clone(), content)))
+        .collect::<BTreeMap<_, _>>();
     let planned_fonts = PlannedFonts {
         resolved: &planned_inline,
         fallback: fonts,
@@ -801,9 +805,10 @@ fn render_text_pass_in(
     // The lease is taken from the pool partition of this render's ellipsis mode:
     // a patched and an unpatched face of the same font must never meet in one
     // `FontSystem` (see `font_system_pool.rs`, ELLIPSIS-PATCH PARTITION). The pool
-    // leases a system that admits the whole plan; should a load still be refused
-    // (the plan missed a font), the body returns early (the selected font's `?`,
-    // the check after the inline fonts) and the pool reruns it elsewhere.
+    // leases a system that admits the whole plan, and the body loads the whole
+    // plan before anything else. Should a load still be refused (a safety net: the
+    // plan missed a font), the body returns early (the selected font's `?`, the one
+    // check after the inline fonts) and the pool reruns it elsewhere.
     pool.with_leased(ellipsis_ligature_mode(params), &font_plan, |font_system, font_cache| {
     let width_px = params.width_px.max(1);
     let font_size_px = params.font_size_px.max(1.0);
@@ -822,15 +827,37 @@ fn render_text_pass_in(
     )
     .map_err(|error| format!("не удалось загрузить шрифт в fontdb: {error}"))?;
 
+    // LOAD EVERY FONT FIRST: every inline `<font=…>` font is loaded here, before the
+    // first font-dependent decision (the whole-overlay real/faux choice below, the
+    // wrap, shaping). Each of them therefore sees the same caller faces on a warm
+    // and on a fresh system — a same-family inline Bold/Italic is a REAL face of the
+    // selected family for the real/faux choice too — and admission may treat a
+    // resident planned font as this render's own (`font_system_pool.rs`).
+    let mut inline_font_registry_build = build_inline_font_registry(
+        font_system,
+        font_cache,
+        &planned_fonts,
+        inline_font_labels.as_slice(),
+    );
+    // A refused font means this run is discarded and rerun on another system
+    // (render admission, a safety net); stop before anything depends on the fonts.
+    // No font is loaded after this point, so a run passing it is the one kept.
+    if font_cache.render_rejected() {
+        return Err(RENDER_RESTART_ERROR.to_string());
+    }
+    // Every load re-points the generic default families at the face it loaded;
+    // the selected face must own them, not the last inline font.
+    apply_default_families(font_system, font_cache, &selected_face);
+
     // Index of the user-authored kerning overrides BY REGISTERED FACE, built once
-    // per render (here for the selected font, extended below with the inline
-    // `<font=…>` fonts). The layout paths only know a glyph's `fontdb::ID`, so this
-    // is the only bridge from a `FontContent` to a pen step. Empty — and therefore
-    // free — for every font without overrides.
+    // per render (the selected font, then the inline `<font=…>` fonts, so a pair
+    // inside an inline span is kerned by ITS font's table). The layout paths only
+    // know a glyph's `fontdb::ID`, so this is the only bridge from a `FontContent`
+    // to a pen step. Empty — and therefore free — for every font without overrides.
+    // The wrap measures through this SAME map, so a line breaks where it is drawn.
     let mut custom_kerning = CustomKerningMap::default();
     custom_kerning.record(font_cache, &content);
-    // The wrap measures through this SAME map (selected font only at that point; the
-    // wrap shapes with the selected `attrs`), so a line breaks where it is drawn.
+    custom_kerning.merge(std::mem::take(&mut inline_font_registry_build.custom_kerning));
 
     let mut attrs = Attrs::new().metrics(Metrics::new(font_size_px, font_size_px));
     attrs = selected_face.apply_to_attrs(attrs);
@@ -852,17 +879,15 @@ fn render_text_pass_in(
     // family — so a bold request on a family without a Bold file silently jumps to
     // another typeface AND puts the whole run out of reach of every weight-filtered
     // fallback pass (see `font_registry::family_has_face_of_requested_weight`).
-    // The two degradation log lines are emitted only once this run is known to be
-    // KEPT (after the inline fonts were admitted, or at the early unchanged-layout
-    // exit): a run discarded by render admission must not repeat them in the log.
-    let mut deferred_degradation_logs: Vec<String> = Vec::new();
+    // "Registered" includes the render's inline fonts, loaded above: a same-family
+    // inline Bold/Italic serves the request as a real face.
     let synthesized_italic = synthesized_italic_slant_deg(font_system, &attrs, params);
     let synthesized_bold = synthesized_bold_params(font_system, &attrs, params);
     let degraded_params;
     let params = if synthesized_italic.is_some() || synthesized_bold.is_some() {
         let mut degraded = params.clone();
         if let Some(slant) = synthesized_italic {
-            deferred_degradation_logs.push(format!(
+            runtime_log::log_warn(format!(
                 "[ms_text_render] real italic requested for font '{}' (family '{}'), but no italic \
                  face of that family is registered and the bundled base ships none; synthesizing \
                  faux italic at {slant:.1} deg instead. Load the family's Italic file, or set an \
@@ -878,7 +903,7 @@ fn render_text_pass_in(
             degraded.faux_italic_slant_deg = Some(slant);
         }
         if let Some(faux) = synthesized_bold {
-            deferred_degradation_logs.push(format!(
+            runtime_log::log_warn(format!(
                 "[ms_text_render] real bold requested for font '{}' (family '{}'), but that family \
                  has no face at weight {}; synthesizing faux bold ({}% of the em) instead. Keeping \
                  the real request would draw the text in another typeface and would cut the run \
@@ -973,11 +998,6 @@ fn render_text_pass_in(
         if compare_layout_text == layout_text {
             warnings.push(UNCHANGED_LAYOUT_TEXT_WARNING.to_string());
             if compare_params.cancel_render_if_layout_text_unchanged {
-                // This exit returns before the inline fonts load, so no refusal
-                // can discard the run any more: it is kept, emit its logs.
-                for message in deferred_degradation_logs.drain(..) {
-                    runtime_log::log_warn(message);
-                }
                 return Ok(RenderedTextImage {
                     width: 0,
                     height: 0,
@@ -1014,30 +1034,11 @@ fn render_text_pass_in(
         compute_layout_line_offsets(layout_text.as_str()).as_slice(),
         mapped_inline_style_spans.as_deref(),
     );
-    let requested_inline_fonts = mapped_inline_style_spans
-        .as_deref()
-        .map(collect_requested_inline_font_labels)
-        .unwrap_or_default();
-    let mut inline_font_registry_build = build_inline_font_registry(
-        font_system,
-        font_cache,
-        &planned_fonts,
-        requested_inline_fonts.as_slice(),
-    );
-    // A refused inline font means this run is discarded and rerun on another
-    // system (render admission); stop before anything is shaped with it.
-    if font_cache.render_rejected() {
-        return Err(RENDER_RESTART_ERROR.to_string());
+    // The inline-font warnings (unknown name, failed load) are reported only when
+    // the spans survived the remap: with no inline layout no inline font is used.
+    if mapped_inline_style_spans.is_some() {
+        warnings.extend(std::mem::take(&mut inline_font_registry_build.warnings));
     }
-    // No font is loaded after this point, so this run is the one kept.
-    for message in deferred_degradation_logs.drain(..) {
-        runtime_log::log_warn(message);
-    }
-    // Inline `<font=…>` fonts carry their own overrides; fold them into the render's
-    // map so a pair inside an inline span is kerned by ITS font's table. Taken
-    // BEFORE the warnings, which move out of the same struct.
-    custom_kerning.merge(std::mem::take(&mut inline_font_registry_build.custom_kerning));
-    warnings.extend(inline_font_registry_build.warnings);
 
     // Same guard as the whole-overlay one above, but per span: an inline `<i>`
     // resolves against its own `<font=...>` family, so it can be unserviceable

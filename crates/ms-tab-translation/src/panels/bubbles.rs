@@ -20,7 +20,8 @@ Main flow:
 - `draw_bubbles_panel` -> `BubblesPanelState::draw`: renders controls, applies filters, draws card list.
 - `flush_text_updates`: debounced write-through of text/original text into `CanvasView`; the editor
   stays protected from the older record until the sent text arrived (`SentPanelTexts`).
-  `flush_text_updates_of` sends chosen bubbles' drafts at once (a canvas merge asks for them).
+  `flush_text_drafts` sends drafts at once, ignoring the debounce: a canvas merge asks for its two
+  bubbles', an undo / redo for all of them (`CanvasHooks::flush_bubble_text_drafts`).
 - `draw_card`: renders one bubble card, queues footer/ImageBubble patches, and exposes card-level context menu actions
   (the card senses clicks behind its widgets; the menu opens on the `translation.bubble_card.menu` gesture).
 - filter/cache helpers: `sync_editor_from_project` (the per-draw follow of `project.bubbles`: editors plus
@@ -38,7 +39,7 @@ Utilities:
   "an override lives only while its patch is queued" contract).
 */
 
-use ms_canvas::{BubbleClass, BubbleTextField, CanvasView};
+use ms_canvas::{BubbleClass, BubbleDraftScope, BubbleTextField, CanvasView};
 use ms_input::{HitPhase, InputFrame};
 use ms_sysprobe::paste_image;
 use ms_project::bubble_order::{bubble_extra_i32, bubble_order_value};
@@ -562,16 +563,22 @@ impl BubblesPanelState {
         }
     }
 
-    /// Sends the texts of `bubble_ids` that still wait for their debounce through `canvas` now,
-    /// exactly as their debounce would ([`Self::flush_text_updates`]); ids without a pending text
-    /// are left alone. A canvas merge calls it (`CanvasHooks::flush_bubble_text_drafts_before_merge`)
-    /// right before it rewrites the bubbles, so a draft becomes part of the merge instead of
-    /// overwriting the merged bubble once its debounce ends.
-    pub fn flush_text_updates_of(&mut self, canvas: &mut CanvasView, bubbles: &[Bubble], bubble_ids: &[i64], now_s: f64) {
+    /// Sends the texts that still wait for their debounce, of the bubbles `scope` names, through
+    /// `canvas` now, exactly as their debounce would ([`Self::flush_text_updates`]); named ids
+    /// without a pending text are left alone. The canvas asks for them
+    /// (`CanvasHooks::flush_bubble_text_drafts`) right before it rewrites bubbles: a merge (its two
+    /// ids), so a draft becomes part of the merge instead of overwriting the merged bubble once its
+    /// debounce ends; an undo / redo (`All`), so a draft becomes its own history entry instead of
+    /// the step reverting an older one and the draft landing afterwards.
+    pub fn flush_text_drafts(&mut self, canvas: &mut CanvasView, bubbles: &[Bubble], scope: BubbleDraftScope<'_>, now_s: f64) {
+        let mut bubble_ids: Vec<i64> = match scope {
+            BubbleDraftScope::Bubbles(ids) => ids.iter().copied().filter(|bubble_id| self.pending_text_flush_at.contains_key(bubble_id)).collect(),
+            BubbleDraftScope::All => self.pending_text_flush_at.keys().copied().collect(),
+        };
+        // Deterministic order (the map's iteration order is not); the writes are independent.
+        bubble_ids.sort_unstable();
         for bubble_id in bubble_ids {
-            if self.pending_text_flush_at.contains_key(bubble_id) {
-                self.send_pending_text(canvas, bubbles, *bubble_id, now_s);
-            }
+            self.send_pending_text(canvas, bubbles, bubble_id, now_s);
         }
     }
 
@@ -1659,7 +1666,7 @@ pub(crate) fn image_bubbles_dir(project: &ProjectData) -> PathBuf {
 mod tests {
     use super::{BUBBLES_PANEL_SENT_TEXT_TIMEOUT_SECS, BubbleFooterState, BubblesPanelState, ImageBubbleSave, bubble_footer_state_from_record, copy_image_bubble_file, default_image_crop_rect, image_control_source, keep_footer_override_while_queued, write_image_bubble_png};
     use crate::panels::composition::tests::{TestBubblesModel, test_bubbles_model, test_project, text_bubble};
-    use ms_canvas::CanvasView;
+    use ms_canvas::{BubbleDraftScope, CanvasView};
     use ms_sysprobe::paste_image::ClipboardImage;
     use ms_project::Bubble;
     use serde_json::{Map, Value};
@@ -1858,7 +1865,7 @@ mod tests {
         let (mut canvas, _model_guard) = canvas_holding(std::slice::from_ref(&old));
         let mut panel = panel_with_typed_text(&old);
 
-        panel.flush_text_updates_of(&mut canvas, std::slice::from_ref(&old), &[1, 2], 0.1);
+        panel.flush_text_drafts(&mut canvas, std::slice::from_ref(&old), BubbleDraftScope::Bubbles(&[1, 2]), 0.1);
         assert!(!panel.has_pending_text_updates(), "the draft left the debounce");
         assert!(panel.has_sent_texts_awaiting_record());
         assert!(canvas.has_pending_bubble_edits(), "the canvas holds the draft now");
@@ -1868,6 +1875,30 @@ mod tests {
         assert!(!panel.has_sent_texts_awaiting_record());
         assert!(!panel.has_pending_text_updates());
         assert_eq!(editor_text(&panel), Some("merged"));
+    }
+
+    /// An undo / redo asks for every draft (`BubbleDraftScope::All`): each pending text is sent at
+    /// once, inside its debounce, and nothing is left for the regular flush to send after the step.
+    #[test]
+    fn an_undo_takes_every_draft_still_inside_its_debounce() {
+        let first = translated("old");
+        let second = text_bubble(2, 0.6, "other", "");
+        let bubbles = vec![first.clone(), second.clone()];
+        // `model` is held for its drop too: it stops the saver before the temp directory goes.
+        let (mut canvas, model) = canvas_holding(&bubbles);
+        let mut panel = panel_with_typed_text(&first);
+        panel.sync_editor_from_project(&Arc::new(bubbles.clone()), &HashMap::new());
+        panel.editor.get_mut(&2).expect("synced editor 2").text = "typed 2".to_string();
+        panel.pending_text_flush_at.insert(2, 0.0);
+
+        panel.flush_text_drafts(&mut canvas, &bubbles, BubbleDraftScope::All, 0.1);
+
+        assert!(!panel.has_pending_text_updates(), "both drafts left the debounce");
+        assert!(canvas.has_pending_bubble_edits(), "the canvas holds the drafts now");
+        canvas.flush_all_bubble_edits_now(&test_project(bubbles));
+        let model_text = |bubble_id: i64| model.lock().expect("lock model").with_bubble(bubble_id, |bubble| bubble.text.clone());
+        assert_eq!(model_text(1).as_deref(), Some("typed"));
+        assert_eq!(model_text(2).as_deref(), Some("typed 2"));
     }
 
     /// The image controls show the queued patch first, then the patch flushed on this frame,

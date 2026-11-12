@@ -57,35 +57,32 @@ even on a reused pooled system):
   lease therefore opens a render scope (`FontFaceCache::begin_render`) and the
   loader asks `admit_for_render` / `admit_resident_for_render` BEFORE a content
   becomes visible to the render: a content is refused when a resident CALLER
-  content that this render has not loaded yet shares one of its match names
-  (`FaceMatchKey`), or — on a system holding fonts from earlier renders — when
-  another caller content declares the very same face. Before the lease the render
-  hands the pool its font PLAN (`RenderFontPlan`: selected font + every inline
-  font its text requests, keys looked up in parked caches or read on a scratch
-  parse), and `FontSystemPool::with_leased` leases the warmest system that admits
-  the whole plan (`FontFaceCache::admits_plan`), else a fresh one — so a planned
-  render never aborts. Should a load still be refused (a font the plan missed),
+  content that is neither loaded by this render nor in its plan shares one of its
+  match names (`FaceMatchKey`), or — on a system holding fonts from earlier
+  renders — when another caller content declares the very same face. Before the
+  lease the render hands the pool its font PLAN (`RenderFontPlan`: selected font +
+  every inline font its text requests, keys looked up in parked caches or read on
+  a scratch parse), and `FontSystemPool::with_leased` leases the warmest system
+  that admits the whole plan (`FontFaceCache::admits_plan`), else a fresh one — so
+  a planned render never aborts. A resident PLANNED content is the render's own:
+  the render loads its whole plan right after the lease starts, before its first
+  font-dependent decision (real/faux choice, wrap, shaping), so every decision
+  sees the same caller faces whether the system is warm or fresh. A layer whose
+  selected font and inline `<font=…>` share a family therefore keeps reusing its
+  warm system. Should a load still be refused (a font the plan missed — a SAFETY
+  NET only: the plan is exactly what the render loads, so this is not expected),
   the render stops before anything is shaped with it; the refused content never
   enters the system (a new content is checked on a scratch parse first), though
   fonts admitted earlier in that run stay registered (a legal pool state), and the
   lease reruns the render on a parked system that admits the refused content
   alone, then on a FRESH system, which admits everything by construction.
   Every `Family::Name` lookup and real/faux guard of a render therefore sees
-  exactly the caller faces a fresh system would hold at the same point. NOT
+  exactly the caller faces a fresh system would hold at that point. NOT
   covered: cosmic-text's last fallback pass tries every face of the database
   (`font/fallback/mod.rs`, the final `font_match_keys` loop), so a caller font of
   an UNRELATED family that an earlier render left can still serve a character no
   bundled font has. Caches built outside a lease (`FontFaceCache::new` /
   `for_system`) have no scope and are never refused.
-- Remaining cost: a render whose inline font shares a family with its selected
-  font (selected «X Regular» + `<font=X Bold>`) leaves a system holding both, and
-  no later render of that layer is admitted there (the selected font's real/faux
-  decision and shaping run before the inline font loads, so the early-visible
-  sibling would change output). Each such render therefore leases a system that
-  does not hold the sibling yet — in steady state a FRESH system per render (base
-  clone, cold shaping caches); never an aborted run. Loading every font of the
-  render before the first font-dependent decision would remove this cost, but
-  changes output on a fresh system, so it is not done.
 - Taint-and-drop: when two DIFFERENT contents (different content id) declaring the
   same `(family, weight, style, stretch)` are both loaded by ONE render (on a
   fresh or history-free system, the only place admission lets them meet), the
@@ -135,11 +132,10 @@ Lease mechanics (detail of the pool contract in `MODULE_README.md`):
 - Text preparation and font resolution run BEFORE the lease
   (`pipeline::render_text_pass_in`): the font plan (selected font + every inline
   `<font=…>` of the parsed text, resolved once and served to the inline registry) goes
-  to `with_leased`. A load the plan missed is refused through the internal
-  `RENDER_RESTART_ERROR` (the selected font's `?`, the check after the inline fonts),
-  and `with_leased` reruns the body. The leased body must therefore be repeatable, and
-  its log side effects are emitted only by the kept run (the faux-degradation warnings
-  are deferred until no refusal can follow).
+  to `with_leased`, and the leased body loads all of it first. A load the plan missed
+  is refused through the internal `RENDER_RESTART_ERROR` (the selected font's `?`, the
+  one check after the inline fonts), and `with_leased` reruns the body (safety net).
+  The leased body must therefore be repeatable, and it logs nothing before that check.
 - A taint is logged once via `runtime_log::log_warn`; an over-budget drop via
   `runtime_log::log_info`. `MAX_CACHED_FONT_BYTES` is 256 MiB.
 - Not pooled: the typing panel's throwaway metric-measurement `FontSystem` passes its
@@ -409,6 +405,10 @@ pub(crate) struct RenderRejection {
 struct RenderScope {
     /// Content ids this render admitted, in load order.
     loaded: Vec<u64>,
+    /// Content ids of the render's font plan. The render loads every planned font
+    /// before its first font-dependent decision, so a resident planned content is
+    /// one of its own fonts however early it becomes visible.
+    planned: Vec<u64>,
     /// The system held no caller content when the render began, so everything it
     /// holds was loaded by this render — exactly what a fresh system would hold.
     history_free: bool,
@@ -616,10 +616,12 @@ impl FontFaceCache {
     /// Opens the admission scope of one render on the owning (leased) system.
     ///
     /// Records whether the system holds any caller content yet: without one,
-    /// everything the render loads is exactly what a fresh system would hold.
-    fn begin_render(&mut self) {
+    /// everything the render loads is exactly what a fresh system would hold. The
+    /// `plan`'s contents count as the render's own (see `RenderScope::planned`).
+    fn begin_render(&mut self, plan: &RenderFontPlan) {
         self.render = Some(RenderScope {
             loaded: Vec::new(),
+            planned: plan.fonts.iter().map(|(content_id, _)| *content_id).collect(),
             history_free: !self.files.values().any(LoadedContent::is_caller),
             rejection: None,
         });
@@ -697,7 +699,8 @@ impl FontFaceCache {
             .iter()
             .filter(|(id, loaded)| **id != content_id && loaded.is_caller())
             .find_map(|(id, loaded)| {
-                if !scope.loaded.contains(id) && contents_share_a_name(faces, &loaded.faces) {
+                let own = scope.loaded.contains(id) || scope.planned.contains(id);
+                if !own && contents_share_a_name(faces, &loaded.faces) {
                     Some(RenderRejectionReason::NameSharedWithForeignFont)
                 } else if !scope.history_free && contents_share_a_face(faces, &loaded.faces) {
                     Some(RenderRejectionReason::SameFaceOnReusedSystem)
@@ -744,30 +747,27 @@ impl FontFaceCache {
         self.files.get(&content_id).map(|loaded| loaded.faces.as_slice())
     }
 
-    /// Whether a render loading `plan` (selected font first) on this system would
-    /// have every one of those loads admitted — the up-front form of
-    /// `admission_conflict`, so the lease can choose without an aborted run.
+    /// Whether a render loading `plan` on this system would have every one of
+    /// those loads admitted — the up-front form of `admission_conflict`, so the
+    /// lease can choose without an aborted run.
     ///
-    /// Conservative: it holds for every order-preserving subset of the plan that
-    /// starts with the selected font. A planned font is refused when a resident
-    /// caller content other than itself shares a match name with it, unless that
-    /// content is the selected font and the planned font an inline one (the
-    /// selected font is always loaded first). On a system holding caller fonts
-    /// (not history-free), a planned font that is the same face as any other
-    /// resident caller content or any other planned font is refused too.
+    /// Holds for every load order, because a resident planned content counts as
+    /// the render's own (`RenderScope::planned`). A planned font is refused when a
+    /// resident caller content OUTSIDE the plan shares a match name with it. On a
+    /// system holding caller fonts (not history-free), a planned font that is the
+    /// same face as any other resident caller content or any other planned font is
+    /// refused too.
     #[must_use]
     fn admits_plan(&self, plan: &RenderFontPlan) -> bool {
         let history_free = !self.files.values().any(LoadedContent::is_caller);
+        let planned = |id: u64| plan.fonts.iter().any(|(planned_id, _)| *planned_id == id);
         plan.fonts.iter().all(|(content_id, faces)| {
-            let is_inline = plan.selected != Some(*content_id);
             let residents_ok = self
                 .files
                 .iter()
                 .filter(|(id, loaded)| **id != *content_id && loaded.is_caller())
                 .all(|(id, loaded)| {
-                    let selected_before_inline = is_inline && Some(*id) == plan.selected;
-                    let name_ok =
-                        selected_before_inline || !contents_share_a_name(faces, &loaded.faces);
+                    let name_ok = planned(*id) || !contents_share_a_name(faces, &loaded.faces);
                     name_ok && (history_free || !contents_share_a_face(faces, &loaded.faces))
                 });
             let planned_ok = history_free
@@ -869,15 +869,14 @@ pub(crate) struct FontSystemPool {
 /// The caller fonts one render will load, with their match keys, known BEFORE the
 /// lease so the pool can pick a system on which none of them will be refused.
 ///
-/// It names the render's SELECTED font (loaded first) and lists it with the inline
-/// fonts its text requests. A superset of what the render actually loads is
-/// fine (it can only make the choice stricter). A font whose keys could not be
-/// read is left out, which only weakens the choice: the loader still checks every
-/// load, and a refusal falls back to the rerun protocol.
+/// It lists the render's selected font and every inline font its text requests,
+/// and the render loads ALL of them before its first font-dependent decision —
+/// that is what lets admission treat a resident planned font as the render's own
+/// (`RenderScope::planned`). A font whose keys could not be read is left out,
+/// which only weakens the choice: the loader still checks every load, and a
+/// refusal falls back to the rerun protocol.
 #[derive(Debug, Default)]
 pub(crate) struct RenderFontPlan {
-    /// Content id of the render's selected font (loaded before every other font).
-    selected: Option<u64>,
     /// `(content id, match keys)` of every planned font, each content id once.
     fonts: Vec<(u64, Vec<FaceMatchKey>)>,
 }
@@ -913,8 +912,16 @@ impl FontSystemPool {
         self.discarded_runs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Builds the [`RenderFontPlan`] of a render loading `contents`; the FIRST
-    /// entry is the render's selected font.
+    /// Number of systems parked in this pool (test diagnostics only): a render
+    /// that reused a warm system leaves it unchanged, one that needed a fresh
+    /// system parks one more.
+    #[cfg(test)]
+    pub(crate) fn parked_systems(&self) -> usize {
+        self.lock_free().len()
+    }
+
+    /// Builds the [`RenderFontPlan`] of a render loading `contents` (its selected
+    /// font and every inline font, in any order).
     ///
     /// Match keys come from any parked system that already registered the content
     /// (a lookup under the pool lock, the common case on repeated renders);
@@ -949,10 +956,7 @@ impl FontSystemPool {
                 fonts.push((content.content_id, FaceMatchKey::of_ids(&scratch, &ids)));
             }
         }
-        RenderFontPlan {
-            selected: contents.first().map(|content| content.content_id),
-            fonts,
-        }
+        RenderFontPlan { fonts }
     }
 
     /// Locks the free list, recovering from a poisoned mutex (a panic in another
@@ -1079,7 +1083,7 @@ impl FontSystemPool {
         let mut attempt = LeaseAttempt::Warmest;
         let mut pooled = self.checkout_where(mode, |cache| cache.admits_plan(plan));
         loop {
-            pooled.cache.begin_render();
+            pooled.cache.begin_render(plan);
             let result = f(&mut pooled.system, &mut pooled.cache);
             let rejection = pooled.cache.end_render();
             pooled.render_count = pooled.render_count.saturating_add(1);
@@ -1607,6 +1611,50 @@ mod tests {
                 && !pooled.cache.is_tainted()),
             "the refused system must keep exactly its earlier font and stay untainted"
         );
+    }
+
+    /// RENDER ADMISSION with a plan: a resident caller font that shares a family
+    /// with a planned font is the render's own when it is IN the plan (the render
+    /// loads its whole plan before deciding anything), in either load order — but a
+    /// same-family sibling OUTSIDE the plan still sends the render elsewhere.
+    #[test]
+    fn a_planned_same_family_sibling_is_admitted_on_the_warm_system() {
+        let pool = FontSystemPool::new();
+        let regular_bytes = fixture_bytes();
+        let bold_bytes = Arc::new(crate::test_fixtures::with_table_u16(&regular_bytes, b"OS/2", 4, 700));
+        let regular = content_with_id(&regular_bytes, 1);
+        let bold = content_with_id(&bold_bytes, 2);
+        pool.with_leased(EllipsisLigatureMode::Keep, &RenderFontPlan::default(), |system, cache| {
+            load_font_content(system, cache, &regular, 0)?;
+            load_font_content(system, cache, &bold, 0).map(|_| ())
+        })
+        .expect("a fresh system holds the Regular and its Bold sibling");
+        assert_eq!(pool.parked_systems(), 1, "precondition: one warm system holds both");
+
+        let plan = pool.plan_render_fonts(&[&regular, &bold]);
+        for (first, second) in [(&regular, &bold), (&bold, &regular)] {
+            let mut attempts = 0_u32;
+            let held = pool
+                .with_leased(EllipsisLigatureMode::Keep, &plan, |system, cache| {
+                    attempts += 1;
+                    load_font_content(system, cache, first, 0)?;
+                    load_font_content(system, cache, second, 0).map(|_| cache.distinct_file_count())
+                })
+                .expect("the planned pair loads");
+            assert_eq!(attempts, 1, "a planned sibling is never refused");
+            assert_eq!(held, 2, "it ran on the warm system that already held both");
+            assert_eq!(pool.parked_systems(), 1, "no system was built for it");
+        }
+
+        let regular_only = pool.plan_render_fonts(&[&regular]);
+        let mut attempts = 0_u32;
+        pool.with_leased(EllipsisLigatureMode::Keep, &regular_only, |system, cache| {
+            attempts += 1;
+            load_font_content(system, cache, &regular, 0).map(|_| ())
+        })
+        .expect("the Regular alone loads");
+        assert_eq!(attempts, 1, "the plan placed it on a system without the sibling up front");
+        assert_eq!(pool.parked_systems(), 2, "that system was built fresh: the warm one holds the sibling");
     }
 
     /// RENDER ADMISSION: two same-face fonts loaded by ONE render are what a fresh

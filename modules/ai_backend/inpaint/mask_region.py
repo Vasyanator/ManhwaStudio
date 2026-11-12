@@ -3,7 +3,7 @@ File: modules/ai_backend/inpaint/mask_region.py
 
 Purpose:
 The working-size geometry of the mask-only inpainters that answer FINAL pixels
-(ZITS, ZITS++): fit the image and mask into the working resolution, pad to the
+(ZITS, ZITS++, AOT): fit the image and mask into the working resolution, pad to the
 square multiple their structure stage needs, name the per-axis extent their
 texture stage runs on, and bring the result back to the source size
 composited inside the mask. Model-agnostic: uint8 numpy arrays in and out.
@@ -37,9 +37,8 @@ Notes:
   20.6 dB mirrored).
 - numpy, cv2 and torch are imported lazily inside the functions, so importing
   this module stays cheap.
-- `aot.py` keeps its own fit and pad (INTER_LINEAR / INTER_NEAREST fit,
-  per-axis reflect pad to >= 128 px); they differ from this module's, so
-  routing AOT here would change its pixels (`test_aot_geometry.py`).
+- Users: ZITS, ZITS++ and AOT (`aot.py`, which runs on the per-axis extent
+  only, with its own `mod` / `min_size`).
 """
 
 from __future__ import annotations

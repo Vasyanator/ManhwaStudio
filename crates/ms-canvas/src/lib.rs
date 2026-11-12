@@ -106,8 +106,8 @@ CanvasHooks methods:
 - `readonly_aside_header_width_hint`: optional width hint for readonly aside header chrome.
 - `build_bubble_footer`: tab-owned bubble footer UI extension.
 - `on_bubble_action`: callback for bubble actions triggered from canvas.
-- `flush_bubble_text_drafts_before_merge`: the tab hands its still-debounced texts of the two
-  bubbles of a merge to the canvas right before the merge runs.
+- `flush_bubble_text_drafts`: the tab hands its still-debounced texts (of the two bubbles of a
+  merge, or all of them before an undo / redo) to the canvas right before that operation runs.
 - `page_menu_create_bubble_shortcut`: the binding text the page menu shows next to "Create
   bubble" (the tab owns the create-bubble command; `None` = none shown).
 - `draw_canvas_page_context_menu`: optional override для ПКМ-меню по странице
@@ -146,7 +146,8 @@ CanvasView method map:
   `flush_pending_bubble_upserts_now`, `flush_all_bubble_edits_now`, `has_pending_bubble_edits`,
   `apply_machine_translation_result`,
   `patch_bubble_extra_fields`, `capture_bubble_history_before_mutation`,
-  `try_undo_bubbles_history`, `try_redo_bubbles_history`, `apply_input_frame` (the frame
+  `run_bubble_history_step` (tab drafts, then `try_undo_bubbles_history` /
+  `try_redo_bubbles_history`), `apply_input_frame` (the frame
   reader, with `draw_capture_area` / `publish_view_surface`).
 - Scene and overlay geometry API:
   `page_index_at_scene_pos`, `bubble_original_text`, `page_contains_scene_pos`,
@@ -275,7 +276,7 @@ onto the native vertical bar with `widgets::paint_marks_on_bar`, then the handle
 extern crate ms_i18n;
 
 
-use self::bubble_runtime::BubbleRuntimeState;
+use self::bubble_runtime::{BubbleHistoryStep, BubbleRuntimeState};
 use self::helpers::*;
 use self::input::CanvasLabels;
 use self::overlay_runtime::OverlayRuntimeState;
@@ -370,8 +371,8 @@ pub use self::view_transform::ViewTransform;
 // Pure project `CanvasSettings` -> `SharedCanvasSettings` conversion (the shared model's seed); the
 // studio root builds `BubblesModel` from it before any canvas exists.
 pub use self::settings::{
-    canvas_state_from_project, save_canvas_settings_to_project_file, save_canvas_settings_to_user_file,
-    shared_canvas_settings_from_project, shared_settings_from_state,
+    canvas_state_from_project, newest_shared_canvas_settings, save_newest_canvas_settings_to_project_file,
+    save_newest_canvas_settings_to_user_file, shared_canvas_settings_from_project, shared_settings_from_state,
 };
 
 pub use self::workers::{OverlayAutosaveControl, OverlayAutosavePauseGuard, spawn_overlay_autosave_thread};
@@ -383,7 +384,7 @@ pub use self::types::ImageTextArea;
 
 pub use self::types::{
     AsideBubbleCompactMode, AsideBubbleSideMode, BubbleAction, BubbleClass, BubbleCopyPasteTarget,
-    BubbleMergeDirection, BubbleMergeRefusal, BubbleMenuCommand, BubbleMenuContext, BubbleMenuOutcome, BubbleMode, BubbleTextField,
+    BubbleDraftScope, BubbleMergeDirection, BubbleMergeRefusal, BubbleMenuCommand, BubbleMenuContext, BubbleMenuOutcome, BubbleMode, BubbleTextField,
     BubbleType, CanvasBottomHint, CanvasHintHelp, CanvasHintRow,
     CanvasState, CanvasUiStatus, OnTopFocusMode, OverlayRectPx, RectCoords,
     SourceTextureUploadBudget, TranslationStatusDisplay,
@@ -833,14 +834,19 @@ pub trait CanvasHooks {
     /// already logged it. Default: nothing.
     fn on_bubble_merge_refused(&mut self, _ctx: &egui::Context, _refusal: BubbleMergeRefusal) {}
 
-    /// A merge of `bubble_ids` (`[kept, absorbed]`) is about to run: the tab hands every text of
-    /// these bubbles it still holds back in its OWN debounce (typed outside the canvas, e.g. in a
-    /// panel) to `canvas` now, through `CanvasView::set_bubble_texts_from_panel`, and forgets the
-    /// draft. The merge then flushes them as their own undo entry and joins them, instead of the
-    /// draft overwriting the merged bubble once its debounce ends. Called right before the merge,
-    /// also when it is then refused (the texts are then written by the regular flush). Must only
-    /// touch those bubbles' runtime texts; it runs inside `CanvasView::draw`. Default: nothing.
-    fn flush_bubble_text_drafts_before_merge(&mut self, _canvas: &mut CanvasView, _project: &ProjectData, _bubble_ids: [i64; 2], _now_s: f64) {}
+    /// The tab hands every bubble text it still holds back in its OWN debounce (typed outside the
+    /// canvas, e.g. in a panel) for the bubbles `scope` names to `canvas` now, through
+    /// `CanvasView::set_bubble_texts_from_panel`, and forgets those drafts. Called by the canvas
+    /// right before an operation that rewrites bubbles from history or joins them:
+    /// - a merge (`BubbleDraftScope::Bubbles([kept, absorbed])`): the drafts are flushed as their own
+    ///   undo entry and joined, instead of overwriting the merged bubble once their debounce ends;
+    ///   also called when the merge is then refused (the regular flush writes them);
+    /// - an undo / redo (`BubbleDraftScope::All`): the drafts become their own history entry, so an
+    ///   undo reverts exactly the just-typed draft instead of an older entry.
+    ///
+    /// Must only touch the named bubbles' runtime texts; it runs inside `CanvasView::draw`.
+    /// Default: nothing (a tab without own drafts).
+    fn flush_bubble_text_drafts(&mut self, _canvas: &mut CanvasView, _project: &ProjectData, _scope: BubbleDraftScope<'_>, _now_s: f64) {}
 
     fn draw_canvas_page_context_menu(
         &mut self,
@@ -1623,7 +1629,7 @@ impl CanvasView {
         self.refresh_page_aside_presence();
         let canvas_rect = ui.max_rect();
         let (suppress_wheel_scroll, zoom_drag_active) =
-            self.apply_input_frame(ctx, project, canvas_rect);
+            self.apply_input_frame(ctx, project, &mut *hooks, canvas_rect);
         self.draw_capture_area(ctx, canvas_rect);
         // Deferred focus, pass 1: an already-laid-out canvas still holds last frame's world rects
         // here, so a between-frames `focus_page` (tab switch, PS-editor return) resolves into
@@ -2153,7 +2159,7 @@ impl CanvasView {
     ///   and no wheel scrolling, so the page never moves under the running gesture.
     /// - Wheel scrolling is also suppressed while the zoom modifier is held over this view or a
     ///   zoom drag runs (the zoom modifier's wheel belongs to the zoom axis).
-    fn apply_input_frame(&mut self, ctx: &egui::Context, project: &ProjectData, canvas_rect: Rect) -> (bool, bool) {
+    fn apply_input_frame(&mut self, ctx: &egui::Context, project: &ProjectData, hooks: &mut dyn CanvasHooks, canvas_rect: Rect) -> (bool, bool) {
         let view_id = self.view_id();
         let Some(frame) = self.input_frame.as_ref() else {
             self.scene.zoom_drag = input::ZoomDrag::default();
@@ -2179,7 +2185,9 @@ impl CanvasView {
 
         if self.editable && (undo || redo) {
             // Redo first, as the old consume order did; one press fires only one of them.
-            if (redo && self.try_redo_bubbles_history()) || (undo && self.try_undo_bubbles_history()) {
+            let now_s = ctx.input(|i| i.time);
+            let step = if redo { BubbleHistoryStep::Redo } else { BubbleHistoryStep::Undo };
+            if self.run_bubble_history_step(project, hooks, step, now_s) {
                 ctx.request_repaint();
             }
         }

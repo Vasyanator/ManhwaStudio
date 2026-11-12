@@ -24,7 +24,7 @@ Notes:
 - It runs from `apply_pending_actions`, after the scene pass: a card's write-back of its live text
   runs after that card's menu command, so a merge applied from the menu would be overwritten.
 - Texts a tab still debounces outside the canvas (the translation bubbles panel) are pulled in
-  first through `CanvasHooks::flush_bubble_text_drafts_before_merge`; the tab's panel is drawn
+  first through `CanvasHooks::flush_bubble_text_drafts`; the tab's panel is drawn
   after this drain, so a draft left there would overwrite the merged bubble later.
 - The order is `ms_project::bubble_order` over the model's order, the composition panel's order.
 - Neighbours: only `Text` bubbles, other classes skipped, pages crossed, unplaced records not in
@@ -41,7 +41,7 @@ Notes:
 
 use super::bubble_runtime::BubbleRuntimeState;
 use super::helpers::bubble_fingerprint;
-use super::types::{BubbleAction, BubbleMenuCommand, BubbleMenuOutcome, BubbleMergeDirection, BubbleMergeRefusal, RuntimeBubble};
+use super::types::{BubbleAction, BubbleDraftScope, BubbleMenuCommand, BubbleMenuOutcome, BubbleMergeDirection, BubbleMergeRefusal, RuntimeBubble};
 use super::{BubbleClass, CanvasHooks, CanvasView};
 use eframe::egui;
 use egui::AtomExt as _;
@@ -235,7 +235,7 @@ impl CanvasView {
 
     /// Runs the queued merge, if any, and tells the hooks the absorbed bubble was deleted. First
     /// the hooks hand over their still-debounced texts of both bubbles
-    /// (`CanvasHooks::flush_bubble_text_drafts_before_merge`). A refused merge is logged, reported
+    /// (`CanvasHooks::flush_bubble_text_drafts`). A refused merge is logged, reported
     /// to the hooks (the tab tells the user) and dropped, not retried: nothing changed apart from
     /// those texts reaching the runtime, and the user can choose it again.
     pub(super) fn drain_pending_merge(&mut self, ctx: &egui::Context, project: &ProjectData, hooks: &mut dyn CanvasHooks) {
@@ -246,7 +246,7 @@ impl CanvasView {
         // runtime first, so the merge's flush writes them and the join includes them; left with the
         // tab they would overwrite the kept bubble once their debounce ends.
         let now_s = ctx.input(|input| input.time);
-        hooks.flush_bubble_text_drafts_before_merge(self, project, [request.kept, request.absorbed], now_s);
+        hooks.flush_bubble_text_drafts(self, project, BubbleDraftScope::Bubbles(&[request.kept, request.absorbed]), now_s);
         match self.merge_bubbles(project, request) {
             Ok(()) => hooks.on_bubble_action(BubbleAction::Delete, request.absorbed),
             Err(refusal) => {
@@ -328,6 +328,7 @@ impl CanvasView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bubble_runtime::BubbleHistoryStep;
     use crate::bubble_runtime::tests::{empty_project, test_model, text_bubble_record};
     use ms_models::bubbles_model::BubblesModel;
     use ms_project::Side;
@@ -557,16 +558,16 @@ mod tests {
         assert!(!canvas.bubble_runtime.runtime_bubbles[&2].mounted, "the kept card re-measures");
         assert_eq!(canvas.bubble_runtime.selected_bubble, Some(2));
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&empty_project()));
         assert_eq!(model_state(&model), before);
         assert_eq!(runtime_state(&canvas), before);
-        assert!(!canvas.try_undo_bubbles_history(), "exactly one undo entry");
+        assert!(!canvas.try_undo_bubbles_history(&empty_project()), "exactly one undo entry");
 
-        assert!(canvas.try_redo_bubbles_history());
+        assert!(canvas.try_redo_bubbles_history(&empty_project()));
         assert_eq!(model_state(&model), merged);
         assert_eq!(runtime_state(&canvas), merged);
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&empty_project()));
         assert_eq!(runtime_state(&canvas), before);
         // Nothing stale is left for a flush to write back.
         canvas.flush_all_bubble_edits_now(&empty_project());
@@ -586,12 +587,12 @@ mod tests {
         assert_eq!(model_state(&model), merged);
         assert_eq!(runtime_state(&canvas), merged);
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&empty_project()));
         assert_eq!(model_state(&model), before);
         assert_eq!(runtime_state(&canvas), before);
-        assert!(!canvas.try_undo_bubbles_history());
+        assert!(!canvas.try_undo_bubbles_history(&empty_project()));
 
-        assert!(canvas.try_redo_bubbles_history());
+        assert!(canvas.try_redo_bubbles_history(&empty_project()));
         assert_eq!(model_state(&model), merged);
         assert_eq!(runtime_state(&canvas), merged);
     }
@@ -612,7 +613,7 @@ mod tests {
         expected.text = "kept\nabsorbed".to_string();
         assert_eq!(records(&model), records_json(&[expected]));
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&empty_project()));
         assert_eq!(records(&model), records_json(&[kept, absorbed]));
     }
 
@@ -635,12 +636,12 @@ mod tests {
         assert_eq!(model_state(&model), merged);
         assert_eq!(runtime_state(&canvas), merged);
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&empty_project()));
         let typed = vec![row(1, "first typed", ""), row(2, "second typed", "")];
         assert_eq!(model_state(&model), typed);
         assert_eq!(runtime_state(&canvas), typed);
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&empty_project()));
         assert_eq!(model_state(&model), initial);
         assert_eq!(runtime_state(&canvas), initial);
     }
@@ -699,7 +700,7 @@ mod tests {
             assert!(hooks.actions.is_empty(), "{refusal:?}");
             assert_eq!(hooks.refusals, vec![refusal], "the tab hears of it exactly once");
             assert!(canvas.bubble_runtime.pending_merge.is_none(), "{refusal:?}: not retried");
-            assert!(!canvas.try_undo_bubbles_history(), "{refusal:?}: no undo entry");
+            assert!(!canvas.try_undo_bubbles_history(&empty_project()), "{refusal:?}: no undo entry");
         }
     }
 
@@ -806,18 +807,60 @@ mod tests {
     #[derive(Default)]
     struct DraftHooks {
         drafts: std::collections::HashMap<i64, (String, String)>,
-        asked: Vec<[i64; 2]>,
+        asked: Vec<Vec<i64>>,
     }
 
     impl CanvasHooks for DraftHooks {
-        fn flush_bubble_text_drafts_before_merge(&mut self, canvas: &mut CanvasView, _project: &ProjectData, bubble_ids: [i64; 2], now_s: f64) {
-            self.asked.push(bubble_ids);
+        fn flush_bubble_text_drafts(&mut self, canvas: &mut CanvasView, _project: &ProjectData, scope: BubbleDraftScope<'_>, now_s: f64) {
+            let bubble_ids: Vec<i64> = match scope {
+                BubbleDraftScope::Bubbles(ids) => ids.to_vec(),
+                BubbleDraftScope::All => {
+                    let mut all: Vec<i64> = self.drafts.keys().copied().collect();
+                    all.sort_unstable();
+                    all
+                }
+            };
+            self.asked.push(bubble_ids.clone());
             for bubble_id in bubble_ids {
                 if let Some((text, original_text)) = self.drafts.remove(&bubble_id) {
                     assert!(canvas.set_bubble_texts_from_panel(bubble_id, Some(text), Some(original_text), now_s, true));
                 }
             }
         }
+    }
+
+    /// S-111: a draft the tab still debounces (the panel's 0.30 s) when the user undoes is handed
+    /// over first and committed as its own entry, so the undo reverts exactly that draft and leaves
+    /// the previous entry (another bubble's committed edit) alone; redo brings the draft back.
+    #[test]
+    fn an_undo_takes_every_tab_draft_as_its_own_entry_first() {
+        let model = test_model(vec![record(1, 0, 0.1, "one", ""), record(2, 0, 0.2, "two", "")]);
+        let mut canvas = synced_canvas(&model);
+        let project = empty_project();
+        // The previous entry: bubble 1's committed edit.
+        canvas.bubble_runtime.runtime_bubbles.get_mut(&1).expect("runtime bubble 1").text = "one edited".to_string();
+        canvas.commit_text_upsert_now(1);
+        canvas.flush_bubble_upserts_to_model(&project);
+        let mut hooks = DraftHooks::default();
+        hooks.drafts.insert(2, ("two drafted".to_string(), String::new()));
+
+        assert!(canvas.run_bubble_history_step(&project, &mut hooks, BubbleHistoryStep::Undo, 5.0));
+
+        assert_eq!(hooks.asked, vec![vec![2]], "the undo asked for every draft");
+        assert!(hooks.drafts.is_empty());
+        let after_undo = vec![row(1, "one edited", ""), row(2, "two", "")];
+        assert_eq!(model_state(&model), after_undo, "only the draft was reverted");
+        assert_eq!(runtime_state(&canvas), after_undo);
+        assert!(!canvas.has_pending_bubble_edits(), "nothing is left to write the draft back");
+
+        assert!(canvas.run_bubble_history_step(&project, &mut hooks, BubbleHistoryStep::Redo, 5.1));
+        let after_redo = vec![row(1, "one edited", ""), row(2, "two drafted", "")];
+        assert_eq!(model_state(&model), after_redo);
+        assert_eq!(runtime_state(&canvas), after_redo);
+
+        assert!(canvas.run_bubble_history_step(&project, &mut hooks, BubbleHistoryStep::Undo, 5.2));
+        assert!(canvas.run_bubble_history_step(&project, &mut hooks, BubbleHistoryStep::Undo, 5.3));
+        assert_eq!(model_state(&model), vec![row(1, "one", ""), row(2, "two", "")], "the previous entry is still there");
     }
 
     /// A draft the tab still debounces for either bubble is part of the merge (and keeps its own
@@ -834,15 +877,15 @@ mod tests {
         canvas.request_bubble_merge(2, 1, BubbleMergeDirection::Previous);
         canvas.apply_pending_actions(&egui::Context::default(), &empty_project(), &mut hooks);
 
-        assert_eq!(hooks.asked, vec![[2, 1]]);
+        assert_eq!(hooks.asked, vec![vec![2, 1]]);
         assert!(hooks.drafts.is_empty(), "both drafts were handed over");
         let merged = vec![row(2, "first typed\nsecond typed", "one\ntwo")];
         assert_eq!(model_state(&model), merged);
         assert_eq!(runtime_state(&canvas), merged);
 
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&empty_project()));
         assert_eq!(model_state(&model), vec![row(1, "first typed", "one"), row(2, "second typed", "two")], "the drafts keep their own undo entry");
-        assert!(canvas.try_undo_bubbles_history());
+        assert!(canvas.try_undo_bubbles_history(&empty_project()));
         assert_eq!(model_state(&model), before);
     }
 

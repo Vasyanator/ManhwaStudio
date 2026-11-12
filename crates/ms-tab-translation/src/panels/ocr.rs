@@ -22,6 +22,9 @@ UI specifics:
   process-global `AiCaps::current`, not passed in.
 - EasyOCR selected languages are shown as removable rows with full names.
 - EasyOCR/PaddleOCR model dropdown options are alphabetically sorted by title.
+- The PaddleOCR selection is spelled canonically through `ms_sysprobe`'s one alias table
+  (`canonical_paddle_language_key`); an unknown key is kept, shown raw in the picker with a red
+  line under it, and the run refuses it. It is never replaced by another language.
 - The AI API engine options are the shared `ms_ai_api::draw_connection` widget
   (state in `OcrPanelOptions::ai_api`, requests in `OcrPanelActions::ai_api`),
   inside a collapsible "service, key and instruction" section (the shared
@@ -584,14 +587,11 @@ pub(crate) fn draw_ocr_panel(
                     .checkbox(&mut options.paddle_show_full_langs, t!("translation.ocr_panel.show_all_models_label"))
                     .changed();
                 actions.options_changed |= show_all_changed;
-                if show_all_changed {
-                    normalize_selected_paddle_lang(options);
-                }
                 normalize_selected_paddle_lang(options);
                 let available_langs = sorted_language_options(paddle_language_options(
                     options.paddle_show_full_langs,
                 ));
-                let selected_lang = selected_paddle_language_label(options, &available_langs);
+                let selected_lang = selected_paddle_language_label(options);
                 WheelComboBox::from_label(t!("translation.ocr_panel.paddleocr_model_label")).id_salt("translation.ocr_panel.paddleocr_model_label")
                     .selected_text(selected_lang)
                     .show_ui(ui, |ui| {
@@ -605,6 +605,11 @@ pub(crate) fn draw_ocr_panel(
                                 .changed();
                         }
                     });
+                // A key no build ever offered is kept as it is and named here; the run refuses
+                // it with the same text (`ensure_paddle_ocr_full`).
+                if ms_sysprobe::ai_models::canonical_paddle_language_key(&options.paddle_lang).is_none() {
+                    ui.colored_label(ms_theme::status::ERROR, tf!("ai_models.unknown_paddle_language_error", key = options.paddle_lang));
+                }
                 actions.options_changed |= draw_detect_mask_checkbox(ui, &mut options.paddle_detect_mask);
             }
             OcrEngine::EasyOcr => {
@@ -1081,44 +1086,22 @@ fn selected_manga_model_label(options: &OcrPanelOptions) -> String {
     }
 }
 
+/// Spells the selected PaddleOCR language the canonical way when it is a known key or a legacy
+/// alias (the one alias table, `ms_sysprobe::ai_models::canonical_paddle_language_key`). Any
+/// other value is KEPT unchanged: it is shown as unknown and the run refuses it, it never turns
+/// into another model. A known key outside the shown short list stays selected as well.
 fn normalize_selected_paddle_lang(options: &mut OcrPanelOptions) {
-    let langs = paddle_language_options(options.paddle_show_full_langs);
-    if langs.is_empty() {
-        return;
+    if let Some(canonical) = ms_sysprobe::ai_models::canonical_paddle_language_key(&options.paddle_lang)
+        && options.paddle_lang != canonical
+    {
+        options.paddle_lang = canonical.to_string();
     }
-    let normalized = match options.paddle_lang.trim().to_ascii_lowercase().as_str() {
-        "japan_v5" | "chinese_cht_v5" => "chinese_v5".to_string(),
-        "cyrillic_v3" => "eslav_v5".to_string(),
-        "devanagari_v3" => "hindi_v3".to_string(),
-        "korean" | "ko" => "korean_v5".to_string(),
-        "ch" | "japan" => "chinese_v5".to_string(),
-        "en" => "english_v5".to_string(),
-        "latin" => "latin_v5".to_string(),
-        "eslav" => "eslav_v5".to_string(),
-        "thai" => "thai_v5".to_string(),
-        "greek" => "greek_v5".to_string(),
-        "arabic" => "arabic_v3".to_string(),
-        "hindi" => "hindi_v3".to_string(),
-        "telugu" => "telugu_v3".to_string(),
-        "tamil" => "tamil_v3".to_string(),
-        other => other.to_string(),
-    };
-    if langs.iter().any(|(code, _)| *code == normalized.as_str()) {
-        options.paddle_lang = normalized;
-        return;
-    }
-    if langs.iter().any(|(code, _)| *code == "korean_v5") {
-        options.paddle_lang = "korean_v5".to_string();
-        return;
-    }
-    options.paddle_lang = langs[0].0.to_string();
 }
 
-fn selected_paddle_language_label(
-    options: &OcrPanelOptions,
-    langs: &[(&'static str, &'static str)],
-) -> String {
-    langs
+/// Caption of the PaddleOCR picker: the selected language's title from the FULL list (the
+/// selection may lie outside the shown short list), or the raw value when it is unknown.
+fn selected_paddle_language_label(options: &OcrPanelOptions) -> String {
+    PADDLEOCR_FULL_LANGUAGES
         .iter()
         .find(|(code, _)| *code == options.paddle_lang.as_str())
         .map(|(code, title)| format!("{} ({code})", lang_label(title)))
@@ -1266,8 +1249,23 @@ fn parse_lang_codes(raw: &str) -> Vec<String> {
 mod tests {
     use super::{
         AiRequirement, OcrEngine, OcrPanelOptions, PaddleVlVariant, engine_button_requirement, engine_marker,
-        paddle_vl_variant_label, parse_replacement_targets, selected_mode_requirement,
+        normalize_selected_paddle_lang, paddle_vl_variant_label, parse_replacement_targets, selected_mode_requirement,
     };
+
+    /// A known key or legacy alias is spelled canonically, whichever list is shown; anything
+    /// else is kept as it is, never replaced by another language.
+    #[test]
+    fn paddle_selection_is_canonicalized_or_kept_never_replaced() {
+        let mut options = OcrPanelOptions::default();
+        for (stored, expected) in [("cyrillic_v3", "eslav_v5"), (" Korean ", "korean_v5"), ("telugu_v3", "telugu_v3"), ("klingon_v9", "klingon_v9"), ("", "")] {
+            for show_full in [false, true] {
+                options.paddle_lang = stored.to_string();
+                options.paddle_show_full_langs = show_full;
+                normalize_selected_paddle_lang(&mut options);
+                assert_eq!(options.paddle_lang, expected, "{stored:?} show_full={show_full}");
+            }
+        }
+    }
     use crate::ocr::default_ai_api_ocr_instruction;
 
     /// An untouched default instruction (the initial one, or the legacy Korean text older

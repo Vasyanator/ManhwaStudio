@@ -9,7 +9,7 @@ thread. The catalogue of which widget to pick for what is `egui-docs/04-widgets.
 ## Crate boundary
 - `ms-widgets` knows NOTHING about the project domain. It may depend on `ms-config`, `ms-log`,
   `ms-i18n`, `ms-text-util`, `ms-sysprobe`, `ms-gifs`, `ms-thread`, `ms-theme`, `ms-docstore`,
-  `ms-atomic-file`, `ms-fonts` and `ms-download` (the last two native-only) and `ms-sdcpp`
+  `ms-atomic-file`, `ms-platform` (`hf_access_hint` opens pages through `shell_open`), `ms-fonts` and `ms-download` (the last two native-only) and `ms-sdcpp`
   (desktop only, not wasm, not Android: `AiButton`'s sd.cpp readiness). It may NOT depend on `ms-project`, `ms-models`,
   `ms-canvas`, `ms-input` or anything in `src/` — they depend on IT.
 - The root package re-exports the crate as `crate::widgets` and the leaves `crate::ui_fonts`,
@@ -61,7 +61,9 @@ Each file's header carries its full contract; one line each here.
 - `editable_combo_box.rs` — free text plus predefined values.
 - `spellchecked_line.rs` — `SpellcheckedTextEdit` (`multiline` / `singleline`) with background
   Hunspell-compatible checking following the TYPESETTING language, dictionary download through
-  `ms_download`, project word list through `ms_docstore`.
+  `ms_download` (each `.aff` / `.dic` pinned to an upstream commit with size + sha256 in
+  `dictionary_spec`; a mismatching body is never published), project word list through
+  `ms_docstore`.
 - `text_edit_plus.rs` — multiline editor with per-range text colour and ordered highlights.
 - `seed_spin_box.rs` — seed input with random generation.
 - `byte_cap_edit.rs` — `ByteCapEdit`, an optional byte cap in GiB on a 0.5 GiB grid (large-model
@@ -85,7 +87,8 @@ Each file's header carries its full contract; one line each here.
   action button.
 - `hover_card.rs` — `show_hover_card`: tooltip-like content that survives the wheel and pointer
   travel, for content a tooltip cannot hold.
-- `hf_access_hint.rs` — gated Hugging Face access walkthrough; owner of the HF page URLs.
+- `hf_access_hint.rs` — gated Hugging Face access walkthrough; owner of the HF page URLs, opened
+  through `ms_platform::shell_open` (a failed open is logged and shown in the tooltip).
 - `warning_mark.rs` — painted warning triangle with hover text.
 - `marquee.rs` — paint-only marquee for an overflowing single-line galley.
 - `bubble_status.rs` — paints bubble status borders; the rule model is `ms_config::bubble_status`.

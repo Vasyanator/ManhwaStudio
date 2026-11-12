@@ -3,7 +3,7 @@ File: crates/ms-installer/src/python_deps/env_job.rs
 
 Purpose:
 The process-wide slot that admits at most ONE job modifying the program's Python environment
-at a time (the dependencies tab's repair, the Torch upgrade).
+at a time (the dependencies tab's repair, the Torch upgrade, a running Python console session).
 
 Main responsibilities:
 - `EnvJobSlot`: a non-blocking, GUI-safe try-acquire of the slot, and a read of who holds it;
@@ -27,6 +27,9 @@ pub enum EnvJobKind {
     DependencyRepair,
     /// The launcher's Torch upgrade (`torch::run_torch_upgrade_worker`).
     TorchUpgrade,
+    /// The launcher's Python environment console, for the whole time its shell runs: any command
+    /// typed there may change the environment.
+    PythonConsole,
 }
 
 /// The slot is held by another job; `running` names it so the caller can tell the user.

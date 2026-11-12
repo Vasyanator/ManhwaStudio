@@ -20,11 +20,15 @@ Key functions:
 - CanvasView::apply_canvas_snapshot()
 - CanvasView::canvas_snapshot() (pub: delegates to `shared_settings_from_state`)
 - CanvasView::publish_canvas_settings()
-- save_canvas_settings_to_project_file()
-- save_canvas_settings_to_user_file()
+- save_newest_canvas_settings_to_{project,user}_file() + newest_shared_canvas_settings(): the
+  only writers, ordered; every shared-canvas-settings saver uses them (lock-order contract on the
+  declaration)
 
 Notes:
-- Actual filesystem writes are executed by the background saver worker from `workers.rs`.
+- Actual filesystem writes are executed by the background saver worker from `workers.rs`. Each
+  canvas has its own saver; with a bound `BubblesModel` every write stores the model's newest
+  shared snapshot read under the document lock (`save_newest_canvas_settings_to_*`), so savers of
+  different canvases never leave an older snapshot on disk.
 - The title `settings.json` is written ONLY through `ms_docstore::update` (serialized,
   atomic, malformed file never overwritten); this module edits only its own keys there. The
   project writer stores the whole per-title layout plus `canvas.layout_per_title` (the per-title
@@ -62,13 +66,14 @@ use super::{
     OnTopFocusMode, TranslationStatusDisplay,
 };
 use ms_config as config;
-use ms_models::bubbles_model::SharedCanvasSettings;
+use ms_models::bubbles_model::{BubblesModel, SharedCanvasSettings};
 use ms_project::canvas_layout::LAYOUT_PER_TITLE_KEY;
 use ms_project::{CanvasLayout, CanvasSettings, ProjectData};
 use ms_docstore::{DocKind, DocRef, WriteOptions};
 use ms_log::runtime_log;
 use serde_json::{Map, Value};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use ms_thread::JoinHandle;
 
@@ -282,6 +287,7 @@ impl CanvasView {
             project_settings_file: project_settings_file.to_path_buf(),
             user_settings_file: config::user_config_path(),
             snapshot,
+            bubbles_model: self.bubble_runtime.bubbles_model.clone(),
         };
         if self
             .settings_runtime
@@ -297,21 +303,33 @@ impl CanvasView {
     }
 }
 
-/// Persists the project-scoped canvas subset into the title's `settings.json` through the
-/// serialized `ms_docstore::update` read-modify-write.
+/// Persists the project-scoped canvas subset of the snapshot `newest` returns into the title's
+/// `settings.json` through the serialized `ms_docstore::update` read-modify-write, calling
+/// `newest` INSIDE it, i.e. while the `settings.json` lock is held.
 ///
 /// The mutator edits ONLY the keys this writer owns (`canvas.*` fields of the snapshot including
 /// the whole layout and the per-title marker, `composition.method`, the four top-level legacy
 /// bubble/focus mirrors and the listed retired-key removals); every other section and key
-/// (`OCR`, `composition.limit`, `canvas.project_custom_spellcheck_words`, ...) is kept as found, and the document
-/// lock serializes this writer against the other `settings.json` writers.
+/// (`OCR`, `composition.limit`, `canvas.project_custom_spellcheck_words`, ...) is kept as found.
+///
+/// Ordering: every saver of shared canvas settings (each `CanvasView`'s, the studio Settings pane's) passes
+/// [`newest_shared_canvas_settings`] over the session's `BubblesModel`: the document lock
+/// serializes the writers, so a writer that runs later reads a snapshot at least as new and the
+/// file always ends with the newest published state, whichever saver thread runs last. A producer
+/// must publish into the model BEFORE queueing its save, or its edit may not be in what is read.
+/// `newest` is not called when the existing file is malformed.
+///
+/// Lock order (a contract for the whole program): the docstore lock of the file, then the
+/// `BubblesModel` mutex held for one snapshot copy only. Nobody may hold a `BubblesModel` lock
+/// while writing `settings.json` or `user_config` (directly or through a call), or the two
+/// orders deadlock.
 ///
 /// # Errors
 /// Returns a technical message when the existing file is malformed or its root is not an
 /// object (the file is left untouched), or when the atomic write fails.
-pub fn save_canvas_settings_to_project_file(
+pub fn save_newest_canvas_settings_to_project_file(
     settings_file: &Path,
-    snapshot: &SharedCanvasSettings,
+    newest: impl FnOnce() -> SharedCanvasSettings,
 ) -> Result<(), String> {
     let doc = DocRef::new(settings_file, DocKind::ProjectSettings);
     // Default options = the historical layout (2-space pretty, no trailing newline, parent
@@ -323,7 +341,7 @@ pub fn save_canvas_settings_to_project_file(
                 settings_file.display()
             ));
         };
-        apply_project_canvas_snapshot(root_obj, snapshot);
+        apply_project_canvas_snapshot(root_obj, &newest());
         Ok(())
     })
     .map_err(|err| format!("failed to save project canvas settings file '{}': {err}", settings_file.display()))
@@ -422,16 +440,22 @@ fn apply_project_canvas_snapshot(root_obj: &mut Map<String, Value>, snapshot: &S
 }
 
 /// Persists the cross-title canvas preferences (`bubble_status_rules`, `cache_pages`,
-/// `translation_status_display`, `hint_show_outside_default`) into `user_config` `Canvas` through
-/// the serialized user-config RMW boundary. Nothing of the per-title layout or the per-title
+/// `translation_status_display`, `hint_show_outside_default`) of the snapshot `newest` returns
+/// into `user_config` `Canvas` through the serialized user-config RMW boundary, calling `newest`
+/// while the `user_config` lock is held. Nothing of the per-title layout or the per-title
 /// spellcheck toggles is written there (older builds did; those keys are left as found).
 ///
-/// The process-wide lock is acquired inside [`config::update_user_config_file`] and
-/// remains held from the initial read through the full-file write, preventing a stale
-/// canvas snapshot from erasing a concurrently persisted ORT crash-guard marker.
-pub fn save_canvas_settings_to_user_file(
+/// The process-wide lock is acquired inside [`config::update_user_config_file`] and remains held
+/// from the initial read through the full-file write, preventing a stale canvas snapshot from
+/// erasing a concurrently persisted ORT crash-guard marker. Ordering and lock order exactly as
+/// [`save_newest_canvas_settings_to_project_file`] (`user_config` lock, then `BubblesModel` for one
+/// copy only).
+///
+/// # Errors
+/// Returns a technical message when the existing document is malformed or the write fails.
+pub fn save_newest_canvas_settings_to_user_file(
     user_settings_file: &Path,
-    snapshot: &SharedCanvasSettings,
+    newest: impl FnOnce() -> SharedCanvasSettings,
 ) -> Result<(), String> {
     config::update_user_config_file(user_settings_file, |root| {
         let Some(root_obj) = root.as_object_mut() else {
@@ -440,6 +464,7 @@ pub fn save_canvas_settings_to_user_file(
                 user_settings_file.display()
             ));
         };
+        let snapshot = newest();
         let mut canvas_obj = root_obj
             .get("Canvas")
             .and_then(Value::as_object)
@@ -463,6 +488,27 @@ pub fn save_canvas_settings_to_user_file(
         Ok(())
     })
     .map_err(|err| err.to_string())
+}
+
+/// The shared canvas settings a save stores: `model`'s current snapshot when one is bound and its
+/// lock is healthy, else `fallback` (the snapshot the producer published; a poisoned lock is
+/// logged with `target_file`). Meant as the `newest` reader of the `save_newest_canvas_settings_to_*`
+/// writers; it holds the model lock only for the copy.
+#[must_use]
+pub fn newest_shared_canvas_settings(model: Option<&Mutex<BubblesModel>>, fallback: &SharedCanvasSettings, target_file: &Path) -> SharedCanvasSettings {
+    let Some(model) = model else {
+        return fallback.clone();
+    };
+    match model.lock() {
+        Ok(locked) => locked.canvas_snapshot(),
+        Err(_) => {
+            runtime_log::log_warn(format!(
+                "[canvas::settings] failed to lock BubblesModel for the newest canvas settings; writing the queued snapshot; path={}",
+                target_file.display()
+            ));
+            fallback.clone()
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -699,7 +745,7 @@ mod tests {
         let path = dir.path().join("settings.json");
         let seed = r#"{"OCR":{"engine":"paddle"},"canvas":{"project_custom_spellcheck_words":"a\nb","scale_bubbles":true}}"#;
         std::fs::write(&path, seed).map_err(|err| err.to_string())?;
-        save_canvas_settings_to_project_file(&path, &SharedCanvasSettings::default())?;
+        save_newest_canvas_settings_to_project_file(&path, SharedCanvasSettings::default)?;
         let raw = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
         let root: Value = serde_json::from_str(&raw).map_err(|err| err.to_string())?;
         assert_eq!(root["OCR"]["engine"], "paddle");
@@ -733,7 +779,7 @@ mod tests {
         let seed = r#"{"composition":{"method":"height","limit":900,"preset":{"user":"mine"}}}"#;
         std::fs::write(&path, seed).map_err(|err| err.to_string())?;
         let snapshot = SharedCanvasSettings { bubble_order_mode: ms_project::BubbleOrderMode::Order, ..SharedCanvasSettings::default() };
-        save_canvas_settings_to_project_file(&path, &snapshot)?;
+        save_newest_canvas_settings_to_project_file(&path, move || snapshot)?;
         let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
         assert_eq!(written["composition"], serde_json::json!({"method": "order", "limit": 900, "preset": {"user": "mine"}}));
         assert!(written["canvas"].as_object().is_some_and(|canvas| !canvas.contains_key("method")));
@@ -766,7 +812,7 @@ mod tests {
         }
         root.insert("canvas".to_string(), Value::Object(canvas));
         std::fs::write(&path, Value::Object(root).to_string()).map_err(|err| err.to_string())?;
-        save_canvas_settings_to_project_file(&path, &SharedCanvasSettings::default())?;
+        save_newest_canvas_settings_to_project_file(&path, SharedCanvasSettings::default)?;
         let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
         let mut expected_canvas: Vec<String> = ["layout_per_title", "bubble_type", "show_bubbles", "show_bubble_status", "bubble_opacity", "side_margin_px", "tabs_autosync_enabled", "auto_insert_last_character", "spellcheck_original", "spellcheck_translation", "cache_pages", "translation_status_display", "hint_show_outside_default", "foreign_canvas"].iter().chain(CanvasLayout::JSON_KEYS.iter()).map(|key| (*key).to_string()).collect();
         expected_canvas.sort();
@@ -785,7 +831,7 @@ mod tests {
         let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
         let path = dir.path().join("user_config.json");
         std::fs::write(&path, r#"{"General":{"x":1},"Canvas":{"foreign_canvas":1,"aside_min_width_px":600}}"#).map_err(|err| err.to_string())?;
-        save_canvas_settings_to_user_file(&path, &SharedCanvasSettings::default())?;
+        save_newest_canvas_settings_to_user_file(&path, SharedCanvasSettings::default)?;
         let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
         let mut expected: Vec<String> = ["bubble_status_rules", "cache_pages", "translation_status_display", "hint_show_outside_default", "foreign_canvas", "aside_min_width_px"].iter().map(|key| (*key).to_string()).collect();
         expected.sort();
@@ -817,7 +863,7 @@ mod tests {
         let path = dir.path().join("settings.json");
         for seed in ["{ not json", "[1, 2]"] {
             std::fs::write(&path, seed).map_err(|err| err.to_string())?;
-            assert!(save_canvas_settings_to_project_file(&path, &SharedCanvasSettings::default()).is_err());
+            assert!(save_newest_canvas_settings_to_project_file(&path, SharedCanvasSettings::default).is_err());
             assert_eq!(std::fs::read_to_string(&path).map_err(|err| err.to_string())?, seed);
         }
         Ok(())

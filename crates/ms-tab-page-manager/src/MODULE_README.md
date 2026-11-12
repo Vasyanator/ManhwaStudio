@@ -40,7 +40,10 @@ draw(ctx, ui, project, page_infos, textures, op_in_progress) -> Vec<PageManagerA
   bubble counts by `BubblesModel::revision`, clean-overlay presence by
   `CleanOverlaysModel::revision` (`is_overlay_virtual_absent`), layer counts by
   `LayerDoc::version` for resident pages plus a worker-side `layers.json` scan
-  (unsaved manifest overrides saved) for everything else.
+  (unsaved manifest overrides saved) for everything else. Both counts include
+  transformation layers (`resident_layer_counts`: every doc node; the scan: `tree`
+  plus the schema v5 `surfaces` side table), so a page's count does not change when
+  it becomes resident.
 - All disk work runs on the worker thread in `thumbs.rs`: thumbnail decode +
   downscale (long side 192 px), page previews for the stitch window (long side
   ~1024 px) and for the split and crop windows (~2048 px, because one page must

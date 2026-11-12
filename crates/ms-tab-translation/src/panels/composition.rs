@@ -31,6 +31,9 @@ Key structures:
 Key functions:
 - compose_translation_text(): entry point, dispatches to `compose_plain` / `compose_minijinja`
 - compose_plain(): filter + sort + format, then `emit_composition_items`
+- compose_minijinja(): filter by class + the same sort, then the user's template over
+  `template_bubble_value` objects (the template variable contract; help text
+  `translation.composition.template_variables_help`)
 - classify_hint_bindings(): one backward scan resolving every hint's attachment
 - emit_composition_items(): pure emission pass — limit, character merging, hint attachment
 - write_export(): worker half of an export (write the whole file, then commit the target)
@@ -41,7 +44,8 @@ unit-tested without a `ProjectData`. Composition of an input containing no hints
 byte-identical to the pre-hint composer.
 */
 
-use ms_project::bubble_order::compare_bubbles;
+use ms_canvas::{ImageTextArea, parse_image_text_areas};
+use ms_project::bubble_order::{bubble_order_value, compare_bubbles};
 use ms_project::{Bubble, BubbleOrderMode, ProjectData};
 use crate::panels::composition_presets::CompositionPresets;
 use crate::panels::bubbles::{
@@ -92,7 +96,7 @@ const VARS_ROWS: usize = 6;
 /// Runtime (not `const`) because `t!` is not const; resolves the active catalog value.
 #[must_use]
 fn vars_info_text() -> &'static str {
-    t!("translation.composition.variables_help")
+    t!("translation.composition.template_variables_help")
 }
 
 /// The localized name of a bubble order, shown next to the panel's toggle.
@@ -552,15 +556,15 @@ pub fn draw_composition_panel(
     actions
 }
 
-/// The composed text of `project`. `order_mode` is the canvas' bubble order; the MiniJinja path
-/// hands the template the bubbles unsorted and does not read it.
+/// The composed text of `project`. `order_mode` is the canvas' bubble order; both paths emit the
+/// bubbles in it (the MiniJinja template receives them already sorted).
 pub fn compose_translation_text(
     project: &ProjectData,
     options: &CompositionPanelOptions,
     order_mode: BubbleOrderMode,
 ) -> String {
     if options.jinja2_enabled {
-        return compose_minijinja(project, options);
+        return compose_minijinja(project, options, order_mode);
     }
     compose_plain(project, options, order_mode)
 }
@@ -1496,7 +1500,10 @@ fn normalize_composition_text(raw: &str, nl_replace: Option<&str>) -> Option<Str
     }
 }
 
-fn compose_minijinja(project: &ProjectData, options: &CompositionPanelOptions) -> String {
+/// Renders the user's MiniJinja template over `bubbles`: the bubbles each class option admits,
+/// sorted by `order_mode` with the one reading-order comparator (stable, like the plain path), each
+/// one exposed as [`template_bubble_value`]. A template error renders as the localized error text.
+fn compose_minijinja(project: &ProjectData, options: &CompositionPanelOptions, order_mode: BubbleOrderMode) -> String {
     if options.jinja2_template.trim().is_empty() {
         return empty_template_text().to_string();
     }
@@ -1511,11 +1518,11 @@ fn compose_minijinja(project: &ProjectData, options: &CompositionPanelOptions) -
         Err(err) => return tf!("translation.composition.minijinja_error", err = err),
     };
 
-    let bubbles = project
+    let mut admitted = project
         .bubbles
         .iter()
-        // The template path has no ordering, limit or merging to integrate with: a class is
-        // simply included or excluded by its own option.
+        // The template path has no limit or merging to integrate with: a class is simply included
+        // or excluded by its own option, and every other filter is the template's own business.
         .filter(|bubble| {
             if is_image_bubble(bubble) {
                 return options.include_image_bubbles;
@@ -1525,12 +1532,84 @@ fn compose_minijinja(project: &ProjectData, options: &CompositionPanelOptions) -
             }
             true
         })
-        .map(|bubble| serde_json::to_value(bubble).unwrap_or(Value::Null))
         .collect::<Vec<_>>();
+    // Stable sort: equal keys keep the document order, exactly as `compose_plain` sorts.
+    admitted.sort_by(|a, b| compare_bubbles(order_mode, a, b));
+    let bubbles = admitted.into_iter().map(template_bubble_value).collect::<Vec<_>>();
 
     template
         .render(context! { bubbles => bubbles })
         .unwrap_or_else(|err| tf!("translation.composition.minijinja_error", err = err))
+}
+
+/// The `bubble` object a template sees: every stored `extra` key under its own name (so a key
+/// this function does not know yet still reaches templates as written), overlaid by the named
+/// fields at their EFFECTIVE values — the wire fields, the defaults the panels apply to an absent
+/// key (`is_known_character` true, `bubble_order` 0, strings empty, an unknown `bubble_class` reads
+/// as `text`), and the derived `page_number`, `character_label` and `areas`. The names are a user
+/// contract (saved templates use them): only ever added, never renamed or removed; the test list
+/// `TEMPLATE_BUBBLE_FIELDS` and the help text `translation.composition.template_variables_help`
+/// must name exactly the same set (guarded by a test).
+fn template_bubble_value(bubble: &Bubble) -> Value {
+    let mut obj = bubble.extra.clone();
+    let class = if is_image_bubble(bubble) {
+        "image"
+    } else if is_hint_bubble(bubble) {
+        "hint"
+    } else {
+        "text"
+    };
+    let mut set = |key: &str, value: Value| {
+        obj.insert(key.to_string(), value);
+    };
+    set("id", Value::from(bubble.id));
+    set("img_idx", Value::from(bubble.img_idx));
+    set("page_number", Value::from(bubble.img_idx.saturating_add(1)));
+    set("img_u", template_float(bubble.img_u));
+    set("img_v", template_float(bubble.img_v));
+    set("side", Value::from(bubble.side.clone().unwrap_or_default()));
+    set("bubble_class", Value::from(class));
+    set("bubble_type", Value::from(bubble.bubble_type.clone().unwrap_or_default()));
+    set("text", Value::from(bubble.text.clone()));
+    set("original_text", Value::from(bubble.original_text.clone()));
+    set("translation_status", Value::from(bubble_extra_string(&bubble.extra, "translation_status")));
+    set("is_known_character", Value::from(bubble_extra_bool(&bubble.extra, "is_known_character", true)));
+    set("character_name", Value::from(bubble_extra_string(&bubble.extra, "character_name")));
+    set("clarification", Value::from(bubble_extra_string(&bubble.extra, "clarification")));
+    set("character_label", Value::from(bubble_character_text(bubble)));
+    set("bubble_order", Value::from(bubble_order_value(bubble)));
+    set("description", Value::from(bubble_extra_string(&bubble.extra, "description")));
+    // One owner of the image text-area model: the canvas parser (area 0 mirrors the legacy
+    // `text` / `original_text` / `description`); it answers empty for every other class.
+    let areas = parse_image_text_areas(bubble).iter().enumerate().map(|(index, area)| template_area_value(index, area)).collect::<Vec<_>>();
+    set("areas", Value::Array(areas));
+    set("image_source_type", Value::from(bubble_extra_string(&bubble.extra, "image_source_type")));
+    set("image_path", Value::from(bubble_extra_string(&bubble.extra, "image_path")));
+    set("hint_show_outside_translation", Value::from(bubble_extra_bool(&bubble.extra, "hint_show_outside_translation", false)));
+    Value::Object(obj)
+}
+
+/// One entry of `bubble.areas`: the area's position in the bubble, its texts, its rect
+/// `[x1, y1, x2, y2]` and anchor `[u, v]` (page-normalized `0..1`).
+fn template_area_value(index: usize, area: &ImageTextArea) -> Value {
+    let rect = area.area_rect;
+    let coords = |values: &[f32]| Value::Array(values.iter().copied().map(template_float).collect());
+    let mut obj = Map::new();
+    obj.insert("index".to_string(), Value::from(index));
+    obj.insert("original".to_string(), Value::from(area.original.clone()));
+    obj.insert("translation".to_string(), Value::from(area.translation.clone()));
+    obj.insert("description".to_string(), Value::from(area.description.clone()));
+    obj.insert("rect".to_string(), coords(&[rect.p1.x, rect.p1.y, rect.p2.x, rect.p2.y]));
+    obj.insert("anchor".to_string(), coords(&[area.anchor.x, area.anchor.y]));
+    Value::Object(obj)
+}
+
+/// `value` as a template number with its shortest decimal form (`0.3`, not the widened
+/// `0.30000001192092896` a plain `f32 -> f64` conversion prints); a non-finite value is `null`.
+fn template_float(value: f32) -> Value {
+    // Invariant: Rust's `f32` Display output (including `NaN` / `inf`) is valid `f64` syntax, so the
+    // parse cannot fail; `Value::from` maps a non-finite result to `Null`.
+    format!("{value}").parse::<f64>().map_or(Value::Null, Value::from)
 }
 
 /// True when the bubble is an `ImageBubble` (`bubble_class == "image"`).
@@ -2029,6 +2108,7 @@ pub(crate) mod tests {
         BubbleOrderMode, CharacterNameFormat, CharacterNamePosition, ComposedItem, CompositionPanelOptions, CompositionSourceMode, EmitParams, compose_plain,
         ExportFormat, emit_composition_items, image_bubble_area_translations, is_hint_bubble,
         is_image_bubble, read_composition_options_json, write_composition_options_json, write_export,
+        compose_translation_text, template_bubble_value,
     };
     use ms_models::bubbles_model::{BubblesModel, SharedCanvasSettings};
     use ms_platform::file_dialog::SaveTarget;
@@ -2793,5 +2873,188 @@ pub(crate) mod tests {
         assert_eq!(read_back, CompositionPanelOptions::default().stored_form());
         // `method` stays in the tree for the canvas settings reader, which agrees on the default.
         assert_eq!(BubbleOrderMode::from_title_settings(&defaults), BubbleOrderMode::default());
+    }
+
+    /// Bubble fields a MiniJinja template reads as `bubble.<name>` at their effective value
+    /// (`template_bubble_value`). Users keep templates that use these names: only ever add.
+    const TEMPLATE_BUBBLE_FIELDS: &[&str] = &[
+        "id",
+        "img_idx",
+        "page_number",
+        "img_u",
+        "img_v",
+        "side",
+        "bubble_class",
+        "bubble_type",
+        "text",
+        "original_text",
+        "translation_status",
+        "is_known_character",
+        "character_name",
+        "clarification",
+        "character_label",
+        "bubble_order",
+        "description",
+        "areas",
+        "image_source_type",
+        "image_path",
+        "hint_show_outside_translation",
+    ];
+    /// Stored `extra` keys a template reads raw (absent when unset), listed in the help text too.
+    const TEMPLATE_RAW_BUBBLE_FIELDS: &[&str] = &["rect_coords", "crop_rect", "crop_page_idx", "text_areas"];
+    /// Fields of one `bubble.areas` entry.
+    const TEMPLATE_AREA_FIELDS: &[&str] = &["index", "original", "translation", "description", "rect", "anchor"];
+    /// The help-text key that documents the template variables.
+    const TEMPLATE_HELP_KEY: &str = "translation.composition.template_variables_help";
+
+    /// Options for the template path: `template` over every bubble class.
+    fn template_options(template: &str) -> CompositionPanelOptions {
+        CompositionPanelOptions {
+            jinja2_enabled: true,
+            jinja2_template: template.to_string(),
+            include_image_bubbles: true,
+            include_hint_bubbles: true,
+            ..CompositionPanelOptions::default()
+        }
+    }
+
+    /// Renders `template` with `bubble` bound to `b`, failing on any undefined value.
+    fn render_strict(template: &str, bubble: &Bubble) -> Result<String, minijinja::Error> {
+        let mut env = minijinja::Environment::new();
+        env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+        env.add_template("t", template)?;
+        env.get_template("t")?.render(minijinja::context! { b => template_bubble_value(bubble) })
+    }
+
+    /// An image bubble carrying every stored key the template exposes, with two text areas.
+    fn full_image_bubble() -> Bubble {
+        let mut extra = Map::new();
+        extra.insert("translation_status".to_string(), json!("translated"));
+        extra.insert("is_known_character".to_string(), json!(false));
+        extra.insert("character_name".to_string(), json!("Mira"));
+        extra.insert("clarification".to_string(), json!("whisper"));
+        extra.insert("bubble_order".to_string(), json!("3"));
+        extra.insert("description".to_string(), json!("sign"));
+        extra.insert("image_source_type".to_string(), json!("page_crop"));
+        extra.insert("image_path".to_string(), json!("image_bubbles/1.png"));
+        extra.insert("crop_page_idx".to_string(), json!(2));
+        extra.insert("crop_rect".to_string(), json!([0.1, 0.1, 0.9, 0.9]));
+        extra.insert("rect_coords".to_string(), json!({"p1": {"img_u": 0.1, "img_v": 0.1}, "p2": {"img_u": 0.9, "img_v": 0.9}}));
+        extra.insert("text_areas".to_string(), json!([
+            {"rect": [0.2, 0.2, 0.4, 0.4], "anchor": [0.3, 0.3]},
+            {"rect": [0.5, 0.5, 0.8, 0.8], "anchor": [0.6, 0.6], "original": "o1", "translation": "t1", "description": "d1"}
+        ]));
+        extra.insert("hint_show_outside_translation".to_string(), json!(false));
+        extra.insert("future_key".to_string(), json!("kept"));
+        Bubble {
+            id: 7,
+            img_idx: 2,
+            img_u: 0.25,
+            img_v: 0.5,
+            side: Some("left".to_string()),
+            bubble_class: Some("image".to_string()),
+            bubble_type: Some("aside".to_string()),
+            text: "t0".to_string(),
+            original_text: "o0".to_string(),
+            extra,
+        }
+    }
+
+    /// The template receives the bubbles in the canvas reading order the caller passes.
+    #[test]
+    fn minijinja_follows_the_selected_bubble_order() {
+        // Same page: bubble 1 is higher, bubble 2 has the lower line number.
+        let mut high = text_bubble(1, 0.2, "high", "");
+        high.extra.insert("bubble_order".to_string(), Value::from(2));
+        let mut low = text_bubble(2, 0.8, "low", "");
+        low.extra.insert("bubble_order".to_string(), Value::from(1));
+        let project = test_project(vec![low, high]);
+        let options = template_options("{% for b in bubbles %}{{ b.id }};{% endfor %}");
+        assert_eq!(compose_translation_text(&project, &options, BubbleOrderMode::Height), "1;2;");
+        assert_eq!(compose_translation_text(&project, &options, BubbleOrderMode::Order), "2;1;");
+    }
+
+    /// Every named field (effective and raw) and every area field is defined for a fully
+    /// populated image bubble, and the effective values are the ones the panels use.
+    #[test]
+    fn every_template_variable_renders() {
+        let bubble = full_image_bubble();
+        for field in TEMPLATE_BUBBLE_FIELDS.iter().chain(TEMPLATE_RAW_BUBBLE_FIELDS) {
+            let rendered = render_strict(&format!("{{{{ b.{field} }}}}"), &bubble);
+            assert!(rendered.is_ok(), "bubble.{field} must be defined: {rendered:?}");
+        }
+        for field in TEMPLATE_AREA_FIELDS {
+            let rendered = render_strict(&format!("{{% for a in b.areas %}}{{{{ a.{field} }}}};{{% endfor %}}"), &bubble);
+            assert!(rendered.is_ok(), "area.{field} must be defined: {rendered:?}");
+        }
+        let line = "{{ b.page_number }}|{{ b.bubble_order }}|{{ b.bubble_class }}|{{ b.is_known_character }}|{{ b.character_label }}|{{ b.future_key }}";
+        assert_eq!(render_strict(line, &bubble).expect("render"), "3|3|image|False|Mira|kept");
+        let areas = "{% for a in b.areas %}{{ a.index }}:{{ a.original }}>{{ a.translation }}({{ a.description }}){{ a.anchor[0] }};{% endfor %}";
+        assert_eq!(render_strict(areas, &bubble).expect("render"), "0:o0>t0(sign)0.3;1:o1>t1(d1)0.6;");
+    }
+
+    /// A bubble with no stored `extra` keys still defines every effective field, at the
+    /// documented defaults; an absent class reads as `text` and has no areas.
+    #[test]
+    fn absent_keys_read_as_their_documented_defaults() {
+        let mut bubble = text_bubble(1, 0.5, "orig", "");
+        bubble.bubble_class = None;
+        bubble.side = None;
+        bubble.bubble_type = None;
+        for field in TEMPLATE_BUBBLE_FIELDS {
+            let rendered = render_strict(&format!("{{{{ b.{field} }}}}"), &bubble);
+            assert!(rendered.is_ok(), "bubble.{field} must be defined: {rendered:?}");
+        }
+        let line = "[{{ b.side }}][{{ b.bubble_class }}][{{ b.bubble_type }}][{{ b.is_known_character }}][{{ b.bubble_order }}][{{ b.translation_status }}][{{ b.areas | length }}][{{ b.hint_show_outside_translation }}]";
+        assert_eq!(render_strict(line, &bubble).expect("render"), "[][text][][True][0][][0][False]");
+    }
+
+    /// A template written against the historical variable list keeps rendering the same values.
+    #[test]
+    fn a_template_using_the_old_names_still_renders() {
+        let mut bubble = text_bubble(4, 0.5, "orig", "tr");
+        bubble.img_idx = 1;
+        bubble.extra.insert("bubble_order".to_string(), Value::from(5));
+        bubble.extra.insert("translation_status".to_string(), json!("translated"));
+        bubble.extra.insert("is_known_character".to_string(), json!(true));
+        bubble.extra.insert("character_name".to_string(), json!("Ann"));
+        bubble.extra.insert("clarification".to_string(), json!("off"));
+        let template = "{% for bubble in bubbles %}{{ bubble.id }} | {{ bubble.img_idx }} | {{ bubble.img_u }} | {{ bubble.img_v }} | {{ bubble.side }} | {{ bubble.text }} | {{ bubble.original_text }} | {{ bubble.translation_status }} | {{ bubble.is_known_character }} | {{ bubble.character_name }} | {{ bubble.clarification }} | {{ bubble.bubble_order }} | {{ bubble.bubble_class }}\n{% endfor %}";
+        // Characterization: the historical context was the bubble's serde dump. MiniJinja prints a
+        // boolean Jinja2-style (`True`), so that is what saved templates have always produced.
+        let legacy = serde_json::to_value(&bubble).expect("bubble serializes");
+        let mut env = minijinja::Environment::new();
+        env.add_template("legacy", template).expect("template parses");
+        let legacy_output = env.get_template("legacy").expect("template").render(minijinja::context! { bubbles => vec![legacy] }).expect("legacy render");
+        let project = test_project(vec![bubble]);
+        let output = compose_translation_text(&project, &template_options(template), BubbleOrderMode::Height);
+        assert_eq!(output, legacy_output, "same output as the historical serde context");
+        assert_eq!(output, "4 | 1 | 0.5 | 0.5 | right | tr | orig | translated | True | Ann | off | 5 | text\n");
+    }
+
+    /// The help text of every reference locale lists exactly the exposed variables: one
+    /// `name - meaning` line each, none missing and none stale.
+    #[test]
+    fn the_variables_help_lists_exactly_the_exposed_variables() {
+        let expected: std::collections::BTreeSet<&str> = std::iter::once("bubbles")
+            .chain(TEMPLATE_BUBBLE_FIELDS.iter().copied())
+            .chain(TEMPLATE_RAW_BUBBLE_FIELDS.iter().copied())
+            .chain(TEMPLATE_AREA_FIELDS.iter().copied())
+            .collect();
+        for locale in ["en", "ru"] {
+            let source = ms_i18n::embedded_locales()
+                .iter()
+                .find(|(tag, _)| *tag == locale)
+                .map(|(_, source)| *source)
+                .expect("embedded locale");
+            let catalog: Value = serde_json::from_str(source).expect("locale json");
+            let help = catalog.get(TEMPLATE_HELP_KEY).and_then(Value::as_str).unwrap_or_else(|| panic!("{locale}: {TEMPLATE_HELP_KEY} missing"));
+            let listed: std::collections::BTreeSet<&str> = help
+                .lines()
+                .filter_map(|line| line.split_once(" - ").map(|(name, _)| name))
+                .filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+                .collect();
+            assert_eq!(listed, expected, "{locale}: help lists exactly the exposed variables");
+        }
     }
 }

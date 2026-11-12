@@ -21,6 +21,8 @@ Key structures:
 Notes:
 - No model auto-download is implemented here.
 - The selected provider is always used directly; initialization errors are surfaced.
+- Recognizer keys are canonical only (`normalize_model_key`); an unknown key raises
+  `UnknownPaddleModelKeyError` instead of falling back to a default model.
 """
 
 from __future__ import annotations
@@ -866,31 +868,34 @@ class PaddleOnnxRuntime:
         }
 
 
+class UnknownPaddleModelKeyError(ValueError):
+    """A PaddleOCR recognizer key outside `REC_MODEL_DIRS`.
+
+    Rust is the one owner of the key vocabulary and its legacy aliases
+    (`ms_sysprobe::ai_models::canonical_paddle_language_key`) and sends only
+    canonical keys, refusing an unknown one before the request. An unknown key
+    reaching the backend is therefore refused here too, naming it, and never
+    replaced by another model (`CLAUDE.md` §14). `key` is the value as received.
+    """
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(
+            f"Unknown PaddleOCR model key {key!r}; expected one of: {', '.join(sorted(REC_MODEL_DIRS))}."
+        )
+
+
 def normalize_model_key(raw: str) -> str:
+    """Return `raw` (trimmed, lowercased) when it is a key of `REC_MODEL_DIRS`.
+
+    Raises `UnknownPaddleModelKeyError` (logged) for anything else, the empty
+    string included; aliases are resolved by the Rust caller, not here.
+    """
     normalized = str(raw or "").strip().lower()
-    aliases = {
-        "japan_v5": "chinese_v5",
-        "chinese_cht_v5": "chinese_v5",
-        "cyrillic_v3": "eslav_v5",
-        "devanagari_v3": "hindi_v3",
-        "en": "english_v5",
-        "ko": "korean_v5",
-        "korean": "korean_v5",
-        "ch": "chinese_v5",
-        "japan": "chinese_v5",
-        "latin": "latin_v5",
-        "eslav": "eslav_v5",
-        "thai": "thai_v5",
-        "greek": "greek_v5",
-        "arabic": "arabic_v3",
-        "hindi": "hindi_v3",
-        "telugu": "telugu_v3",
-        "tamil": "tamil_v3",
-    }
-    normalized = aliases.get(normalized, normalized)
     if normalized in REC_MODEL_DIRS:
         return normalized
-    return DEFAULT_REC_MODEL_KEY
+    log.error("Refused unknown PaddleOCR model key: key=%r known=%s", raw, sorted(REC_MODEL_DIRS))
+    raise UnknownPaddleModelKeyError(str(raw))
 
 
 def resolve_provider_settings(

@@ -32,7 +32,7 @@ Key functions:
 Notes:
 - The layout is stored PER TITLE in the `canvas` object of its `settings.json` (keys
   `CanvasLayout::JSON_KEYS`), marked by `canvas.layout_per_title = true`, which the project canvas
-  writer (`ms-canvas` `save_canvas_settings_to_project_file`) sets with every save. A title without
+  writer (`ms-canvas` `save_newest_canvas_settings_to_project_file`) sets with every save. A title without
   the marker was last saved by an older build that kept six of the fields in the user config:
   `read_title_layout` reproduces what that build showed (see its declaration comment), and the
   first save of the new build writes everything plus the marker.

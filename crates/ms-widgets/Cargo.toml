@@ -32,15 +32,15 @@ ms-theme = { path = "../ms-theme" }
 # Owned-document access: `spellchecked_line.rs` reads/updates/probes the title
 # `settings.json` through it.
 ms-docstore = { path = "../ms-docstore" }
-# The one atomic-write owner: `spellchecked_line.rs` publishes a downloaded dictionary file
-# through `write_atomic`. A level-0 leaf (std + thiserror); compiles on every target.
-ms-atomic-file = { path = "../ms-atomic-file" }
 # `spellchecked_line.rs` picks its dictionary by the typesetting language
 # (`ms_text_util::language`); `hangul_keyboard.rs` uses `ms_text_util::hangul`.
 ms-text-util = { path = "../ms-text-util" }
 # `AiButton` gates itself on the process-global capability signals
 # (`ms_sysprobe::ai_backend_capabilities`: backend / torch / onnxruntime / the sd.cpp route).
 ms-sysprobe = { path = "../ms-sysprobe" }
+# `hf_access_hint.rs` opens its Hugging Face pages through `ms_platform::shell_open` (the one
+# owner of opening a URL). A GUI-free foundation crate: downward edge; compiles on every target.
+ms-platform = { path = "../ms-platform" }
 # `HelpHint` streams its animated WebP hints from the bundled asset crate.
 ms-gifs = { path = "../ms-gifs" }
 # Panel-dock layout snapshots and the spellcheck word lists are JSON documents.
@@ -69,9 +69,9 @@ ms-fonts = { path = "../ms-fonts" }
 # title-local override registers under. Native-only with `ms-fonts`: only the
 # desktop half of the module parses files from disk.
 ttf-parser = { workspace = true, default-features = true }
-# Download of a spellcheck dictionary pair (`spellchecked_line`, `fetch_small`: retry with
-# capped backoff, `Range` resume, timeouts, size cap). Native-only: there is no synchronous
-# HTTP client on wasm, where the download path returns an error.
+# Download of a spellcheck dictionary pair (`spellchecked_line`, `fetch_verified` against the
+# pinned size + sha256: retry with capped backoff, `Range` resume, timeouts, verified publish).
+# Native-only: there is no synchronous HTTP client on wasm, where the download path returns an error.
 ms-download = { path = "../ms-download" }
 
 # `AiButton`'s sd.cpp capability (`AiRequirement::Sdcpp` / `TorchOrSdcpp`): the process-global

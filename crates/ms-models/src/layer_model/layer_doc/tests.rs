@@ -3379,3 +3379,119 @@ fn a_failed_effects_only_save_still_redirties_the_rasters() {
     assert!(doc.node(0, "r").expect("raster").pixels_dirty, "its success settles no raster");
     assert!(!doc.latest_epoch.contains_key(&(0, SaveKind::Raster)), "but retires the epoch");
 }
+
+/// Adds a raster to page 0 of `dir` (its band Z is the next one above the existing bands).
+fn add_test_raster(dir: &std::path::Path, uid: &str) {
+    persist::add_page_raster(
+        dir,
+        None,
+        &persist::PageRasterSpec {
+            page_idx: 0,
+            uid,
+            name: uid,
+            visible: true,
+            opacity: 1.0,
+            transform: tf(50.0, 50.0, 1.0),
+            image: &img([2, 2], Color32::RED),
+        },
+    )
+    .unwrap();
+}
+
+/// Rewrites the stored `z` of page 0's tree node `uid` (legacy / older-build data shapes).
+fn set_tree_node_z(dir: &std::path::Path, uid: &str, z: u32) {
+    let path = dir.join("layers.json");
+    let mut manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let page = manifest["pages"].as_array_mut().unwrap().iter_mut().find(|p| p["img_idx"] == 0).expect("page 0 exists");
+    let node = page["tree"].as_array_mut().unwrap().iter_mut().find(|n| n["uid"] == uid).expect("node exists");
+    node["z"] = serde_json::json!(z);
+    fs::write(&path, serde_json::to_string(&manifest).unwrap()).unwrap();
+}
+
+/// Writes a legacy `text_info.json` with one page-0 text overlay `uid` (and its PNG).
+fn write_single_legacy_overlay(dir: &std::path::Path, uid: &str, layer_idx: u32) {
+    save_png(&dir.join(format!("{uid}.png")), 4, 3, [0, 255, 0, 255]);
+    let overlays = serde_json::json!([{
+        "uid": uid, "img_idx": 0, "overlay_type": "text", "file": format!("{uid}.png"),
+        "layer_idx": layer_idx, "img_x_px": 5.0, "img_y_px": 5.0, "rotation_deg": 0.0, "scale": 1.0,
+        "render_data": { "text": uid }
+    }]);
+    fs::write(dir.join("text_info.json"), serde_json::to_string(&overlays).unwrap()).unwrap();
+}
+
+/// Bottom-to-top uids of `items_uids` as `ordering::composite_plan` draws them over the page's ON-DISK
+/// bands. Texts are listed FIRST in the input so the plan's order comes from the rank, not from input
+/// order.
+fn disk_composite_order(dir: &std::path::Path, raster_uids: &[&str], text_uids: &[(&str, u32)]) -> Vec<String> {
+    use crate::layer_model::ordering::{CompositeItem, CompositeKey, composite_plan};
+    let bands = persist::load_page_bands(dir, None, 0);
+    let mut items: Vec<(String, CompositeItem<'_>)> = Vec::new();
+    for (uid, layer_idx) in text_uids {
+        let key = CompositeKey::Text { uid, layer_idx: *layer_idx };
+        items.push(((*uid).to_string(), CompositeItem { key, group_uid: None, visible: true, opacity: 1.0 }));
+    }
+    for uid in raster_uids {
+        let key = CompositeKey::Raster { uid };
+        items.push(((*uid).to_string(), CompositeItem { key, group_uid: None, visible: true, opacity: 1.0 }));
+    }
+    let plan_items: Vec<CompositeItem<'_>> = items.iter().map(|(_, item)| *item).collect();
+    composite_plan(&bands, &[], &plan_items).into_iter().map(|step| items[step.item].0.clone()).collect()
+}
+
+#[test]
+fn equal_z_raster_and_text_load_with_text_above_like_the_composite() {
+    // S-143: an older build could store a raster and a pinned text at the SAME band Z. The load
+    // re-rank must order them like `ordering::composite_rank` (text above raster), i.e. exactly as the
+    // disk-side composites (non-resident export, typing DiskCache) draw the same page.
+    let dir = temp_dir("equal_z_text_above");
+    add_test_raster(&dir, "r0");
+    add_legacy_text_ref_node(&dir, "t0", 0, 0, true, true, 1.0);
+    write_single_legacy_overlay(&dir, "t0", 0);
+    let bands = persist::load_page_bands(&dir, None, 0);
+    assert!(bands.iter().all(|b| b.z() == 0), "fixture: both bands share Z 0, got {bands:?}");
+
+    let mut doc = LayerDoc::new();
+    doc.ensure_page_loaded(0, &dir, None, None, &psz([100, 100])).unwrap();
+    let order: Vec<String> = doc.page(0).unwrap().nodes.iter().map(|n| n.uid.clone()).collect();
+    assert_eq!(order, vec!["r0".to_string(), "t0".to_string()], "text above the raster at equal Z");
+    let zs: Vec<u32> = doc.page(0).unwrap().nodes.iter().map(|n| n.z).collect();
+    assert_eq!(zs, vec![0, 1], "unique Z after the re-rank");
+    assert_eq!(order, disk_composite_order(&dir, &["r0"], &[("t0", 0)]), "doc order agrees with the composite over the disk bands");
+
+    // The first flush persists the composite order as unique band Z; a reload keeps it.
+    doc.flush_page(0, &dir, None).unwrap();
+    let mut doc2 = LayerDoc::new();
+    doc2.ensure_page_loaded(0, &dir, None, None, &psz([100, 100])).unwrap();
+    let order2: Vec<String> = doc2.page(0).unwrap().nodes.iter().map(|n| n.uid.clone()).collect();
+    assert_eq!(order2, order, "order stable across flush + reload");
+    assert_eq!(disk_composite_order(&dir, &["r0"], &[("t0", 0)]), order, "flushed disk bands draw the same order");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_text_without_band_ties_raster_at_past_the_top_z_and_loads_above() {
+    // A legacy overlay with no `layers.json` node and no text-group band takes the past-the-top Z
+    // (`bands.len()`, as `ordering::band_z` does). With non-contiguous legacy raster Z (r_top at 2 while
+    // only 2 bands exist) that collides with a raster; the text must load ABOVE it, as the composite draws.
+    let dir = temp_dir("legacy_no_band");
+    add_test_raster(&dir, "r_low");
+    add_test_raster(&dir, "r_top");
+    set_tree_node_z(&dir, "r_top", 2);
+    write_single_legacy_overlay(&dir, "t0", 3);
+    let bands = persist::load_page_bands(&dir, None, 0);
+    assert_eq!(bands.len(), 2, "fixture: only the two raster bands, the text has none");
+    assert_eq!(
+        crate::layer_model::ordering::band_z(&bands, crate::layer_model::ordering::CompositeKey::Text { uid: "t0", layer_idx: 3 }),
+        2,
+        "fixture: the text's past-the-top Z equals r_top's"
+    );
+
+    let mut doc = LayerDoc::new();
+    doc.ensure_page_loaded(0, &dir, None, None, &psz([100, 100])).unwrap();
+    let page = doc.page(0).unwrap();
+    let order: Vec<String> = page.nodes.iter().map(|n| n.uid.clone()).collect();
+    assert_eq!(order, vec!["r_low".to_string(), "r_top".to_string(), "t0".to_string()], "legacy text above the tied raster");
+    assert_eq!(page.nodes.iter().map(|n| n.z).collect::<Vec<_>>(), vec![0, 1, 2], "unique Z after the re-rank");
+    assert_eq!(order, disk_composite_order(&dir, &["r_low", "r_top"], &[("t0", 3)]), "doc order agrees with the composite over the disk bands");
+    let _ = fs::remove_dir_all(&dir);
+}
