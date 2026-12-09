@@ -41,10 +41,19 @@ fun cargoPackageDir(name: String, purpose: String): File {
     return File(manifestPath).parentFile
 }
 
-// The Kotlin half of `rustls-platform-verifier` ships as a local Maven repository INSIDE the
-// `rustls-platform-verifier-android` crate source, exactly as that crate's README prescribes.
-fun rustlsPlatformVerifierMavenDir(): File =
-    File(cargoPackageDir("rustls-platform-verifier-android", "the Android TLS verifier component"), "maven")
+// The Kotlin half of `rustls-platform-verifier` (Maven `org.rustls:rustls-platform-verifier`) is
+// served by the crate's GitHub Maven archive; its version must EQUAL the resolved
+// `rustls-platform-verifier-android` crate version (that crate exists only to carry it; since
+// 0.2.0 it no longer ships the AAR in its source). Published to `:app` as a Gradle extra.
+val rustlsPlatformVerifierVersion: String by lazy {
+    val versions = cargoPackages.filter { it["name"] == "rustls-platform-verifier-android" }.map { it["version"] as String }.distinct()
+    versions.singleOrNull()
+        ?: throw GradleException(
+            "cargo metadata lists ${versions.size} rustls-platform-verifier-android versions (expected exactly one); " +
+                "the Android TLS verifier component version cannot be chosen",
+        )
+}
+gradle.extra["rustlsPlatformVerifierVersion"] = rustlsPlatformVerifierVersion
 
 // The Kotlin half of winit's secondary windows (`rs.winit.android.SecondaryWindowActivity`) is a
 // Gradle library module INSIDE the winit fork's source (`android/winit-secondary-window`).
@@ -57,8 +66,8 @@ dependencyResolutionManagement {
         google()
         mavenCentral()
         maven {
-            url = uri(rustlsPlatformVerifierMavenDir())
-            metadataSources.artifact()
+            url = uri("https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/")
+            content { includeGroup("org.rustls") }
         }
     }
 }

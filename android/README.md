@@ -68,15 +68,17 @@ debug build installed must uninstall it before installing a release APK (differe
   never end up in the APK.
 - The winit / egui fork checkouts under `crates/` that the root `Cargo.toml` patches in.
 - Gradle itself is fetched by the wrapper (`gradlew`, pinned version + SHA-256); network access
-  is needed on the first build for Gradle, AGP, the AndroidX libraries and the ONNX Runtime AAR
-  (Maven Central; cached by Gradle afterwards).
+  is needed on the first build for Gradle, AGP, the AndroidX libraries, the ONNX Runtime AAR
+  (Maven Central) and the `rustls-platform-verifier` AAR (its GitHub Maven archive); all are
+  cached by Gradle afterwards.
 
 ## Layout
 
-- `settings.gradle.kts`: repositories, including the local Maven repository of
-  `rustls-platform-verifier` found through `cargo metadata` (the crate ships its Kotlin
-  component as an AAR inside its source), and the `:winit-secondary-window` module (see
-  "Secondary windows" below).
+- `settings.gradle.kts`: repositories, including the GitHub Maven archive of
+  `rustls-platform-verifier`'s Kotlin component (restricted to group `org.rustls`; its version
+  is the `rustls-platform-verifier-android` crate version from `cargo metadata`, handed to
+  `:app` as the Gradle extra `rustlsPlatformVerifierVersion`), and the `:winit-secondary-window`
+  module (see "Secondary windows" below).
 - `app/build.gradle.kts`: SDK levels, versions (from the root `Cargo.toml` version `X.Y.Z`:
   versionName = `N` for a release version `N.0.0` — N being the release's commit count — else
   `X.Y.Z`; versionCode = major * 10000 + minor * 100 + patch, minor and patch below 100), release

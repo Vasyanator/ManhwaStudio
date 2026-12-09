@@ -150,8 +150,9 @@ dependencies {
     implementation("androidx.games:games-activity:4.4.0")
     // GameActivity extends AppCompatActivity but its POM declares no dependencies.
     implementation("androidx.appcompat:appcompat:1.7.1")
-    // Kotlin component of rustls-platform-verifier (local Maven repo, see settings.gradle.kts).
-    implementation("rustls:rustls-platform-verifier:latest.release")
+    // Kotlin component of rustls-platform-verifier, pinned to the resolved crate version
+    // (repository and version: settings.gradle.kts).
+    implementation("org.rustls:rustls-platform-verifier:${gradle.extra["rustlsPlatformVerifierVersion"]}")
     // Kotlin half of winit's secondary windows (module in the winit fork, see settings.gradle.kts).
     implementation(project(":winit-secondary-window"))
     // The official ONNX Runtime for Android (CPU + XNNPACK EPs): its jni/arm64-v8a/
