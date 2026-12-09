@@ -72,6 +72,7 @@ execute_page_op(paths, pages, op)             recover_pending_page_op(project_di
   layers and stored angles (rules in its header).
 - `fs_exec.rs`: chapter scan, journal I/O, phase A/B execution, recovery, pixel work, durability
   helpers, integration + crash-recovery tests.
+- `page_decode.rs` (`pub`): the ONE decode entry for page-sized images (contract below).
 - `chapter_docs.rs` (`pub`): the chapter's two owned documents as `DocRef`s, docstore rule B.3
   (`chapter_doc_for_write`: a new document joins the chapter's format) and
   `chapter_doc_durability` (staging -> `Durability::None`, committed -> the caller's); used by
@@ -124,6 +125,23 @@ Deliberately NOT touched:
   emptied by hand, a bootstrap re-copy from a stale `cleaned/` restores the pre-op order.
 
 ## Contracts and invariants
+- **Page decode (`page_decode`).** Every reader of a page-sized image (source pages, clean
+  overlays, page-sized layer rasters, stitch sources) decodes through `open_page_image` (format
+  from the extension, like `image::open`), `decode_page_image` (format from the content, like
+  `image::load_from_memory`) or `page_decoder` (any `ImageReader` whose format the caller chose;
+  metadata such as ICC / EXIF orientation stays readable). The header is read first and checked
+  with `ms_raster::page_limits::check_page_size`; an oversized page is
+  `PageDecodeError::TooLarge(PageSizeError)` before any pixel allocation. The decode then runs
+  under `page_decode_limits()` (both sides `MAX_PAGE_SIDE_PX`, `max_alloc` =
+  `MAX_PAGE_PIXELS * 8`, RGBA16 at the largest page) instead of `image`'s 512 MiB default. A
+  zero-sized header is not refused here. The crate is i18n-free: callers turn `TooLarge` into
+  `project.page.decode_too_large_error` through `ms_project::page_too_large_message` and log
+  with their context. The owner's numbers are re-exported here for crates without `ms-raster`.
+- **Stitch bounds are the page limits.** `STITCH_MAX_SIDE_PX` / `STITCH_MAX_TOTAL_PX` are
+  aliases of `MAX_PAGE_SIDE_PX` / `MAX_PAGE_PIXELS` and the planner checks the canvas with
+  `check_page_size`, so a stitched page always reopens (pinned by
+  `stitch_canvas_bounds_match_the_page_decoder`). `BLANK_MAX_SIDE_PX` (20000, the blank-page
+  dialog bound) is stricter and asserted at compile time to stay within the side limit.
 - Worker-thread only (synchronous disk I/O and fsync). Callers quiesce every chapter writer
   (layer saver, bubble flush, overlay autosave) before `execute_page_op` and reload after.
 - Operations hit BOTH trees immediately; they are not staged and not undone by discarding.
@@ -166,6 +184,8 @@ Deliberately NOT touched:
   trash inside the chapter, so every rename stays on one volume.
 
 ## Editing map
+- Page size limits: `ms_raster::page_limits` (the owner); decoder limits and the header check:
+  `page_decode.rs`. Never add a second page bound here.
 - New op kind or index math: `plan/permutation.rs` (`permutation_for_op`) + `PageOpKind` in
   `lib.rs`. A new PIXEL-IDENTITY op also needs a `PageGeometry` variant (the compiler then
   demands every planner and remap site) and both `fs_exec::scan_chapter` switches.

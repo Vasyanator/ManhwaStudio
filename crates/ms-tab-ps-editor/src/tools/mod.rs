@@ -131,7 +131,7 @@ impl PsToolId {
 /// Inclusive dirty rectangle in the ACTIVE LAYER's own pixel coordinates.
 ///
 /// Tools report the region they modified so the tab can re-upload only the affected tiles. The
-/// space is layer-local, not page-local: a `TiledTexture` is sized to its layer's image and the
+/// space is layer-local, not page-local: a `LayerTiles` grid is sized to its layer's image and the
 /// undo diff is cut from that same buffer, so a transformed raster's rect must NOT be mapped into
 /// page pixels on the way here.
 #[derive(Debug, Clone, Copy)]

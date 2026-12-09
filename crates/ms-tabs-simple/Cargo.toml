@@ -21,7 +21,7 @@ edition = "2024"
 # The chapter/project domain model every one of the four tabs reads its paths from.
 ms-project = { path = "../ms-project" }
 # `WheelComboBox` for the character/term category pickers (`egui::ComboBox` is banned in
-# product UI).
+# product UI) and `tiled_image` for the wiki images and the character editor preview.
 ms-widgets = { path = "../ms-widgets" }
 # Semantic studio colours (status text, canvas chrome, scrim, checkerboard) — never
 # hand-typed here. A leaf over egui, so it adds no layering constraint.

@@ -127,7 +127,7 @@ pub fn postprocess_heatmap(heat: &ProbMap, source_size: [u32; 2]) -> Result<(Vec
 ///
 /// A level `k` stands for `k as f32 / 255.0`. Returns `None` for an empty map (the reference's
 /// mean is NaN there and no pixel passes any comparison) and for a map of more than `u32::MAX`
-/// values, which the pipeline never produces (the plan refuses maps above 100 M pixels).
+/// values, which the pipeline never produces (the plan refuses maps above `MAX_MASK_PIXELS`).
 #[must_use]
 pub fn dynamic_thresholds(heat: &[u8]) -> Option<Thresholds> {
     let n = u32::try_from(heat.len()).ok()?;
@@ -324,7 +324,7 @@ fn component_box(labels: &[u32], size: [u32; 2], label: u32, component: &Compone
         let last = values.iter().rposition(|&v| v != 0);
         if let (Some(first), Some(last)) = (first, last) {
             // Map coordinates are below 2^32 and in practice far below i32::MAX (the plan
-            // refuses maps above 100 M pixels); saturate rather than wrap.
+            // refuses maps above `MAX_MASK_PIXELS`); saturate rather than wrap.
             let y = i32::try_from(idx(sy) + row).unwrap_or(i32::MAX);
             extremes.push(Point::new(i32::try_from(idx(sx) + first).unwrap_or(i32::MAX), y));
             extremes.push(Point::new(i32::try_from(idx(sx) + last).unwrap_or(i32::MAX), y));

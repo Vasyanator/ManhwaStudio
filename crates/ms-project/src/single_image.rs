@@ -25,8 +25,8 @@ Key items:
 - `estimate_image_set` / `ImageSetEstimate` / `needs_size_confirmation`: header-only size
   estimate of a set and the soft-limit decision (thresholds in `ms_config::single_image`).
 - `open_image_set`: per file, in order, `decode_source` (format check against the
-  readable-types table -> ICC / EXIF orientation / animation probe -> decode with the default
-  `image::Limits` -> orientation baked in -> RGBA8) then `write_scratch_page` (`PixelDigest` of
+  readable-types table -> ICC / EXIF orientation / animation probe -> decode through
+  `ms_page_ops::page_decode::page_decoder` (page limits; oversized -> `TooLarge`) -> orientation baked in -> RGBA8) then `write_scratch_page` (`PixelDigest` of
   the written buffer, PNG `{i:03}.png`); a file failing `decode_source` is SKIPPED and listed,
   a `write_scratch_page` failure aborts the set. Then `comic_type = pages` seeded once, the
   regular `ProjectData::load`, the page list checked, `SessionKind::SingleImage` set.
@@ -56,6 +56,7 @@ use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
+use ms_page_ops::page_decode::{PageDecodeError, PageSizeError, page_decoder};
 use ms_config::single_image::{IMAGE_SET_CONFIRM_COUNT, IMAGE_SET_CONFIRM_DECODED_BYTES, INPUT_FILE_TYPES, SCRATCH_LOCK_FILE, SCRATCH_MARKER_FILE, input_extensions};
 use ms_log::runtime_log;
 use serde_json::Value;
@@ -77,7 +78,7 @@ const RESERVE_MAX_ATTEMPTS: u32 = 16;
 /// Process-wide counter that disambiguates session ids created within one clock tick.
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Failure of an image-set (single-image) operation. The first five variants describe ONE
+/// Failure of an image-set (single-image) operation. The first six variants describe ONE
 /// source file; inside [`open_image_set`] they make that file skipped, not the open fail.
 ///
 /// `Display` is the technical text for logs (paths, operation, OS error);
@@ -94,6 +95,9 @@ pub enum SingleImageError {
     /// The file has a readable type but could not be decoded (damaged, truncated, over the
     /// decoder memory limits).
     Decode { path: PathBuf, reason: String },
+    /// The header names a size outside the page limits (`ms_raster::page_limits`); refused
+    /// before any pixel allocation by `ms_page_ops::page_decode`.
+    TooLarge { path: PathBuf, size: PageSizeError },
     /// A filesystem operation failed. `op` is a short technical description.
     Io { op: &'static str, path: PathBuf, source: io::Error },
     /// The session lock file could not be created or locked.
@@ -120,6 +124,7 @@ impl SingleImageError {
                 tf!("project.single_image.unsupported_format_error", path = path.display(), types = types)
             }
             Self::Decode { path, .. } => tf!("project.single_image.decode_error", path = path.display()),
+            Self::TooLarge { path, size } => crate::page_too_large_message(path, *size),
             Self::Io { path, .. } => tf!("project.single_image.io_error", path = path.display()),
             Self::Lock { path, .. } => tf!("project.single_image.lock_error", path = path.display()),
             Self::ProjectLoad { .. } => t!("project.single_image.project_load_error").to_string(),
@@ -165,6 +170,7 @@ impl fmt::Display for SingleImageError {
                 write!(f, "unsupported single image format '{detected}': {}", path.display())
             }
             Self::Decode { path, reason } => write!(f, "failed to decode single image {}: {reason}", path.display()),
+            Self::TooLarge { path, size } => write!(f, "single image {} refused: {size}", path.display()),
             Self::Io { op, path, source } => write!(f, "single image I/O failed ({op}) at {}: {source}", path.display()),
             Self::Lock { path, reason } => write!(f, "single image scratch lock failed at {}: {reason}", path.display()),
             Self::ProjectLoad { reason } => write!(f, "single image scratch chapter failed to load: {reason}"),
@@ -182,6 +188,7 @@ impl std::error::Error for SingleImageError {
             | Self::NotAFile { .. }
             | Self::UnsupportedFormat { .. }
             | Self::Decode { .. }
+            | Self::TooLarge { .. }
             | Self::Lock { .. }
             | Self::ProjectLoad { .. }
             | Self::NothingOpened { .. }
@@ -614,7 +621,13 @@ fn decode_source(source: &Path) -> Result<DecodedSource, SingleImageError> {
     let reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), image_format);
 
     let decode_err = |err: image::ImageError| SingleImageError::Decode { path: source_path.clone(), reason: err.to_string() };
-    let mut decoder = reader.into_decoder().map_err(decode_err)?;
+    // The page decoder: header-first size check, then the page limits (not `image`'s 512 MiB
+    // default, which refuses tall webtoon pages the app otherwise accepts).
+    let mut decoder = page_decoder(reader).map_err(|err| match err {
+        PageDecodeError::TooLarge(size) => SingleImageError::TooLarge { path: source_path.clone(), size },
+        PageDecodeError::Image(err) => decode_err(err),
+        PageDecodeError::Io(err) => io_error("read source image header", &source_path, err),
+    })?;
     // ICC and orientation are metadata: an unreadable block is logged and the pixels still
     // open (without the profile / unrotated) rather than refusing the whole image.
     let icc_profile = decoder.icc_profile().unwrap_or_else(|err| {

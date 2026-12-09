@@ -28,6 +28,8 @@ Notes:
 - Overlay tiling and overlay-autosave PNG encoding are CPU-bound and run on the global rayon
   pool from inside these already-dedicated worker threads (no nested private pools). The parallel
   paths reproduce the exact tile layout / file set of their sequential references.
+- The overlay tile layout is `ms_widgets::tiled_image::TileGrid` at the side the request carries
+  (chosen by the GUI thread from the backend's `max_texture_side`); no tiling math lives here.
 - Overlay autosave schedule: with `spawn_overlay_autosave_thread(.., Some(gate))` a pass runs when
   the project's `AutosaveGate` epoch moves (checked on each <= 1 s control slice; the model's dirty
   set is the held state), else every 30 s.
@@ -38,7 +40,6 @@ Notes:
   structural page operations, the discard delete and teardown. Never block on it from the GUI.
 */
 
-use super::OVERLAY_TILE_SIDE;
 use super::helpers::rgba_from_overlay_tile;
 use super::settings::{newest_shared_canvas_settings, save_newest_canvas_settings_to_project_file, save_newest_canvas_settings_to_user_file};
 use super::types::{
@@ -48,6 +49,7 @@ use ms_models::autosave_gate::AutosaveGate;
 use ms_models::bubbles_model::SharedCanvasSettings;
 use ms_models::clean_overlays_model::{CleanOverlaysModel, OverlaySaveSnapshot};
 use ms_log::runtime_log;
+use ms_widgets::tiled_image::TileGrid;
 #[cfg(test)]
 use image::RgbaImage;
 use rayon::prelude::*;
@@ -71,7 +73,7 @@ pub(super) fn spawn_overlay_prepare_thread() -> (
             let Some(request) = msg else {
                 break;
             };
-            let tiles = build_overlay_prepared_tiles_parallel(request.image.as_ref());
+            let tiles = build_overlay_prepared_tiles_parallel(request.image.as_ref(), request.tile_side);
             let result = OverlayPrepareResult {
                 page_idx: request.page_idx,
                 job_id: request.job_id,
@@ -86,49 +88,36 @@ pub(super) fn spawn_overlay_prepare_thread() -> (
     (tx_req, rx_res, handle)
 }
 
-/// Tiles `image` into GPU-upload tiles, copying each tile's pixels in parallel via the global
-/// rayon pool.
+/// Tiles `image` into GPU-upload tiles of `tile_side` pixels, copying each tile's pixels in
+/// parallel via the global rayon pool.
 ///
-/// Produces the same tile collection a straightforward sequential builder would: an
-/// `OVERLAY_TILE_SIDE` grid walked in row-major order, with `tile_idx` matching position,
-/// `origin_px` / `size_px` covering each (possibly partial edge) tile, and byte-identical
+/// The layout is `TileGrid::new(image.size, tile_side)` (the one tiling owner,
+/// `ms_widgets::tiled_image`): row-major, `tile_idx` equal to the position and to the grid index,
+/// `origin_px` / `size_px` covering each (possibly shorter edge) tile, with byte-identical
 /// premultiplied RGBA produced by `rgba_from_overlay_tile`. The test module's inline sequential
 /// oracle (`parallel_tiling_matches_sequential_reference`) pins this equivalence. Tiles are
-/// independent: the grid covers disjoint
-/// rectangular sub-regions of the source, each tile reads its own (non-overlapping) source
-/// rectangle from the shared read-only `image` and writes only its own freshly allocated buffer,
-/// so the per-tile work has no shared mutable state. Returns an empty `Vec` for a zero-sized image.
-fn build_overlay_prepared_tiles_parallel(image: &egui::ColorImage) -> Vec<OverlayPreparedTile> {
-    let w = image.size[0];
-    let h = image.size[1];
-    if w == 0 || h == 0 {
-        return Vec::new();
-    }
-    // Build the tile grid sequentially first (cheap, no pixel copies). This reproduces the exact
-    // boundary math and row-major ordering of the sequential reference so consumers that index by
-    // `tile_idx` see an identical layout.
-    let mut grid: Vec<([usize; 2], [usize; 2])> = Vec::new();
-    let mut y = 0usize;
-    while y < h {
-        let mut x = 0usize;
-        while x < w {
-            let tw = (w - x).min(OVERLAY_TILE_SIDE);
-            let th = (h - y).min(OVERLAY_TILE_SIDE);
-            grid.push(([x, y], [tw, th]));
-            x += OVERLAY_TILE_SIDE;
+/// disjoint sub-regions read from the shared read-only `image`, each written into its own fresh
+/// buffer, so the per-tile work has no shared mutable state. Returns an empty `Vec` for a
+/// zero-sized image, and (logged) for a grid that cannot be built, which needs `tile_side == 0`
+/// or an image whose RGBA size overflows `usize` — neither reaches here from the runtime.
+fn build_overlay_prepared_tiles_parallel(image: &egui::ColorImage, tile_side: usize) -> Vec<OverlayPreparedTile> {
+    let grid = match TileGrid::new(image.size, tile_side) {
+        Ok(grid) => grid,
+        Err(err) => {
+            runtime_log::log_error(format!("[canvas::overlay] cannot tile a clean overlay; size={:?}; tile_side={tile_side}; error={err}", image.size));
+            return Vec::new();
         }
-        y += OVERLAY_TILE_SIDE;
-    }
-    // Copy each tile's pixels in parallel. `par_iter().enumerate()` preserves input order on
-    // `collect`, so the resulting `Vec` stays in the same row-major order and `tile_idx` matches
-    // the position, identical to the sequential builder.
-    grid.par_iter()
-        .enumerate()
-        .map(|(tile_idx, &(origin_px, size_px))| OverlayPreparedTile {
+    };
+    // Collect the rects first (cheap, no pixel copies), then copy pixels in parallel.
+    // `par_iter().collect()` preserves input order, so `tile_idx` keeps matching the position.
+    let rects: Vec<_> = grid.tiles().collect();
+    rects
+        .par_iter()
+        .map(|&(tile_idx, rect)| OverlayPreparedTile {
             tile_idx,
-            origin_px,
-            size_px,
-            rgba: rgba_from_overlay_tile(image, origin_px[0], origin_px[1], size_px[0], size_px[1]),
+            origin_px: [rect.x, rect.y],
+            size_px: [rect.width, rect.height],
+            rgba: rgba_from_overlay_tile(image, rect.x, rect.y, rect.width, rect.height),
         })
         .collect()
 }
@@ -561,6 +550,7 @@ fn persist_canvas_settings_request(request: &CanvasSettingsSaveRequest) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OVERLAY_TILE_SIDE;
     use crate::helpers::rgba_from_overlay_tile;
     use ms_models::clean_overlays_model::save_overlay_snapshots_to;
     use serde_json::Value;
@@ -644,7 +634,7 @@ mod tests {
         for [w, h] in cases {
             let image = make_test_overlay(w, h);
             let seq = sequential_overlay_tiles_reference(&image);
-            let par = build_overlay_prepared_tiles_parallel(&image);
+            let par = build_overlay_prepared_tiles_parallel(&image, OVERLAY_TILE_SIDE);
             assert_eq!(
                 seq.len(),
                 par.len(),
@@ -661,11 +651,29 @@ mod tests {
         }
     }
 
+    /// Characterization of the overlay grid: explicit tile lists for a one-pixel-wide page three
+    /// tiles tall and a page one pixel over a tile on both axes.
+    #[test]
+    fn overlay_tiles_cover_the_page_row_major_with_short_edge_tiles() {
+        let side = OVERLAY_TILE_SIDE;
+        let layout = |size: [usize; 2]| -> Vec<(usize, [usize; 2], [usize; 2])> {
+            build_overlay_prepared_tiles_parallel(&make_test_overlay(size[0], size[1]), side)
+                .into_iter()
+                .map(|tile| (tile.tile_idx, tile.origin_px, tile.size_px))
+                .collect()
+        };
+        assert_eq!(layout([1, 2 * side + 1]), vec![(0, [0, 0], [1, side]), (1, [0, side], [1, side]), (2, [0, 2 * side], [1, 1])]);
+        assert_eq!(
+            layout([side + 1, side + 1]),
+            vec![(0, [0, 0], [side, side]), (1, [side, 0], [1, side]), (2, [0, side], [side, 1]), (3, [side, side], [1, 1])]
+        );
+    }
+
     #[test]
     fn parallel_tiling_empty_for_zero_sized_image() {
         for size in [[0usize, 4usize], [4, 0], [0, 0]] {
             let image = egui::ColorImage::from_rgba_premultiplied(size, &[]);
-            assert!(build_overlay_prepared_tiles_parallel(&image).is_empty());
+            assert!(build_overlay_prepared_tiles_parallel(&image, OVERLAY_TILE_SIDE).is_empty());
         }
     }
 

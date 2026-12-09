@@ -1070,6 +1070,10 @@ fn unpremultiply_in_place(image: &mut RgbaImage) {
 /// Uploads one finished preview as an egui texture, or `None` when the buffer length does
 /// not match the declared size.
 ///
+/// One texture (not `crate::gpu_tiles`) is safe here: the worker resizes every preview to at most
+/// `MAX_PREVIEW_WIDTH_PX` wide and one combo row tall (`preview_target_size`), far below any
+/// backend's `max_texture_side`.
+///
 /// The length is re-checked HERE because `ColorImage::from_rgba_unmultiplied`
 /// (`epaint-0.35.0/src/image.rs:113`) asserts on a mismatch, and an assertion on the GUI
 /// thread would take the whole app down for a bad preview.

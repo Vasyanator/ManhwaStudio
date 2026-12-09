@@ -46,6 +46,10 @@ row list built from it — is ordered BOTTOM-FIRST (index 0 = bottommost layer).
 Every preview is painted over a transparency checkerboard (`checker_color_image`, one repeating
 texture cached in the state) instead of the flat dark container fill: a fully transparent hole in
 a layer is otherwise indistinguishable from painted black ink and gets reported as a decoding bug.
+A preview is never one texture (a PSD side may exceed the GPU's `max_texture_side`): the
+preview worker renders it and splits it into tiles, the GUI thread uploads them by reference
+under a per-frame budget and paints only the visible ones (`psd_import_window/preview_tiles.rs`
+over `ms_widgets::tiled_image`).
 The read path deliberately disables `ReadOptions::total_memory_limit` — see the comment in
 `load_document_from_bytes`.
 The file and folder pickers go through the non-blocking `ms_platform::file_dialog` seam: the
@@ -82,9 +86,14 @@ use std::sync::{
     Arc,
     mpsc::{self, Receiver},
 };
+use preview_tiles::{PreparedPreview, PreviewTexture};
+use ms_widgets::tiled_image::{PORTABLE_TILE_SIDE, tile_side_for};
 use ms_thread as thread;
 use web_time::Duration;
 use zip::ZipArchive;
+
+/// Worker-side split and GUI-side tiled upload/paint of the preview raster.
+mod preview_tiles;
 
 const TOP_BUTTON_SIZE: egui::Vec2 = egui::vec2(196.0, 34.0);
 const ACTION_BUTTON_SIZE: egui::Vec2 = egui::vec2(176.0, 36.0);
@@ -140,7 +149,6 @@ const PREVIEW_RESIZE_HANDLE_WIDTH: f32 = 10.0;
 const PREVIEW_RESIZE_GRAB_WIDTH: f32 = 18.0;
 const PREVIEW_CHROME_HEIGHT: f32 = 72.0;
 const PREVIEW_FRAME_VERTICAL_PADDING: f32 = 28.0;
-const PREVIEW_TILE_MAX_HEIGHT: usize = 4096;
 /// Extensions offered by the native "open files" dialog: documents, plain rasters and
 /// archives, i.e. exactly what `scan_selected_files` accepts. Gated out of the web build,
 /// which has no native dialog to filter.
@@ -176,6 +184,10 @@ pub struct PsdImportWindowState {
     loaded_documents: Option<Arc<Vec<LoadedPsdDocument>>>,
     pending_scan: Option<Receiver<ScanWorkerResult>>,
     pending_preview: Option<Receiver<PreviewWorkerResult>>,
+    /// Tile side the preview worker splits at: `tile_side_for(ctx, PORTABLE_TILE_SIDE)`, read on
+    /// the GUI thread every `poll` (the worker has no `Context`). A split or cached preview of
+    /// another side is never uploaded: it is dropped and re-requested.
+    preview_tile_side: usize,
     pending_import: Option<Receiver<ImportWorkerResult>>,
     /// The open file/folder picker; `Some` until its result is taken by `poll_pick`.
     pending_pick: Option<PendingDialog>,
@@ -291,7 +303,8 @@ struct ScanWorkerResult {
 struct PreviewWorkerResult {
     /// Preview-cache key the render was requested under.
     cache_key: String,
-    result: Result<PreviewRender, WorkerError>,
+    /// The render, already split into GPU-sized tiles on the worker.
+    result: Result<PreparedPreview, WorkerError>,
 }
 
 /// What one preview render produced: the raster to display and, for a composited overlay
@@ -310,19 +323,6 @@ struct PreviewHighlight {
     min_y: u32,
     max_x: u32,
     max_y: u32,
-}
-
-struct PreviewTexture {
-    image: Arc<RgbaImage>,
-    tiles: Vec<PreviewTextureTile>,
-    /// Overlay rectangle to outline, or `None` for a plain single-layer preview.
-    highlight: Option<PreviewHighlight>,
-}
-
-struct PreviewTextureTile {
-    texture: TextureHandle,
-    origin_px: egui::Vec2,
-    size: egui::Vec2,
 }
 
 struct ImportWorkerResult {
@@ -418,6 +418,8 @@ impl PsdImportWindowState {
             loaded_documents: None,
             pending_scan: None,
             pending_preview: None,
+            // The backend limit is unknown until the first `poll`; every backend accepts this.
+            preview_tile_side: PORTABLE_TILE_SIDE,
             pending_import: None,
             pending_pick: None,
             open_after_save_requested: false,
@@ -433,6 +435,7 @@ impl PsdImportWindowState {
         self.poll_catalog(ctx);
         self.poll_pick();
         self.poll_scan(ctx);
+        self.adopt_preview_tile_side(ctx);
         self.poll_preview(ctx);
         self.poll_import(ctx);
 
@@ -848,17 +851,14 @@ impl PsdImportWindowState {
 
                                 if let Some(preview) = preview_key
                                     .as_deref()
-                                    .and_then(|key| self.preview_cache.get(key))
+                                    .and_then(|key| self.preview_cache.get_mut(key))
                                 {
                                     let scroll_output = ScrollArea::vertical()
                                         .id_salt("psd_import_preview_scroll")
                                         .vertical_scroll_offset(self.preview_scroll_y)
                                         .show(ui, |ui| {
                                             let available = ui.available_size_before_wrap();
-                                            let preview_size = egui::vec2(
-                                                preview.image.width() as f32,
-                                                preview.image.height() as f32,
-                                            );
+                                            let preview_size = preview.size_px();
                                             let scale =
                                                 preview_scale_to_width(preview_size, available.x);
                                             let top_left = ui.min_rect().min;
@@ -879,27 +879,14 @@ impl PsdImportWindowState {
                                                     Color32::WHITE,
                                                 );
                                             }
-                                            for tile in &preview.tiles {
-                                                let tile_rect = egui::Rect::from_min_size(
-                                                    top_left
-                                                        + egui::vec2(
-                                                            tile.origin_px.x * scale,
-                                                            tile.origin_px.y * scale,
-                                                        ),
-                                                    tile.size * scale,
-                                                );
-                                                ui.put(
-                                                    tile_rect,
-                                                    egui::Image::new((
-                                                        tile.texture.id(),
-                                                        tile.size * scale,
-                                                    )),
-                                                );
-                                            }
+                                            // Tiled (no texture above the backend limit);
+                                            // only tiles inside the scroll viewport are drawn.
+                                            preview.sync(ui.ctx());
+                                            preview.paint(ui.painter(), image_rect, ui.clip_rect());
                                             // Outline where the overlay landed on the clean
                                             // page, clamped to the painted preview so a
                                             // partly-off-canvas patch still draws sanely.
-                                            if let Some(highlight) = preview.highlight {
+                                            if let Some(highlight) = preview.highlight() {
                                                 let frame_rect = egui::Rect::from_min_max(
                                                     top_left
                                                         + egui::vec2(
@@ -1029,8 +1016,7 @@ impl PsdImportWindowState {
         let content_height = match self.selected_row.and_then(|index| self.rows.get(index)) {
             Some(row) => match self.preview_cache.get(&row.row_key) {
                 Some(preview) => {
-                    let preview_size =
-                        egui::vec2(preview.image.width() as f32, preview.image.height() as f32);
+                    let preview_size = preview.size_px();
                     let scale = preview_scale_to_width(preview_size, container_width - 20.0);
                     PREVIEW_CHROME_HEIGHT + preview_size.y * scale + PREVIEW_FRAME_VERTICAL_PADDING
                 }
@@ -1230,13 +1216,16 @@ impl PsdImportWindowState {
             base,
         };
 
+        let tile_side = self.preview_tile_side;
         let (tx, rx) = mpsc::channel();
         self.pending_preview = Some(rx);
         self.preview_status = PreviewStatus::Loading(cache_key.clone());
         let spawn_result = thread::Builder::new()
             .name("launcher-psd-preview".to_string())
             .spawn(move || {
-                let result = render_preview_image(&documents, request);
+                // Render and split here: the GUI thread only uploads the finished tiles.
+                let result = render_preview_image(&documents, request)
+                    .and_then(|render| preview_tiles::prepare_preview(render, tile_side));
                 if tx.send(PreviewWorkerResult { cache_key, result }).is_err() {
                     runtime_log::log_warn("[launcher-psd] failed to deliver preview result");
                 }
@@ -1252,6 +1241,26 @@ impl PsdImportWindowState {
         }
     }
 
+    /// Reads the preview tile side for this backend (`tile_side_for(ctx, PORTABLE_TILE_SIDE)`).
+    /// When it changed (the backend's limit arrives with the first frame), cached previews cut at
+    /// the old side are evicted and the selected one is re-requested at the new side: a tile
+    /// above the backend limit must never reach the GPU. GUI thread only.
+    fn adopt_preview_tile_side(&mut self, ctx: &Context) {
+        let tile_side = tile_side_for(ctx, PORTABLE_TILE_SIDE);
+        if tile_side == self.preview_tile_side {
+            return;
+        }
+        runtime_log::log_info(format!(
+            "[launcher-psd] preview tile side {} -> {tile_side} (backend texture limit); re-splitting previews",
+            self.preview_tile_side
+        ));
+        self.preview_tile_side = tile_side;
+        self.preview_cache.retain(|_, preview| preview.tile_side() == tile_side);
+        // The selected preview is cached at the new side (kept), or requested afresh; a request
+        // in flight was cut at the old side and is replaced (its answer is dropped).
+        self.request_selected_preview();
+    }
+
     fn poll_preview(&mut self, ctx: &Context) {
         let Some(pending) = self.pending_preview.take() else {
             return;
@@ -1260,30 +1269,20 @@ impl PsdImportWindowState {
             Ok(result) => {
                 ctx.request_repaint();
                 match result.result {
-                    Ok(render) => {
-                        let tiles = match build_preview_texture_tiles(
-                            ctx,
-                            &result.cache_key,
-                            &render.image,
-                        ) {
-                            Ok(tiles) => tiles,
-                            Err(error) => {
-                                runtime_log::log_error(format!(
-                                    "[launcher-psd] preview tiling failed: {}",
-                                    error.log_message
-                                ));
-                                self.preview_status = PreviewStatus::Error(error.user_message);
-                                return;
-                            }
-                        };
-                        self.preview_cache.insert(
-                            result.cache_key.clone(),
-                            PreviewTexture {
-                                image: render.image,
-                                tiles,
-                                highlight: render.highlight,
-                            },
-                        );
+                    Ok(prepared) if prepared.tile_side() != self.preview_tile_side => {
+                        // Cut for another backend limit than the current one: never uploaded as
+                        // is, re-requested at the current side.
+                        runtime_log::log_info(format!(
+                            "[launcher-psd] preview split at tile side {} but the backend needs {}; re-requesting",
+                            prepared.tile_side(),
+                            self.preview_tile_side
+                        ));
+                        self.request_selected_preview();
+                    }
+                    Ok(prepared) => {
+                        // No GPU work here: the tiles upload, budgeted, when the preview draws.
+                        let texture = PreviewTexture::new(prepared, &result.cache_key);
+                        self.preview_cache.insert(result.cache_key, texture);
                         self.preview_status = PreviewStatus::Ready;
                     }
                     Err(error) => {
@@ -2199,8 +2198,8 @@ fn load_source_from_bytes(
 /// preview, validation and import paths stay unchanged.
 ///
 /// # Errors
-/// Returns `WorkerError` when the bytes are not a decodable image or decode to an
-/// empty raster.
+/// Returns `WorkerError` when the bytes are not a decodable image, are over the page limits
+/// (`ms_project::page_too_large_message`) or decode to an empty raster.
 fn load_image_from_bytes(
     file_name: &str,
     page: u32,
@@ -2209,8 +2208,12 @@ fn load_image_from_bytes(
     // Detection is by content rather than by extension, so a JPEG saved as `.png` still
     // imports, and a non-image wearing an image extension fails here with a message that
     // names the file instead of being handed to the PSD reader.
-    let decoded = image::load_from_memory(&bytes).map_err(|err| WorkerError {
-        user_message: tf!("launcher.psd_import.read_image_error", file_name = file_name),
+    // An imported image is a page: decoded under the page limits.
+    let decoded = ms_page_ops::page_decode::decode_page_image(&bytes).map_err(|err| WorkerError {
+        user_message: match &err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => ms_project::page_too_large_message(std::path::Path::new(file_name), *size),
+            ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_) => tf!("launcher.psd_import.read_image_error", file_name = file_name),
+        },
         log_message: format!("failed to decode image '{file_name}': {err}"),
     })?;
     let rgba = decoded.into_rgba8();
@@ -2750,78 +2753,6 @@ fn render_layer_rgba(
             document.file_name
         ),
     })
-}
-
-/// Upload a finished preview raster to the GPU as one or more full-width tiles.
-///
-/// `cache_key` only names the textures (it is the preview-cache key, so composited overlay
-/// previews get their own texture names). Tiling exists solely to stay under the GPU texture
-/// size limit; the tiles together cover the whole image, top to bottom.
-///
-/// # Errors
-/// Returns a `WorkerError` when the image has zero width or height.
-fn build_preview_texture_tiles(
-    ctx: &Context,
-    cache_key: &str,
-    image: &Arc<RgbaImage>,
-) -> Result<Vec<PreviewTextureTile>, WorkerError> {
-    let width = image.width() as usize;
-    let height = image.height() as usize;
-    if width == 0 || height == 0 {
-        return Err(WorkerError {
-            user_message: t!("launcher.psd_import.psd_layer_empty").to_string(),
-            log_message: "preview image has zero width or height".to_string(),
-        });
-    }
-
-    let mut tiles = Vec::new();
-    let mut tile_index = 0usize;
-    let mut start_y = 0u32;
-
-    while start_y < image.height() {
-        let tile_height = (image.height() - start_y).min(PREVIEW_TILE_MAX_HEIGHT as u32);
-        let raw = copy_rgba_tile_rows(image, 0, start_y, image.width(), tile_height);
-        let color_image = ColorImage::from_rgba_unmultiplied([width, tile_height as usize], &raw);
-        let texture = ctx.load_texture(
-            format!("launcher-psd-preview-{cache_key}-{tile_index}"),
-            color_image,
-            TextureOptions::LINEAR,
-        );
-        tiles.push(PreviewTextureTile {
-            texture,
-            origin_px: egui::vec2(0.0, start_y as f32),
-            size: egui::vec2(width as f32, tile_height as f32),
-        });
-        tile_index += 1;
-        start_y += tile_height;
-    }
-
-    Ok(tiles)
-}
-
-fn copy_rgba_tile_rows(
-    rgba: &RgbaImage,
-    origin_x: u32,
-    origin_y: u32,
-    width: u32,
-    height: u32,
-) -> Vec<u8> {
-    let src = rgba.as_raw();
-    let src_stride = rgba.width() as usize * 4;
-    let dst_stride = width as usize * 4;
-    let mut out = vec![0u8; dst_stride.saturating_mul(height as usize)];
-
-    for row in 0..height as usize {
-        let src_start = (origin_y as usize + row)
-            .saturating_mul(src_stride)
-            .saturating_add(origin_x as usize * 4);
-        let src_end = src_start.saturating_add(dst_stride);
-        let dst_start = row.saturating_mul(dst_stride);
-        let dst_end = dst_start.saturating_add(dst_stride);
-        out[dst_start..dst_end].copy_from_slice(&src[src_start..src_end]);
-    }
-
-    out
 }
 
 fn walk_dir(root: &Path) -> Result<Vec<PathBuf>, WorkerError> {

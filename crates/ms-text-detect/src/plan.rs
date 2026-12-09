@@ -670,8 +670,8 @@ mod tests {
     fn empty_and_oversized_pages_are_refused() {
         assert_eq!(plan_detection(EngineKind::Ctd, [0, 10], &DetectParams::default()), Err(PlanError::EmptyImage { width: 0, height: 10 }));
         assert_eq!(
-            plan_detection(EngineKind::Paddle, [10_001, 10_000], &DetectParams::default()),
-            Err(PlanError::TooLarge { width: 10_001, height: 10_000, max: MAX_MASK_PIXELS })
+            plan_detection(EngineKind::Paddle, [20_001, 10_000], &DetectParams::default()),
+            Err(PlanError::TooLarge { width: 20_001, height: 10_000, max: MAX_MASK_PIXELS })
         );
         // A small source whose CTD single pass would upscale stays legal.
         assert!(plan_detection(EngineKind::Ctd, [1, 1], &DetectParams::default()).is_ok());

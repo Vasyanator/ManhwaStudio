@@ -300,6 +300,20 @@ egui::Image::new(source)               // egui-0.36.2/src/widgets/image.rs:64
 `ui.image(&texture_handle)` works. For manual placement inside a canvas, prefer
 `painter.image(id, rect, uv, tint)` — that is what the repo does.
 
+### Images larger than one texture — `ms_widgets::tiled_image`
+
+**An image that may exceed `max_texture_side` goes through `ms_widgets::tiled_image`, never one
+`load_texture`.** egui_glow release-asserts each side of every uploaded texture
+(`egui_glow-0.36.2/src/painter.rs:552-558`; the limit is `GL_MAX_TEXTURE_SIZE`, read at
+`painter.rs:167`, reported to the UI as `InputState::max_texture_side`, see `03-input.md`), so a
+760x18561 layer aborts the app on a 16384 GPU. `TiledImage` (`crates/ms-widgets/src/tiled_image/image.rs`)
+tiles at `min(preferred, max_texture_side)`, uploads under a per-frame budget and paints fitted,
+affine (`paint_mapped`) or mesh-deformed (`paint_deformed`); brush edits re-upload in place
+through a cloned handle's `set_partial` (`epaint-0.36.2/src/texture_handle.rs:31`, `:78`).
+Contract: `crates/ms-widgets/src/tiled_image/MODULE_README.md`. Headless tests cannot use a
+`RawInput::max_texture_side` below 1024: egui's font atlas asserts that size
+(`epaint-0.36.2/src/texture_atlas.rs:83`).
+
 ## Getting a Rect to paint into
 
 ```rust
@@ -335,6 +349,7 @@ points × `pixels_per_point`.
 - Custom textured geometry / deform meshes: `src/tabs/typing/tab/mesh_geometry.rs`
   (`build_textured_deform_mesh`, `draw_textured_deform_mesh`).
 - Layer/raster quads on the typing canvas: `src/tabs/typing/tab/doc_layers.rs`.
+- An image that may exceed `max_texture_side` (layers, masks, previews): `crates/ms-widgets/src/tiled_image/`.
 - Page tile texture upload (frame-budgeted, `ColorImage` → `TextureHandle`): `src/studio.rs`
   (`upload_textures_incremental`, :1718).
 - Mask textures (`NEAREST`): `src/tabs/cleaning/tools/base.rs`, `src/tabs/translation/tab.rs`.

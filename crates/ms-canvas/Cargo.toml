@@ -20,6 +20,9 @@ ms-project = { path = "../ms-project" }
 # The runtime models the canvas reads and mutates (bubble model, clean overlays, layer
 # document) plus `page_view`, the source-page geometry/texture view model it draws from.
 ms-models = { path = "../ms-models" }
+# The one page-decode entry (`page_decode`: page-size limits checked on the header first);
+# the overlay worker decodes clean layers through it.
+ms-page-ops = { path = "../ms-page-ops" }
 # Every reusable widget the canvas puts on screen (spellchecked fields, hangul keyboard,
 # marked scroll bars), plus `ui_fonts` (the bubble text family) and `bubble_status` (the
 # status-border painter).
@@ -47,7 +50,7 @@ ms-memory = { path = "../ms-memory" }
 # Undo/redo of bubble and overlay edits (`ActionHistory`, `RasterDiff`).
 ms-actions = { path = "../ms-actions", features = ["raster"] }
 # Every background worker the canvas spawns (overlay tiling, overlay autosave, settings
-# persistence) goes through the project's thread wrapper.
+# persistence, image-bubble preview decode) goes through the project's thread wrapper.
 ms-thread = { path = "../ms-thread" }
 # Canvas settings snapshots and bubble `extra` payloads are JSON trees.
 serde_json.workspace = true

@@ -10,11 +10,13 @@ pages AND clean overlays, and the follow-up page-cache loader. Also the pure loa
 Key structures:
 - `LoaderEvent` / `OverlayLoaderEvent` / `PageCacheLoaderEvent`: what each pool streams to the GUI.
 - `LoaderJob`: one unit of work of the unified pool (source page or its clean overlay).
+- `DecodeControl`: the GUI-published frontier, shutdown flag and tile side the workers read.
 - `GuiWaker` / `WakingSender`: how a pool wakes the GUI thread after each result (no GUI polling).
 
 Key functions:
 - `spawn_loader_thread`: the unified pool, sorted by (page index, source-before-overlay), with the
   `DECODE_AHEAD_WINDOW` look-ahead throttle and the shutdown escape hatch.
+- `spawn_retile_worker`: re-decodes one page for a tile side the GUI changed to.
 - `spawn_page_cache_loader_thread`: decodes pages missing from the shared page RGBA cache.
 - `loadable_clean_overlay`: the "staged over committed" clean resolution per page.
 - `decode_idx_within_window`, `decode_worker_count`, `should_seed_page_cache_on_initial_load`.
@@ -157,6 +159,16 @@ pub(super) enum OverlayLoaderEvent {
     Finished,
 }
 
+/// The GUI-published state the source workers of the unified pool read before each job: the
+/// promotion frontier (look-ahead throttle), the shutdown escape hatch, and the tile side to cut
+/// source pages with (`PageResidency` publishes `tile_side_for(ctx, PORTABLE_TILE_SIDE)` every
+/// frame; before its first frame the value it was created with).
+pub(super) struct DecodeControl {
+    pub(super) promotion_progress: Arc<AtomicUsize>,
+    pub(super) shutdown: Arc<AtomicBool>,
+    pub(super) tile_side: Arc<AtomicUsize>,
+}
+
 /// One unit of work for the unified loader pool (`spawn_loader_thread`): either a source-page
 /// decode or that page's clean-overlay decode. Overlay results bypass in-order promotion and
 /// are applied to `CleanOverlaysModel` as soon as they reach the GUI thread.
@@ -203,11 +215,13 @@ pub(super) enum PageCacheLoaderEvent {
 /// `overlay_candidates` in a worker pool and streams each result to the GUI thread as a
 /// `LoaderEvent` over `tx` / an `OverlayLoaderEvent` over `overlay_tx` (bounded channels, which
 /// provide the GUI-side back-pressure; every send wakes the GUI). `cache_pages_immediately` requests seeding the
-/// shared page RGBA cache during decode. `promotion_progress` is the GUI-updated frontier (next
-/// page index awaiting promotion); workers park while a job is more than `DECODE_AHEAD_WINDOW`
-/// pages ahead of it so decoded-but-unpromotable pages cannot pile up unbounded. The job queue is
-/// popped in ascending page-index order, which keeps that look-ahead window deadlock-free.
-/// `shutdown` releases parked workers once the GUI stops draining the channels.
+/// shared page RGBA cache during decode. `control.promotion_progress` is the GUI-updated frontier
+/// (next page index awaiting promotion); workers park while a job is more than
+/// `DECODE_AHEAD_WINDOW` pages ahead of it so decoded-but-unpromotable pages cannot pile up
+/// unbounded. The job queue is popped in ascending page-index order, which keeps that look-ahead
+/// window deadlock-free. `control.shutdown` releases parked workers once the GUI stops draining
+/// the channels. Each source page is cut with the `control.tile_side` read when its job starts
+/// and carries that side, so the GUI can re-request a page cut for a side it no longer uses.
 ///
 /// # Errors
 /// Returns the OS error when the pool thread itself could not be started: nothing runs and no
@@ -219,8 +233,7 @@ pub(super) fn spawn_loader_thread(
     tx: WakingSender<LoaderEvent>,
     overlay_tx: WakingSender<OverlayLoaderEvent>,
     cache_pages_immediately: bool,
-    promotion_progress: Arc<AtomicUsize>,
-    shutdown: Arc<AtomicBool>,
+    control: DecodeControl,
 ) -> std::io::Result<()> {
     // The handle is dropped: the pool thread is detached and answers only through its channels.
     let _detached = thread::Builder::new().name("page-loader-pool".to_owned()).spawn(move || {
@@ -266,8 +279,9 @@ pub(super) fn spawn_loader_thread(
             let tx = tx.clone();
             let overlay_tx = overlay_tx.clone();
             let jobs = Arc::clone(&jobs);
-            let promotion_progress = Arc::clone(&promotion_progress);
-            let shutdown = Arc::clone(&shutdown);
+            let promotion_progress = Arc::clone(&control.promotion_progress);
+            let shutdown = Arc::clone(&control.shutdown);
+            let tile_side = Arc::clone(&control.tile_side);
             move || {
                 loop {
                     let job = {
@@ -313,7 +327,8 @@ pub(super) fn spawn_loader_thread(
 
                     match job {
                         LoaderJob::SourcePage { idx, path } => {
-                            let event = match decode_page(idx, &path, cache_pages_immediately) {
+                            let side = tile_side.load(AtomicOrdering::Acquire);
+                            let event = match decode_page(idx, &path, cache_pages_immediately, side) {
                                 Ok(page) => LoaderEvent::Decoded(page),
                                 Err(error) => LoaderEvent::Failed {
                                     idx,
@@ -352,6 +367,77 @@ pub(super) fn spawn_loader_thread(
         let _ = overlay_tx.send(OverlayLoaderEvent::Finished);
     })?;
     Ok(())
+}
+
+/// Re-decodes source page `idx` at `path` on a one-off worker thread and cuts it with
+/// `tile_side`: the re-request of a page the GUI received cut for a side it no longer uses
+/// (`PageResidency::request_retile`). Answers exactly one `LoaderEvent::Decoded` or
+/// `LoaderEvent::Failed` over `tx` (a decoder panic included, see [`retile_answer`]), never
+/// `Finished`, unless `shutdown` (the loader pool's flag, `PageResidency::shutdown`) is raised:
+/// then nothing is decoded or sent, since the GUI no longer drains. The page cache is not
+/// re-seeded (the first decode already did that).
+///
+/// # Errors
+/// Returns the OS error when the thread could not be started; nothing is then ever sent.
+pub(super) fn spawn_retile_worker(
+    idx: usize,
+    path: PathBuf,
+    tile_side: usize,
+    tx: WakingSender<LoaderEvent>,
+    shutdown: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    // The handle is dropped: the worker is detached and answers only through `tx`.
+    let _detached = thread::Builder::new().name("page-retile-worker".to_owned()).spawn(move || {
+        let decode_path = path.clone();
+        let answer = retile_answer(idx, &path, &shutdown, move || decode_page(idx, &decode_path, false, tile_side));
+        if let Some(event) = answer {
+            // A send error means the GUI side dropped its receiver (the app was torn down): there
+            // is nobody left to tell, so the error carries no information.
+            let _ = tx.send(event);
+        }
+    })?;
+    Ok(())
+}
+
+/// The answer of one re-cut worker for page `idx` at `path`: `None` when `shutdown` is raised
+/// before or after `decode` (teardown: the result is dropped); otherwise `Decoded`, or `Failed`
+/// for a decode error AND for a panic inside `decode` (caught and logged), so the GUI's pending
+/// re-cut count always drains and the page is never waited on forever.
+fn retile_answer<F>(idx: usize, path: &Path, shutdown: &AtomicBool, decode: F) -> Option<LoaderEvent>
+where
+    F: FnOnce() -> Result<DecodedPage, String>,
+{
+    if shutdown.load(AtomicOrdering::Acquire) {
+        return None;
+    }
+    // `AssertUnwindSafe`: on a panic nothing `decode` touched is used again; the closure owns its
+    // inputs and the answer is built from `idx` / `path` only.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode));
+    if shutdown.load(AtomicOrdering::Acquire) {
+        return None;
+    }
+    let event = match outcome {
+        Ok(Ok(page)) => LoaderEvent::Decoded(page),
+        Ok(Err(error)) => LoaderEvent::Failed { idx, path: path.display().to_string(), error },
+        Err(payload) => {
+            let message = panic_message(payload.as_ref());
+            runtime_log::log_error(format!(
+                "[loader] the page re-cut worker panicked; the page is reported as failed; page_idx={idx}; path={}; panic={message}. Possible cause: a decoder bug on this page image",
+                path.display()
+            ));
+            LoaderEvent::Failed { idx, path: path.display().to_string(), error: format!("decoder panicked: {message}") }
+        }
+    };
+    Some(event)
+}
+
+/// The text of a panic payload (`&str` or `String`), or a placeholder for any other payload type.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_string())
 }
 
 /// Starts one decode worker thread (the production `spawn` of [`run_decode_pool`]).
@@ -400,11 +486,7 @@ where
 fn join_decode_workers(workers: Vec<JoinHandle<()>>, pool: &str) {
     for worker in workers {
         if let Err(payload) = worker.join() {
-            let message = payload
-                .downcast_ref::<&str>()
-                .map(|text| (*text).to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "non-string panic payload".to_string());
+            let message = panic_message(payload.as_ref());
             runtime_log::log_error(format!(
                 "[loader] a {pool} decode worker panicked: {message}. Possible cause: a decoder bug on one page image; the pages that worker held stay unloaded"
             ));
@@ -572,7 +654,10 @@ pub(super) fn spawn_page_cache_loader_thread(
 
 #[cfg(test)]
 mod tests {
-    use super::{DECODE_AHEAD_WINDOW, GuiWaker, WORKERS_WAKE_GUI, WakingSender, decode_idx_within_window, run_decode_pool, should_seed_page_cache_on_initial_load, spawn_decode_worker};
+    use super::{DECODE_AHEAD_WINDOW, GuiWaker, LoaderEvent, WORKERS_WAKE_GUI, WakingSender, decode_idx_within_window, retile_answer, run_decode_pool, should_seed_page_cache_on_initial_load, spawn_decode_worker};
+    use crate::studio::residency::decode::DecodedPage;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
     use crate::memory_manager::{MemoryBudget, MemoryProfile};
     use eframe::egui;
     use std::sync::Arc;
@@ -764,5 +849,33 @@ mod tests {
         std::fs::remove_file(&clean_paths.staged)?;
         assert_eq!(super::loadable_clean_overlay(&clean_paths, &page_path), Some(clean_paths.committed.clone()));
         Ok(())
+    }
+
+    /// A panic inside the re-cut decode is caught and answered as `Failed` naming the panic, so
+    /// the GUI's pending re-cut never hangs; a decode error is `Failed` too.
+    #[test]
+    fn a_panicking_or_failing_recut_still_answers_failed() {
+        let shutdown = AtomicBool::new(false);
+        let path = Path::new("/home/u/page.png");
+        let panicked = retile_answer(3, path, &shutdown, || -> Result<DecodedPage, String> { panic!("boom") });
+        assert!(
+            matches!(&panicked, Some(LoaderEvent::Failed { idx: 3, error, .. }) if error.contains("boom")),
+            "a panic must answer Failed"
+        );
+        let failed = retile_answer(4, path, &shutdown, || Err("bad".to_string()));
+        assert!(matches!(&failed, Some(LoaderEvent::Failed { idx: 4, error, .. }) if error == "bad"));
+    }
+
+    /// After shutdown a re-cut neither decodes nor answers.
+    #[test]
+    fn a_recut_after_shutdown_neither_decodes_nor_answers() {
+        let shutdown = AtomicBool::new(true);
+        let decoded = AtomicBool::new(false);
+        let answer = retile_answer(0, Path::new("/home/u/page.png"), &shutdown, || {
+            decoded.store(true, Ordering::SeqCst);
+            Err("unused".to_string())
+        });
+        assert!(answer.is_none());
+        assert!(!decoded.load(Ordering::SeqCst));
     }
 }

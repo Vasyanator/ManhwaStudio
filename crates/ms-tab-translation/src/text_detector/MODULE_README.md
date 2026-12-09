@@ -87,6 +87,10 @@ local detector, and the region-image helpers the Cleaning tab reuses for its mas
   and the dilation adapter.
 
 ## Contracts and invariants
+- Every page and stored mask the detector reads (`pipeline.rs` `decode_page_rgb`, `classic.rs`,
+  `storage.rs` `read_mask`) is decoded through `ms_page_ops::page_decode`, so detection accepts
+  exactly the pages the app opens (`MAX_MASK_PIXELS` is the same page bound); an oversized page
+  is refused with `ms_project::page_too_large_message`.
 - Public paths are stable: `text_detector::{TextDetectorRect, TextDetectorPageResult, option types,
   detect_*_mask_for_image}` are used by `ms-tab-cleaning` (`mask_generation.rs`). Keep them as
   re-exports from `mod.rs` when moving code between submodules. Region helpers return the mask at

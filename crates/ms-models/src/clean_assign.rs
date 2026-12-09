@@ -502,10 +502,17 @@ pub fn attach_fit(orphan_size: [u32; 2], page_size: [u32; 2]) -> Option<AttachFi
 ///
 /// This performs synchronous decode/resize work and must run on a worker thread. Exact images are
 /// returned unchanged; same-aspect images are resized with Lanczos3. Distorting and zero-sized
-/// attachments are rejected.
+/// attachments are rejected. A file over the page limits (`ms_page_ops::page_decode`) is refused
+/// with the localized `ms_project::page_too_large_message`.
 pub fn load_clean_for_attach(path: &Path, page_size: [u32; 2]) -> Result<RgbaImage, String> {
-    let image = image::open(path)
-        .map_err(|err| format!("could not decode clean image '{}': {err}", path.display()))?
+    let image = ms_page_ops::page_decode::open_page_image(path)
+        .map_err(|err| match err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[clean_assign] clean {} refused by the page limits: {size}", path.display()));
+                ms_project::page_too_large_message(path, size)
+            }
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => format!("could not decode clean image '{}': {other}", path.display()),
+        })?
         .to_rgba8();
     match attach_fit([image.width(), image.height()], page_size) {
         Some(AttachFit::Exact) => Ok(image),

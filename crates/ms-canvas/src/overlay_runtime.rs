@@ -53,6 +53,10 @@ Notes:
   prepare state and dirty tiles (the next draw re-prepares the whole page); a non-pinned page is
   reconstructable even with prepare work, and its snapshot counts the prepared payload's bytes. It
   never drops `overlay_images`, the prepare work of a pinned (visible) page, or shared model state.
+- Tile geometry is `ms_widgets::tiled_image::TileGrid` (no tiling formulas here) at ONE runtime
+  side, `overlay_tile_side` = `tile_side_for(ctx, OVERLAY_TILE_SIDE)`, adopted on the GUI thread
+  in `upload_page_work` and carried by each prepare request. Every texture page, prepare and dirty
+  index refers to it; a side change drops all of them (`adopt_tile_side`) and pages re-prepare.
 - Source-page GPU residency and texture eviction need a live egui context, so they are verified
   manually; pure tests target the memory-manager policy.
 - Публичный API для остальных вкладок по-прежнему проходит через `CanvasView`;
@@ -72,6 +76,7 @@ use ms_memory::{
 };
 use ms_models::clean_overlays_model::{CleanOverlaysModel, RegionPx};
 use ms_log::runtime_log;
+use ms_widgets::tiled_image::{PxRect, TileGrid, tile_side_for};
 use eframe::egui;
 use egui::{Color32, Pos2, Rect};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -119,6 +124,10 @@ pub(super) struct OverlayRuntimeState {
     /// `begin_draw_tracking`, filled by `draw_overlay_on_page`. Only these pages' pending work
     /// keeps the canvas repainting.
     pub(super) drawn_pages: HashSet<usize>,
+    /// Side in pixels (>= 1) of the tile grid EVERY page's textures, prepares and dirty-tile
+    /// indices refer to: `OVERLAY_TILE_SIDE` capped at the backend's `max_texture_side`, adopted
+    /// on the GUI thread by `upload_page_work` (`adopt_tile_side`) and sent with each prepare.
+    pub(super) overlay_tile_side: usize,
 }
 
 impl Default for OverlayRuntimeState {
@@ -148,6 +157,7 @@ impl Default for OverlayRuntimeState {
             overlay_page_generations: HashMap::new(),
             overlay_generation_clock: 0,
             drawn_pages: HashSet::new(),
+            overlay_tile_side: OVERLAY_TILE_SIDE,
         }
     }
 }
@@ -506,6 +516,7 @@ impl OverlayRuntimeState {
             page_idx,
             job_id,
             image,
+            tile_side: self.overlay_tile_side,
         };
         if self.overlay_prepare_tx.send(Some(request)).is_ok() {
             self.overlay_prepare_inflight.insert(page_idx, job_id);
@@ -887,6 +898,36 @@ impl OverlayRuntimeState {
         false
     }
 
+    /// The overlay tile grid of an image of `size` at the runtime's tile side. `None` (logged)
+    /// only when the grid cannot be built, which needs an RGBA size overflowing `usize`: an
+    /// existing `ColorImage` never has one, and the side is never zero.
+    fn overlay_grid(&self, size: [usize; 2]) -> Option<TileGrid> {
+        match TileGrid::new(size, self.overlay_tile_side) {
+            Ok(grid) => Some(grid),
+            Err(err) => {
+                runtime_log::log_error(format!("[canvas::overlay] cannot build the clean-overlay tile grid; size={size:?}; tile_side={}; error={err}", self.overlay_tile_side));
+                None
+            }
+        }
+    }
+
+    /// Switches every page to a new tile side. Texture pages, prepare state (in flight, prepared,
+    /// superseded) and dirty tiles are all indexed by the old grid, so they are dropped together,
+    /// exactly as memory-pressure eviction drops them: the next draw of a page re-prepares it
+    /// from `overlay_images` at the new side, and a stale in-flight answer is ignored because its
+    /// job is no longer in flight. CPU overlays and model state are untouched.
+    fn adopt_tile_side(&mut self, tile_side: usize) {
+        runtime_log::log_info(format!("[canvas::overlay] clean-overlay tile side changed; old={}; new={tile_side}; GPU tiles rebuild", self.overlay_tile_side));
+        self.overlay_tile_side = tile_side;
+        self.overlay_textures.clear();
+        self.overlay_texture_last_used_frame.clear();
+        self.overlay_dirty_tiles.clear();
+        self.overlay_last_upload_s.clear();
+        self.overlay_prepare_inflight.clear();
+        self.overlay_prepared_pages.clear();
+        self.overlay_prepare_superseded.clear();
+    }
+
     pub(super) fn mark_dirty_full(&mut self, page_idx: usize) {
         let Some(ov) = self.overlay_images.get(&page_idx) else {
             self.overlay_dirty_tiles.remove(&page_idx);
@@ -898,10 +939,11 @@ impl OverlayRuntimeState {
             self.overlay_dirty_tiles.remove(&page_idx);
             return;
         }
-        let tiles_x = w.div_ceil(OVERLAY_TILE_SIDE);
-        let tiles_y = h.div_ceil(OVERLAY_TILE_SIDE);
+        let Some(grid) = self.overlay_grid([w, h]) else {
+            return;
+        };
         self.overlay_dirty_tiles.remove(&page_idx);
-        self.mark_tiles_dirty(page_idx, 0..tiles_x.saturating_mul(tiles_y));
+        self.mark_tiles_dirty(page_idx, 0..grid.len());
     }
 
     pub(super) fn mark_dirty_rect(
@@ -918,30 +960,20 @@ impl OverlayRuntimeState {
         let Some(ov) = self.overlay_images.get(&page_idx) else {
             return;
         };
-        let ov_w = ov.size[0];
-        let ov_h = ov.size[1];
-        if ov_w == 0 || ov_h == 0 {
+        let Some(grid) = self.overlay_grid(ov.size) else {
+            return;
+        };
+        // The grid clamps the rect to the overlay; nothing left means nothing to mark (and no
+        // empty dirty / superseded entry is created).
+        let tiles: Vec<usize> = grid.tiles_intersecting(PxRect::new(x, y, w, h)).collect();
+        if tiles.is_empty() {
             return;
         }
-        let x0 = x.min(ov_w);
-        let y0 = y.min(ov_h);
-        let x1 = x.saturating_add(w).min(ov_w);
-        let y1 = y.saturating_add(h).min(ov_h);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let tile_x0 = x0 / OVERLAY_TILE_SIDE;
-        let tile_y0 = y0 / OVERLAY_TILE_SIDE;
-        let tile_x1 = (x1.saturating_sub(1)) / OVERLAY_TILE_SIDE;
-        let tile_y1 = (y1.saturating_sub(1)) / OVERLAY_TILE_SIDE;
-        let tiles_x = ov_w.div_ceil(OVERLAY_TILE_SIDE);
-        let tiles: Vec<usize> = (tile_y0..=tile_y1)
-            .flat_map(|ty| (tile_x0..=tile_x1).map(move |tx| ty * tiles_x + tx))
-            .collect();
         self.mark_tiles_dirty(page_idx, tiles);
     }
 
-    /// Advances `page_idx`'s pending GPU work by up to the frame's remaining budgets: creates or
+    /// Advances `page_idx`'s pending GPU work by up to the frame's remaining budgets: adopts the
+    /// backend's tile side (a change rebuilds every page, `adopt_tile_side`), creates or
     /// resets its texture page, starts a full background prepare when needed, uploads prepared
     /// tiles and then dirty tiles (or turns many dirty tiles into one full re-prepare). Leftover
     /// work stays queued for the next call. Returns whether the page has a non-empty overlay
@@ -954,6 +986,11 @@ impl OverlayRuntimeState {
         bytes_budget: &mut usize,
         pixel_sampling_nearest: bool,
     ) -> bool {
+        // Read from the context, so only on the GUI thread; the worker gets it with the request.
+        let tile_side = tile_side_for(ctx, OVERLAY_TILE_SIDE);
+        if tile_side != self.overlay_tile_side {
+            self.adopt_tile_side(tile_side);
+        }
         let Some(ov_size) = self.overlay_images.get(&page_idx).map(|ov| ov.size) else {
             return false;
         };
@@ -1007,14 +1044,12 @@ impl OverlayRuntimeState {
                     .overlay_last_upload_s
                     .get(&page_idx)
                     .is_some_and(|last| now_s - *last < self.overlay_upload_min_interval_s);
-            let prefer_partial_upload =
-                self.overlay_textures
-                    .get(&page_idx)
-                    .is_some_and(|page_tex| {
-                        let tiles_x = page_tex.size[0].div_ceil(OVERLAY_TILE_SIDE);
-                        let tiles_y = page_tex.size[1].div_ceil(OVERLAY_TILE_SIDE);
-                        tiles_x <= 1 || tiles_y <= 1
-                    });
+            // A grid one tile wide or tall never rebuilds in full; a grid that cannot be built
+            // (never, see `overlay_grid`) keeps the cheaper per-tile path.
+            let prefer_partial_upload = self
+                .overlay_textures
+                .get(&page_idx)
+                .is_some_and(|page_tex| self.overlay_grid(page_tex.size).is_none_or(|grid| grid.cols() <= 1 || grid.rows() <= 1));
             if can_skip_upload {
                 self.overlay_dirty_tiles
                     .entry(page_idx)
@@ -1722,6 +1757,105 @@ mod tests {
         assert!(!runtime.overlay_dirty_tiles.contains_key(&1), "a full re-prepare replaces the dirty tiles");
         assert!(!runtime.overlay_prepare_inflight.contains_key(&2) && !runtime.overlay_textures.contains_key(&2));
         assert!(runtime.overlay_images.contains_key(&1), "the CPU image stays: the page rebuilds when drawn");
+        runtime.shutdown();
+    }
+
+    /// The dirty tiles `mark_dirty_rect` / `mark_dirty_full` record for `size` (characterization of
+    /// the grid indexing: row-major, edge tiles shorter, rectangles clamped to the overlay).
+    fn dirty_after(size: [usize; 2], mark: impl FnOnce(&mut OverlayRuntimeState)) -> Option<BTreeSet<usize>> {
+        let mut runtime = OverlayRuntimeState::default();
+        runtime.overlay_images.insert(0, Arc::new(egui::ColorImage::filled(size, Color32::WHITE)));
+        mark(&mut runtime);
+        let dirty = runtime.overlay_dirty_tiles.get(&0).map(|tiles| tiles.iter().copied().collect());
+        runtime.shutdown();
+        dirty
+    }
+
+    #[test]
+    fn dirty_tile_indices_follow_the_row_major_overlay_grid() {
+        let side = OVERLAY_TILE_SIDE;
+        let tall = [1, 2 * side + 1];
+        let square = [side + 1, side + 1];
+        assert_eq!(dirty_after(tall, |r| r.mark_dirty_full(0)), Some(BTreeSet::from([0, 1, 2])));
+        assert_eq!(dirty_after(square, |r| r.mark_dirty_full(0)), Some(BTreeSet::from([0, 1, 2, 3])));
+        assert_eq!(dirty_after(tall, |r| r.mark_dirty_rect(0, 0, side, 1, side + 1)), Some(BTreeSet::from([1, 2])));
+        assert_eq!(dirty_after(tall, |r| r.mark_dirty_rect(0, 0, 2 * side, 5, 5)), Some(BTreeSet::from([2])), "clamped to the overlay");
+        assert_eq!(dirty_after(square, |r| r.mark_dirty_rect(0, side - 1, side - 1, 2, 2)), Some(BTreeSet::from([0, 1, 2, 3])));
+        assert_eq!(dirty_after(square, |r| r.mark_dirty_rect(0, side, 0, 1, 1)), Some(BTreeSet::from([1])));
+        assert_eq!(dirty_after(square, |r| r.mark_dirty_rect(0, 0, side, 1, 1)), Some(BTreeSet::from([2])));
+        assert_eq!(dirty_after(square, |r| r.mark_dirty_rect(0, side + 5, 0, 3, 3)), None, "a rect outside the overlay marks nothing");
+        assert_eq!(dirty_after(square, |r| r.mark_dirty_rect(0, 0, 0, 0, 3)), None, "an empty rect marks nothing");
+    }
+
+    /// Many dirty tiles turn into one full re-prepare only when the grid is at least two tiles on
+    /// both axes; a one-tile-wide page always uploads its dirty tiles one by one.
+    #[test]
+    fn many_dirty_tiles_rebuild_only_a_grid_two_tiles_wide_on_both_axes() {
+        let ctx = egui::Context::default();
+        let side = OVERLAY_TILE_SIDE;
+        for (size, expect_rebuild) in [([1, 13 * side], false), ([4 * side, 4 * side], true)] {
+            let mut runtime = OverlayRuntimeState::default();
+            runtime.overlay_images.insert(0, Arc::new(egui::ColorImage::filled(size, Color32::WHITE)));
+            let cols = size[0].div_ceil(side);
+            let rows = size[1].div_ceil(side);
+            let tiles = (0..cols * rows)
+                .map(|tile_idx| OverlayTextureTile {
+                    texture: ctx.load_texture(format!("rebuild-{tile_idx}"), opaque_pixel(), egui::TextureOptions::LINEAR),
+                    origin_px: [(tile_idx % cols) * side, (tile_idx / cols) * side],
+                    size_px: [side, side],
+                })
+                .collect();
+            runtime.overlay_textures.insert(0, OverlayTexturePage { size, texture_options: egui::TextureOptions::LINEAR, tiles });
+            runtime.mark_dirty_full(0);
+            let (mut tiles, mut bytes) = (0, 0);
+            assert!(runtime.upload_page_work(&ctx, 0, &mut tiles, &mut bytes, false));
+            assert_eq!(runtime.overlay_prepare_inflight.contains_key(&0), expect_rebuild, "size {size:?}");
+            assert_eq!(runtime.overlay_dirty_tiles.contains_key(&0), !expect_rebuild, "size {size:?}");
+            wait_for_prepare(&mut runtime, 0);
+            ctx.tex_manager().write().take_delta().clear();
+            runtime.shutdown();
+        }
+    }
+
+    /// A grid cut at another tile side than the backend now allows is never mixed with the new
+    /// one: adopting the side drops every page's textures, prepare work and dirty indices, and the
+    /// drawn page re-prepares and settles at the new side. (Headless egui cannot report a
+    /// `max_texture_side` below 1024, so the runtime is seeded with an older, smaller side.)
+    #[test]
+    fn a_tile_side_change_rebuilds_every_page_at_the_new_side() {
+        let ctx = egui::Context::default();
+        let mut runtime = OverlayRuntimeState::default();
+        let old_side = OVERLAY_TILE_SIDE / 2;
+        runtime.overlay_tile_side = old_side;
+        let size = [1, OVERLAY_TILE_SIDE + 1];
+        runtime.overlay_images.insert(0, Arc::new(egui::ColorImage::filled(size, Color32::WHITE)));
+        runtime.overlay_textures.insert(0, texture_page(&ctx, size, 3));
+        runtime.overlay_prepared_pages.insert(0, OverlayPreparedPage { size, tiles: vec![prepared_tile()], next_upload_tile: 1 });
+        runtime.overlay_dirty_tiles.insert(0, HashSet::from([2]));
+        runtime.overlay_textures.insert(1, texture_page(&ctx, [1, 1], 1));
+        runtime.overlay_prepare_inflight.insert(1, 77);
+
+        runtime.begin_draw_tracking();
+        runtime.drawn_pages.insert(0);
+        let (mut tiles, mut bytes) = (8, usize::MAX);
+        assert!(runtime.upload_page_work(&ctx, 0, &mut tiles, &mut bytes, false));
+        assert_eq!(runtime.overlay_tile_side, OVERLAY_TILE_SIDE);
+        assert!(runtime.overlay_textures[&0].tiles.is_empty(), "the old-side texture page was replaced");
+        assert!(!runtime.overlay_dirty_tiles.contains_key(&0), "old-side dirty indices were dropped");
+        assert!(!runtime.overlay_textures.contains_key(&1) && !runtime.overlay_prepare_inflight.contains_key(&1), "other pages rebuild when drawn");
+        for _ in 0..1000 {
+            if runtime.page_settled(0) {
+                break;
+            }
+            runtime.poll_prepare_results();
+            let (mut tiles, mut bytes) = (8, usize::MAX);
+            assert!(runtime.upload_page_work(&ctx, 0, &mut tiles, &mut bytes, false));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(runtime.page_settled(0), "the page must settle at the new side");
+        let layout: Vec<_> = runtime.overlay_textures[&0].tiles.iter().map(|tile| (tile.origin_px, tile.size_px)).collect();
+        assert_eq!(layout, vec![([0, 0], [1, OVERLAY_TILE_SIDE]), ([0, OVERLAY_TILE_SIDE], [1, 1])]);
+        ctx.tex_manager().write().take_delta().clear();
         runtime.shutdown();
     }
 }

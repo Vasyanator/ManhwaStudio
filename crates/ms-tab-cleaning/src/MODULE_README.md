@@ -31,7 +31,12 @@ Text mask data flows from `TextMaskModel` when available, or from `text_detectio
 a background load job. The tab uploads mask tiles to egui textures and exposes them to canvas via
 `CanvasHooks::draw_canvas_mask_overlay_on_page`. Those mask textures are a reconstructable display
 cache with memory snapshots and eviction; the underlying mask data stays in `TextMaskModel` or on
-disk.
+disk. Every image this crate shows that may exceed one GPU texture is tiled by the one owner,
+`ms_widgets::tiled_image` (tile side capped at the backend's `max_texture_side`): the text-mask
+overlay (`tab.rs`) and the brush tools' scratch-stroke preview (`tools/base.rs`) each hold a
+`TiledImage`, and every other tool image (region-editor image and masks, stamp scratch, watermark
+previews, SDXL latent preview, `region_edit_v2` frame layers) goes through
+`tools/tiled_layer.rs` over it; no private tile loop.
 
 Quick text cleanup builds per-page jobs from source pages plus text masks, runs page processing in
 workers, and applies prepared `ColorImage` patches into `CleanOverlaysModel` as results arrive.
@@ -436,5 +441,8 @@ tab draws; `CleaningDrawParams::{input, input_registry}` carry the frame and the
 - To change brush, stamp, inpaint, or fill behavior, edit the relevant file under `tools/`.
 - To change text-mask loading or tiled mask drawing, start in `tab.rs` (the stored-file reader is
   `text_mask_storage.rs`) and check `TextMaskModel` contracts in `crates/ms-models/src/`.
+- Tile size, upload and paint rules of the text-mask overlay, the scratch preview and every tool
+  image belong to `ms_widgets::tiled_image`; here only what is uploaded (tile pixels, sampling) and
+  when — for the tools through `tools/tiled_layer.rs`.
 - To change committed overlay mutation/history semantics, use `CanvasView` overlay APIs and
   `CleanOverlaysModel`; do not mutate shared overlay storage directly from tools.

@@ -46,7 +46,7 @@ pub mod patch;
 pub mod png_wire;
 mod sor;
 
-pub use mask_brush::{BinaryMaskMut, LineSegmentPx, MaskBrush, SoftDabSampling, SoftDabTip, paint_soft_line_mask};
+pub use mask_brush::{BinaryMaskMut, BrushPainter, LineSegmentPx, MaskBrush, SoftDabSampling, SoftDabTip, brush_segment_footprint, paint_soft_line_mask};
 pub use overlay_pixel::overlay_pixel_for_final_color;
 pub use ms_raster::fill_polygon_spans;
 pub use sor::{red_black_sor_sweeps, SorProblem, SorSchedule};

@@ -14,7 +14,8 @@ Key functions:
   page-rectangle composite.
 - `WarpedLayer`, `PageSampler`: a layer as page pixels, through its deform mesh when it has one
   (its own, or the materialized warp of a transformation layer; the triangles
-  `TiledTexture::draw_deform` draws, `layer_render::DeformPatch`), else through its affine
+  `LayerTiles::draw_deform` draws, `ms_widgets::tiled_image::DeformPatch` under
+  `DeformSubdivision::Uniform`), else through its affine
   transform (`sample_layer_world`), rasterized only inside the page box the caller reads. Used by
   `composite_to_page` (merge-down), `composite_rect` and `sample_as_drawn` (eyedropper).
 - `MeshWalk` (private), `drawn_source_pixels()`, `cut_clear_pixels()`: the one triangle walk
@@ -41,7 +42,7 @@ A child of the crate root (`lib.rs`); reaches the root's types, constants and im
 
 use super::*;
 
-use crate::layer_render::DeformPatch;
+use ms_widgets::tiled_image::{DeformPatch, DeformSubdivision};
 use ms_models::layer_model::geometry::MeshGrid;
 
 /// The stack's unified group uids as strings, in `stack.groups()` order. The stack keys groups by
@@ -141,7 +142,7 @@ pub(crate) fn over(src: Color32, dst: Color32) -> Color32 {
 /// Scales a premultiplied colour by a layer opacity in `0.0..=1.0`.
 ///
 /// All four channels scale together, which is exactly what premultiplied alpha means and what
-/// `TiledTexture::draw` does at composite time; doing it before [`over`] reproduces the visible
+/// `LayerTiles::draw` does at composite time; doing it before [`over`] reproduces the visible
 /// composite for the eyedropper.
 pub(crate) fn scale_premultiplied(color: Color32, opacity: f32) -> Color32 {
     let k = opacity.clamp(0.0, 1.0);
@@ -197,7 +198,7 @@ pub(crate) fn visible_layers_bottom_to_top(
 /// rectangle): through its deform mesh — its own, or the materialized warp of a transformation
 /// layer — when it has one, else through its transform ([`sample_layer_world`]), so rotated, scaled,
 /// "incomplete" and warped layers contribute correctly. Its `opacity` is applied before the src-over
-/// — which is what `TiledTexture::draw` does at composite time.
+/// — which is what `LayerTiles::draw` does at composite time.
 ///
 /// `mask` restricts the composite to the page pixels the selection contains; masked-out pixels stay
 /// transparent. `None` composites the whole rectangle.
@@ -234,7 +235,7 @@ pub(crate) fn composite_rect(
 /// A deformed layer rasterized into page pixels, cropped to the part of its mesh's bounds inside a
 /// caller-given page box (the whole page for merge-down, the ROI for `composite_rect`, one pixel for
 /// the eyedropper): the result does not depend on the box, only how much of it is computed.
-/// The CPU twin of `TiledTexture::draw_deform`. It fills the SAME triangles (`DeformPatch` over the
+/// The CPU twin of `LayerTiles::draw_deform`. It fills the SAME triangles (`DeformPatch` over the
 /// whole image, i.e. the single-tile subdivision) with the image UV interpolated linearly inside
 /// each one — what the GPU does — and takes the nearest image pixel, the `sample_layer_world` rule.
 /// A layer larger than one GPU tile is drawn per tile with a per-tile subdivision, so on a curved
@@ -306,8 +307,11 @@ impl<'a> MeshWalk<'a> {
         if iw == 0 || ih == 0 {
             return None;
         }
-        let patch = DeformPatch::new(&grid, [deform.cols, deform.rows], [0.0, 1.0], [0.0, 1.0]);
-        let (min, max) = patch.vertices.iter().fold(
+        // The whole-image patch of the canvas' uniform rule (`LayerTiles::draw_deform`); `None` only
+        // for a zero density, which `MeshGrid::of` already excluded (it needs at least 2x2 points).
+        let subdivision = DeformSubdivision::Uniform { density: [deform.cols, deform.rows] };
+        let patch = DeformPatch::new(subdivision, [0.0, 1.0], [0.0, 1.0], |u, v| grid.sample(u, v))?;
+        let (min, max) = patch.vertices().iter().fold(
             ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]),
             |(min, max), (p, _)| ([min[0].min(p[0]), min[1].min(p[1])], [max[0].max(p[0]), max[1].max(p[1])]),
         );
@@ -332,7 +336,7 @@ impl<'a> MeshWalk<'a> {
         let [iw, ih] = self.layer.image.size;
         let patch = &self.patch;
         for [a, b, c] in patch.triangles() {
-            let (Some(&(pa, ua)), Some(&(pb, ub)), Some(&(pc, uc))) = (patch.vertices.get(a), patch.vertices.get(b), patch.vertices.get(c)) else {
+            let (Some(&(pa, ua)), Some(&(pb, ub)), Some(&(pc, uc))) = (patch.vertices().get(a), patch.vertices().get(b), patch.vertices().get(c)) else {
                 continue;
             };
             let area = edge(pa, pb, pc);
@@ -377,7 +381,7 @@ impl<'a> MeshWalk<'a> {
         let mut seen = vec![false; iw * ih];
         let patch = &self.patch;
         for [a, b, c] in patch.triangles() {
-            let (Some(&(pa, ua)), Some(&(pb, ub)), Some(&(pc, uc))) = (patch.vertices.get(a), patch.vertices.get(b), patch.vertices.get(c)) else {
+            let (Some(&(pa, ua)), Some(&(pb, ub)), Some(&(pc, uc))) = (patch.vertices().get(a), patch.vertices().get(b), patch.vertices().get(c)) else {
                 continue;
             };
             let area = edge(ua, ub, uc);

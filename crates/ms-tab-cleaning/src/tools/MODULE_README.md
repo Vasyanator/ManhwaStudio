@@ -55,6 +55,10 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
   `RegionMaskInpaintToolBase`, the region loader worker, and the shared `pub(super)` coordinate
   and colour helpers. Its header holds the selection, refusal, loader, editor-view and
   trait-extension contracts.
+- `tiled_layer.rs`: the GPU side of every image a tool shows that may exceed one texture —
+  `TiledLayer` (a `ms_widgets::tiled_image::TiledImage` under the crate's layer policy: edit tile
+  side, unlimited budget, untinted paint, `cleaning: the` log names), `TintedMaskLayer` (a mask as
+  tinted tiles built per tile) and the ONE mask tint rule (`tinted_mask_pixel`).
 - `mask_generation.rs`: the host-neutral core of «Сгенерировать маску» (sources, availability,
   worker, watermark model catalog and downloads, shared controls).
 - `backend_call.rs`: the one owner of the plain backend call shared by tools and engines.
@@ -86,6 +90,11 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
   engine over `ms_ai_api::image_edit`; needs neither backend nor Torch. Own `MODULE_README.md`.
 
 ## Contracts and invariants
+- Source pages decoded by the tools (`stamp.rs`, `zamazka.rs`, the watermark chapter run
+  `watermark_removal/chapter_state.rs`) go through `ms_page_ops::page_decode` (page limits); an
+  oversized page is logged and, where the tool has an error path, refused with
+  `ms_project::page_too_large_message`. Region-sized inputs (watermark reference crops, backend
+  answers) stay on `image`'s defaults.
 - Tools mutate clean overlays only through `CanvasView` APIs (`replace_overlay_region*`,
   `commit_overlay_page_to_model`), never `CleanOverlaysModel` storage directly.
 - Region, mask and output sizes must match before processing or applying. Empty images or masks
@@ -137,6 +146,17 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
   at least one pixel because the kernel never writes its border); polygon / lasso rasterization
   (`ms_tools::fill_polygon_spans`, shared with the PS editor; a tool that also tests "inside the
   selection" must use the same even-odd rule or the answers disagree at the edges).
+- **No selection- or page-sized single texture.** A selection, a visible page part, a mark preview
+  or an SDXL latent preview can exceed the backend's `max_texture_side` (egui_glow asserts it), so
+  each is a `tiled_layer::TiledLayer` / `TintedMaskLayer` (tile side `EDIT_TILE_SIDE`, capped by
+  the backend), uploaded with an unlimited budget; an edit marks only its tiles dirty
+  (`mark_dirty` + sync) or patches resident tiles (`patch`). A tiling error follows the owner's
+  log-once policy (`TiledImage::sync_logged` & co.: one line per failed geometry, that layer shows
+  nothing, a new geometry is retried); no crate-local latch, no single-texture fallback. The pixel
+  box a brush segment can touch (dirty marking, the Zamazka patch) is the `ms_tools` owner
+  (`LineSegmentPx::footprint` / `brush_segment_footprint`), never a local copy. Direct `load_texture`
+  stays only where the size is proven small: the stamp cursor (brush patch, radius at most the
+  `MaskBrush` maximum) and the watermark library window (`thumbnail`, at most 128 px).
 - Watermark tool, library and intake contracts: `watermark_removal/MODULE_README.md` and the
   headers of `watermark_library.rs`, `watermark_entry.rs`, `watermark_library_window.rs`. Honest
   reporting is a contract (`dev-docs/watermark_chapter_decomposition_plan.md`, corrections), and a
@@ -144,6 +164,9 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
 
 ## Editing map
 - A new cleaning tool: implement `CleaningTool`, then the four registration steps above.
+- How an editor image, mask, scratch or preview reaches the GPU (tiles, dirty marking, the mask
+  tint): `tiled_layer.rs`; tile size, upload mechanics and the error latch: `ms_widgets::tiled_image`;
+  the brush-segment dirty box: `ms_tools::brush_segment_footprint`.
 - Brush radius, scratch preview, stroke commit, dirty tiles: `BrushToolBase` in `base.rs`; the
   retirement of a committed preview: `RetiringPreview` / `release_retiring_preview` there (shared
   with `stamp.rs`).

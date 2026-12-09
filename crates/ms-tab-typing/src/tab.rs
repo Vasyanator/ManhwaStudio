@@ -235,6 +235,7 @@ use ms_sysprobe::paste_image;
 use ms_project::{Bubble, ProjectData};
 use ms_config::app_tab::AppTab;
 use crate::{TypingPanelSeed, TypingTopPanelState};
+use crate::gpu_tiles::GpuTiles;
 // Re-exported to `tab`'s child modules (e.g. `panels`, `layout_editor`) via `use super::*`.
 use ms_widgets::WheelSlider;
 use ms_input::touch::context_menu_popup;
@@ -243,7 +244,7 @@ use ms_widgets::panel_dock::{
     PanelNode, TabId,
 };
 use eframe::egui;
-use egui::{Color32, ColorImage, Id, Mesh, Pos2, Rect, Sense, Stroke, TextureOptions, Vec2};
+use egui::{Color32, ColorImage, Id, Pos2, Rect, Sense, Stroke, Vec2};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -2572,8 +2573,12 @@ struct TypingVectorTransformBaseTexture {
     /// Straight (un-premultiplied) RGBA of the un-warped render (`width * height * 4`). Kept resident
     /// so the texture can be re-uploaded without a re-render.
     rgba: Vec<u8>,
-    /// GPU texture uploaded lazily on the GUI thread; `None` ⇒ needs (re)upload from `rgba`.
-    texture: Option<egui::TextureHandle>,
+    /// GPU tiles uploaded lazily on the GUI thread; `None` ⇒ needs (re)upload from `rgba` (or, with
+    /// `reuses_overlay_texture`, draw through the overlay's own display tiles while it has them).
+    texture: Option<GpuTiles>,
+    /// The base IS the overlay's un-warped display image (no stored warp): its already-uploaded
+    /// display tiles are drawn instead of a second upload; `rgba` covers an evicted overlay texture.
+    reuses_overlay_texture: bool,
 }
 
 /// Result of the one-off un-warped base render for the vector-transform preview.
@@ -2604,7 +2609,8 @@ struct TypingShapeVariantPreviewTile {
     variant: TypingShapeVariant,
     size_px: [usize; 2],
     rgba: Option<Vec<u8>>,
-    texture: Option<egui::TextureHandle>,
+    /// The rendered variant as GPU tiles (a text render has no height cap).
+    texture: Option<GpuTiles>,
 }
 
 struct TypingShapeVariantPreviewResult {
@@ -2695,8 +2701,10 @@ struct TypingRasterLayer {
     /// preview, a transformation-layer edit): `prepare_raster_mask_clips` recomputes it INTO the same
     /// buffer, so a raster moved every frame allocates no new image per frame.
     clip_stale: bool,
-    /// Lazily uploaded on first draw.
-    texture: Option<egui::TextureHandle>,
+    /// GPU tiles of the display (or clipped) image, created on first draw (`draw_one_raster_layer`);
+    /// a pixel or clip change calls `invalidate_texture`. Tiled because a layer may exceed the
+    /// backend's maximum texture side (a 760x18561 layer crashed the former single texture).
+    texture: Option<GpuTiles>,
 }
 
 struct TypingOverlayRuntime {
@@ -2743,7 +2751,9 @@ struct TypingOverlayRuntime {
     /// overlay is selected. This runtime is the LIVE owner; the durable copy lives on the doc node
     /// (`NodeBody::Text.centering_frame`, schema v4) and is pushed there by the placement sync.
     centering_frame: Option<CenteringFrame>,
-    texture: Option<egui::TextureHandle>,
+    /// The display (clipped) pixels as GPU tiles (`crate::gpu_tiles`): a text render has no height
+    /// cap and an imported image is never resized, so one texture could exceed the backend limit.
+    texture: Option<GpuTiles>,
     display_texture_stale: bool,
     last_texture_used_frame: u64,
 }
@@ -3758,3 +3768,5 @@ struct TypingEditImageEffectsRequest {
 mod tests;
 #[cfg(test)]
 mod composite_characterization_tests;
+#[cfg(test)]
+mod raster_tiles_tests;

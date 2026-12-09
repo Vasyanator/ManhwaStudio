@@ -2463,7 +2463,9 @@ pub fn build_ai_mt_request_preview(
         match part {
             MtUserPart::Text(text) => parts.push(MtRequestPreviewPart::Text(text)),
             MtUserPart::Image { bubble_id, encoded } => {
-                let decoded = image::load_from_memory(&encoded.bytes)
+                // Re-decode of our own encoded MT image (a page crop, page-sized at most with
+                // no detail cap): the page limits apply.
+                let decoded = ms_page_ops::page_decode::decode_page_image(&encoded.bytes)
                     .map_err(|err| {
                         tf!("translation.mt.decode_preview_image_error", err = err)
                     })?
@@ -2523,7 +2525,7 @@ fn build_ai_mt_imagebubble_request_preview(
     // Context notice: see `build_ai_mt_request_preview`.
     let system_prompt = build_ai_mt_imagebubble_system_prompt(source_lang, target_lang, options).text;
     let encoded = imagebubble_target_image(options, target)?;
-    let decoded = image::load_from_memory(&encoded.bytes)
+    let decoded = ms_page_ops::page_decode::decode_page_image(&encoded.bytes)
         .map_err(|err| tf!("translation.mt.decode_preview_image_error", err = err))?
         .to_rgba8();
 
@@ -2700,8 +2702,13 @@ fn load_mt_encoded_image(
     let source = match &image.source {
         MtImageSource::ExternalPath(raw_path) => {
             let path = resolve_project_image_bubble_path(project, raw_path);
-            image::open(&path)
-                .map_err(|err| tf!("translation.mt.open_image_error", path = path.display(), err = err))?
+            ms_page_ops::page_decode::open_page_image(&path).map_err(|err| match err {
+                ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[mt] {} refused by the page limits: {size}", path.display()));
+                ms_project::page_too_large_message(&path, size)
+            }
+                other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => tf!("translation.mt.open_image_error", path = path.display(), err = other),
+            })?
         }
         MtImageSource::PageCrop {
             page_idx,
@@ -2712,9 +2719,15 @@ fn load_mt_encoded_image(
                 .iter()
                 .find(|page| page.idx == *page_idx)
                 .ok_or_else(|| tf!("translation.mt.crop_page_not_found_error", page_idx = page_idx + 1))?;
-            let source = image::open(&page.path)
-                .map_err(|err| {
-                    tf!("translation.mt.open_page_error", page = page.path.display(), err = err)
+            let source = ms_page_ops::page_decode::open_page_image(&page.path)
+                .map_err(|err| match err {
+                    ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[mt] {} refused by the page limits: {size}", page.path.display()));
+                ms_project::page_too_large_message(&page.path, size)
+            }
+                    other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => {
+                        tf!("translation.mt.open_page_error", page = page.path.display(), err = other)
+                    }
                 })?
                 .to_rgba8();
             let rect = normalize_uv_rect(*crop_rect);

@@ -47,6 +47,9 @@ ms-memory = { path = "../ms-memory" }
 ms-models = { path = "../ms-models" }
 # The chapter domain model the tab and the autoclean driver enumerate pages from.
 ms-project = { path = "../ms-project" }
+# The one page-decode entry (`page_decode`: page-size limits checked on the header first)
+# every page-sized decode of this tab goes through.
+ms-page-ops = { path = "../ms-page-ops" }
 # The Hugging Face token store behind the model downloads, the AI model registry and the
 # backend capability probe.
 ms-sysprobe = { path = "../ms-sysprobe" }

@@ -53,6 +53,7 @@ use ms_log::runtime_log;
 use web_time::{Duration, Instant};
 
 use super::coverage::CoverageView;
+use crate::gpu_tiles::GpuTiles;
 use crate::custom_fonts::service::service;
 use crate::custom_fonts::sources::{ResolvedSource, SourceResolver};
 use crate::render_next::types::{
@@ -187,8 +188,9 @@ pub(crate) enum PreviewSlot {
     Ready {
         /// Render key (comparison rows reuse textures by it; 0 for the hybrid).
         key: u64,
-        /// The uploaded texture (freed on drop).
-        texture: egui::TextureHandle,
+        /// The uploaded render as GPU tiles (freed on drop; a long sample text has no height cap).
+        /// Boxed: the tiles are large and `None` / `Failed` are the common states.
+        texture: Box<GpuTiles>,
     },
     /// The render failed.
     Failed,
@@ -445,15 +447,16 @@ fn slot_for(ctx: &egui::Context, name: &str, key: u64, outcome: &RenderOutcome, 
         return PreviewSlot::Ready { key, texture };
     }
     match outcome {
-        RenderOutcome::Image(image) => upload(ctx, name, image).map_or(PreviewSlot::Failed, |texture| PreviewSlot::Ready { key, texture }),
+        RenderOutcome::Image(image) => upload(ctx, name, image).map_or(PreviewSlot::Failed, |texture| PreviewSlot::Ready { key, texture: Box::new(texture) }),
         RenderOutcome::Failed => PreviewSlot::Failed,
     }
 }
 
-/// Uploads a render as a texture; `None` when its buffer does not match its size (checked
+/// Uploads a render as GPU tiles (`crate::gpu_tiles`); `None` when its buffer does not match its size
+/// or it cannot be tiled (logged) (checked
 /// here because `ColorImage::from_rgba_unmultiplied` asserts on a mismatch, and an assert on
 /// the GUI thread would take the app down for a bad preview).
-fn upload(ctx: &egui::Context, name: &str, image: &PreviewImage) -> Option<egui::TextureHandle> {
+fn upload(ctx: &egui::Context, name: &str, image: &PreviewImage) -> Option<GpuTiles> {
     let width = usize::try_from(image.width).ok()?;
     let height = usize::try_from(image.height).ok()?;
     let expected = width.checked_mul(height)?.checked_mul(4)?;
@@ -461,7 +464,7 @@ fn upload(ctx: &egui::Context, name: &str, image: &PreviewImage) -> Option<egui:
         return None;
     }
     let color_image = egui::ColorImage::from_rgba_unmultiplied([width, height], &image.rgba);
-    Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
+    GpuTiles::uploaded(ctx, name, &color_image)
 }
 
 /// The characters a subset compile needs for `text`: every distinct character except

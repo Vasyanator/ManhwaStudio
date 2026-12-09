@@ -69,9 +69,9 @@ Fingerprints and caches:
 - `bubble_fingerprint_with_hasher` covers the domain class and every class-specific `extra` key the
   canvas renders or edits (`bubble_class`, `text_areas`, `description`,
   `hint_show_outside_translation`); a change invisible to it does not propagate to other tabs.
-- `remove_runtime_bubble` is the single full-removal path: it evicts the per-bubble image caches of
-  `CanvasView` (`image_bubble_meta_cache`, `image_bubble_preview_cache`) so a reused id never serves
-  a stale fingerprint / preview, and clears `hangul_target` when it points at the removed bubble.
+- `remove_runtime_bubble` is the single full-removal path: it evicts the per-bubble image-preview state of
+  `CanvasView` (`image_bubble_previews`) so a reused id never serves a stale fingerprint / preview
+  (a late worker answer for it is dropped), and clears `hangul_target` when it points at the removed bubble.
 - `page_bubbles_bucketed(page)` buckets a page's runtime bubbles into the four `(side, type)`
   columns in one pass; consumers read their column from that one result per page per pass.
 - `hook_bubbles_revision()` folds `BubblesModel::revision()` with the runtime-only set
@@ -2690,10 +2690,9 @@ impl CanvasView {
             .bubble_text_edit_ids
             .retain(|(entry_bid, _), _| *entry_bid != bid);
         self.scene.on_top_hit_rects.remove(&bid);
-        // Evict per-bubble image caches so deleted ids do not leak across a session and a
+        // Evict the per-bubble preview state so deleted ids do not leak across a session and a
         // reused bubble id cannot serve a stale fingerprint/preview from the previous bubble.
-        self.image_bubble_meta_cache.remove(&bid);
-        self.image_bubble_preview_cache.remove(&bid);
+        self.image_bubble_previews.remove(bid);
     }
 }
 
@@ -2909,31 +2908,22 @@ pub(super) mod tests {
 
     #[test]
     fn remove_runtime_bubble_evicts_image_caches() {
-        // Regression: deleting a bubble must drop its per-id image fingerprint/preview cache
-        // entries, otherwise they leak for the whole session and a reused id can serve a stale
-        // fingerprint/preview from the previous bubble.
-        use super::super::ImageBubblePreviewCacheEntry;
+        // Regression: deleting a bubble must drop its per-id preview state, otherwise it leaks
+        // for the whole session and a reused id can serve a stale fingerprint/preview from the
+        // previous bubble. An `Invalid` spec records state without starting the worker.
+        use super::super::image_bubble_preview::PreviewSpec;
         use web_time::Instant;
 
         let mut canvas = CanvasView::default();
         insert_image_bubble_with_areas(&mut canvas, 21, 1);
-        canvas
-            .image_bubble_meta_cache
-            .insert(21, (Instant::now(), "len:mtime".to_string()));
-        canvas.image_bubble_preview_cache.insert(
-            21,
-            ImageBubblePreviewCacheEntry {
-                key: "len:mtime".to_string(),
-                texture: None,
-                size_px: [4, 4],
-                error: None,
-            },
-        );
+        let ctx = egui::Context::default();
+        let spec = PreviewSpec::Invalid { key: "external:".to_string(), error: "no image".to_string() };
+        canvas.image_bubble_previews.ensure(&ctx, 21, spec, 2048, Instant::now());
+        assert!(canvas.image_bubble_previews.shown(21).is_some());
 
         canvas.remove_runtime_bubble(21);
 
-        assert!(!canvas.image_bubble_meta_cache.contains_key(&21));
-        assert!(!canvas.image_bubble_preview_cache.contains_key(&21));
+        assert!(canvas.image_bubble_previews.shown(21).is_none());
         assert!(!canvas.bubble_runtime.runtime_bubbles.contains_key(&21));
     }
 

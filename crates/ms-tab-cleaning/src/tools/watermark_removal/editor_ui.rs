@@ -13,13 +13,14 @@ Notes:
 GUI thread only; no blocking work. `WatermarkEditorCtx` is declared in `mod.rs`.
 */
 use crate::tools::base::{RegionEditToolBase, RegionEditorSession};
+use crate::tools::tiled_layer::TiledLayer;
 use crate::tools::mask_generation::{
     draw_watermark_model_picker_ui, draw_watermark_progress_ui, watermark_model_spec,
 };
 use crate::watermark_chapter::WatermarkModel;
 use ms_widgets::{WheelComboBox, WheelSlider};
 use eframe::egui;
-use egui::{Color32, Pos2, Rect, TextureOptions};
+use egui::TextureOptions;
 use super::{
     CHAPTER_PREVIEW_SIDE, ChapterMark, ChapterPreviewTextures, ChapterRequest, ChapterState,
     WATERMARK_DILATE_MAX, WATERMARK_OVERLAP_MAX, WATERMARK_THRESHOLD_MAX, WATERMARK_THRESHOLD_MIN,
@@ -247,28 +248,15 @@ impl WatermarkEditorCtx<'_> {
     /// preview toggle is on.
     fn draw_preview(&mut self, ui: &mut egui::Ui, editor: &mut RegionEditorSession) {
         RegionEditToolBase::ensure_region_editor_texture(editor, ui.ctx());
-        self.session.ensure_mask_texture(ui.ctx(), editor.scroll_id);
-        // Cloned so the draw closure does not borrow `self` while `editor` is
-        // borrowed; a `TextureHandle` clone is a refcount bump.
-        let mask_texture = self
-            .settings
-            .show_mask_preview
-            .then(|| self.session.mask_texture.clone())
-            .flatten();
+        self.session.ensure_mask_texture(ui.ctx());
+        let show_mask = self.settings.show_mask_preview && self.session.mask.is_some();
+        let mask_texture = &mut self.session.mask_texture;
         let preview_size = editor.zoomed_image_size();
         let scroll_id = editor.scroll_id;
         RegionEditToolBase::draw_region_editor_scroll_area(ui, scroll_id, preview_size, |ui| {
-            let Some(texture) = editor.texture.as_ref() else {
-                return;
-            };
-            let response = ui.add(egui::Image::new((texture.id(), preview_size)));
-            if let Some(mask_texture) = mask_texture.as_ref() {
-                ui.painter().image(
-                    mask_texture.id(),
-                    response.rect,
-                    Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+            let response = editor.texture.show(ui, preview_size, egui::Sense::hover());
+            if show_mask {
+                mask_texture.paint(ui.painter(), response.rect);
             }
         });
     }
@@ -586,39 +574,30 @@ impl WatermarkEditorCtx<'_> {
         let revision = mark.preview_revision;
         let stale = !matches!(chapter.textures.get(&id), Some(textures) if textures.revision == revision);
         if stale {
-            let alpha = preview.alpha.clone();
-            let imprint = preview.imprint.clone();
-            let alpha = ui.ctx().load_texture(
-                format!("cleaning-watermark-chapter-alpha-{id}"),
-                alpha,
-                TextureOptions::NEAREST,
-            );
-            let imprint = ui.ctx().load_texture(
-                format!("cleaning-watermark-chapter-imprint-{id}"),
-                imprint,
-                TextureOptions::NEAREST,
-            );
             chapter.textures.insert(
                 id.clone(),
                 ChapterPreviewTextures {
                     revision,
-                    alpha,
-                    imprint,
+                    alpha: TiledLayer::new(format!("cleaning-watermark-chapter-alpha-{id}"), TextureOptions::NEAREST),
+                    imprint: TiledLayer::new(format!("cleaning-watermark-chapter-imprint-{id}"), TextureOptions::NEAREST),
                 },
             );
         }
-        let Some(textures) = chapter.textures.get(&id) else {
+        let Some(textures) = chapter.textures.get_mut(&id) else {
             return;
         };
+        // Uploads only on the first frame of a revision; later frames find nothing pending.
+        textures.alpha.sync_image(ui.ctx(), &preview.alpha, || format!("watermark alpha preview of {id}"));
+        textures.imprint.sync_image(ui.ctx(), &preview.imprint, || format!("watermark imprint preview of {id}"));
         let size = egui::vec2(CHAPTER_PREVIEW_SIDE, CHAPTER_PREVIEW_SIDE);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.small(t!("cleaning.tools.watermark.chapter.preview_alpha_label"));
-                ui.add(egui::Image::new((textures.alpha.id(), size)));
+                textures.alpha.show(ui, size, egui::Sense::hover());
             });
             ui.vertical(|ui| {
                 ui.small(t!("cleaning.tools.watermark.chapter.preview_imprint_label"));
-                ui.add(egui::Image::new((textures.imprint.id(), size)));
+                textures.imprint.show(ui, size, egui::Sense::hover());
             });
         });
     }

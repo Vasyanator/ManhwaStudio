@@ -65,6 +65,18 @@ Main data flow:
 
 GPU textures (mask tiles, layer display textures) are reconstructable caches; `source_rgba`,
 placement, deform meshes and mask data stay resident for editing, saving and export.
+Any image that can exceed the GPU's maximum texture side — raster layers, text / image overlays
+(a text render has no height cap, an imported image is never resized), the vector-transform base,
+«Векторный» products and the text-render previews (create panel, shape variants, hybrid font) — is
+held as `crate::gpu_tiles::GpuTiles` (over `ms_widgets::tiled_image`) and drawn through
+`paint_scene_mesh` (control-point meshes, `ControlLines`: one tile reproduces the former
+single-texture mesh exactly), `paint_scene_quad` (affine rasters, corners from
+`geometry::affine_footprint_quad`, the same corners as the hit-test `raster_quad_scene`) or, for
+UI previews, the owner's own `TiledImage::paint_fitted_clipped` / `show` (`GpuTiles::image_mut`).
+Never upload such an image as one texture; a single texture is kept only where the size is
+provably bounded (the local-preset row preview, <= 320 px x one row). Grid errors follow the
+owner's logged policy (`sync_logged` / `sync_with_logged`, also for the page-mask overlay): no
+latch or log-once flag of this crate's own.
 
 ## Files and submodules
 - `lib.rs` — crate root, re-exports (`TypingTabState`, `TypingDrawParams`, `TypingTopPanelState`,
@@ -78,15 +90,21 @@ placement, deform meshes and mask data stay resident for editing, saving and exp
   «Тайп» pane, `src/tabs/settings/typesetting/`); add a wrapper there rather than widening an internal.
 - `custom_fonts/` — runtime of custom (hybrid) fonts: identity namespace, compile service with memory
   LRU and `fonts/custom_cache/` disk cache, ad-hoc recipe interner (`custom_fonts/MODULE_README.md`).
+- `gpu_tiles.rs` — `GpuTiles`, the crate's one holder of possibly oversized GPU images (above).
 - `hybrid_editor/` — the shared hybrid-font editor widget hosted by the typing dock and Settings › Тайп;
   persists nothing (`hybrid_editor/MODULE_README.md`).
 - `mask.rs` — per-page binary clip masks (`mask_page_{idx}.png` in committed `text_images/`), brush /
-  fill, async load / save, export snapshots.
+  fill, async load / save, export snapshots; the yellow overlay is a `ms_widgets::tiled_image::TiledImage`
+  (empty tiles hold no texture, edits re-upload only the tiles they touch).
 - `auto_typing.rs` — optical centre of a rendered layer and region-growing bubble detection
   (prototype: `../examples/test_center_find`, `../examples/MODULE_README.md`).
-- `psd_export.rs` — PSD writer (`ag-psd`); `pdf_export.rs` — lossless one-raster-per-page PDF;
+- `psd_export.rs` — PSD writer (`ag-psd`); `psd_size.rs` — pure owner of the PSD / PSB / refuse
+  decision (`.psb` above 30000 px per side or an estimated ~2 GiB, refused at 4 GiB in any written
+  length or above 300000 px, because the `ag-psd` port writes 32-bit PSB lengths);
+  `pdf_export.rs` — lossless one-raster-per-page PDF;
   `export_repaginate.rs` — pure «перенарезка» engine; `image_encode.rs` — pure PNG / JPEG / WebP
-  encoding and the single owner of the image-set in-place writability rule.
+  encoding (format side limits refused as a typed error before encoding) and the single owner of the
+  image-set in-place writability rule.
 
 ## Input
 The tab reads NO key, modifier or wheel itself: the studio's `InputRouter::begin_frame` runs first and
@@ -108,6 +126,13 @@ The tab has NO history of its own: every layer edit is one step of the chapter's
 itself; the tab only re-projects. Text content and render-parameter edits are not recorded.
 
 ## Contracts and invariants
+- Source pages, clean overlays and picture files placed as layers are decoded through
+  `ms_page_ops::page_decode` (page limits of `ms_raster::page_limits`: `tab/export.rs`
+  `resolve_flatten_input` and the clean read, `psd_export.rs`, `tab/helpers.rs`
+  `read_image_rgba_from_file`; layer sources and raster PNGs in `tab/render_store.rs`, legacy
+  overlays in `tab/codec.rs`, page masks in `mask.rs`); an oversized file is logged and, where a
+  user-facing error exists, refused with `ms_project::page_too_large_message` (the Option-returning
+  loaders skip it like an undecodable file).
 **Deferred text writes** (the typing half of ARCHITECTURE "Staging and autosave"; detail in the
 `tab/persist.rs` header):
 - A text-layer EDIT (placement, geometry, mask clip, render data) only calls
@@ -154,6 +179,9 @@ itself; the tab only re-projects. Text content and render-parameter edits are no
 - Mesh density is an edit-mode property; the two transform kinds (raster mesh, vector warp baked into
   the PNG) compose (`tab/create_upload.rs`, `tab/vector_transform.rs` headers).
 - Colors in `render_data` and every `source_rgba` are STRAIGHT alpha (`tab/export.rs` header).
+- Export never loses a page silently: a worker that panics fails the run (one-to-one:
+  `typing.export.worker_failed_error`; collecting: `typing.errors.export_page_panic`), with the panic
+  payload in the log. A PSD page is written as `<stem>.psb` when `psd_size` chooses PSB.
 
 **Whole-chapter operations** (export, project save, image-set flatten) need every page resident:
 - They use the async preloader and gate on its PASS COMPLETION, never on residency, so a page whose
@@ -231,6 +259,7 @@ itself; the tab only re-projects. Text content and render-parameter edits are no
 - Persisted overlay schema: `tab/codec.rs` (parse / normalize), `tab/persist.rs` / `tab/doc_layers.rs`
   (write), `tab/export.rs` (export), schema owner `panel/text_params_schema.rs`.
 - Export composition or routes: `tab/export.rs`; image-set flatten: `tab/flatten_to_file.rs`;
+  PSD container limits: `psd_size.rs`; format side limits: `image_encode.rs` (`ImageSaveFormat::max_side`);
   re-pagination / PDF bytes: `export_repaginate.rs` / `pdf_export.rs` (pure; I/O stays in `tab/export.rs`).
 - Panel UI, presets, font loading, inline tags, effect cards: `panel/` (its editing map).
 - Clip masks: `mask.rs`; bubble centering: `auto_typing.rs` + `tab/autotype.rs`.

@@ -5,7 +5,7 @@ Purpose:
 Behaviour of the tool's mode and settings types and of the per-session state: mode
 availability per session, the network mode's backend ids, settings clamping and the engine
 parameters derived from them, and the per-region-editor session state (run channel, undo stack
-of the last runs, mask preview texture).
+of the last runs, mask overlay tiles).
 
 Key items:
 - `impl WatermarkMode`, `effective_watermark_mode()`, `offered_watermark_modes()`
@@ -15,19 +15,18 @@ Key items:
 Notes:
 The types are declared in `mod.rs`.
 */
-use crate::tools::base::{RegionEditorSession, build_tinted_mask_preview};
+use crate::tools::base::RegionEditorSession;
 use crate::tools::mask_generation::{
     DEFAULT_WATERMARK_MODEL, WatermarkProgress, watermark_model_spec,
 };
 use ms_backend_ipc as backend_ipc;
 use crate::watermark_chapter::{DetectionParams, SampleParams};
 use eframe::egui;
-use egui::TextureOptions;
 use ms_thread as thread;
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use super::{
-    WATERMARK_DILATE_MAX, WATERMARK_MASK_PREVIEW_RGB, WATERMARK_OVERLAP_MAX,
+    WATERMARK_DILATE_MAX, WATERMARK_OVERLAP_MAX,
     WATERMARK_THRESHOLD_MAX, WATERMARK_THRESHOLD_MIN, WATERMARK_TILE_MAX, WATERMARK_TILE_MIN,
     WATERMARK_TILE_MULTIPLE, WatermarkJobResult, WatermarkMode, WatermarkNetworkMode,
     WatermarkRemovalSettings, WatermarkSessionState,
@@ -227,8 +226,8 @@ impl WatermarkSessionState {
         }
         self.scroll_id = Some(scroll_id);
         self.undo_stack.clear();
-        self.mask_preview = None;
-        self.mask_texture = None;
+        self.mask = None;
+        self.mask_texture.reset();
         // Dropping the receiver detaches the in-flight worker: its result is
         // discarded instead of landing on the new region.
         self.run_rx = None;
@@ -292,7 +291,7 @@ impl WatermarkSessionState {
                                 t!("cleaning.tools.watermark.mask_ready_status").to_string(),
                             );
                         }
-                        self.set_mask_preview(&outcome.mask);
+                        self.set_mask_preview(outcome.mask);
                     }
                     Err(err) => {
                         editor.status =
@@ -322,26 +321,19 @@ impl WatermarkSessionState {
         editor.status = Some(t!("cleaning.mask_editor.reverted_status").to_string());
     }
 
-    /// Replaces the mask overlay with a tinted copy of `mask` and invalidates its
-    /// texture (a new upload is cheaper and simpler than patching in place).
-    fn set_mask_preview(&mut self, mask: &egui::ColorImage) {
-        self.mask_preview = Some(build_tinted_mask_preview(mask, WATERMARK_MASK_PREVIEW_RGB));
-        self.mask_texture = None;
+    /// Replaces the mask overlay with `mask` and drops its tiles (a new mask is one full
+    /// upload, cheaper and simpler than patching in place).
+    fn set_mask_preview(&mut self, mask: egui::ColorImage) {
+        self.mask = Some(mask);
+        self.mask_texture.reset();
     }
 
-    /// Uploads the mask overlay texture if one is missing.
-    pub(super) fn ensure_mask_texture(&mut self, ctx: &egui::Context, scroll_id: u64) {
-        let Some(preview) = self.mask_preview.as_ref() else {
-            self.mask_texture = None;
-            return;
-        };
-        if self.mask_texture.is_some() {
-            return;
+    /// Uploads the pending tiles of the mask overlay (tinted per tile); drops them while there
+    /// is no mask. A tiling error is logged once and the overlay is not shown.
+    pub(super) fn ensure_mask_texture(&mut self, ctx: &egui::Context) {
+        match self.mask.as_ref() {
+            Some(mask) => self.mask_texture.sync(ctx, mask, || "watermark mask overlay".to_owned()),
+            None => self.mask_texture.reset(),
         }
-        self.mask_texture = Some(ctx.load_texture(
-            format!("cleaning-watermark-mask-{scroll_id}"),
-            preview.clone(),
-            TextureOptions::LINEAR,
-        ));
     }
 }

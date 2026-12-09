@@ -6,7 +6,8 @@ Detector mask normalization with one owner: a decoded grayscale detector mask be
 binary alpha mask, refusing masks above the pixel guard.
 
 Key items:
-- `MAX_MASK_PIXELS`: the largest detector mask any path accepts (100 M pixels).
+- `MAX_MASK_PIXELS`: the largest detector mask any path accepts, the page pixel bound of
+  `ms_raster::page_limits` (200 M pixels).
 - `exceeds_pixel_limit()`: the guard as a predicate, for callers that check before allocating.
 - `normalize_binary_alpha()`: in-place 0 -> 0, nonzero -> 255.
 - `binary_alpha_from_gray()` / `BinaryMask` / `MaskError`: guard + normalization in one call.
@@ -18,9 +19,16 @@ storage) on one contract.
 */
 
 use image::GrayImage;
+use ms_raster::page_limits::MAX_PAGE_PIXELS;
 
-/// Largest detector mask, in pixels, that any detector path accepts or produces.
-pub const MAX_MASK_PIXELS: usize = 100_000_000;
+// The cast below is lossless: the page bound fits `u32`, and `usize` is at least 32 bits on
+// every supported target (`TryFrom` is not usable in a `const`). `0xFFFF_FFFF` is `u32::MAX`.
+const _: () = assert!(MAX_PAGE_PIXELS <= 0xFFFF_FFFF);
+
+/// Largest detector mask, in pixels, that any detector path accepts or produces. It is the
+/// page bound of `ms_raster::page_limits` (a mask is page-sized), never a separate number.
+#[expect(clippy::cast_possible_truncation, reason = "MAX_PAGE_PIXELS <= u32::MAX is asserted at compile time above")]
+pub const MAX_MASK_PIXELS: usize = MAX_PAGE_PIXELS as usize;
 
 /// A binary detector mask: `alpha` is row-major, `size[0] * size[1]` bytes, each 0 or 255.
 /// A zero-area mask is `size == [0, 0]` with an empty `alpha`.
@@ -101,14 +109,15 @@ mod tests {
 
     #[test]
     fn pixel_guard_accepts_the_bound_and_rejects_above_it() {
-        assert!(!exceeds_pixel_limit(10_000, 10_000));
-        assert!(exceeds_pixel_limit(10_001, 10_000));
+        assert_eq!(MAX_MASK_PIXELS, 200_000_000);
+        assert!(!exceeds_pixel_limit(20_000, 10_000));
+        assert!(exceeds_pixel_limit(20_001, 10_000));
         assert!(exceeds_pixel_limit(u32::MAX, u32::MAX));
         assert!(!exceeds_pixel_limit(0, u32::MAX));
-        let err = binary_alpha_from_gray(GrayImage::new(10_001, 10_000)).expect_err("oversize mask");
-        assert_eq!(err, MaskError::TooLarge { width: 10_001, height: 10_000 });
-        let mask = binary_alpha_from_gray(GrayImage::new(10_000, 10_000)).unwrap_or_else(|err| panic!("mask at the bound: {err}"));
-        assert_eq!(mask.size, [10_000, 10_000]);
+        let err = binary_alpha_from_gray(GrayImage::new(20_001, 10_000)).expect_err("oversize mask");
+        assert_eq!(err, MaskError::TooLarge { width: 20_001, height: 10_000 });
+        let mask = binary_alpha_from_gray(GrayImage::new(20_000, 10_000)).unwrap_or_else(|err| panic!("mask at the bound: {err}"));
+        assert_eq!(mask.size, [20_000, 10_000]);
         assert_eq!(mask.alpha.len(), MAX_MASK_PIXELS);
     }
 }

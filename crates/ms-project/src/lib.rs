@@ -114,6 +114,9 @@ pub use canvas_layout::{
 // the typing flatten (also built for wasm) computes it at save time.
 mod pixel_digest;
 pub use pixel_digest::PixelDigest;
+// The localized refusal of an oversized page (`ms_page_ops::page_decode`, which is i18n-free).
+mod page_decode_text;
+pub use page_decode_text::{MAX_PAGE_MEGAPIXELS, page_too_large_message};
 // Image-set (single-image) mode: the throwaway scratch chapter (reserve / sweep / remove) and
 // the open step that turns an ordered list of picture files into that chapter's pages. Native only (D10 of the
 // single-image plan): it needs the OS temp dir and file locks; the session TYPES below
@@ -921,8 +924,13 @@ fn convert_one_jpeg_to_png(path: &Path) -> Result<bool> {
     let bytes = storage()
         .read(path.to_string_lossy().as_ref())
         .with_context(|| format!("failed to read image {}", path.display()))?;
-    let image = image::load_from_memory(&bytes)
-        .with_context(|| format!("failed to decode JPEG image {}", path.display()))?;
+    let image = ms_page_ops::page_decode::decode_page_image(&bytes).map_err(|err| match err {
+        ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+            runtime_log::log_warn(format!("JPEG->PNG conversion refused {}: {size}", path.display()));
+            anyhow::anyhow!(page_too_large_message(path, size))
+        }
+        other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => anyhow::Error::new(other).context(format!("failed to decode JPEG image {}", path.display())),
+    })?;
     write_png_fast(&image, &target)?;
     // Drop the original only when it was a differently named file (for example `.jpg`).
     if target != *path {
@@ -1028,11 +1036,17 @@ fn convert_src_to_cleaned(src_dir: &Path, cleaned_dir: &Path) -> Result<()> {
                     .map_err(|err| remove_placeholder_on_error(dst_path, err));
             }
             // Decode from storage bytes; a read or decode failure collapses to `None`, matching
-            // the old `image::open(..)` `Err(_)` skip arm (non-image or unreadable source).
-            let decoded = storage()
-                .read(src_str.as_ref())
-                .ok()
-                .and_then(|bytes| image::load_from_memory(&bytes).ok());
+            // the old `image::open(..)` `Err(_)` skip arm (non-image or unreadable source). A
+            // page over the page limits is an image the app refuses, not a non-image: it fails
+            // the conversion with the localized reason instead of being skipped silently.
+            let decoded = match storage().read(src_str.as_ref()).map(|bytes| ms_page_ops::page_decode::decode_page_image(&bytes)) {
+                Ok(Ok(img)) => Some(img),
+                Ok(Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size))) => {
+                    runtime_log::log_warn(format!("cleaned copy refused {}: {size}", src_path.display()));
+                    return Err(remove_placeholder_on_error(dst_path, anyhow::anyhow!(page_too_large_message(src_path, size))));
+                }
+                Ok(Err(ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_))) | Err(_) => None,
+            };
             match decoded {
                 Some(img) => write_png_fast(&img, dst_path)
                     .map_err(|err| {

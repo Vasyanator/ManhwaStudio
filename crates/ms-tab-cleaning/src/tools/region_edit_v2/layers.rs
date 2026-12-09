@@ -11,6 +11,9 @@ Main responsibilities:
 - keep one straight-alpha RGBA marks buffer (the user's colour annotation) plus an O(1)
   non-transparent-pixel counter
 - keep every preview in lockstep with its buffer, and re-upload only the dirty patch
+- show every frame-sized image (masks, marks, result) as a grid of GPU tiles
+  (`ms_widgets::tiled_image::TiledImage`), never as one texture: a page-tall frame would exceed
+  the backend's `max_texture_side`
 - offer ONE ordered per-stroke undo history across mask strokes and marks strokes/rectangles,
   restoring buffer, counter and preview together
 - paint the marks, then the mask layers in index order, into a screen rect
@@ -18,9 +21,12 @@ Main responsibilities:
 Key structures:
 - `MaskLayerSpec`: what a consumer declares about one mask layer — its tint and its name
 - `MaskStack`: geometry, the mask layers, the marks layer, the active index, the undo history
-- `MaskLayer`: one layer's buffer, counter, preview, dirty box and texture (private)
-- `MarksLayer`: the marks buffer, counter, preview, dirty box and texture (private)
-- `ResultLayer`: the processed image plus its lazily created texture; `Lineage` / `ResultPatch`:
+- `MaskLayer`: one layer's buffer, counter, preview, dirty box and tiles (private)
+- `MarksLayer`: the marks buffer, counter, preview, dirty box and tiles (private)
+- the GPU side of every layer is a `TiledLayer` (`tools/tiled_layer.rs`, shared with the
+  legacy region editor and the stamp): a `TiledImage` under the crate's layer policy; a tiling
+  error follows the owner's log-once latch (`TiledImage::is_failed`)
+- `ResultLayer`: the processed image plus its lazily uploaded tiles; `Lineage` / `ResultPatch`:
   what a replacement shares with the image it replaces (patch uploads)
 
 Key functions:
@@ -66,20 +72,23 @@ Contracts:
   alpha, never blended) and erases to transparent. Marks lock the frame like a mask (`is_blank` is
   the lock signal; `is_empty` stays masks-only) but never enable «Обработать».
 - `ResultLayer`: a patch upload (`ResultPatch`) is trusted only within one `Lineage`, after the
-  texture exists, and only when it fits; anything else is one full upload.
+  tiles exist, and only when it fits; anything else re-uploads every tile.
+- GPU side: every layer is a `TiledImage` with the owner's edit tile side (`EDIT_TILE_SIDE`,
+  capped at the backend's `max_texture_side`), uploaded with an unlimited budget so a stroke or
+  a result shows in the frame it lands. A brush stroke stays patch-sized: the dirty box is
+  uploaded with `TiledImage::patch` into the resident tiles it touches (one partial delta per
+  tile), then a `sync` uploads only tiles still pending (first upload, new grid). A grid or patch
+  error is logged ONCE per layer geometry (`ms_log`), the layer then draws nothing until its
+  geometry is reset — never a single-texture fallback, never a panic.
 Design and the decisions behind it: `dev-docs/region_edit_v2_plan.md`.
 */
 
 use ms_log::runtime_log;
 use eframe::egui;
-use egui::{Color32, Pos2, Rect, TextureHandle, TextureOptions};
+use egui::{Color32, Rect, TextureOptions};
+use crate::tools::tiled_layer::{MASK_PREVIEW_ALPHA_FACTOR, TiledLayer};
+use ms_widgets::tiled_image::{PxRect, TileContent, TileGrid, crop_color_image};
 use std::sync::Arc;
-
-/// Fraction of a tint's own alpha that a set mask pixel gets in the preview.
-///
-/// Same value as `build_tinted_mask_preview` in `tools/base.rs`, so a v2 layer reads exactly like
-/// the mask of the existing region editors instead of introducing a second translucency.
-const MASK_PREVIEW_ALPHA_FACTOR: f32 = 0.45;
 
 /// Snapshots kept per stack. The pinned API has no depth parameter, and an unbounded stack of
 /// megapixel L8 buffers is a real memory risk, so the oldest snapshot is dropped past this depth.
@@ -91,9 +100,6 @@ const MAX_UNDO_STEPS: usize = 32;
 /// by mask and marks snapshots (one history), so on a very large frame it also shortens the
 /// mask history below `MAX_UNDO_STEPS` (16 steps of a 16 MP L8 layer).
 const MAX_UNDO_BYTES: usize = 256 * 1024 * 1024;
-
-/// UV rectangle covering a whole texture — every layer is painted 1:1 into the frame rect.
-const UV_FULL: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 
 /// Preview colour of a set pixel for a layer tinted with `tint`.
 ///
@@ -119,7 +125,7 @@ pub type DirtyBox = (usize, usize, usize, usize);
 // ---------------------------------------------------------------------------------------
 
 /// One paintable mask layer: the L8 buffer, its set-pixel counter, the tinted preview kept in
-/// lockstep with the buffer, the pending upload box and the GPU texture.
+/// lockstep with the buffer, the pending upload box and the GPU tiles.
 ///
 /// Invariants, all maintained by the writers in this file and relied on by `MaskStack`:
 /// - `bytes` holds only `0` and `255`, which is what makes the counter maintainable in O(1);
@@ -136,47 +142,50 @@ struct MaskLayer {
     /// the design), and answering it by scanning megapixel buffers would be pure waste.
     set_px: usize,
     preview: egui::ColorImage,
-    texture: Option<TextureHandle>,
+    tiles: TiledLayer,
     dirty: Option<DirtyBox>,
 }
 
-// `TextureHandle` implements no `Debug`, so the derive is impossible here; this prints the
-// diagnostics that matter (geometry, counter, upload state) and never the pixels.
+// A derive would print every pixel of the buffers and the preview; this prints the diagnostics
+// that matter (geometry, counter, upload state) and never the pixels.
 impl std::fmt::Debug for MaskLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MaskLayer")
             .field("set_color", &self.set_color)
             .field("len", &self.bytes.len())
             .field("set_px", &self.set_px)
-            .field("has_texture", &self.texture.is_some())
+            .field("tiles", &self.tiles.image.size())
+            .field("tiles_failed", &self.tiles.image.is_failed())
             .field("dirty", &self.dirty)
             .finish()
     }
 }
 
 impl MaskLayer {
-    /// A layer with no geometry yet. `MaskStack::resize` gives it its buffers.
-    fn blank(set_color: Color32) -> Self {
+    /// A layer with no geometry yet. `MaskStack::resize` gives it its buffers. `idx` only names
+    /// its textures.
+    fn blank(set_color: Color32, idx: usize) -> Self {
         Self {
             set_color,
             bytes: Vec::new(),
             set_px: 0,
             preview: egui::ColorImage::filled([0, 0], Color32::TRANSPARENT),
-            texture: None,
+            // NEAREST: a mask must show crisp per-pixel edges when the canvas is zoomed in.
+            tiles: TiledLayer::new(format!("region-edit-v2-mask-{idx}"), TextureOptions::NEAREST),
             dirty: None,
         }
     }
 
     /// Re-allocates the layer for `w * h == len` pixels and clears it.
     ///
-    /// The texture is dropped rather than patched: its GPU size no longer matches, so the next
-    /// `ensure_texture` must upload a fresh one.
+    /// The tiles are dropped rather than patched: their grid no longer matches, so the next
+    /// `ensure_texture` uploads a fresh set (and a new geometry may tile where the old failed).
     fn reset(&mut self, w: usize, h: usize, len: usize) {
         self.bytes.clear();
         self.bytes.resize(len, 0);
         self.set_px = 0;
         self.preview = egui::ColorImage::filled([w, h], Color32::TRANSPARENT);
-        self.texture = None;
+        self.tiles.image.clear();
         self.dirty = None;
     }
 
@@ -241,53 +250,37 @@ impl MaskLayer {
         grow_dirty(&mut self.dirty, (x0, y0, x1, y1));
     }
 
-    /// Uploads the preview, patching only the dirty box when a texture already exists.
-    ///
-    /// A full re-upload of a megapixel overlay on every brush frame is the single most expensive
-    /// thing a painting tool can do; `set_partial` keeps the cost proportional to the stroke.
-    fn ensure_texture(&mut self, ctx: &egui::Context, idx: usize, w: usize) {
-        upload_preview(ctx, &mut self.texture, &mut self.dirty, &self.preview, w, || format!("region-edit-v2-mask-{idx}"));
+    /// Uploads the preview, patching only the dirty box into the tiles already on the GPU.
+    fn ensure_texture(&mut self, ctx: &egui::Context, idx: usize) {
+        upload_preview(ctx, &mut self.tiles, &mut self.dirty, &self.preview, || format!("mask layer {idx}"));
     }
 }
 
-/// Uploads `preview` into `texture`, patching only the `dirty` box when a texture already exists.
+/// Brings `tiles` up to date with `preview`: the pending `dirty` box is uploaded into the
+/// RESIDENT tiles it touches (`TiledImage::patch`, one partial delta per tile), then every tile
+/// still pending — all of them on the first call or after a grid change — is uploaded whole.
 ///
 /// A full re-upload of a megapixel overlay on every brush frame is the single most expensive
-/// thing a painting tool can do; `set_partial` keeps the cost proportional to the stroke. `w` is
-/// the preview's row stride. `name` is called only when the texture is first created, so the
-/// per-frame call allocates nothing.
-fn upload_preview(
-    ctx: &egui::Context,
-    texture: &mut Option<TextureHandle>,
-    dirty: &mut Option<DirtyBox>,
-    preview: &egui::ColorImage,
-    w: usize,
-    name: impl FnOnce() -> String,
-) {
+/// thing a painting tool can do; the patch keeps the cost proportional to the stroke. The budget
+/// is unlimited so a stroke shows in the frame it was painted. An empty preview drops the tiles.
+/// A grid or patch error is logged once by the owner's latch (`TiledImage::sync_logged` /
+/// `patch_logged`); `what` names the layer there and is called only then, so the per-frame call
+/// allocates nothing.
+fn upload_preview(ctx: &egui::Context, tiles: &mut TiledLayer, dirty: &mut Option<DirtyBox>, preview: &egui::ColorImage, what: impl Fn() -> String) {
+    let pending = dirty.take();
     if preview.pixels.is_empty() {
-        *texture = None;
-        *dirty = None;
+        tiles.image.clear();
         return;
     }
-    let Some(handle) = texture.as_mut() else {
-        // NEAREST: a mask or a mark must show crisp per-pixel edges when the canvas is zoomed in.
-        *texture = Some(ctx.load_texture(name(), preview.clone(), TextureOptions::NEAREST));
-        *dirty = None;
-        return;
-    };
-    let Some((x0, y0, x1, y1)) = dirty.take() else {
-        return;
-    };
-    let (patch_w, patch_h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-    if patch_w == 0 || patch_h == 0 {
-        return;
+    if let Some((x0, y0, x1, y1)) = pending {
+        let rect = PxRect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
+        // Before the first sync this does nothing: the sync below uploads every tile whole. A
+        // refused patch latched the current geometry: the sync below would be skipped anyway.
+        if !tiles.patch(preview, rect, &what) {
+            return;
+        }
     }
-    let mut pixels = Vec::with_capacity(patch_w.saturating_mul(patch_h));
-    for y in y0..y1 {
-        let row = y * w;
-        pixels.extend_from_slice(&preview.pixels[row + x0..row + x1]);
-    }
-    handle.set_partial([x0, y0], egui::ColorImage::new([patch_w, patch_h], pixels), TextureOptions::NEAREST);
+    tiles.sync_image(ctx, preview, &what);
 }
 
 /// Grows `dirty` to cover the half-open `(x0, y0, x1, y1)`; an empty box changes nothing.
@@ -473,11 +466,11 @@ pub fn hollow_rect_boxes(w: usize, h: usize, a: (i32, i32), b: (i32, i32), thick
 // ---------------------------------------------------------------------------------------
 
 /// The colour marks layer: a straight-alpha RGBA buffer, its non-transparent pixel counter, the
-/// premultiplied preview kept in lockstep with it, the pending upload box and the GPU texture.
+/// premultiplied preview kept in lockstep with it, the pending upload box and the GPU tiles.
 ///
 /// ALLOCATED LAZILY: a frame whose user never draws a mark must pay nothing for the layer — no
 /// 8 bytes per pixel of buffers, no texture upload after every resize, no snapshot copy. The
-/// layer is either UNALLOCATED (`rgba` and `preview` empty, `set_px == 0`, no texture) or
+/// layer is either UNALLOCATED (`rgba` and `preview` empty, `set_px == 0`, no tiles) or
 /// allocated at the stack's geometry by the first write (`ensure_allocated`); `resize` and
 /// `clear_all` return it to unallocated.
 ///
@@ -491,21 +484,25 @@ struct MarksLayer {
     rgba: Vec<u8>,
     set_px: usize,
     preview: egui::ColorImage,
-    texture: Option<TextureHandle>,
+    tiles: TiledLayer,
     dirty: Option<DirtyBox>,
 }
 
-// `TextureHandle` implements no `Debug`; print the geometry, the counter and the upload state.
+// A derive would print every pixel; print the geometry, the counter and the upload state.
 impl std::fmt::Debug for MarksLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MarksLayer")
             .field("len", &self.rgba.len())
             .field("set_px", &self.set_px)
-            .field("has_texture", &self.texture.is_some())
+            .field("tiles", &self.tiles.image.size())
+            .field("tiles_failed", &self.tiles.image.is_failed())
             .field("dirty", &self.dirty)
             .finish()
     }
 }
+
+/// Texture name prefix of the marks layer's tiles.
+const MARKS_TEXTURE_NAME: &str = "region-edit-v2-marks";
 
 /// The canonical straight-alpha bytes of `color`: a fully transparent colour is `[0, 0, 0, 0]`.
 fn straight_rgba(color: Color32) -> [u8; 4] {
@@ -520,20 +517,21 @@ impl MarksLayer {
             rgba: Vec::new(),
             set_px: 0,
             preview: egui::ColorImage::filled([0, 0], Color32::TRANSPARENT),
-            texture: None,
+            // NEAREST: a mark must show crisp per-pixel edges when the canvas is zoomed in.
+            tiles: TiledLayer::new(MARKS_TEXTURE_NAME, TextureOptions::NEAREST),
             dirty: None,
         }
     }
 
-    /// Returns the layer to UNALLOCATED: buffers, counter and texture are dropped. This is both
+    /// Returns the layer to UNALLOCATED: buffers, counter and tiles are dropped. This is both
     /// the clear and the resize — an empty layer and an unallocated one mean the same thing, and
-    /// a texture of the old geometry could not be patched anyway.
+    /// tiles of the old geometry could not be patched anyway.
     fn release(&mut self) {
         *self = Self::blank();
     }
 
-    /// Allocates an all-transparent `w * h` layer if it is not allocated yet. The texture is
-    /// created on the next `ensure_textures`.
+    /// Allocates an all-transparent `w * h` layer if it is not allocated yet. The tiles are
+    /// uploaded on the next `ensure_textures`.
     fn ensure_allocated(&mut self, w: usize, h: usize) {
         if !self.rgba.is_empty() {
             return;
@@ -544,7 +542,7 @@ impl MarksLayer {
         self.rgba = vec![0; len];
         self.set_px = 0;
         self.preview = egui::ColorImage::filled([w, h], Color32::TRANSPARENT);
-        self.texture = None;
+        self.tiles.image.clear();
         self.dirty = None;
     }
 
@@ -596,7 +594,7 @@ impl MarksLayer {
     fn rebuild_from_rgba(&mut self, w: usize, h: usize) {
         if self.preview.size != [w, h] {
             self.preview = egui::ColorImage::filled([w, h], Color32::TRANSPARENT);
-            self.texture = None;
+            self.tiles.image.clear();
         }
         let mut set_px = 0usize;
         for (pixel, rgba) in self.preview.pixels.iter_mut().zip(self.rgba.as_chunks::<4>().0) {
@@ -766,7 +764,8 @@ impl MaskStack {
             h: 0,
             layers: tints
                 .iter()
-                .map(|tint| MaskLayer::blank(preview_color(*tint)))
+                .enumerate()
+                .map(|(idx, tint)| MaskLayer::blank(preview_color(*tint), idx))
                 .collect(),
             active: 0,
             marks: MarksLayer::blank(),
@@ -1132,14 +1131,13 @@ impl MaskStack {
         true
     }
 
-    /// Creates or patches the texture of the marks and of every mask layer. Call once per frame
-    /// before `draw`.
+    /// Uploads or patches the tiles of the marks and of every mask layer (`upload_preview`).
+    /// Call once per frame before `draw_marks` / `draw_masks`, on the GUI thread.
     pub fn ensure_textures(&mut self, ctx: &egui::Context) {
-        let w = self.w;
         let marks = &mut self.marks;
-        upload_preview(ctx, &mut marks.texture, &mut marks.dirty, &marks.preview, w, || "region-edit-v2-marks".to_string());
+        upload_preview(ctx, &mut marks.tiles, &mut marks.dirty, &marks.preview, || "marks layer".to_owned());
         for (idx, layer) in self.layers.iter_mut().enumerate() {
-            layer.ensure_texture(ctx, idx, w);
+            layer.ensure_texture(ctx, idx);
         }
     }
 
@@ -1148,22 +1146,19 @@ impl MaskStack {
     ///
     /// The ORDER IS THE LAYERING: egui exposes no blend mode, so overlays are stacked exactly the
     /// way `draw_mask_editor_image` stacks them in `tools/base.rs` — several `Painter::image` calls
-    /// at the same rect, each drawn over the previous. The marks lie UNDER the masks (the masks
-    /// are translucent, so a mark stays visible through them). Not drawn before it is uploaded.
-    pub fn draw_marks(&self, painter: &egui::Painter, rect: Rect) {
-        if let Some(texture) = self.marks.texture.as_ref() {
-            painter.image(texture.id(), rect, UV_FULL, Color32::WHITE);
-        }
+    /// at the same rect, each drawn over the previous (a layer's tiles never overlap each other,
+    /// so the tiling keeps that order). The marks lie UNDER the masks (the masks are translucent,
+    /// so a mark stays visible through them). Not drawn before it is uploaded or after a tiling
+    /// error; `&mut` only records the paint frame on the tiles.
+    pub fn draw_marks(&mut self, painter: &egui::Painter, rect: Rect) {
+        self.marks.tiles.paint(painter, rect);
     }
 
     /// Paints only the mask layers into `rect`, in index order, over the marks: a higher index
-    /// sits on top. Layers whose texture has not been uploaded yet are skipped.
-    pub fn draw_masks(&self, painter: &egui::Painter, rect: Rect) {
-        for layer in &self.layers {
-            let Some(texture) = layer.texture.as_ref() else {
-                continue;
-            };
-            painter.image(texture.id(), rect, UV_FULL, Color32::WHITE);
+    /// sits on top. Tiles not uploaded yet, and layers whose tiling failed, are skipped.
+    pub fn draw_masks(&mut self, painter: &egui::Painter, rect: Rect) {
+        for layer in &mut self.layers {
+            layer.tiles.paint(painter, rect);
         }
     }
 }
@@ -1174,16 +1169,17 @@ impl MaskStack {
 
 /// A consumer's processed image, held until the tool merges it into the clean overlay.
 ///
-/// It owns the pixels and its texture and nothing else: it does not know how to apply itself.
+/// It owns the pixels and its GPU tiles and nothing else: it does not know how to apply itself.
 /// Applying belongs to the tool, which must first refuse a result whose `size` differs from the
 /// frame rect — `CanvasView::replace_overlay_region_px` silently nearest-rescales and overwrites
 /// alpha (D7 of the design).
 ///
-/// The pixels sit behind an `Arc` so the texture upload shares them with the layer instead of
-/// copying the whole image on the GUI thread (egui's `ImageData` is an `Arc<ColorImage>`).
+/// The pixels sit behind an `Arc` so a one-tile upload shares them with the layer instead of
+/// copying the whole image on the GUI thread (egui's `ImageData` is an `Arc<ColorImage>`); a
+/// frame larger than one tile is uploaded as per-tile crops.
 pub struct ResultLayer {
     image: Arc<egui::ColorImage>,
-    texture: Option<TextureHandle>,
+    tiles: TiledLayer,
     /// The id of the image stream the current pixels belong to (`Lineage`), `None` for an
     /// image of no stream. Only a replacement of the SAME lineage may upload a patch.
     lineage: Option<u64>,
@@ -1196,7 +1192,8 @@ pub struct Lineage {
     /// The stream's id, unique per stream for the layer's lifetime (the host's pending result).
     pub id: u64,
     /// The part of the image that can differ from the previous image of the same stream; every
-    /// pixel outside it is guaranteed equal. `None`: anything may differ.
+    /// pixel outside it is guaranteed equal. `None`: anything may differ. Its pixels must equal
+    /// the new image's pixels inside it: the upload crops the tile parts from the whole image.
     pub patch: Option<ResultPatch>,
 }
 
@@ -1219,22 +1216,28 @@ impl ResultPatch {
     }
 }
 
-// `TextureHandle` implements no `Debug`; print the geometry and the upload state, never the pixels.
+// A derive would print every pixel; print the geometry and the upload state.
 impl std::fmt::Debug for ResultLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResultLayer")
             .field("size", &self.image.size)
-            .field("has_texture", &self.texture.is_some())
+            .field("tiles", &self.tiles.image.size())
+            .field("tiles_failed", &self.tiles.image.is_failed())
             .finish()
     }
 }
+
+/// Texture name prefix of the result layer's tiles.
+const RESULT_TEXTURE_NAME: &str = "region-edit-v2-result";
 
 impl ResultLayer {
     /// Shares a processed image with whoever else holds it (the host's variant store). Nothing
     /// is uploaded until the layer is first drawn.
     #[must_use]
     pub fn from_shared(image: Arc<egui::ColorImage>) -> Self {
-        Self { image, texture: None, lineage: None }
+        // LINEAR, unlike the masks: this is photographic content sitting inside a page that is
+        // itself drawn with LINEAR, so a different filter would make the preview stand out.
+        Self { image, tiles: TiledLayer::new(RESULT_TEXTURE_NAME, TextureOptions::LINEAR), lineage: None }
     }
 
     /// [`Self::from_shared`] for an image nobody else holds: the tests' way to build a result.
@@ -1270,36 +1273,35 @@ impl ResultLayer {
         Arc::clone(&self.image)
     }
 
-    /// Shows `image`, an image of the same size held elsewhere, in place of the current one: one
-    /// full upload into the existing texture, sharing the pixels (no copy, no handle churn).
-    /// Returns `false`, having changed nothing, when the size differs.
+    /// Shows `image`, an image of the same size held elsewhere, in place of the current one:
+    /// every tile is re-uploaded in place by the next `ensure_texture` (same texture ids, no
+    /// handle churn; a one-tile image shares its pixels, no copy). Returns `false`, having
+    /// changed nothing, when the size differs.
     ///
     /// The layer adopts `lineage`, so a later patch of `image`'s own stream is valid again
-    /// (`replace_image`). The host's variant switch uses it; there is one texture per frame
+    /// (`replace_image`). The host's variant switch uses it; there is one tile set per frame
     /// however many variants the host holds.
     pub fn show_shared(&mut self, image: Arc<egui::ColorImage>, lineage: Option<u64>) -> bool {
         if image.size != self.image.size {
             return false;
         }
-        if let Some(texture) = self.texture.as_mut() {
-            // The same filter `ensure_texture` uploads with.
-            texture.set(Arc::clone(&image), TextureOptions::LINEAR);
-        }
+        self.tiles.image.mark_all_dirty();
         self.image = image;
         self.lineage = lineage;
         true
     }
 
     /// Replaces the pending image IN PLACE with `image` of the same size, re-uploading it into the
-    /// existing texture when one was already created. Returns `false`, having changed nothing,
+    /// existing tiles when they were already created. Returns `false`, having changed nothing,
     /// when the size differs: a result is always exactly the frame rectangle, and a new size
     /// would mean a different result.
     ///
-    /// The upload is the patch only (`TextureHandle::set_partial`) when `lineage` carries one
-    /// that fits AND the current pixels belong to the same lineage: then everything outside the
-    /// patch is already on the GPU. Otherwise it is one full upload sharing the pixels
-    /// (`TextureHandle::set`, no copy, no handle churn). The layer then belongs to `lineage`'s
-    /// stream (`None`: to none).
+    /// The upload is the patch only (`TiledImage::patch`: one partial delta per resident tile the
+    /// patch touches, at once) when `lineage` carries one that fits AND the current pixels belong
+    /// to the same lineage: then everything outside the patch is already on the GPU. Otherwise
+    /// every tile is marked for a whole re-upload by the next `ensure_texture` (same texture ids;
+    /// a one-tile image shares its pixels). The layer then belongs to `lineage`'s stream (`None`:
+    /// to none). A patch error is logged once and the layer stops drawing.
     ///
     /// The host's live post-process uses it to swap in a re-derived result while the user
     /// edits the post-process settings of a pending result.
@@ -1309,13 +1311,16 @@ impl ResultLayer {
         }
         let image = Arc::new(image);
         let id = lineage.as_ref().map(|lineage| lineage.id);
-        if let Some(texture) = self.texture.as_mut() {
+        if self.tiles.is_resident() {
             let same_stream = id.is_some() && id == self.lineage;
             let patch = lineage.and_then(|lineage| lineage.patch).filter(|patch| same_stream && patch.fits(image.size));
-            // The same filter `ensure_texture` uploads with, so a replaced preview looks alike.
             match patch {
-                Some(patch) => texture.set_partial(patch.pos, patch.image, TextureOptions::LINEAR),
-                None => texture.set(Arc::clone(&image), TextureOptions::LINEAR),
+                Some(patch) => {
+                    let rect = PxRect::new(patch.pos[0], patch.pos[1], patch.image.size[0], patch.image.size[1]);
+                    // A refusal is logged and latched by the owner; the layer then draws nothing.
+                    self.tiles.patch(&image, rect, || "result layer".to_owned());
+                }
+                None => self.tiles.image.mark_all_dirty(),
             }
         }
         self.image = image;
@@ -1323,35 +1328,39 @@ impl ResultLayer {
         true
     }
 
-    /// Uploads the image once. Later calls are no-ops: the texture follows the image from then
-    /// on through `replace_image` (which may upload only a patch), so there is no dirty box here.
+    /// Uploads every pending tile: all of them on the first call (or after a grid change), the
+    /// tiles `show_shared` / `replace_image` marked afterwards, nothing otherwise (cheap per
+    /// frame). The budget is unlimited, so the result shows whole in the frame it lands. A tile
+    /// covering the whole image shares the pixels; others are cropped. A grid error is logged
+    /// once and the layer stops drawing; an empty image drops the tiles.
     pub fn ensure_texture(&mut self, ctx: &egui::Context) {
-        if self.texture.is_some() || self.image.pixels.is_empty() {
-            return;
-        }
-        // LINEAR, unlike the masks: this is photographic content sitting inside a page that is
-        // itself drawn with LINEAR, so a different filter would make the preview stand out.
-        self.texture = Some(ctx.load_texture(
-            "region-edit-v2-result",
-            Arc::clone(&self.image),
-            TextureOptions::LINEAR,
-        ));
+        let image = &self.image;
+        let whole = PxRect::new(0, 0, image.size[0], image.size[1]);
+        let mut source = |_: &TileGrid, _: usize, rect: PxRect| {
+            if rect == whole {
+                return TileContent::Image(Arc::clone(image));
+            }
+            match crop_color_image(image, rect) {
+                Ok(tile) => TileContent::Image(Arc::new(tile)),
+                // Rejected and logged once per tile by the tiling crate, never a panic.
+                Err(error) => TileContent::Invalid(error.to_string()),
+            }
+        };
+        self.tiles.sync_with(ctx, image.size, &mut source, || "result layer".to_owned());
     }
 
-    /// Paints the result into `rect`, uploading it on first use. `&mut self` is what allows that
-    /// lazy upload without the caller threading a `Context` through the render pass.
+    /// Paints the result into `rect`, uploading pending tiles first. `&mut self` is what allows
+    /// that lazy upload without the caller threading a `Context` through the render pass.
     pub fn draw(&mut self, painter: &egui::Painter, rect: Rect) {
         self.ensure_texture(painter.ctx());
-        let Some(texture) = self.texture.as_ref() else {
-            return;
-        };
-        painter.image(texture.id(), rect, UV_FULL, Color32::WHITE);
+        self.tiles.paint(painter, rect);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ms_widgets::tiled_image::{EDIT_TILE_SIDE, TiledImage};
 
     const TINT_A: Color32 = Color32::from_rgb(80, 200, 255);
     const TINT_B: Color32 = Color32::from_rgb(255, 120, 80);
@@ -1884,7 +1893,7 @@ mod tests {
         let color = stack.layers[0].set_color;
         let [r, g, b, a] = color.to_srgba_unmultiplied();
         assert_eq!([r, g, b], [80, 200, 255]);
-        // 255 * 0.45, the same tinting rule as `build_tinted_mask_preview`.
+        // 255 * 0.45, the same tinting rule as `tiled_layer::tinted_mask_pixel`.
         assert_eq!(a, 115);
         assert_ne!(stack.layers[0].set_color, stack.layers[1].set_color);
     }
@@ -1896,20 +1905,24 @@ mod tests {
         assert_eq!(result.image().pixels.len(), 21);
     }
 
-    /// A replacement of the same size swaps the pixels (and the uploaded texture); another size
+    /// A replacement of the same size swaps the pixels (and the uploaded tiles); another size
     /// is refused and changes nothing.
     #[test]
     fn a_result_layer_replaces_only_an_image_of_its_own_size() {
         let ctx = egui::Context::default();
         let mut result = ResultLayer::new(egui::ColorImage::filled([4, 2], Color32::RED));
         result.ensure_texture(&ctx);
-        assert!(result.texture.is_some(), "uploaded before the replacement");
+        assert!(result.tiles.is_resident(), "uploaded before the replacement");
+        let first_id = tile_ids(&result.tiles);
         assert!(!result.replace_image(egui::ColorImage::filled([2, 4], Color32::BLUE), None), "a transposed size is refused");
         assert_eq!(result.image().pixels[0], Color32::RED, "a refusal changes nothing");
         assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), None));
         assert_eq!(result.image().pixels[0], Color32::BLUE);
-        assert!(result.texture.is_some(), "the texture handle is kept, not re-created");
-        // The queued upload holds the layer's own pixels: shared, not a GUI-thread copy.
+        // Tiled: the whole re-upload is queued by the next `ensure_texture`, not by the replace.
+        result.ensure_texture(&ctx);
+        assert_eq!(tile_ids(&result.tiles), first_id, "the texture handles are kept, not re-created");
+        // The queued upload of a one-tile image holds the layer's own pixels: shared, not a
+        // GUI-thread copy.
         assert!(Arc::strong_count(&result.image) >= 2, "the upload shares the image");
     }
 
@@ -1920,16 +1933,18 @@ mod tests {
         let ctx = egui::Context::default();
         let mut result = ResultLayer::new(egui::ColorImage::filled([4, 2], Color32::RED)).in_lineage(3);
         result.ensure_texture(&ctx);
-        let texture = result.texture.clone().expect("uploaded above");
-        queued_uploads(&ctx, &texture);
+        queued_uploads(&ctx, &result.tiles);
 
         let shown = Arc::new(egui::ColorImage::filled([4, 2], Color32::BLUE));
         assert!(result.show_shared(Arc::clone(&shown), Some(4)));
-        assert_eq!(queued_uploads(&ctx, &texture), vec![false], "one whole upload");
+        // Tiled: `show_shared` marks the tiles, the frame's `ensure_texture` uploads them.
+        result.ensure_texture(&ctx);
+        assert_eq!(queued_uploads(&ctx, &result.tiles), vec![false], "one whole upload");
         assert!(Arc::ptr_eq(&result.shared_image(), &shown), "no copy of the pixels");
         let patch = ResultPatch { pos: [1, 0], image: egui::ColorImage::filled([1, 1], Color32::GREEN) };
         assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), Some(Lineage { id: 4, patch: Some(patch) })));
-        assert_eq!(queued_uploads(&ctx, &texture), vec![true], "the adopted stream may patch");
+        result.ensure_texture(&ctx);
+        assert_eq!(queued_uploads(&ctx, &result.tiles), vec![true], "the adopted stream may patch");
     }
 
     #[test]
@@ -1939,37 +1954,146 @@ mod tests {
         assert_eq!(result.image().pixels[0], Color32::RED, "a refusal changes nothing");
     }
 
-    /// The upload deltas queued for `texture` since the last call: `true` per partial one.
-    fn queued_uploads(ctx: &egui::Context, texture: &TextureHandle) -> Vec<bool> {
-        let mut delta = ctx.tex_manager().write().take_delta();
-        let partial = delta.set.get(&texture.id()).map(|deltas| deltas.iter().map(|delta| !delta.is_whole()).collect()).unwrap_or_default();
-        // No painter applies them here; dropping unapplied deltas is a debug assertion.
-        delta.clear();
-        partial
+    /// One upload queued for a tile: the tile index, `Some(pos)` (tile-local) for a partial
+    /// delta or `None` for a whole one, and the uploaded size.
+    type TileDelta = (usize, Option<[usize; 2]>, [usize; 2]);
+
+    /// The texture id of every resident tile of `tiles`, by tile index.
+    fn tile_ids(tiles: &TiledLayer) -> Vec<Option<egui::TextureId>> {
+        tiles.image.texture().map(|texture| (0..texture.grid().len()).map(|index| texture.texture(index).map(egui::TextureHandle::id)).collect()).unwrap_or_default()
     }
 
-    /// A patch is uploaded alone only within one lineage, after the texture exists; a new
-    /// lineage, no lineage or a patch that does not fit uploads the whole image.
+    /// The upload deltas queued for the tiles of `tiles` since the last call, ordered by tile.
+    fn queued_tile_uploads(ctx: &egui::Context, tiles: &TiledLayer) -> Vec<TileDelta> {
+        let mut delta = ctx.tex_manager().write().take_delta();
+        let mut uploads = Vec::new();
+        for (index, id) in tile_ids(tiles).into_iter().enumerate() {
+            let Some(deltas) = id.and_then(|id| delta.set.get(&id)) else { continue };
+            uploads.extend(deltas.iter().map(|delta| (index, delta.pos, delta.image.size())));
+        }
+        // No painter applies them here; dropping unapplied deltas is a debug assertion.
+        delta.clear();
+        uploads
+    }
+
+    /// The upload deltas queued for the tiles of `tiles` since the last call: `true` per
+    /// partial one.
+    fn queued_uploads(ctx: &egui::Context, tiles: &TiledLayer) -> Vec<bool> {
+        queued_tile_uploads(ctx, tiles).into_iter().map(|(_, pos, _)| pos.is_some()).collect()
+    }
+
+    /// A patch is uploaded alone only within one lineage, after the tiles exist; a new lineage,
+    /// no lineage or a patch that does not fit uploads the whole image. Tiled: a patch is
+    /// uploaded by `replace_image` itself, a whole re-upload by the next `ensure_texture`, so
+    /// each step runs it before looking at the queue (a one-tile image: one delta per step).
     #[test]
     fn a_result_patch_is_uploaded_only_within_its_lineage() {
         let ctx = egui::Context::default();
         let patch = || ResultPatch { pos: [1, 0], image: egui::ColorImage::filled([2, 2], Color32::GREEN) };
         let mut result = ResultLayer::new(egui::ColorImage::filled([4, 2], Color32::RED)).in_lineage(3);
         assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), Some(Lineage { id: 3, patch: Some(patch()) })), "no texture yet: nothing to patch");
+        assert!(queued_uploads(&ctx, &result.tiles).is_empty(), "nothing uploaded before the first draw");
         result.ensure_texture(&ctx);
-        let texture = result.texture.clone().expect("uploaded");
-        assert_eq!(queued_uploads(&ctx, &texture), vec![false], "the first upload is whole");
+        assert_eq!(queued_uploads(&ctx, &result.tiles), vec![false], "the first upload is whole");
         assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), Some(Lineage { id: 3, patch: Some(patch()) })));
-        assert_eq!(queued_uploads(&ctx, &texture), vec![true], "same lineage: the patch only");
+        result.ensure_texture(&ctx);
+        assert_eq!(queued_uploads(&ctx, &result.tiles), vec![true], "same lineage: the patch only");
         assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), Some(Lineage { id: 4, patch: Some(patch()) })));
-        assert_eq!(queued_uploads(&ctx, &texture), vec![false], "a new lineage uploads everything");
+        result.ensure_texture(&ctx);
+        assert_eq!(queued_uploads(&ctx, &result.tiles), vec![false], "a new lineage uploads everything");
         let outside = ResultPatch { pos: [3, 0], image: egui::ColorImage::filled([2, 2], Color32::GREEN) };
         assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), Some(Lineage { id: 4, patch: Some(outside) })));
-        assert_eq!(queued_uploads(&ctx, &texture), vec![false], "a patch past the edge is not trusted");
+        result.ensure_texture(&ctx);
+        assert_eq!(queued_uploads(&ctx, &result.tiles), vec![false], "a patch past the edge is not trusted");
         assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), None));
-        assert_eq!(queued_uploads(&ctx, &texture), vec![false], "no lineage: a whole upload");
+        result.ensure_texture(&ctx);
+        assert_eq!(queued_uploads(&ctx, &result.tiles), vec![false], "no lineage: a whole upload");
         assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), Some(Lineage { id: 4, patch: Some(patch()) })));
-        assert_eq!(queued_uploads(&ctx, &texture), vec![false], "an image of no lineage breaks the stream");
+        result.ensure_texture(&ctx);
+        assert_eq!(queued_uploads(&ctx, &result.tiles), vec![false], "an image of no lineage breaks the stream");
+    }
+
+    /// A page-tall frame (1024 x 20000, far above the 2048 limit of a headless context) is
+    /// uploaded as tiles, none above the backend limit, for the mask, the marks and the result.
+    #[test]
+    fn a_page_tall_frame_is_tiled_below_the_texture_limit() {
+        let ctx = egui::Context::default();
+        let cap = ms_widgets::tiled_image::max_texture_side(&ctx);
+        assert_eq!(cap, 2048, "a headless context reports egui's default limit");
+        let (w, h): (usize, usize) = (1024, 20_000);
+        let expected_tiles = h.div_ceil(EDIT_TILE_SIDE);
+        let assert_tiled = |uploads: &[TileDelta], what: &str| {
+            assert_eq!(uploads.len(), expected_tiles, "{what}: one whole upload per tile");
+            for (index, pos, size) in uploads {
+                assert_eq!(*pos, None, "{what}: tile {index} is a whole upload");
+                assert!(size[0] <= cap && size[1] <= cap, "{what}: tile {index} is {size:?}, above the {cap} limit");
+            }
+        };
+
+        let mut stack = MaskStack::new(w, h, &[TINT_A]);
+        stack.paint_segment((10, 10), (10, 19_990), 4, false);
+        stack.paint_marks_segment((20, 10), (20, 19_990), 3, MARK_RED, false);
+        stack.ensure_textures(&ctx);
+        assert_tiled(&queued_tile_uploads(&ctx, &stack.layers[0].tiles), "mask");
+        // The marks' deltas were taken together with the mask's above; upload them again.
+        stack.marks.tiles.image.mark_all_dirty();
+        stack.ensure_textures(&ctx);
+        let marks = queued_tile_uploads(&ctx, &stack.marks.tiles);
+        assert_eq!(marks.len(), expected_tiles, "marks: one whole re-upload per tile");
+        assert!(marks.iter().all(|(_, pos, size)| pos.is_none() && size[0] <= cap && size[1] <= cap), "marks: every tile under the limit");
+
+        let mut result = ResultLayer::new(egui::ColorImage::filled([w, h], Color32::RED));
+        result.ensure_texture(&ctx);
+        assert_tiled(&queued_tile_uploads(&ctx, &result.tiles), "result");
+        assert!(!result.tiles.image.is_failed() && !stack.layers[0].tiles.image.is_failed() && !stack.marks.tiles.image.is_failed());
+    }
+
+    /// A brush stroke across a tile border uploads `stroke ∩ tile` as a partial delta into each
+    /// of the two tiles it touches and nothing anywhere else — for a mask and for the marks.
+    #[test]
+    fn a_stroke_across_a_tile_border_patches_both_tiles_only() {
+        let ctx = egui::Context::default();
+        // Three tiles of 1024 rows; the border between tiles 0 and 1 is at y = 1024.
+        let (w, h) = (8, 3000);
+        let mut stack = MaskStack::new(w, h, &[TINT_A]);
+        stack.paint_marks_segment((0, 0), (0, 0), 1, MARK_RED, false);
+        stack.ensure_textures(&ctx);
+        queued_uploads(&ctx, &stack.layers[0].tiles);
+
+        // A radius-2 disc at (4, 1024) covers columns 2..7 and rows 1022..1027.
+        stack.paint_segment((4, 1024), (4, 1024), 2, false);
+        stack.ensure_textures(&ctx);
+        assert_eq!(
+            queued_tile_uploads(&ctx, &stack.layers[0].tiles),
+            vec![(0, Some([2, 1022]), [5, 2]), (1, Some([2, 0]), [5, 3])],
+            "mask: one partial delta per touched tile, tile 2 untouched"
+        );
+
+        // A 5 px wide marks dot (odd diameter, centred on the pixel) at the same anchor.
+        stack.paint_marks_segment((4, 1024), (4, 1024), 5, MARK_BLUE, false);
+        stack.ensure_textures(&ctx);
+        assert_eq!(
+            queued_tile_uploads(&ctx, &stack.marks.tiles),
+            vec![(0, Some([2, 1022]), [5, 2]), (1, Some([2, 0]), [5, 3])],
+            "marks: one partial delta per touched tile, tile 2 untouched"
+        );
+        assert!(queued_uploads(&ctx, &stack.layers[0].tiles).is_empty(), "the mask did not change");
+    }
+
+    /// A grid that cannot be built is logged once and leaves the layer drawing nothing: no
+    /// panic, no single-texture fallback, nothing uploaded on later frames.
+    #[test]
+    fn a_tiling_error_draws_nothing_and_never_panics() {
+        let ctx = egui::Context::default();
+        let mut result = ResultLayer::new(egui::ColorImage::filled([4, 2], Color32::RED));
+        // A zero tile side is the one grid error a small image can hit.
+        result.tiles = TiledLayer { image: TiledImage::new("region-edit-v2-test", TextureOptions::LINEAR, 0) };
+        result.ensure_texture(&ctx);
+        assert!(result.tiles.image.is_failed(), "the error is latched");
+        assert!(!result.tiles.is_resident());
+        result.ensure_texture(&ctx);
+        assert!(result.replace_image(egui::ColorImage::filled([4, 2], Color32::BLUE), None), "the pixels still follow");
+        assert!(queued_uploads(&ctx, &result.tiles).is_empty(), "nothing is uploaded after the error");
     }
 
     // -----------------------------------------------------------------------------------

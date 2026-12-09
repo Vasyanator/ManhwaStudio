@@ -31,8 +31,10 @@ by — so its worker keeps producing frames. Every write is therefore gated on t
 that claimed the bar: writes from a retired run are dropped, and the bar disappears the
 moment the user cancels instead of animating for a result nobody will receive.
 
-The preview travels as a TEXTURE only once per frame the worker produced: `preview_seq` is
-what the panel compares against, so an unchanged preview is never re-uploaded to the GPU.
+The preview travels to the GPU only once per frame the worker produced: `preview_seq` is
+what the panel compares against, so an unchanged preview is never re-uploaded. It is a
+`tiled_layer::TiledLayer`, never one texture: the latent is the region / 8, and an SDXL region
+has no size cap.
 */
 
 use super::*;
@@ -193,7 +195,7 @@ pub(super) fn draw_sdxl_progress_bar(ui: &mut egui::Ui, progress: &Mutex<SdxlSha
 pub(super) fn draw_sdxl_latent_preview(
     ui: &mut egui::Ui,
     progress: &Mutex<SdxlSharedProgress>,
-    preview_texture: &mut Option<egui::TextureHandle>,
+    preview_texture: &mut Option<TiledLayer>,
     preview_uploaded_seq: &mut u64,
 ) {
     let (new_preview, seq) = {
@@ -207,23 +209,25 @@ pub(super) fn draw_sdxl_latent_preview(
     // (a new run claimed the bar, or a cancelled one retired it), so the texture from the
     // previous run must go rather than linger under the next run's progress bar.
     if let Some(preview) = new_preview {
+        // The unlimited budget uploads every tile now, so the pixels are not kept after this.
         *preview_texture = preview.map(|image| {
-            ui.ctx()
-                .load_texture("sdxl_latent_preview", image, egui::TextureOptions::LINEAR)
+            let mut layer = TiledLayer::new("sdxl_latent_preview", egui::TextureOptions::LINEAR);
+            layer.sync_image(ui.ctx(), &image, || "SDXL latent preview".to_owned());
+            layer
         });
         *preview_uploaded_seq = seq;
     }
 
-    if let Some(handle) = preview_texture.as_ref() {
+    if let Some(layer) = preview_texture.as_mut()
+        && let Some([width, height]) = layer.image.size()
+    {
         ui.label(t!("cleaning.tools.sdxl.latent_preview_label"));
-        let size = handle.size_vec2();
+        // Cast justification: preview sides are pixel counts far below 2^24, exact in `f32`.
+        let size = egui::vec2(width as f32, height as f32);
         // Never blown up: a 64x64 latent preview scaled to the panel width would be a blur
         // that says less than the small image does.
         let scale = if size.x > 0.0 { (SDXL_PREVIEW_MAX_WIDTH_PT / size.x).min(1.0) } else { 1.0 };
-        ui.add(
-            egui::Image::new(egui::load::SizedTexture::from_handle(handle))
-                .fit_to_exact_size(size * scale),
-        );
+        layer.show(ui, size * scale, egui::Sense::hover());
     }
 }
 

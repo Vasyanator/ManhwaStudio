@@ -22,6 +22,8 @@ Exports:
   Euclidean (Felzenszwalb-Huttenlocher) squared distance transform in `f32`, over a `u8` mask or
   a sub-pixel seed-cost field (text-render glow / dry-media effects, region post-processing).
 - `RasterError`: the typed buffer-shape / parameter error.
+- `page_limits` (module): the one owner of the largest accepted page — `MAX_PAGE_SIDE_PX`,
+  `MAX_PAGE_PIXELS`, `check_page_size` / `PageSizeError`.
 
 Notes:
 Level 0 crate: std + `thiserror` only, GUI-free and wasm-safe. Callers own output formats
@@ -36,6 +38,8 @@ mod distance;
 mod fill;
 mod morph;
 mod otsu;
+// A module, not item re-exports: callers name the owner (`ms_raster::page_limits::MAX_PAGE_PIXELS`).
+pub mod page_limits;
 mod polygon;
 mod scale;
 

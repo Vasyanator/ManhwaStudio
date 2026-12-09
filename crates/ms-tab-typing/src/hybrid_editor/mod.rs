@@ -476,10 +476,10 @@ fn draw_preview(ui: &mut egui::Ui, state: &mut HybridEditorState, catalog: &Sour
     let tint = ui.visuals().text_color();
     let pending = state.preview.pending();
     if valid {
-        draw_slot(ui, &state.preview.hybrid, tint, pending);
+        draw_slot(ui, &mut state.preview.hybrid, tint, pending);
         draw_preview_stats(ui, state);
     }
-    for (row, slot) in state.rows.iter().zip(&state.preview.sources) {
+    for (row, slot) in state.rows.iter().zip(&mut state.preview.sources) {
         let Some(identity) = row.identity.as_deref() else { continue };
         let label = catalog.item(identity).map_or(identity, |item| item.label());
         ui.label(egui::RichText::new(label).weak().small());
@@ -489,15 +489,17 @@ fn draw_preview(ui: &mut egui::Ui, state: &mut HybridEditorState, catalog: &Sour
 
 /// One preview image area: the texture (tinted glyphs, shown at its pixel size), or a status
 /// line while it is being rendered / when it failed.
-fn draw_slot(ui: &mut egui::Ui, slot: &PreviewSlot, tint: egui::Color32, pending: bool) {
+fn draw_slot(ui: &mut egui::Ui, slot: &mut PreviewSlot, tint: egui::Color32, pending: bool) {
     match slot {
         PreviewSlot::Ready { texture, .. } => {
+            let Some([width, height]) = texture.size() else { return };
             let pixels_per_point = ui.ctx().pixels_per_point();
-            let size = texture.size_vec2() / pixels_per_point;
+            // Render sides are far below f32's 2^24 integer-exact range: the conversions are exact.
+            let size = egui::vec2(width as f32, height as f32) / pixels_per_point;
             // Shrink (never grow) a render wider than the panel, keeping its aspect.
             let available = ui.available_width().max(1.0);
             let size = if size.x > available { size * (available / size.x) } else { size };
-            ui.add(egui::Image::new(egui::load::SizedTexture::from_handle(texture)).fit_to_exact_size(size).tint(tint));
+            texture.image_mut().show(ui, size, egui::Sense::hover(), tint);
         }
         PreviewSlot::Failed if !pending => {
             ui.colored_label(ms_theme::status::ERROR, t!("typing.hybrid_font.preview_failed_status"));

@@ -314,17 +314,26 @@ pub(super) fn render_raster_effects(
     })
 }
 
-/// Loads a raster's base PNG by name, trying the unsaved dir then the committed fallback.
+/// Loads a raster's base PNG by name, trying the unsaved dir then the committed fallback. Decoded
+/// under the page limits (`ms_page_ops::page_decode`); a file over them is logged and skipped
+/// like an undecodable one.
 pub(super) fn load_raster_base_png(file: &str, primary: Option<&Path>, fallback: Option<&Path>) -> Option<ColorImage> {
     for dir in [primary, fallback].into_iter().flatten() {
         let path = dir.join(file);
-        if path.is_file()
-            && let Ok(decoded) = image::open(&path)
-        {
-            let rgba = decoded.to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            return Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
+        if !path.is_file() {
+            continue;
         }
+        let decoded = match ms_page_ops::page_decode::open_page_image(&path) {
+            Ok(decoded) => decoded,
+            Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+                ms_log::runtime_log::log_warn(format!("[typing::render_store] raster {} refused by the page limits: {size}", path.display()));
+                continue;
+            }
+            Err(ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => continue,
+        };
+        let rgba = decoded.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        return Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
     }
     None
 }
@@ -493,9 +502,15 @@ pub(super) fn render_and_store_image_effects_overlay(
     } else {
         primary_source_path
     };
-    let decoded = image::open(&source_path)
-        .map_err(|err| {
-            tf!("typing.render.open_source_image_error", source_path = source_path.display(), err = err)
+    let decoded = ms_page_ops::page_decode::open_page_image(&source_path)
+        .map_err(|err| match err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[typing::render_store] layer source {} refused by the page limits: {size}", source_path.display()));
+                ms_project::page_too_large_message(&source_path, size)
+            }
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => {
+                tf!("typing.render.open_source_image_error", source_path = source_path.display(), err = other)
+            }
         })?
         .to_rgba8();
     let (width, height) = decoded.dimensions();

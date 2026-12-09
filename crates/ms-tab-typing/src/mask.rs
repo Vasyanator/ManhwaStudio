@@ -3,10 +3,13 @@ FILE HEADER (tabs/typing/mask.rs)
 - Назначение: бинарная маска обрезки (`mask_page_{idx}.png`) для вкладки `Текст`.
 - Ключевые сущности:
   - `TypingMaskLayer`: загрузка/хранение/редактирование/сохранение масок по страницам,
-    отрисовка жёлтого mask-overlay (tiled, без переполнения max texture size),
+    the yellow mask overlay as GPU tiles through `ms_widgets::tiled_image::TiledImage` (tile side
+    `EDIT_TILE_SIDE` capped at `max_texture_side`, empty tiles hold no texture, unbudgeted
+    uploads, fitted draw culled by the clip rect),
     LRU snapshots/eviction for reconstructable mask overlay GPU tiles,
     панель инструментов маски, режим кисти и режим заливки по цвету.
-  - `TypingPageMask`: runtime-состояние маски страницы (0/255, tile-texture cache, dirty-tiles).
+  - `TypingPageMask`: runtime state of one page's mask (0/255 bytes, painted count, the overlay's
+    `TiledImage` whose dirty tiles are marked by strokes and fills).
 - Ключевые методы:
   - `ensure_loader_started` + `poll_loader`: фоновая загрузка всех `mask_page_*.png`.
   - `has_jobs_in_flight` / `status_error_hide_at`: what the tab's repaint rule needs — the mask
@@ -65,6 +68,7 @@ use crate::tab::input::{self, TypingInputLabels};
 use ms_input::{HitPhase, InputFrame};
 use ms_tools::{BinaryMaskMut, LineSegmentPx, MaskBrush};
 use ms_widgets::WheelSlider;
+use ms_widgets::tiled_image::{EDIT_TILE_SIDE, PxRect, TileContent, TileGrid, TiledImage, UploadBudget};
 use eframe::egui;
 use egui::{Color32, CursorIcon, Id, Pos2, Rect, Sense};
 // `write_image` is a `PngEncoder` method from this trait; needed for the in-memory
@@ -82,7 +86,6 @@ const MASK_BRUSH_SLIDER_MIN_RADIUS_PX: usize = 1;
 const MASK_BRUSH_SLIDER_MAX_RADIUS_PX: usize = 200;
 const MASK_STATUS_ERROR_SECONDS: f64 = 4.0;
 const MASK_OVERLAY_RGBA: [u8; 4] = [245, 210, 60, 120];
-const MASK_TILE_SIDE_PX: usize = 1024;
 const MASK_FILL_TOLERANCE_DEFAULT: u8 = 18;
 const MASK_FILL_TOLERANCE_MIN: u8 = 0;
 const MASK_FILL_TOLERANCE_MAX: u8 = 255;
@@ -137,18 +140,24 @@ struct TypingPageMask {
     /// by the clip passes. Recounted on load / fill result, adjusted by the stroke's rectangle on
     /// paint and erase, zeroed by a clear.
     painted: usize,
-    tile_textures: HashMap<usize, egui::TextureHandle>,
-    dirty_tiles: HashSet<usize>,
+    /// The yellow overlay as GPU tiles (`ms_widgets::tiled_image`, preferred side
+    /// `EDIT_TILE_SIDE`, capped at the backend's `max_texture_side`). Tiles without a painted
+    /// pixel hold no texture. Every tile is pending on the first sync and after `clear`; edits
+    /// mark only the tiles they touch. Synced only through the owner's logged policy
+    /// (`sync_with_logged`), which also holds the grid-failure latch.
+    overlay: TiledImage,
+    /// `cumulative_frame_nr` of the last overlay draw with a resident tile (eviction LRU input).
     last_texture_used_frame: u64,
 }
 
 impl TypingPageMask {
-    /// A mask of `width` x `height` with `data`, its painted count taken once, every tile dirty
-    /// when `all_tiles_dirty` (a loaded mask has textures to build).
-    fn new(width: usize, height: usize, data: Vec<u8>, all_tiles_dirty: bool) -> Self {
+    /// The mask of page `page_idx`, `width` x `height` with `data`, its painted count taken once;
+    /// no overlay texture until the first draw (which uploads only the non-empty tiles).
+    fn new(page_idx: usize, width: usize, height: usize, data: Vec<u8>) -> Self {
         let painted = count_painted(&data);
-        let dirty_tiles = if all_tiles_dirty { all_mask_tile_indices(width, height) } else { HashSet::new() };
-        Self { width, height, data, painted, tile_textures: HashMap::new(), dirty_tiles, last_texture_used_frame: 0 }
+        // Texture names stay "typing-mask-overlay-page-{page}-tile-{index}" (the owner appends "-{index}").
+        let overlay = TiledImage::new(format!("typing-mask-overlay-page-{page_idx}-tile"), egui::TextureOptions::LINEAR, EDIT_TILE_SIDE);
+        Self { width, height, data, painted, overlay, last_texture_used_frame: 0 }
     }
 
     /// Whether any pixel is painted (O(1)).
@@ -262,12 +271,12 @@ impl TypingMaskLayer {
     pub fn gpu_memory_snapshot(&self, pinned_pages: &BTreeSet<usize>) -> Vec<CacheResourceInfo> {
         self.masks
             .iter()
-            .filter(|(_, mask)| !mask.tile_textures.is_empty())
+            .filter(|(_, mask)| mask.overlay.resident_bytes() > 0)
             .map(|(page_idx, mask)| CacheResourceInfo {
                 id: format!("typing-mask-gpu:{page_idx}"),
                 kind: CacheResourceKind::TypingMaskGpu,
                 page_idx: Some(*page_idx),
-                estimated_bytes: typing_mask_texture_estimated_bytes(mask),
+                estimated_bytes: u64::try_from(mask.overlay.resident_bytes()).unwrap_or(u64::MAX),
                 last_used_frame: mask.last_texture_used_frame,
                 reload_cost: CacheReloadCost::RebuildFromModel,
                 dirty: false,
@@ -289,11 +298,11 @@ impl TypingMaskLayer {
             let Some(mask) = self.masks.get_mut(&page_idx) else {
                 continue;
             };
-            if mask.tile_textures.is_empty() {
+            if mask.overlay.resident_bytes() == 0 {
                 continue;
             }
-            mask.tile_textures.clear();
-            mask.dirty_tiles = all_mask_tile_indices(mask.width, mask.height);
+            // The next draw rebuilds the grid with every tile pending.
+            mask.overlay.clear();
             mask.last_texture_used_frame = 0;
             freed = freed.saturating_add(resource.estimated_bytes);
             evicted.push(resource);
@@ -374,7 +383,7 @@ impl TypingMaskLayer {
                             self.changed_pages.insert(page.page_idx);
                             self.masks.insert(
                                 page.page_idx,
-                                TypingPageMask::new(page.width, page.height, page.data, true),
+                                TypingPageMask::new(page.page_idx, page.width, page.height, page.data),
                             );
                         }
                         true
@@ -706,8 +715,8 @@ impl TypingMaskLayer {
         }
 
         if let Some(mask) = self.masks.get_mut(&page_idx) {
-            sync_mask_tile_textures(ui.ctx(), page_idx, mask);
-            draw_mask_tiles(ui, image_rect, mask);
+            sync_mask_overlay(ui.ctx(), page_idx, mask);
+            draw_mask_overlay(ui, image_rect, mask);
         }
 
         if !self.fill_mode
@@ -905,7 +914,7 @@ impl TypingMaskLayer {
         let [source_w, source_h] = view.page_size_px();
         self.masks.insert(
             page_idx,
-            TypingPageMask::new(source_w, source_h, vec![0u8; source_w * source_h], false),
+            TypingPageMask::new(page_idx, source_w, source_h, vec![0u8; source_w * source_h]),
         );
         self.masks.get_mut(&page_idx)
     }
@@ -919,8 +928,7 @@ impl TypingMaskLayer {
         }
         ms_log::trace_log!(cat::TYPING, "mask_clear_page page={}", page_idx);
         mask.clear_pixels();
-        mask.tile_textures.clear();
-        mask.dirty_tiles.clear();
+        mask.overlay.clear();
         self.changed_pages.insert(page_idx);
         self.note_edit();
     }
@@ -1049,42 +1057,18 @@ impl TypingMaskLayer {
     }
 }
 
-fn mask_tiles_x(width: usize) -> usize {
-    width.div_ceil(MASK_TILE_SIDE_PX).max(1)
-}
-
-fn mask_tiles_y(height: usize) -> usize {
-    height.div_ceil(MASK_TILE_SIDE_PX).max(1)
-}
-
-fn all_mask_tile_indices(width: usize, height: usize) -> HashSet<usize> {
-    let tiles_x = mask_tiles_x(width);
-    let tiles_y = mask_tiles_y(height);
-    (0..tiles_x * tiles_y).collect::<HashSet<_>>()
-}
-
+/// Marks every overlay tile for re-upload on the next draw.
 fn mark_mask_dirty_full(mask: &mut TypingPageMask) {
-    mask.dirty_tiles = all_mask_tile_indices(mask.width, mask.height);
+    mask.overlay.mark_all_dirty();
 }
 
+/// Marks the overlay tiles touching the `w` x `h` box at `(x, y)` (mask px, clamped to the mask)
+/// for re-upload on the next draw. An empty box marks nothing.
 fn mark_mask_dirty_rect(mask: &mut TypingPageMask, x: usize, y: usize, w: usize, h: usize) {
     if mask.width == 0 || mask.height == 0 || w == 0 || h == 0 {
         return;
     }
-    let x0 = x.min(mask.width.saturating_sub(1));
-    let y0 = y.min(mask.height.saturating_sub(1));
-    let x1 = (x.saturating_add(w).saturating_sub(1)).min(mask.width.saturating_sub(1));
-    let y1 = (y.saturating_add(h).saturating_sub(1)).min(mask.height.saturating_sub(1));
-    let tiles_x = mask_tiles_x(mask.width);
-    let tx0 = x0 / MASK_TILE_SIDE_PX;
-    let ty0 = y0 / MASK_TILE_SIDE_PX;
-    let tx1 = x1 / MASK_TILE_SIDE_PX;
-    let ty1 = y1 / MASK_TILE_SIDE_PX;
-    for ty in ty0..=ty1 {
-        for tx in tx0..=tx1 {
-            mask.dirty_tiles.insert(ty * tiles_x + tx);
-        }
-    }
+    mask.overlay.mark_dirty(PxRect::new(x, y, w, h));
 }
 
 fn stroke_bounds_mask_rect(
@@ -1110,141 +1094,62 @@ fn stroke_bounds_mask_rect(
     Some((min_x, min_y, w, h))
 }
 
-fn sync_mask_tile_textures(ctx: &egui::Context, page_idx: usize, mask: &mut TypingPageMask) {
-    if mask.dirty_tiles.is_empty() {
-        return;
-    }
+/// Uploads the overlay tiles that need it (all of them on the first draw or after `clear`, else
+/// the ones marked dirty), unbudgeted: a tile without a painted pixel answers `Empty` and holds
+/// no texture. A grid error (an unaddressable mask size) is logged once by the owner
+/// (`TiledImage::sync_with_logged`) and the overlay is not drawn until `clear` or a new size.
+fn sync_mask_overlay(ctx: &egui::Context, page_idx: usize, mask: &mut TypingPageMask) {
     let color = Color32::from_rgba_unmultiplied(
         MASK_OVERLAY_RGBA[0],
         MASK_OVERLAY_RGBA[1],
         MASK_OVERLAY_RGBA[2],
         MASK_OVERLAY_RGBA[3],
     );
-    let tiles_x = mask_tiles_x(mask.width);
-    let dirty_tiles = mask.dirty_tiles.drain().collect::<Vec<_>>();
-    for tile_idx in dirty_tiles {
-        let tx = tile_idx % tiles_x;
-        let ty = tile_idx / tiles_x;
-        let Some((tile_size, rgba, has_active)) = build_mask_overlay_tile_rgba(mask, tx, ty, color)
-        else {
-            mask.tile_textures.remove(&tile_idx);
-            continue;
+    let TypingPageMask { width, height, data, overlay, .. } = mask;
+    let mut source = |_: &TileGrid, _: usize, rect: PxRect| mask_overlay_tile(data, *width, rect, color);
+    // `None` (not shown) is the owner's to log and latch; the draw finds no resident tile.
+    overlay.sync_with_logged(ctx, [*width, *height], &mut source, &mut UploadBudget::unlimited(), || {
+        format!("typing: the mask overlay of page {page_idx}")
+    });
+}
+
+/// The overlay content of the mask pixels `rect` (`data` row-major, `width` px per row):
+/// `Empty` when no pixel is set, else an image with `color`'s channels where the mask is set and
+/// transparency elsewhere, `Invalid` when `rect` reaches past `data`.
+fn mask_overlay_tile(data: &[u8], width: usize, rect: PxRect, color: Color32) -> TileContent {
+    let rows = (rect.y..rect.y + rect.height).map(|y| data.get(y * width + rect.x..y * width + rect.x + rect.width));
+    let mut any_set = false;
+    for row in rows.clone() {
+        let Some(row) = row else {
+            return TileContent::Invalid(format!("mask buffer of {} bytes is shorter than tile {rect:?} needs", data.len()));
         };
-        if !has_active {
-            mask.tile_textures.remove(&tile_idx);
-            continue;
-        }
-        let image = egui::ColorImage::from_rgba_unmultiplied(tile_size, &rgba);
-        if let Some(texture) = mask.tile_textures.get_mut(&tile_idx) {
-            texture.set(image, egui::TextureOptions::LINEAR);
-        } else {
-            let texture = ctx.load_texture(
-                format!("typing-mask-overlay-page-{page_idx}-tile-{tile_idx}"),
-                image,
-                egui::TextureOptions::LINEAR,
-            );
-            mask.tile_textures.insert(tile_idx, texture);
-        }
+        any_set |= row.iter().any(|value| *value != 0);
     }
-}
-
-fn build_mask_overlay_tile_rgba(
-    mask: &TypingPageMask,
-    tx: usize,
-    ty: usize,
-    color: Color32,
-) -> Option<([usize; 2], Vec<u8>, bool)> {
-    let x0 = tx * MASK_TILE_SIDE_PX;
-    let y0 = ty * MASK_TILE_SIDE_PX;
-    if x0 >= mask.width || y0 >= mask.height {
-        return None;
+    if !any_set {
+        return TileContent::Empty;
     }
-    let x1 = (x0 + MASK_TILE_SIDE_PX).min(mask.width);
-    let y1 = (y0 + MASK_TILE_SIDE_PX).min(mask.height);
-    let tile_w = x1 - x0;
-    let tile_h = y1 - y0;
-    let mut rgba = vec![0u8; tile_w * tile_h * 4];
-    let mut has_active = false;
-    for local_y in 0..tile_h {
-        let src_y = y0 + local_y;
-        let src_row = src_y * mask.width;
-        let dst_row = local_y * tile_w;
-        for local_x in 0..tile_w {
-            let src_idx = src_row + x0 + local_x;
-            let value = mask.data[src_idx];
-            if value == 0 {
-                continue;
+    let mut rgba = vec![0u8; rect.width * rect.height * 4];
+    // `color` is premultiplied and its channels are written as if straight alpha, then
+    // premultiplied again below: the overlay's established look, kept as is.
+    let texel = [color.r(), color.g(), color.b(), color.a()];
+    for (row, dst_row) in rows.flatten().zip(rgba.chunks_exact_mut(rect.width * 4)) {
+        for (value, dst) in row.iter().zip(dst_row.as_chunks_mut::<4>().0) {
+            if *value != 0 {
+                dst.copy_from_slice(&texel);
             }
-            has_active = true;
-            let dst_idx = (dst_row + local_x) * 4;
-            rgba[dst_idx] = color.r();
-            rgba[dst_idx + 1] = color.g();
-            rgba[dst_idx + 2] = color.b();
-            rgba[dst_idx + 3] = color.a();
         }
     }
-    Some(([tile_w, tile_h], rgba, has_active))
+    TileContent::Image(Arc::new(egui::ColorImage::from_rgba_unmultiplied([rect.width, rect.height], &rgba)))
 }
 
-fn draw_mask_tiles(ui: &mut egui::Ui, image_rect: Rect, mask: &mut TypingPageMask) {
-    if mask.tile_textures.is_empty() || mask.width == 0 || mask.height == 0 {
+/// Draws the resident overlay tiles stretched over `image_rect` (tiles outside the painter's clip
+/// rect skipped) and records the frame for the eviction LRU.
+fn draw_mask_overlay(ui: &mut egui::Ui, image_rect: Rect, mask: &mut TypingPageMask) {
+    if mask.overlay.resident_bytes() == 0 {
         return;
     }
     mask.last_texture_used_frame = ui.ctx().cumulative_frame_nr();
-    let painter = ui.painter();
-    let tiles_x = mask_tiles_x(mask.width);
-    for (tile_idx, texture) in &mask.tile_textures {
-        let tx = tile_idx % tiles_x;
-        let ty = tile_idx / tiles_x;
-        let x0 = tx * MASK_TILE_SIDE_PX;
-        let y0 = ty * MASK_TILE_SIDE_PX;
-        if x0 >= mask.width || y0 >= mask.height {
-            continue;
-        }
-        let x1 = (x0 + MASK_TILE_SIDE_PX).min(mask.width);
-        let y1 = (y0 + MASK_TILE_SIDE_PX).min(mask.height);
-        let u0 = x0 as f32 / mask.width as f32;
-        let v0 = y0 as f32 / mask.height as f32;
-        let u1 = x1 as f32 / mask.width as f32;
-        let v1 = y1 as f32 / mask.height as f32;
-        let tile_rect = Rect::from_min_max(
-            egui::pos2(
-                image_rect.left() + u0 * image_rect.width(),
-                image_rect.top() + v0 * image_rect.height(),
-            ),
-            egui::pos2(
-                image_rect.left() + u1 * image_rect.width(),
-                image_rect.top() + v1 * image_rect.height(),
-            ),
-        );
-        painter.image(
-            texture.id(),
-            tile_rect,
-            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    }
-}
-
-fn typing_mask_texture_estimated_bytes(mask: &TypingPageMask) -> u64 {
-    let bytes = mask
-        .tile_textures
-        .keys()
-        .map(|tile_idx| {
-            let tiles_x = mask_tiles_x(mask.width);
-            let tx = tile_idx % tiles_x;
-            let ty = tile_idx / tiles_x;
-            let x0 = tx * MASK_TILE_SIDE_PX;
-            let y0 = ty * MASK_TILE_SIDE_PX;
-            if x0 >= mask.width || y0 >= mask.height {
-                return 0usize;
-            }
-            let tile_w = (x0 + MASK_TILE_SIDE_PX).min(mask.width) - x0;
-            let tile_h = (y0 + MASK_TILE_SIDE_PX).min(mask.height) - y0;
-            tile_w.saturating_mul(tile_h).saturating_mul(4)
-        })
-        .fold(0usize, usize::saturating_add);
-    u64::try_from(bytes).unwrap_or(u64::MAX)
+    mask.overlay.paint_fitted_clipped(ui.painter(), image_rect, Color32::WHITE);
 }
 
 fn paint_mask_segment(
@@ -1594,9 +1499,15 @@ fn load_masks_from_text_images_dir(
             Ok(v) => v,
             Err(_) => continue,
         };
-        let image = match image::load_from_memory(&bytes) {
+        // A page mask is page-sized: decoded under the page limits; one over them is logged and
+        // skipped like an undecodable one.
+        let image = match ms_page_ops::page_decode::decode_page_image(&bytes) {
             Ok(v) => v.to_luma8(),
-            Err(_) => continue,
+            Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+                ms_log::runtime_log::log_warn(format!("[typing::mask] page mask {} refused by the page limits: {size}", path.display()));
+                continue;
+            }
+            Err(ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => continue,
         };
         let (w, h) = image.dimensions();
         if w == 0 || h == 0 {
@@ -1840,9 +1751,9 @@ mod tests {
         exact(mask);
         mask.replace_data(vec![255; mask.data.len()]);
         exact(mask);
-        let loaded = TypingPageMask::new(4, 2, vec![0, 255, 0, 0, 7, 0, 0, 0], true);
+        let loaded = TypingPageMask::new(0, 4, 2, vec![0, 255, 0, 0, 7, 0, 0, 0]);
         assert_eq!(loaded.painted, 2, "a load counts once");
-        assert!(TypingPageMask::new(2, 2, vec![0; 4], false).painted == 0);
+        assert!(TypingPageMask::new(0, 2, 2, vec![0; 4]).painted == 0);
     }
 
     /// A flood fill joins the 4-connected pixels within tolerance of the seed colour, stops at a
@@ -1865,5 +1776,270 @@ mod tests {
         let job = |seed| FloodFillJob { page_idx: 0, width: 2, height: 2, seed, tolerance: 0, mask_data: vec![0; 4] };
         assert!(flood_fill_mask_from_seed(job([2, 0]), vec![0; 16]).is_err(), "seed x == width is outside");
         assert!(flood_fill_mask_from_seed(job([0, 0]), vec![0; 12]).is_err(), "a short source buffer is rejected");
+    }
+
+    // ---- Overlay tiles: the GPU tiling contract (1024 px tiles, empty tiles without a texture,
+    // dirty-rect re-upload in place, fitted draw culled by the clip rect, byte estimate and
+    // eviction), observed through texture deltas and drawn shapes.
+
+    /// 1500 x 1300 px: a 2 x 2 grid of 1024 px tiles (1024 / 476 wide, 1024 / 276 tall).
+    const GRID_MASK_SIZE: [usize; 2] = [1500, 1300];
+
+    /// A frame's output whose texture deltas are discarded on drop (no renderer applies them).
+    struct OverlayFrame(egui::FullOutput);
+
+    impl Drop for OverlayFrame {
+        fn drop(&mut self) {
+            self.0.textures_delta.clear();
+        }
+    }
+
+    impl OverlayFrame {
+        /// `(texture, delta size, whole-texture delta)` of every upload, font atlas excluded,
+        /// sorted by texture id.
+        fn uploads(&self) -> Vec<(egui::TextureId, [usize; 2], bool)> {
+            let mut out: Vec<_> = self
+                .0
+                .textures_delta
+                .set
+                .iter()
+                .filter(|(id, _)| **id != egui::TextureId::default())
+                .flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.image.size(), delta.pos.is_none())))
+                .collect();
+            out.sort_by_key(|(id, _, _)| *id);
+            out
+        }
+
+        /// The pixel at `[x, y]` of the single upload of `id`.
+        fn uploaded_pixel(&self, id: egui::TextureId, [x, y]: [usize; 2]) -> Option<Color32> {
+            let delta = self.0.textures_delta.set.get(&id)?.first()?;
+            match &delta.image {
+                egui::ImageData::Color(image) => image.pixels.get(y * image.size[0] + x).copied(),
+            }
+        }
+
+        /// `(texture, screen rect)` of every textured shape drawn, sorted by texture id.
+        fn drawn(&self) -> Vec<(egui::TextureId, Rect)> {
+            let mut out: Vec<_> = self
+                .0
+                .shapes
+                .iter()
+                .map(|clipped| (clipped.shape.texture_id(), clipped.shape.visual_bounding_rect()))
+                .filter(|(id, _)| *id != egui::TextureId::default())
+                .collect();
+            out.sort_by_key(|(id, _)| *id);
+            out
+        }
+    }
+
+    /// One headless frame drawing page 0's mask overlay into `image_rect` on a 4000 px screen (the
+    /// mask panel open, no input events).
+    fn overlay_frame(ctx: &egui::Context, layer: &mut TypingMaskLayer, image_rect: Rect) -> OverlayFrame {
+        let mut router = mask_router();
+        let view = PageView { page_idx: 0, image_rect, zoom: 1.0 };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(4000.0, 4000.0))),
+            ..egui::RawInput::default()
+        };
+        let env = ms_input::FrameEnv {
+            active_tab: Some(ms_config::app_tab::AppTab::Typing),
+            contexts: vec![input::MASK_EDIT, ms_tools::mask_brush::BRUSH_ACTIVE],
+            modal_open: false,
+        };
+        OverlayFrame(ctx.run_ui(raw, |ui| {
+            let frame = router.begin_frame(ui.ctx(), &env);
+            layer.draw_page_mask_overlay_and_handle_input(ui, view, frame);
+        }))
+    }
+
+    /// Sets `[x0, x1) x [y0, y1)` of `mask` to 255 (or 0) and marks it dirty, as a stroke does.
+    fn set_mask_box(mask: &mut TypingPageMask, [x0, y0, x1, y1]: [usize; 4], on: bool) {
+        for y in y0..y1 {
+            mask.data[y * mask.width + x0..y * mask.width + x1].fill(if on { 255 } else { 0 });
+        }
+        mask.painted = count_painted(&mask.data);
+        mark_mask_dirty_rect(mask, x0, y0, x1 - x0, y1 - y0);
+    }
+
+    /// A loaded `GRID_MASK_SIZE` mask with pixels in tile 0 and tile 3 only, on page 0 of an open
+    /// mask layer.
+    fn layer_with_grid_mask() -> TypingMaskLayer {
+        let [width, height] = GRID_MASK_SIZE;
+        let mut data = vec![0u8; width * height];
+        for y in 10..20 {
+            data[y * width + 10..y * width + 20].fill(255);
+        }
+        for y in 1100..1110 {
+            data[y * width + 1100..y * width + 1110].fill(255);
+        }
+        let mut layer = TypingMaskLayer { panel_open: true, ..TypingMaskLayer::default() };
+        layer.masks.insert(0, loaded_mask(width, height, data));
+        layer
+    }
+
+    /// A tile index -> texture id table of page 0's resident overlay tiles, ascending by tile.
+    fn resident_tiles(layer: &TypingMaskLayer) -> Vec<(usize, egui::TextureId)> {
+        let Some(mask) = layer.masks.get(&0) else { return Vec::new() };
+        let Some(texture) = mask.overlay.texture() else { return Vec::new() };
+        texture.grid().tiles().filter_map(|(index, _)| texture.texture(index).map(|handle| (index, handle.id()))).collect()
+    }
+
+    /// A mask as the chapter loader builds it (every tile still to upload).
+    fn loaded_mask(width: usize, height: usize, data: Vec<u8>) -> TypingPageMask {
+        TypingPageMask::new(0, width, height, data)
+    }
+
+    /// A loaded mask uploads only its non-empty tiles, each as one whole texture of the tile's
+    /// size holding the overlay colour where the mask is set and transparency elsewhere.
+    #[test]
+    fn overlay_uploads_only_non_empty_tiles_with_the_overlay_colour() {
+        let ctx = egui::Context::default();
+        let mut layer = layer_with_grid_mask();
+        let output = overlay_frame(&ctx, &mut layer, Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1300.0)));
+        let tiles = resident_tiles(&layer);
+        assert_eq!(tiles.iter().map(|(index, _)| *index).collect::<Vec<_>>(), vec![0, 3], "empty tiles 1 and 2 get no texture");
+        let uploads = output.uploads();
+        let mut expected = vec![(tiles[0].1, [1024, 1024], true), (tiles[1].1, [476, 276], true)];
+        expected.sort_by_key(|(id, _, _)| *id);
+        assert_eq!(uploads, expected);
+        // The tile builder writes the PREMULTIPLIED overlay colour's channels into an rgba buffer
+        // that `from_rgba_unmultiplied` premultiplies again; pinned as observed.
+        let premultiplied = Color32::from_rgba_unmultiplied(245, 210, 60, 120);
+        let overlay = Color32::from_rgba_unmultiplied(premultiplied.r(), premultiplied.g(), premultiplied.b(), premultiplied.a());
+        assert_eq!(output.uploaded_pixel(tiles[0].1, [15, 15]), Some(overlay));
+        assert_eq!(output.uploaded_pixel(tiles[0].1, [25, 15]), Some(Color32::TRANSPARENT));
+        assert_eq!(output.uploaded_pixel(tiles[1].1, [1105 - 1024, 1105 - 1024]), Some(overlay));
+        // Nothing changed: the next frame uploads nothing.
+        let output = overlay_frame(&ctx, &mut layer, Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1300.0)));
+        assert!(output.uploads().is_empty(), "a clean mask re-uploads nothing");
+    }
+
+    /// A blank mask (created by the first stroke frame) uploads nothing.
+    #[test]
+    fn overlay_of_a_blank_mask_has_no_texture() {
+        let ctx = egui::Context::default();
+        let mut layer = TypingMaskLayer { panel_open: true, ..TypingMaskLayer::default() };
+        layer.masks.insert(0, TypingPageMask::new(0, 1500, 1300, vec![0; 1500 * 1300]));
+        let output = overlay_frame(&ctx, &mut layer, Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1300.0)));
+        assert!(output.uploads().is_empty());
+        assert!(resident_tiles(&layer).is_empty());
+        assert!(output.drawn().is_empty());
+    }
+
+    /// A dirty rect re-uploads only the tiles it touches, in place (same texture id, whole tile);
+    /// a tile that became empty loses its texture; a newly painted tile gets one.
+    #[test]
+    fn overlay_dirty_rect_reuploads_touched_tiles_in_place() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1300.0));
+        let mut layer = layer_with_grid_mask();
+        drop(overlay_frame(&ctx, &mut layer, rect));
+        let before = resident_tiles(&layer);
+
+        let mask = layer.masks.get_mut(&0).expect("page 0");
+        set_mask_box(mask, [30, 30, 40, 40], true);
+        let output = overlay_frame(&ctx, &mut layer, rect);
+        assert_eq!(resident_tiles(&layer), before, "same textures");
+        assert_eq!(output.uploads(), vec![(before[0].1, [1024, 1024], true)], "only tile 0, whole, in place");
+
+        // Erase tile 3's pixels and paint tile 1 (x 1024.., y ..1024) in one dirty span.
+        let mask = layer.masks.get_mut(&0).expect("page 0");
+        set_mask_box(mask, [1100, 1100, 1110, 1110], false);
+        set_mask_box(mask, [1200, 500, 1210, 510], true);
+        let output = overlay_frame(&ctx, &mut layer, rect);
+        let after = resident_tiles(&layer);
+        assert_eq!(after.iter().map(|(index, _)| *index).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(after[0], before[0], "tile 0 untouched");
+        assert_eq!(output.uploads(), vec![(after[1].1, [476, 1024], true)], "only the new tile 1 uploads");
+        assert!(output.0.textures_delta.free.contains(&before[1].1), "tile 3's texture is freed");
+    }
+
+    /// Every resident tile is drawn stretched over its share of the page rect (`x / width` of the
+    /// rect), with no tint; empty tiles draw nothing.
+    #[test]
+    fn overlay_tiles_are_drawn_fitted_over_the_page_rect() {
+        let ctx = egui::Context::default();
+        let mut layer = layer_with_grid_mask();
+        let image_rect = Rect::from_min_size(Pos2::new(13.5, 7.25), egui::vec2(750.0, 975.0));
+        drop(overlay_frame(&ctx, &mut layer, image_rect));
+        let output = overlay_frame(&ctx, &mut layer, image_rect);
+        let tiles = resident_tiles(&layer);
+        let screen = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            Rect::from_min_max(
+                Pos2::new(13.5 + x0 / 1500.0 * 750.0, 7.25 + y0 / 1300.0 * 975.0),
+                Pos2::new(13.5 + x1 / 1500.0 * 750.0, 7.25 + y1 / 1300.0 * 975.0),
+            )
+        };
+        let mut expected = vec![(tiles[0].1, screen(0.0, 0.0, 1024.0, 1024.0)), (tiles[1].1, screen(1024.0, 1024.0, 1500.0, 1300.0))];
+        // Texture ids follow upload order, which the draw order need not match.
+        expected.sort_by_key(|(id, _)| *id);
+        let drawn = output.drawn();
+        assert_eq!(drawn.len(), expected.len(), "one shape per resident tile: {drawn:?}");
+        for ((id, rect), (want_id, want)) in drawn.iter().zip(expected) {
+            assert_eq!(*id, want_id);
+            // ULP-level tolerance: the corner arithmetic may associate differently.
+            assert!((rect.min - want.min).length() < 1e-3 && (rect.max - want.max).length() < 1e-3, "{rect:?} vs {want:?}");
+        }
+    }
+
+    /// A mask taller than any GPU texture (the 760 x 18561 page of the crash) is uploaded as
+    /// tiles no larger than the tile side.
+    #[test]
+    fn overlay_of_a_very_tall_mask_uploads_bounded_tiles() {
+        let ctx = egui::Context::default();
+        let (width, height) = (760, 18561);
+        let mut data = vec![0u8; width * height];
+        data[(height - 1) * width..].fill(255);
+        let mut layer = TypingMaskLayer { panel_open: true, ..TypingMaskLayer::default() };
+        layer.masks.insert(0, loaded_mask(width, height, data));
+        let output = overlay_frame(&ctx, &mut layer, Rect::from_min_size(Pos2::ZERO, egui::vec2(76.0, 1856.1)));
+        let tiles = resident_tiles(&layer);
+        assert_eq!(tiles.iter().map(|(index, _)| *index).collect::<Vec<_>>(), vec![18], "19 rows of 1024 px: only the last is painted");
+        assert_eq!(output.uploads(), vec![(tiles[0].1, [760, 129], true)]);
+    }
+
+    /// Tiles whose screen rect lies outside the painter's clip rect are not drawn (they stay
+    /// resident).
+    #[test]
+    fn overlay_tiles_outside_the_clip_rect_are_not_drawn() {
+        let ctx = egui::Context::default();
+        let mut layer = layer_with_grid_mask();
+        // Tile 0 covers 3500..4524 on a 4000 px screen; tile 3 starts at 4524, off screen.
+        let image_rect = Rect::from_min_size(Pos2::new(3500.0, 3500.0), egui::vec2(1500.0, 1300.0));
+        drop(overlay_frame(&ctx, &mut layer, image_rect));
+        let output = overlay_frame(&ctx, &mut layer, image_rect);
+        let tiles = resident_tiles(&layer);
+        assert_eq!(tiles.len(), 2, "both non-empty tiles are resident");
+        assert_eq!(output.drawn().iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![tiles[0].1], "only the on-screen tile is drawn");
+    }
+
+    /// The GPU snapshot estimates the resident tiles' RGBA bytes; eviction frees them, and the next
+    /// draw rebuilds the same tiles.
+    #[test]
+    fn overlay_byte_estimate_and_eviction_cover_resident_tiles() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1300.0));
+        let mut layer = layer_with_grid_mask();
+        assert!(layer.gpu_memory_snapshot(&BTreeSet::new()).is_empty(), "nothing resident before the first draw");
+        drop(overlay_frame(&ctx, &mut layer, rect));
+        drop(overlay_frame(&ctx, &mut layer, rect));
+        let snapshot = layer.gpu_memory_snapshot(&BTreeSet::new());
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].estimated_bytes, 1024 * 1024 * 4 + 476 * 276 * 4);
+        assert_eq!(snapshot[0].last_used_frame, 1, "the second draw (frame 1) is the last use");
+
+        let request = CacheEvictionRequest {
+            profile: ms_memory::MemoryProfile::Medium,
+            pressure: ms_memory::MemoryPressure::Critical,
+            target_free_bytes: u64::MAX,
+            pinned_pages: BTreeSet::new(),
+        };
+        let report = layer.evict_gpu_cache(&request);
+        assert_eq!(report.estimated_freed_bytes, 1024 * 1024 * 4 + 476 * 276 * 4);
+        assert!(resident_tiles(&layer).is_empty());
+        assert!(layer.gpu_memory_snapshot(&BTreeSet::new()).is_empty());
+        let output = overlay_frame(&ctx, &mut layer, rect);
+        assert_eq!(resident_tiles(&layer).iter().map(|(index, _)| *index).collect::<Vec<_>>(), vec![0, 3], "rebuilt after eviction");
+        assert_eq!(output.uploads().len(), 2);
     }
 }

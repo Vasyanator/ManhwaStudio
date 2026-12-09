@@ -26,7 +26,7 @@ scene (`scene.rs`). `draw` runs: pull shared models by revision -> apply the fra
 scene pass (page strip, base layers, overlays, hook passes, aside / on-top bubbles) -> pending
 actions (merge, deletes) -> lingering-drag commit -> scrollbar marks -> Hangul panel -> publish
 settings, view surface and touch surface. Overlay tiling, PNG autosave and settings writes run on
-workers (`workers.rs`); GPU upload is budgeted per frame on the GUI thread. Clean-overlay GPU caches
+workers (`workers.rs`), image-bubble preview decode on its own worker (`image_bubble_preview.rs`); GPU upload is budgeted per frame on the GUI thread. Clean-overlay GPU caches
 report memory snapshots and may be evicted; CPU overlay images stay owned by the runtime.
 
 ## Files
@@ -58,6 +58,9 @@ report memory snapshots and may be evicted; CPU overlay images stay owned by the
   drag regions).
 - `view_transform.rs` — `ViewTransform`, the per-frame world <-> screen affine map of the strip.
 - `pixel_grid.rs` — the ONE per-source-pixel grid painter, gate-free.
+- `image_bubble_preview.rs` — image-bubble previews: the pure source spec (`preview_spec`), the
+  per-bubble GUI state (`ImageBubblePreviews`: loading / ready / failed) and the lazily spawned,
+  detached decode worker.
 - `helpers.rs` — stateless geometry, image, text, image-area (de)serialization and char-splice helpers.
 - `types.rs` — passive DTOs (`CanvasState`, `RuntimeBubble`, menu / hint / viewport types) and the
   canvas-defaults mirror test.
@@ -173,6 +176,10 @@ Declared in `lib.rs`; every method has a no-op / `false` / empty default. The ON
   `overlay_page_generation(page)` moved; "settled" means the textures show `overlay_images`.
 - Eviction drops only reconstructable GPU textures (never `overlay_images`, a pinned page's
   prepare, or model state). Detail: `overlay_runtime.rs` header.
+- Overlay tile geometry belongs to `ms_widgets::tiled_image::TileGrid` (the one tiling owner);
+  the runtime keeps its own prepare / supersede / throttle state machine on top and ONE tile side
+  (`OVERLAY_TILE_SIDE` capped at the backend's `max_texture_side`, read on the GUI thread and sent
+  with each prepare). A side change rebuilds every page's GPU tiles from `overlay_images`.
 - Overlay autosave (`workers.rs`): paced by the project's `AutosaveGate` (else 30 s) and controlled
   by `OverlayAutosaveControl` (pause / flush-and-stop / stop-now). The owner joins it before page
   ops, the discard delete and teardown; never block on it from the GUI.
@@ -229,6 +236,15 @@ Declared in `lib.rs`; every method has a no-op / `false` / empty default. The ON
   bubble UI triggers the extended font tier through `ms_widgets::ui_fonts::ensure_covers` only where
   chapter text is drawn.
 - Per-bubble image caches are evicted only by `remove_runtime_bubble`, the single full-removal path.
+- Image-bubble previews (`image_bubble_preview.rs`): the GUI thread does no file I/O for them
+  (no decode, stat or path existence check); the worker decodes, crops and downscales to a long
+  side <= `IMAGE_BUBBLE_PREVIEW_MAX_SIDE` capped at `max_texture_side`, and the GUI uploads one
+  bounded texture. `size_px` stays the SOURCE (crop) size, so layout is independent of the
+  downscale. One awaited job per bubble; a superseded or removed bubble's answer is dropped; an
+  external file is revalidated by the worker at most once per second (`len:mtime` fingerprint).
+  The downscale size is `ms_widgets::tiled_image::fit_within`. A worker that dies (decoder panic)
+  is never fed the same jobs again: the bubbles still awaiting it become `Failed`, and only a new
+  key spawns a fresh worker.
 
 ## Known gaps
 - The Hangul keyboard cannot type into an image bubble's per-area fields, and focusing one leaves
@@ -250,6 +266,8 @@ Declared in `lib.rs`; every method has a no-op / `false` / empty default. The ON
 - Pixel-grid look: `pixel_grid.rs` (shared with the PS editor); when the canvas shows it:
   `scene.rs::draw_pixel_grid_on_page`; the threshold: `PIXEL_INSPECTION_MIN_DEVICE_PX` in `lib.rs`.
 - Bubble editing: `bubble_runtime.rs` + the relevant UI module; merge: `bubble_merge.rs`.
+- Image-bubble preview source, decode, bound, revalidation: `image_bubble_preview.rs`; its size on
+  screen: `lib.rs::image_bubble_preview_size`; the layout pre-load: `bubble_aside_ui.rs`.
 - Hint bubbles: `bubble_runtime.rs` (creation, `is_runtime_bubble_hidden` and its call sites, flush
   write-back), `helpers.rs::hint_show_outside_from_extra`, `lib.rs::set_bubble_class_for_bid`; the
   card: `bubble_aside_ui.rs` (`aside_visible_groups` and `estimate_aside_body_height` change

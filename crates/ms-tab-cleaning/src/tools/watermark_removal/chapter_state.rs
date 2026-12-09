@@ -130,14 +130,19 @@ impl ChapterState {
     }
 }
 
-/// Decodes one chapter page into RGBA8.
+/// Decodes one chapter page into RGBA8 under the page limits (`ms_page_ops::page_decode`).
 ///
 /// # Errors
-/// A user-facing message naming the file when the image cannot be opened or decoded.
+/// A user-facing message naming the file when the image cannot be opened or decoded, or
+/// `ms_project::page_too_large_message` when it is over the page limits (logged).
 pub(super) fn decode_chapter_page(path: &Path) -> Result<RgbaImage, String> {
-    image::open(path)
+    ms_page_ops::page_decode::open_page_image(path)
         .map(|image| image.to_rgba8())
         .map_err(|err| {
+            if let ms_page_ops::page_decode::PageDecodeError::TooLarge(size) = err {
+                ms_log::runtime_log::log_warn(format!("[cleaning::watermark] page {} refused by the page limits: {size}", path.display()));
+                return ms_project::page_too_large_message(path, size);
+            }
             tf!(
                 "cleaning.region.open_page_error",
                 page_path = path.display(),
@@ -313,5 +318,56 @@ pub(super) fn next_library_arm(
         LibraryPanelRequest::Arm(arm) => Some(arm.clone()),
         LibraryPanelRequest::Disarm => None,
         LibraryPanelRequest::SelectEntry(_) | LibraryPanelRequest::UnselectEntry(_) => current,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A PNG with a valid RGBA8 header of any size and no pixel data (one empty `IDAT`): the
+    /// page decoder refuses an oversized one from the header, without allocating its pixels.
+    fn header_only_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+            let len = u32::try_from(data.len()).unwrap_or_else(|_| panic!("chunk length"));
+            png.extend_from_slice(&len.to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            png.extend_from_slice(&body);
+            png.extend_from_slice(&crc32(&body).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(b"IHDR", &ihdr);
+        chunk(b"IDAT", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        chunk(b"IEND", &[]);
+        png
+    }
+
+    /// A chapter page over the page limits is refused from its header with the shared message.
+    #[test]
+    fn an_oversized_chapter_page_is_refused_with_the_page_limit_message() {
+        use ms_page_ops::page_decode::{MAX_PAGE_SIDE_PX, PageSizeError};
+        let path = std::env::temp_dir().join(format!("ms_watermark_page_limit_{}.png", std::process::id()));
+        std::fs::write(&path, header_only_png(10, 70_000)).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+        let result = decode_chapter_page(&path);
+        if let Err(err) = std::fs::remove_file(&path) {
+            eprintln!("could not remove {}: {err}", path.display());
+        }
+        let expected = ms_project::page_too_large_message(&path, PageSizeError::SideTooLarge { width: 10, height: 70_000, max_side: MAX_PAGE_SIDE_PX });
+        assert_eq!(result.err(), Some(expected));
     }
 }

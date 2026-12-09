@@ -713,18 +713,18 @@ impl TypingTextOverlayLayer {
         // Clamp is proven to keep the product in [0,255]; the cast cannot lose data.
         let alpha = (preview_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         if alpha > 0
-            && let Some(overlay) = self.overlays.get(overlay_idx)
-            && let Some(texture) = overlay.texture.as_ref()
+            && let Some(overlay) = self.overlays.get_mut(overlay_idx)
         {
             let geometry = overlay_scene_geometry(overlay, view);
-            draw_textured_deform_mesh(
-                &painter,
-                texture.id(),
-                &geometry.mesh_scene,
-                geometry.mesh_cols,
-                geometry.mesh_rows,
-                Color32::from_white_alpha(alpha),
-            );
+            if let Some(tiles) = overlay.texture.as_mut() {
+                tiles.paint_scene_mesh(
+                    &painter,
+                    &geometry.mesh_scene,
+                    geometry.mesh_cols,
+                    geometry.mesh_rows,
+                    Color32::from_white_alpha(alpha),
+                );
+            }
         }
         draw_layout_editor_frame(&painter, frame_scene);
         draw_layout_editor_vector_lines(&painter, frame_scene, zoom, editor);

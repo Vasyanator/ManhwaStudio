@@ -19,6 +19,9 @@ FILE HEADER (tools/mask_brush.rs)
   - `paint_soft_line_mask` (`SoftDabTip`, `SoftDabSampling`): the ONE soft stroke-mask painter
     (`f32` strength mask, hardness falloff, anti-aliased / pixel-centre / snapped sampling) of the
     Cleaning brushes and the Translation advanced-recognition brush.
+  - `brush_segment_footprint` (`BrushPainter`; integer form `LineSegmentPx::footprint`): the ONE
+    "pixel box a brush segment can touch" rule (dirty marking of tiled previews and overlays), a
+    superset of what the painters touch.
 - Ключевые helper-функции:
   - `paint_line_with_brush`: штампует круги вдоль отрезка.
   - `paint_circle`: заполняет круг в целевом `ColorImage`.
@@ -29,6 +32,7 @@ use egui::{Color32, Pos2, Rect};
 use ms_input::{
     ActionId, ActionMeta, ActionSpec, AxisSource, AxisSpec, Binding, Button, Chord, CommandSpec, Condition, ContextId, Declarations, InputFrame, ModifierKey, Scope,
 };
+use ms_widgets::tiled_image::PxRect;
 
 /// Context a brush host publishes (`StudioTab::input_contexts`) while its brush mode is on; the
 /// brush actions are active only then.
@@ -234,6 +238,35 @@ pub struct LineSegmentPx {
     pub y1: i32,
 }
 
+impl LineSegmentPx {
+    /// [`brush_segment_footprint`] of this whole-pixel segment, in integer arithmetic (no float
+    /// conversion at the call site): the box `min - r ..= max + r` per axis with
+    /// `r = max(radius, 1)`, one pixel more for `Soft(Coverage)`, clamped to `bounds`; `None` when
+    /// it misses `bounds`. Equal to the float form for every coordinate the painters handle
+    /// exactly (below 2^24 px).
+    #[must_use]
+    pub fn footprint(self, radius: usize, painter: BrushPainter, bounds: PxRect) -> Option<PxRect> {
+        let reach = i64::try_from(radius.max(1)).unwrap_or(i64::MAX);
+        let reach = match painter {
+            BrushPainter::Soft(SoftDabSampling::Coverage) => reach.saturating_add(1),
+            BrushPainter::Disc | BrushPainter::Soft(SoftDabSampling::PixelCentres | SoftDabSampling::SnappedPixelCentres) => reach,
+        };
+        let axis = |a: i32, b: i32, bound_start: usize, bound_len: usize| -> Option<(usize, usize)> {
+            let bound_start_i = i64::try_from(bound_start).ok()?;
+            let bound_end_i = i64::try_from(bound_start.saturating_add(bound_len)).ok()?;
+            let min = i64::from(a.min(b)).saturating_sub(reach).max(bound_start_i);
+            let max_exclusive = i64::from(a.max(b)).saturating_add(reach).saturating_add(1).min(bound_end_i);
+            if min >= max_exclusive {
+                return None;
+            }
+            Some((usize::try_from(min).ok()?, usize::try_from(max_exclusive).ok()?))
+        };
+        let (x0, x1) = axis(self.x0, self.x1, bounds.x, bounds.width)?;
+        let (y0, y1) = axis(self.y0, self.y1, bounds.y, bounds.height)?;
+        Some(PxRect::from_min_max_exclusive([x0, y0], [x1, y1]))
+    }
+}
+
 /// Stamps filled circles of `radius` (at least one pixel) along `segment` into `dst`, writing
 /// `color`, or transparent pixels when `erase` is set. Pixels outside `dst` are clipped.
 pub fn paint_line_with_brush(dst: &mut egui::ColorImage, segment: LineSegmentPx, radius: i32, color: Color32, erase: bool) {
@@ -434,6 +467,75 @@ pub fn paint_soft_line_mask(dst: &mut [f32], image_size: [usize; 2], from: Pos2,
         paint_soft_dab(dst, image_size, centre(sx, sy), tip);
         last = (sx.round(), sy.round());
     }
+}
+
+/// The painter a [`brush_segment_footprint`] is asked for: it decides where the dab centres of a
+/// segment sit and how far one dab reaches past its centre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrushPainter {
+    /// The hard disc painters (`MaskBrush::paint_mask_segment`, `paint_binary_mask_segment`,
+    /// [`paint_line_with_brush`]): dab centres rounded to whole pixels, each disc reaching
+    /// `radius` pixels from its centre. Also a superset for any other painter that stamps discs
+    /// of at most that reach at rounded points of the segment (the Cleaning stamp's own painter,
+    /// whose disc spans `centre - r ..= centre + r - 1`).
+    Disc,
+    /// [`paint_soft_line_mask`] with this sampling: `Coverage` reaches half a pixel further,
+    /// `SnappedPixelCentres` rounds the dab centres first.
+    Soft(SoftDabSampling),
+}
+
+/// The pixel box a brush segment `from` -> `to` (image pixels, fractional allowed) of `radius`
+/// (below 1 counts as 1, as in every painter here) painted by `painter` can touch, clamped to
+/// `bounds` (usually the whole image, `PxRect::new(0, 0, width, height)`; a sub-rect such as a
+/// scratch region clips further); `None` when it misses `bounds` or a coordinate is NaN.
+///
+/// It is the union of the painter's own per-dab loop bounds over the dab centres of the segment
+/// (the centre range is computed with the painter's own `f32` expression, so it also covers the
+/// last centre's rounding error), hence a superset of every pixel the painter writes; for a
+/// `Disc` or snapped segment between whole pixels it is exactly `min - r ..= max + r`, inside an
+/// image as tight as the painted pixels. The ONE owner of this rule: dirty marking of tiled
+/// previews and overlays after a stroke asks it instead of re-deriving brush internals. Exact for
+/// coordinates below 2^22 px; a radius above `u32::MAX` counts as `u32::MAX`.
+#[must_use]
+pub fn brush_segment_footprint(from: Pos2, to: Pos2, radius: usize, painter: BrushPainter, bounds: PxRect) -> Option<PxRect> {
+    let reach = f64::from(u32::try_from(radius.max(1)).unwrap_or(u32::MAX));
+    let (rounded, margin) = match painter {
+        BrushPainter::Disc | BrushPainter::Soft(SoftDabSampling::SnappedPixelCentres) => (true, 0.0),
+        BrushPainter::Soft(SoftDabSampling::PixelCentres) => (false, 0.0),
+        // Coverage sub-samples reach half a pixel past the radius (`paint_soft_dab`).
+        BrushPainter::Soft(SoftDabSampling::Coverage) => (false, 0.5),
+    };
+    let axis = |start: f32, end: f32, bound_start: usize, bound_len: usize| -> Option<(usize, usize)> {
+        // The painters place centre `t` at `start + (end - start) * t`; that is monotone in `t`,
+        // so the extremes are `t = 0` (exactly `start`) and `t = 1` (computed the same way).
+        let last = start + (end - start);
+        let (lo, hi) = (start.min(last), start.max(last));
+        let (lo, hi) = if rounded { (lo.round(), hi.round()) } else { (lo, hi) };
+        let first_px = integral_to_i64((f64::from(lo) - reach - margin).floor())?;
+        let last_px = integral_to_i64((f64::from(hi) + reach + margin).ceil())?;
+        let bound_start_i = i64::try_from(bound_start).ok()?;
+        let bound_end_i = i64::try_from(bound_start.saturating_add(bound_len)).ok()?;
+        let min = first_px.max(bound_start_i);
+        let max_exclusive = last_px.saturating_add(1).min(bound_end_i);
+        if min >= max_exclusive {
+            return None;
+        }
+        Some((usize::try_from(min).ok()?, usize::try_from(max_exclusive).ok()?))
+    };
+    let (x0, x1) = axis(from.x, to.x, bounds.x, bounds.width)?;
+    let (y0, y1) = axis(from.y, to.y, bounds.y, bounds.height)?;
+    Some(PxRect::from_min_max_exclusive([x0, y0], [x1, y1]))
+}
+
+/// An integral `f64` as `i64`, saturated at ±2^53; `None` for NaN.
+fn integral_to_i64(value: f64) -> Option<i64> {
+    const LIMIT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if value.is_nan() {
+        return None;
+    }
+    // The value is integral (floor / ceil) and clamped to ±2^53, where every integer is an
+    // exact `f64` and fits `i64`, so the conversion is exact.
+    Some(value.clamp(-LIMIT, LIMIT) as i64)
 }
 
 /// The falloff of one dab, precomputed from its tip.
@@ -675,6 +777,181 @@ mod tests {
         paint_soft_line_mask(&mut c, [3, 3], dot, dot, tip(2, 0.0, snapped));
         let observed = (fingerprint(&a), fingerprint(&b), fingerprint(&c));
         assert_eq!(observed, (7_772_045_614_664_301_125, 10_735_651_597_318_684_984, 11_884_532_895_657_143_656), "observed={observed:?}");
+    }
+
+    /// Deterministic pseudo-random stream (64-bit LCG) for the footprint sweeps.
+    struct Lcg(u64);
+
+    impl Lcg {
+        /// The next value in `0..bound` (`bound >= 1`).
+        fn below(&mut self, bound: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from(self.0 >> 33).unwrap_or(0) % bound
+        }
+
+        /// A value in `lo..hi` with 1/64-pixel steps, exact in `f32`.
+        fn coord(&mut self, lo: i32, hi: i32) -> f32 {
+            let span = u32::try_from((hi - lo) * 64).unwrap_or(1).max(1);
+            let steps = i32::try_from(self.below(span)).unwrap_or(0);
+            // `steps` < 2^16: exact in f32.
+            (lo * 64 + steps) as f32 / 64.0
+        }
+    }
+
+    /// Every pixel set in `values` (row-major, `width` wide) lies inside `rect`.
+    fn touched_inside(values: impl Iterator<Item = bool>, width: usize, rect: Option<PxRect>) -> Result<(), String> {
+        for (index, touched) in values.enumerate() {
+            if !touched {
+                continue;
+            }
+            let (x, y) = (index % width, index / width);
+            let inside = rect.is_some_and(|r| (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y));
+            if !inside {
+                return Err(format!("pixel ({x}, {y}) painted outside {rect:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The footprint is a superset of what the hard disc painters write, and exactly the box of
+    /// the painted pixels when the whole stroke lies inside the image (whole-pixel endpoints).
+    #[test]
+    fn disc_footprint_covers_and_matches_the_painted_pixels() {
+        let (width, height) = (48_usize, 40_usize);
+        let whole = PxRect::new(0, 0, width, height);
+        let mut rng = Lcg(7);
+        for case in 0..600 {
+            let radius = usize::try_from(rng.below(9)).unwrap_or(0);
+            // Whole-pixel endpoints at x, y >= 0 (some past the right / bottom edge):
+            // `paint_circle` mis-slices a disc lying wholly LEFT of the image (a known open
+            // defect), so the sweep never places one there.
+            let mut point = || (i32::try_from(rng.below(56)).unwrap_or(0), i32::try_from(rng.below(48)).unwrap_or(0));
+            let (from, to) = (point(), point());
+            let segment = LineSegmentPx { x0: from.0, y0: from.1, x1: to.0, y1: to.1 };
+            let mut data = vec![0_u8; width * height];
+            brush(radius.max(1)).paint_binary_mask_segment(BinaryMaskMut { data: &mut data, width, height }, segment, false);
+            let mut image = egui::ColorImage::filled([width, height], Color32::TRANSPARENT);
+            paint_line_with_brush(&mut image, segment, i32::try_from(radius).unwrap_or(1), Color32::WHITE, false);
+            // Whole-pixel coordinates below 2^24 are exact in f32.
+            let footprint = brush_segment_footprint(egui::pos2(from.0 as f32, from.1 as f32), egui::pos2(to.0 as f32, to.1 as f32), radius, BrushPainter::Disc, whole);
+            if let Err(error) = touched_inside(data.iter().map(|v| *v != 0), width, footprint) {
+                panic!("case {case} binary {segment:?} r={radius}: {error}");
+            }
+            if let Err(error) = touched_inside(image.pixels.iter().map(|p| *p != Color32::TRANSPARENT), width, footprint) {
+                panic!("case {case} image {segment:?} r={radius}: {error}");
+            }
+            let r = i32::try_from(radius.max(1)).unwrap_or(1);
+            let inside = |v: i32, limit: usize| v - r >= 0 && usize::try_from(v + r).is_ok_and(|v| v < limit);
+            if inside(from.0, width) && inside(to.0, width) && inside(from.1, height) && inside(to.1, height) {
+                let (xs, ys): (Vec<usize>, Vec<usize>) = data.iter().enumerate().filter(|(_, v)| **v != 0).map(|(i, _)| (i % width, i / width)).unzip();
+                let painted = PxRect::from_min_max_inclusive(
+                    [xs.iter().copied().min().unwrap_or(0), ys.iter().copied().min().unwrap_or(0)],
+                    [xs.iter().copied().max().unwrap_or(0), ys.iter().copied().max().unwrap_or(0)],
+                );
+                assert_eq!(footprint, Some(painted), "case {case}: tight inside the image");
+            }
+        }
+    }
+
+    /// The footprint is a superset of what `paint_soft_line_mask` writes, for every sampling and
+    /// fractional endpoints, also for strokes leaving the image.
+    #[test]
+    fn soft_footprint_covers_every_painted_pixel() {
+        let (width, height) = (40_usize, 32_usize);
+        let whole = PxRect::new(0, 0, width, height);
+        let mut rng = Lcg(11);
+        for case in 0..1500 {
+            let sampling = [SoftDabSampling::Coverage, SoftDabSampling::PixelCentres, SoftDabSampling::SnappedPixelCentres][usize::try_from(rng.below(3)).unwrap_or(0)];
+            let radius = usize::try_from(rng.below(7)).unwrap_or(0);
+            let hardness = [0.0, 0.4, 1.0][usize::try_from(rng.below(3)).unwrap_or(0)];
+            let from = egui::pos2(rng.coord(-6, 46), rng.coord(-6, 38));
+            let to = if rng.below(5) == 0 { from } else { egui::pos2(rng.coord(-6, 46), rng.coord(-6, 38)) };
+            let mut mask = vec![0.0_f32; width * height];
+            paint_soft_line_mask(&mut mask, [width, height], from, to, tip(i32::try_from(radius).unwrap_or(1), hardness, sampling));
+            let footprint = brush_segment_footprint(from, to, radius, BrushPainter::Soft(sampling), whole);
+            if let Err(error) = touched_inside(mask.iter().map(|v| *v > 0.0), width, footprint) {
+                panic!("case {case} {from:?}->{to:?} r={radius} {sampling:?}: {error}");
+            }
+        }
+    }
+
+    /// The four former copies, on whole-pixel endpoints: cleaning `brush_segment_rect` (hard
+    /// disc) is equal; the stamp / brush-preview copy (`segment_dirty_overlay_rect`, margin r)
+    /// equals the `PixelCentres` / `Disc` answer; the anti-aliased brush copy (margin r + 1 around
+    /// the ROUNDED point) contains the `Coverage` answer; adv-rec (`reach r + 1`, snapped)
+    /// contains the snapped answer. `bounds` clips like the copies' clip rects.
+    #[test]
+    fn footprint_matches_or_tightens_the_former_copies() {
+        let size = [30_usize, 20_usize];
+        let whole = PxRect::new(0, 0, size[0], size[1]);
+        // Inclusive box `min - m ..= max + m` clipped to `clip`, as the copies computed it.
+        let copy = |from: (i32, i32), to: (i32, i32), margin: i32, clip: PxRect| -> Option<PxRect> {
+            let lo = |a: i32, b: i32, start: usize| i64::from(a.min(b) - margin).max(i64::try_from(start).unwrap_or(0));
+            let hi = |a: i32, b: i32, end: usize| (i64::from(a.max(b) + margin) + 1).min(i64::try_from(end).unwrap_or(0));
+            let [end_x, end_y] = clip.max_exclusive();
+            let (x0, x1, y0, y1) = (lo(from.0, to.0, clip.x), hi(from.0, to.0, end_x), lo(from.1, to.1, clip.y), hi(from.1, to.1, end_y));
+            (x0 < x1 && y0 < y1).then(|| {
+                let u = |v: i64| usize::try_from(v).unwrap_or(0);
+                PxRect::from_min_max_exclusive([u(x0), u(y0)], [u(x1), u(y1)])
+            })
+        };
+        let contains = |outer: Option<PxRect>, inner: Option<PxRect>| match (outer, inner) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(o), Some(i)) => o.intersect(i) == i,
+        };
+        let mut rng = Lcg(3);
+        for case in 0..800 {
+            let radius = usize::try_from(rng.below(6)).unwrap_or(0);
+            let r = i32::try_from(radius.max(1)).unwrap_or(1);
+            let mut point = || (i32::try_from(rng.below(40)).unwrap_or(0) - 5, i32::try_from(rng.below(30)).unwrap_or(0) - 5);
+            let (from, to) = (point(), point());
+            let clip = if case % 2 == 0 { whole } else { PxRect::new(4, 3, 17, 11) };
+            // Whole-pixel coordinates are exact in f32.
+            let (f, t) = (egui::pos2(from.0 as f32, from.1 as f32), egui::pos2(to.0 as f32, to.1 as f32));
+            let ours = |painter| brush_segment_footprint(f, t, radius, painter, clip);
+            assert_eq!(ours(BrushPainter::Disc), copy(from, to, r, clip), "case {case}: tiled_layer / stamp copy");
+            assert_eq!(ours(BrushPainter::Soft(SoftDabSampling::PixelCentres)), copy(from, to, r, clip), "case {case}: strict brush copy");
+            assert_eq!(ours(BrushPainter::Soft(SoftDabSampling::SnappedPixelCentres)), copy(from, to, r, clip), "case {case}: snapped");
+            assert!(contains(copy(from, to, r + 1, clip), ours(BrushPainter::Soft(SoftDabSampling::Coverage))), "case {case}: soft brush copy");
+            assert!(contains(copy(from, to, r + 1, clip), ours(BrushPainter::Soft(SoftDabSampling::SnappedPixelCentres))), "case {case}: adv-rec copy");
+        }
+    }
+
+    /// The integer form `LineSegmentPx::footprint` equals the float form on whole-pixel segments,
+    /// for every painter and for clipped bounds.
+    #[test]
+    fn integer_footprint_equals_the_float_form() {
+        let painters = [
+            BrushPainter::Disc,
+            BrushPainter::Soft(SoftDabSampling::Coverage),
+            BrushPainter::Soft(SoftDabSampling::PixelCentres),
+            BrushPainter::Soft(SoftDabSampling::SnappedPixelCentres),
+        ];
+        let mut rng = Lcg(5);
+        for case in 0..2000 {
+            let mut coord = |limit: u32| i32::try_from(rng.below(limit)).unwrap_or(0) - 12;
+            let segment = LineSegmentPx { x0: coord(70), y0: coord(60), x1: coord(70), y1: coord(60) };
+            let radius = usize::try_from(rng.below(8)).unwrap_or(0);
+            let bounds = if case % 3 == 0 { PxRect::new(5, 7, 20, 13) } else { PxRect::new(0, 0, 50, 40) };
+            let painter = painters[usize::try_from(rng.below(4)).unwrap_or(0)];
+            // Coordinates below 2^24 are exact in f32.
+            let (from, to) = (egui::pos2(segment.x0 as f32, segment.y0 as f32), egui::pos2(segment.x1 as f32, segment.y1 as f32));
+            assert_eq!(segment.footprint(radius, painter, bounds), brush_segment_footprint(from, to, radius, painter, bounds), "case {case} {segment:?} r={radius} {painter:?}");
+        }
+    }
+
+    /// NaN, a stroke wholly outside the bounds and an empty bound answer `None`.
+    #[test]
+    fn footprint_misses_answer_none() {
+        let whole = PxRect::new(0, 0, 10, 10);
+        let disc = BrushPainter::Disc;
+        assert_eq!(brush_segment_footprint(egui::pos2(f32::NAN, 1.0), egui::pos2(1.0, 1.0), 2, disc, whole), None);
+        assert_eq!(brush_segment_footprint(egui::pos2(-20.0, 1.0), egui::pos2(-5.0, 1.0), 2, disc, whole), None);
+        assert_eq!(brush_segment_footprint(egui::pos2(12.0, 1.0), egui::pos2(30.0, 1.0), 2, disc, whole), None);
+        assert_eq!(brush_segment_footprint(egui::pos2(11.0, 1.0), egui::pos2(30.0, 1.0), 2, disc, whole), Some(PxRect::new(9, 0, 1, 4)), "edge pixel only");
+        assert_eq!(brush_segment_footprint(egui::pos2(1.0, 1.0), egui::pos2(1.0, 1.0), 0, disc, PxRect::new(0, 0, 0, 10)), None);
+        assert_eq!(brush_segment_footprint(egui::pos2(5.0, 5.0), egui::pos2(5.0, 5.0), 0, disc, whole), Some(PxRect::new(4, 4, 3, 3)), "radius 0 counts as 1");
     }
 
     /// A mask shorter than `width * height` is clipped, never indexed out of bounds.

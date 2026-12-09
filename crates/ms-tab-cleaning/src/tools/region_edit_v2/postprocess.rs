@@ -50,7 +50,7 @@ Raw-answer contract (with `host.rs`, design plan §13.3, D12 amended):
 - The first derivation runs while the frame is still `Processing` and creates the variant; later
   ones replace the shown pixels in place (`ResultLayer::replace_image`): a re-derivation of the
   SAME variant (the host's `raw_lineage`) uploads only the mask's bounding box
-  (`TextureHandle::set_partial`), anything else is one full `TextureHandle::set`. While the shown
+  (`TiledImage::patch` into the tiles it touches), anything else re-uploads every tile. While the shown
   variant is stale the frame is SETTLING («Применить» closed, the status says so, `processing`
   never toggled). `cancel_run`, `apply_result` and `deactivate` drop the capture and the worker.
 - Logging: the first derivation at INFO, later ones to the trace log (`ms_log::trace_log!`),

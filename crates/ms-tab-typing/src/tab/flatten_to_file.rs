@@ -45,6 +45,8 @@ page_idx)`: polls the save / create / effects / edit jobs that make
 `maybe_reproject_from_doc_version` back off, then re-projects the flattened page, which need not be
 the canvas's current one); like the export, that is the gate's LAST, lazy term
 (`flatten_dispatch_ready(gate, doc_synced)`).
+A page above the chosen format's side limit fails as `FlattenToFileError::Encode(EncodeError::SideTooLarge)`
+before any encoding; the image-set controller maps it to its own message.
 Outcomes: digest equal to the request's `unchanged_if` -> `FlattenOutcome::Unchanged` (nothing encoded
 or written); `FlattenDestination::ComposeOnly` on a changed page -> `Composed`; otherwise encode and
 write atomically (`Written`). An EXISTING target is canonicalized first so a symlink survives and its

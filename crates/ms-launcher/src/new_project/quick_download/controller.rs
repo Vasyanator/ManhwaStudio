@@ -970,8 +970,9 @@ where
 /// image — from the bytes, never from the URL extension.
 ///
 /// # Errors
-/// Returns `QuickDownloadError` (`download_page_error`) on a digest mismatch, or
-/// (`decode_image_error`) when the bytes are not a decodable image.
+/// Returns `QuickDownloadError` (`download_page_error`) on a digest mismatch,
+/// (`decode_image_error`) when the bytes are not a decodable image, or the shared
+/// `ms_project::page_too_large_message` when the image is over the page limits.
 fn verify_and_decode(
     url: &str,
     bytes: &[u8],
@@ -991,8 +992,12 @@ fn verify_and_decode(
             });
         }
     }
-    image::load_from_memory(bytes).map_err(|err| QuickDownloadError {
-        user_message: t!("launcher.new_project.quick_dl.decode_image_error").to_string(),
+    // A downloaded page can be page-sized: decoded under the page limits.
+    ms_page_ops::page_decode::decode_page_image(bytes).map_err(|err| QuickDownloadError {
+        user_message: match &err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => ms_project::page_too_large_message(std::path::Path::new(url), *size),
+            ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_) => t!("launcher.new_project.quick_dl.decode_image_error").to_string(),
+        },
         log_message: format!("failed to decode downloaded image '{url}': {err}"),
     })
 }

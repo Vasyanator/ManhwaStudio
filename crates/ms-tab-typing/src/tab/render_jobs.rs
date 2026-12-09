@@ -840,7 +840,7 @@ impl TypingTextOverlayLayer {
         {
             layer.image = result.display_image.clone();
             layer.effects = result.effects.clone();
-            layer.texture = None; // size may have changed → re-upload on next draw
+            layer.invalidate_texture(); // a changed size rebuilds the tile grid on the next draw
         }
         if let Some(dir) = self.layers_primary_dir.clone() {
             let rendered = if result.effects.is_empty() {
@@ -1400,14 +1400,15 @@ impl TypingTextOverlayLayer {
                 continue;
             };
             let image = ColorImage::from_rgba_unmultiplied(tile.size_px, rgba.as_slice());
-            tile.texture = Some(ctx.load_texture(
+            // A refused grid is logged by `GpuTiles`; the tile then stays blank (its pixels were taken).
+            tile.texture = GpuTiles::uploaded(
+                ctx,
                 format!(
                     "typing_shape_variant_{}_{}_{}",
                     state.menu_id, tile.variant.row, tile.variant.col
                 ),
-                image,
-                TextureOptions::LINEAR,
-            ));
+                &image,
+            );
         }
 
         let panel_size = shape_variant_panel_size(state.slot_size, state.gap_px, state.padding_px);
@@ -1440,8 +1441,8 @@ impl TypingTextOverlayLayer {
                     state.dark_checkerboard,
                 );
 
-                for tile in tiles.iter() {
-                    let Some(texture) = tile.texture.as_ref() else {
+                for tile in tiles.iter_mut() {
+                    let Some(texture) = tile.texture.as_mut() else {
                         continue;
                     };
                     let slot_min = Pos2::new(
@@ -1466,12 +1467,7 @@ impl TypingTextOverlayLayer {
                     let scale = if response.hovered() { 1.06 } else { 1.0 };
                     let draw_size = fit_size_to_box(tile.size_px, state.slot_size * scale);
                     let draw_rect = Rect::from_center_size(slot_rect.center(), draw_size);
-                    ui.painter().image(
-                        texture.id(),
-                        draw_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    texture.image_mut().paint_fitted_clipped(ui.painter(), draw_rect, Color32::WHITE);
                     if response.hovered() {
                         ui.painter().rect_stroke(
                             draw_rect.expand(3.0),

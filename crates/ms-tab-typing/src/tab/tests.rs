@@ -2580,6 +2580,7 @@ fn vector_preview_active_requires_drag_and_base() {
         size_px: [2, 2],
         rgba: vec![0u8; 2 * 2 * 4],
         texture: None,
+        reuses_overlay_texture: false,
     });
     // Base present but no drag yet -> not active (idle shows the baked PNG).
     assert!(!layer.vector_transform_preview_active(0));

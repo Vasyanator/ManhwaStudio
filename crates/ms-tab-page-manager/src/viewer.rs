@@ -37,7 +37,7 @@ Notes:
   lock, never `delta_since`) and split into `egui_large_image::PreparedTiles` on the tab's viewer
   worker; the `Arc` is dropped there right after the split, because the model copy-on-writes any
   page still shared. The worker runs one job at a time and skips every queued job but the
-  newest; a decode already running when it is superseded runs to completion (`image::open`
+  newest; a decode already running when it is superseded runs to completion (`ms_page_ops::page_decode::open_page_image`, under the page limits,
   cannot be interrupted) and its result is discarded. At most one clean is resident; closing or
   replacing the viewer, or leaving the tab, frees its CPU tiles and textures.
 - Model pixels are keyed by the model's GLOBAL revision (the model has no per-page counter). A
@@ -169,9 +169,13 @@ enum ViewerFailure {
 /// Worker-side failure of preparing a clean for display.
 #[derive(Debug, thiserror::Error)]
 enum CleanLoadError {
-    /// `image::open` failed (missing file, unsupported or corrupt data).
+    /// The page decoder failed (missing file, unsupported or corrupt data).
     #[error("could not decode {}: {message}", path.display())]
     Decode { path: PathBuf, message: String },
+    /// The file is over the page limits (`ms_page_ops::page_decode`); `message` is the localized
+    /// `ms_project::page_too_large_message` text shown to the user.
+    #[error("{message}")]
+    PageTooLarge { message: String },
     /// The image dimensions do not fit `usize` on this platform.
     #[error("image of {width}x{height} px is too large for this platform")]
     TooLarge { width: u32, height: u32 },
@@ -307,7 +311,16 @@ fn prepare_clean(source: JobSource) -> Result<PreparedTiles, CleanLoadError> {
     match source {
         JobSource::Model(rgba) => split_rgba(&rgba),
         JobSource::File(path) => {
-            let image = image::open(&path).map_err(|error| CleanLoadError::Decode { path: path.clone(), message: error.to_string() })?.to_rgba8();
+            let image = match ms_page_ops::page_decode::open_page_image(&path) {
+                Ok(image) => image.to_rgba8(),
+                Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+                    ms_log::runtime_log::log_warn(format!("[page-manager::viewer] clean {} refused by the page limits: {size}", path.display()));
+                    return Err(CleanLoadError::PageTooLarge { message: ms_project::page_too_large_message(&path, size) });
+                }
+                Err(error @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_))) => {
+                    return Err(CleanLoadError::Decode { path: path.clone(), message: error.to_string() });
+                }
+            };
             split_rgba(&image)
         }
     }

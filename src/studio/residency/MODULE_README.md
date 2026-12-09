@@ -33,18 +33,30 @@ from `CleanOverlaysModel` (Settings and every canvas write it there), never from
   `page_center`, `loaded_pages_count`, `load_errors`, `background_loads_pending`,
   `overlays_loading`, `shutdown`), in-order promotion and the tiled upload; promotion tests over
   synthetic `LoaderEvent`s (no egui context).
-- `loader.rs`: the two worker pools, their event types, the GUI wake-up (`GuiWaker`,
+- `loader.rs`: the two worker pools, the one-off re-cut worker (`spawn_retile_worker`), the
+  workers' GUI-published inputs (`DecodeControl`), their event types, the GUI wake-up (`GuiWaker`,
   `WakingSender`, `WORKERS_WAKE_GUI`), the look-ahead window
   (`decode_idx_within_window`), worker count, initial page-cache seeding decision, the overlay
   "staged over committed" resolution (`loadable_clean_overlay`) and job lists from `ProjectData`.
-- `decode.rs`: worker-side decode (`decode_page` tiles, `decode_overlay`, `decode_page_rgba`), the
-  env opt-in ffmpeg GPU decode, tile row copy.
+- `decode.rs`: worker-side decode (`decode_page` cut on a `TileGrid`, `decode_overlay`,
+  `decode_page_rgba`), the env opt-in ffmpeg GPU decode, tile row copy. The CPU decode is
+  `ms_page_ops::page_decode` (page limits), never a bare `image` call.
 - `memory.rs`: `trim_gpu`, `poll_pressure` / `PressureTick`, `evict_for_pressure`, the source-page
   GPU snapshot and eviction (reports merged with `CacheEvictionReport::append`).
 
 ## Contracts and invariants
 - Source pages are promoted strictly in page order; a failed page is skipped, never waited on.
   Overlays bypass promotion and are applied as they arrive.
+- **Tile grid.** The grid (rects, row-major order, short edge tiles) is
+  `ms_widgets::tiled_image::TileGrid`, never a hand-written walk. Its side is decided on the GUI
+  thread, `tile_side_for(ctx, PORTABLE_TILE_SIDE)`, published to the workers every frame
+  (`PORTABLE_TILE_SIDE` before the first), and stamped on each `DecodedPage`. Decoding and cutting
+  stay on workers. A page whose side differs from the current one when it is dequeued for upload
+  (the one check) is never uploaded: it is re-cut by a one-off worker and re-enters the upload queue
+  after any pages queued meanwhile. At most one re-cut starts per frame; a re-cut always answers
+(a decode error or a caught decoder panic marks the page `Failed`) unless `shutdown` was raised,
+which it observes before and after decoding. On every backend with
+  `max_texture_side >= 2048` the side is always 2048 and this path never runs.
 - The GUI thread only polls channels (bounded per frame) and uploads prepared tiles under
   `UPLOAD_TILE_BUDGET_PER_FRAME` / `UPLOAD_BYTES_BUDGET_PER_FRAME`; decode never runs on it.
 - Repaints are event-driven: every loader event goes through a `WakingSender`, which wakes the GUI
@@ -73,7 +85,7 @@ from `CleanOverlaysModel` (Settings and every canvas write it there), never from
   drew.
 
 ## Editing map
-- Decode speed, tile size, ffmpeg path: `decode.rs`.
+- Decode speed, ffmpeg path: `decode.rs`. Tile side: `PageResidency::poll_decoded` (`mod.rs`).
 - Pool shape, look-ahead, worker count, overlay resolution: `loader.rs`.
 - Promotion, upload budgets, what is lent to tabs: `mod.rs`.
 - Trim and pressure policy: `memory.rs` (budgets and ordering themselves: crate `ms-memory`).

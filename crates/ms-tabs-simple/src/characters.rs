@@ -21,6 +21,11 @@ Notes:
   legacy `*.txt` migration runs only when the document is absent.
 - Roster load/save still run on the GUI thread (pre-existing CLAUDE.md §5 gap); portraits
   and clipboard work are worker-driven.
+- The editor's new image (a user file or a clipboard paste) is decoded by `EditorImageLoader`
+  on a detached `ms_thread` worker (`run_editor_image_job`), never in the button handler. The
+  worker answers the FULL image (what Save writes, unchanged) plus a preview whose long side is
+  at most `min(EDITOR_PREVIEW_MAX_SIDE_PX, max_texture_side)`; only the preview becomes a
+  texture. One job is awaited at a time: a superseded or cancelled job's answer is dropped.
 */
 
 use ms_sysprobe::paste_image;
@@ -33,7 +38,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use ms_log::runtime_log;
 use ms_thread::{self as thread, JoinHandle};
+use ms_widgets::tiled_image::{fit_within, tile_side_for};
 
 /// Label for the "all groups" filter option. It is both a display label and the `==`
 /// sentinel meaning "no group filter". Runtime (not `const`) because `t!` is not const.
@@ -44,6 +51,10 @@ fn group_all() -> &'static str {
 }
 const CARD_THUMB_SIDE_PX: u32 = 192;
 const EDITOR_PREVIEW_SIDE_PX: f32 = 320.0;
+/// Longest side, in pixels, of the editor preview TEXTURE (capped further at the backend's
+/// `max_texture_side`). The preview box is small and never edited, so a large image is
+/// downscaled for display instead of tiled; the full image is kept separately for Save.
+const EDITOR_PREVIEW_MAX_SIDE_PX: usize = 2048;
 const MAX_NAME_LEN: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -101,10 +112,14 @@ struct CharacterEditorState {
     groups: Vec<String>,
     group_input: String,
     image_path_input: String,
+    /// The new image at full size, written as PNG by Save.
     pending_image: Option<ColorImage>,
+    /// The bounded preview of `pending_image`, waiting for its texture upload (taken then).
+    pending_preview: Option<ColorImage>,
+    /// The preview texture of `pending_image`.
     pending_texture: Option<TextureHandle>,
+    /// Bumped on every change of `pending_image`; names the preview texture.
     pending_image_rev: u64,
-    texture_rev: u64,
     remove_image: bool,
     open_notes_after_save: bool,
     open: bool,
@@ -120,9 +135,9 @@ impl CharacterEditorState {
             group_input: available_groups.first().cloned().unwrap_or_default(),
             image_path_input: String::new(),
             pending_image: None,
+            pending_preview: None,
             pending_texture: None,
             pending_image_rev: 0,
-            texture_rev: 0,
             remove_image: false,
             open_notes_after_save: false,
             open: true,
@@ -140,9 +155,9 @@ impl CharacterEditorState {
             group_input: available_groups.first().cloned().unwrap_or_default(),
             image_path_input: image_path.display().to_string(),
             pending_image: None,
+            pending_preview: None,
             pending_texture: None,
             pending_image_rev: 0,
-            texture_rev: 0,
             remove_image: false,
             open_notes_after_save: false,
             open: true,
@@ -180,10 +195,126 @@ struct ThumbnailResult {
     error: Option<String>,
 }
 
+/// Where the editor's new image comes from; read only by the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditorImageSource {
+    /// A user file, decoded with `image::open`.
+    File(PathBuf),
+    /// The system clipboard (`ms_sysprobe::paste_image`).
+    Clipboard,
+}
+
+impl EditorImageSource {
+    fn kind(&self) -> EditorImageKind {
+        match self {
+            Self::File(_) => EditorImageKind::File,
+            Self::Clipboard => EditorImageKind::Clipboard,
+        }
+    }
+}
+
+/// Which request a job answers; selects the status / error text shown for its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorImageKind {
+    File,
+    Clipboard,
+}
+
+/// A decoded editor image: `full` is what Save writes (unchanged from the decoded pixels),
+/// `preview` the same picture with its long side at most the job's preview bound.
 #[derive(Debug)]
-struct ClipboardImageResult {
-    decoded: Option<DecodedImage>,
-    error: Option<String>,
+struct EditorImage {
+    full: ColorImage,
+    preview: ColorImage,
+}
+
+/// The worker's answer to one editor image job.
+#[derive(Debug)]
+enum EditorImageOutcome {
+    /// Boxed: two whole `ColorImage`s are much larger than the error variant.
+    Ready(Box<EditorImage>),
+    /// Technical message of the failed read or decode (shown inside the localized error).
+    Failed(String),
+}
+
+/// What the GUI applies from the awaited job.
+#[derive(Debug)]
+enum EditorImagePoll {
+    /// The awaited job answered.
+    Answer(EditorImageKind, EditorImageOutcome),
+    /// The awaited job's worker ended without answering (a panic in a decoder).
+    Interrupted(EditorImageKind),
+}
+
+/// The awaited editor image job.
+#[derive(Debug)]
+struct EditorImageJob {
+    job_id: u64,
+    kind: EditorImageKind,
+    /// This job's own channel: dropping it (supersede / cancel) discards its answer.
+    rx: Receiver<(u64, EditorImageOutcome)>,
+}
+
+/// GUI-side owner of the editor's background image loads (file and clipboard). At most one
+/// job is awaited; `start` never runs the job inline, and every answer of a job that is not the
+/// awaited one is dropped. Workers are detached and never joined on the GUI thread; each
+/// requests a repaint after answering.
+#[derive(Debug, Default)]
+struct EditorImageLoader {
+    next_job_id: u64,
+    awaited: Option<EditorImageJob>,
+}
+
+impl EditorImageLoader {
+    /// Starts `job` on a detached worker and makes it the awaited job (a previous one is
+    /// superseded). Returns its id. `ctx` is repainted when the answer is queued.
+    fn start(&mut self, ctx: &egui::Context, kind: EditorImageKind, job: impl FnOnce() -> EditorImageOutcome + Send + 'static) -> u64 {
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let job_id = self.next_job_id;
+        let (tx, rx) = mpsc::channel();
+        self.awaited = Some(EditorImageJob { job_id, kind, rx });
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let outcome = job();
+            if tx.send((job_id, outcome)).is_err() {
+                // The receiver is gone: the job was superseded or cancelled, its answer is
+                // dropped on purpose.
+                runtime_log::log_info(format!("[characters] editor image job {job_id} was superseded; its answer is dropped"));
+            }
+            ctx.request_repaint();
+        });
+        job_id
+    }
+
+    /// Forgets the awaited job; its answer will be dropped.
+    fn cancel(&mut self) {
+        self.awaited = None;
+    }
+
+    /// The kind of the awaited job, `None` when idle.
+    fn busy_kind(&self) -> Option<EditorImageKind> {
+        self.awaited.as_ref().map(|job| job.kind)
+    }
+
+    /// Takes the awaited job's answer when it arrived (the job then stops being awaited).
+    /// Non-blocking; an answer carrying another job id is dropped.
+    fn poll(&mut self) -> Option<EditorImagePoll> {
+        let job = self.awaited.as_ref()?;
+        let kind = job.kind;
+        let polled = loop {
+            match job.rx.try_recv() {
+                Ok((job_id, outcome)) if job_id == job.job_id => break Some(EditorImagePoll::Answer(kind, outcome)),
+                // Unreachable with one channel per job; kept so a mixed-up answer is never applied.
+                Ok(_) => continue,
+                Err(mpsc::TryRecvError::Empty) => break None,
+                Err(mpsc::TryRecvError::Disconnected) => break Some(EditorImagePoll::Interrupted(kind)),
+            }
+        };
+        if polled.is_some() {
+            self.awaited = None;
+        }
+        polled
+    }
 }
 
 #[derive(Debug)]
@@ -217,8 +348,8 @@ pub struct CharactersTabState {
     thumb_state: HashMap<String, ThumbnailState>,
     thumb_requested: HashSet<String>,
     thumb_texture_serial: u64,
-    clipboard_rx: Option<Receiver<ClipboardImageResult>>,
-    clipboard_in_flight: bool,
+    /// Background decode of the editor's new image (file or clipboard).
+    editor_image: EditorImageLoader,
     /// The localized load failure of the current roster, while it lasts. `entries` is then
     /// EMPTY (not the document's content), so every save and delete is refused and this
     /// message shown again: writing the empty list back would replace the unreadable or
@@ -246,8 +377,7 @@ impl Default for CharactersTabState {
             thumb_state: HashMap::new(),
             thumb_requested: HashSet::new(),
             thumb_texture_serial: 0,
-            clipboard_rx: None,
-            clipboard_in_flight: false,
+            editor_image: EditorImageLoader::default(),
             load_error: None,
         }
     }
@@ -288,10 +418,11 @@ impl CharactersTabState {
     ) -> Vec<CharactersTabAction> {
         self.ensure_loaded(project);
         self.poll_thumbnail_results(ctx);
-        self.poll_clipboard_result();
-        if self.clipboard_in_flight {
-            ctx.request_repaint();
+        // A load requested by an editor that is gone (closed, saved, reloaded) is never applied.
+        if self.editor.is_none() {
+            self.editor_image.cancel();
         }
+        self.poll_editor_image();
 
         let mut actions = Vec::new();
         ui.vertical(|ui| {
@@ -334,6 +465,7 @@ impl CharactersTabState {
                 if ui.button(t!("characters.list.add_button")).clicked() {
                     self.error_message = None;
                     self.info_message = None;
+                    self.editor_image.cancel();
                     self.editor = Some(CharacterEditorState::for_add(
                         &self.groups_filter_values[1..],
                     ));
@@ -434,6 +566,7 @@ impl CharactersTabState {
                         }
 
                         if ui.button(t!("characters.card.edit_button")).clicked() {
+                            self.editor_image.cancel();
                             self.editor = Some(CharacterEditorState::for_edit(
                                 entry,
                                 &image_path_for(project, &entry.name),
@@ -481,10 +614,9 @@ impl CharactersTabState {
         let mut save_clicked = false;
         let mut delete_clicked = false;
         let available_groups = self.groups_filter_values.clone();
-        let mut load_image_error: Option<String> = None;
-        let mut clear_error = false;
-        let clipboard_busy = self.clipboard_in_flight;
-        let mut request_clipboard_paste = false;
+        let image_busy = self.editor_image.busy_kind();
+        let mut request_image: Option<EditorImageSource> = None;
+        let mut cancel_image_load = false;
 
         if let Some(editor) = self.editor.as_mut() {
             let mut keep_open = editor.open;
@@ -575,52 +707,49 @@ impl CharactersTabState {
                                 .desired_width(340.0)
                                 .hint_text(t!("characters.editor.image_path_placeholder")),
                         );
-                        if ui.button(t!("characters.editor.image_load_button")).clicked() {
-                            match load_image_from_path(Path::new(editor.image_path_input.trim())) {
-                                Ok(img) => {
-                                    editor.pending_image = Some(img);
-                                    editor.pending_texture = None;
-                                    editor.pending_image_rev =
-                                        editor.pending_image_rev.saturating_add(1);
-                                    editor.remove_image = false;
-                                    clear_error = true;
-                                }
-                                Err(err) => {
-                                    load_image_error =
-                                        Some(tf!("characters.editor.image_load_error", err = err));
-                                }
-                            }
-                        }
+                        // Both buttons only REQUEST a load (decoded on a worker after the
+                        // window); they stay disabled while one runs, so two clipboard reads
+                        // never overlap.
                         if ui
-                            .add_enabled(!clipboard_busy, egui::Button::new(t!("characters.editor.image_paste_button")))
+                            .add_enabled(image_busy.is_none(), egui::Button::new(t!("characters.editor.image_load_button")))
                             .clicked()
                         {
-                            request_clipboard_paste = true;
+                            request_image = Some(EditorImageSource::File(PathBuf::from(editor.image_path_input.trim())));
+                        }
+                        if ui
+                            .add_enabled(image_busy.is_none(), egui::Button::new(t!("characters.editor.image_paste_button")))
+                            .clicked()
+                        {
+                            request_image = Some(EditorImageSource::Clipboard);
                         }
                     });
-                    if clipboard_busy {
+                    if image_busy == Some(EditorImageKind::Clipboard) {
                         ui.small(t!("characters.editor.image_paste_reading"));
                     }
 
                     ui.horizontal(|ui| {
                         if ui.button(t!("characters.editor.image_reset_new_button")).clicked()
                         {
+                            cancel_image_load = true;
                             editor.pending_image = None;
+                            editor.pending_preview = None;
                             editor.pending_texture = None;
                             editor.pending_image_rev = editor.pending_image_rev.saturating_add(1);
                         }
                         if matches!(editor.mode, EditorMode::Edit { .. })
                             && ui.button(t!("characters.editor.image_delete_current_button")).clicked()
                         {
+                            cancel_image_load = true;
                             editor.remove_image = true;
                             editor.pending_image = None;
+                            editor.pending_preview = None;
                             editor.pending_texture = None;
                             editor.pending_image_rev = editor.pending_image_rev.saturating_add(1);
                         }
                     });
 
                     ui.add_space(6.0);
-                    draw_editor_preview(ui, ctx, editor);
+                    draw_editor_preview(ui, ctx, editor, image_busy.is_some());
                     ui.checkbox(
                         &mut editor.open_notes_after_save,
                         t!("characters.editor.go_to_notes_after_save_label"),
@@ -645,14 +774,12 @@ impl CharactersTabState {
             editor.open = keep_open;
         }
 
-        if clear_error {
-            self.error_message = None;
+        if cancel_image_load {
+            // A reset or delete wins over a load still running; its answer is dropped.
+            self.editor_image.cancel();
         }
-        if request_clipboard_paste {
-            self.start_clipboard_paste_request();
-        }
-        if let Some(err) = load_image_error {
-            self.error_message = Some(err);
+        if let Some(source) = request_image {
+            self.start_editor_image_load(ctx, source);
         }
         if save_clicked {
             action = self.start_editor_save(project);
@@ -924,8 +1051,7 @@ impl CharactersTabState {
         self.pending_overwrite = None;
         self.pending_delete_name = None;
         self.clear_all_thumbnails();
-        self.clipboard_in_flight = false;
-        self.clipboard_rx = None;
+        self.editor_image.cancel();
 
         match load_entries(project) {
             Ok(entries) => {
@@ -1047,60 +1173,58 @@ impl CharactersTabState {
         }
     }
 
-    fn start_clipboard_paste_request(&mut self) {
-        if self.clipboard_in_flight {
-            return;
-        }
-        let (tx, rx) = mpsc::channel::<ClipboardImageResult>();
-        self.clipboard_rx = Some(rx);
-        self.clipboard_in_flight = true;
-        thread::spawn(move || {
-            let response = match read_image_from_clipboard() {
-                Ok(decoded) => ClipboardImageResult {
-                    decoded: Some(decoded),
-                    error: None,
-                },
-                Err(err) => ClipboardImageResult {
-                    decoded: None,
-                    error: Some(err),
-                },
-            };
-            let _ = tx.send(response);
-        });
+    /// Starts the background read + decode of the editor's new image from `source`; the
+    /// preview bound is the backend's texture limit read here, on the GUI thread.
+    fn start_editor_image_load(&mut self, ctx: &egui::Context, source: EditorImageSource) {
+        let preview_max_side = tile_side_for(ctx, EDITOR_PREVIEW_MAX_SIDE_PX);
+        let kind = source.kind();
+        self.editor_image.start(ctx, kind, move || run_editor_image_job(&source, preview_max_side));
     }
 
-    fn poll_clipboard_result(&mut self) {
-        let Some(rx) = self.clipboard_rx.as_ref() else {
+    /// Applies the awaited editor image answer, if it arrived: a ready image becomes the
+    /// editor's pending image (full) and preview, a failure the existing error message.
+    fn poll_editor_image(&mut self) {
+        let Some(polled) = self.editor_image.poll() else {
             return;
         };
-        let result = match rx.try_recv() {
-            Ok(res) => Some(res),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(ClipboardImageResult {
-                decoded: None,
-                error: Some(t!("characters.clipboard.thread_interrupted").to_string()),
-            }),
+        let (kind, outcome) = match polled {
+            EditorImagePoll::Answer(kind, outcome) => (kind, outcome),
+            EditorImagePoll::Interrupted(EditorImageKind::Clipboard) => {
+                (EditorImageKind::Clipboard, EditorImageOutcome::Failed(t!("characters.clipboard.thread_interrupted").to_string()))
+            }
+            EditorImagePoll::Interrupted(EditorImageKind::File) => {
+                runtime_log::log_warn("[characters] editor image worker ended without an answer");
+                // Technical detail inside the localized error, like the decoder messages.
+                (EditorImageKind::File, EditorImageOutcome::Failed("image worker ended without an answer".to_string()))
+            }
         };
-        let Some(result) = result else {
-            return;
-        };
-        self.clipboard_in_flight = false;
-        self.clipboard_rx = None;
-
-        if let Some(decoded) = result.decoded {
-            if let Some(editor) = self.editor.as_mut() {
-                editor.pending_image = Some(ColorImage::from_rgba_unmultiplied(
-                    [decoded.width, decoded.height],
-                    &decoded.rgba,
-                ));
+        match outcome {
+            EditorImageOutcome::Ready(image) => {
+                let EditorImage { full, preview } = *image;
+                // The loader is cancelled whenever the editor goes away, so one is present; a
+                // missing editor just drops the answer.
+                let Some(editor) = self.editor.as_mut() else {
+                    return;
+                };
+                editor.pending_image = Some(full);
+                editor.pending_preview = Some(preview);
                 editor.pending_texture = None;
                 editor.pending_image_rev = editor.pending_image_rev.saturating_add(1);
                 editor.remove_image = false;
+                self.error_message = None;
+                match kind {
+                    EditorImageKind::File => {}
+                    EditorImageKind::Clipboard => {
+                        self.info_message = Some(t!("characters.clipboard.image_pasted").to_string());
+                    }
+                }
             }
-            self.error_message = None;
-            self.info_message = Some(t!("characters.clipboard.image_pasted").to_string());
-        } else if let Some(err) = result.error {
-            self.error_message = Some(tf!("characters.clipboard.paste_error", err = err));
+            EditorImageOutcome::Failed(err) => {
+                self.error_message = Some(match kind {
+                    EditorImageKind::File => tf!("characters.editor.image_load_error", err = err),
+                    EditorImageKind::Clipboard => tf!("characters.clipboard.paste_error", err = err),
+                });
+            }
         }
     }
 
@@ -1115,16 +1239,21 @@ impl CharactersTabState {
     }
 }
 
-fn draw_editor_preview(ui: &mut egui::Ui, ctx: &egui::Context, editor: &mut CharacterEditorState) {
+/// Draws the editor's preview box: the pending image's preview texture (uploaded once from the
+/// worker-built, bounded `pending_preview`; never from the full image), a spinner while a load
+/// runs (`loading`), or the matching status line.
+fn draw_editor_preview(ui: &mut egui::Ui, ctx: &egui::Context, editor: &mut CharacterEditorState, loading: bool) {
     let size = egui::vec2(EDITOR_PREVIEW_SIDE_PX, EDITOR_PREVIEW_SIDE_PX);
     ui.group(|ui| {
         ui.set_min_size(size + egui::vec2(16.0, 16.0));
-        if let Some(image) = editor.pending_image.as_ref() {
-            if editor.texture_rev != editor.pending_image_rev || editor.pending_texture.is_none() {
-                editor.texture_rev = editor.pending_image_rev;
+        if loading {
+            ui.spinner();
+        }
+        if editor.pending_image.is_some() {
+            if let Some(preview) = editor.pending_preview.take() {
                 editor.pending_texture = Some(ctx.load_texture(
                     format!("characters-editor-preview-{}", editor.pending_image_rev),
-                    image.clone(),
+                    preview,
                     TextureOptions::LINEAR,
                 ));
             }
@@ -1203,24 +1332,53 @@ fn load_thumb_image(path: &Path) -> Result<DecodedImage, String> {
     })
 }
 
-fn load_image_from_path(path: &Path) -> Result<ColorImage, String> {
-    let img = image::open(path).map_err(|err| err.to_string())?;
-    let rgba = img.to_rgba8();
-    let width = rgba.width() as usize;
-    let height = rgba.height() as usize;
-    Ok(ColorImage::from_rgba_unmultiplied(
-        [width, height],
-        &rgba.into_raw(),
-    ))
+/// Worker body of one editor image job: reads `source` (file decode or clipboard read, both
+/// blocking) and builds the full image plus a preview bounded by `preview_max_side` (>= 1).
+/// Failures are logged here with their source and returned as the technical message.
+fn run_editor_image_job(source: &EditorImageSource, preview_max_side: usize) -> EditorImageOutcome {
+    let rgba = match source {
+        EditorImageSource::File(path) => image::open(path).map(|decoded| decoded.to_rgba8()).map_err(|err| err.to_string()),
+        EditorImageSource::Clipboard => paste_image::read_image_from_clipboard().and_then(|pasted| {
+            let width = u32::try_from(pasted.width).map_err(|err| err.to_string())?;
+            let height = u32::try_from(pasted.height).map_err(|err| err.to_string())?;
+            image::RgbaImage::from_raw(width, height, pasted.rgba)
+                .ok_or_else(|| format!("clipboard image buffer does not match its size {width}x{height}"))
+        }),
+    };
+    match rgba.and_then(|rgba| editor_image_from_rgba(rgba, preview_max_side)) {
+        Ok(image) => EditorImageOutcome::Ready(Box::new(image)),
+        Err(err) => {
+            runtime_log::log_warn(format!("[characters] editor image load failed: source={source:?} error={err}"));
+            EditorImageOutcome::Failed(err)
+        }
+    }
 }
 
-fn read_image_from_clipboard() -> Result<DecodedImage, String> {
-    let image = paste_image::read_image_from_clipboard()?;
-    Ok(DecodedImage {
-        width: image.width,
-        height: image.height,
-        rgba: image.rgba,
-    })
+/// Splits a decoded straight-alpha image into the editor's full image (converted exactly as
+/// the former synchronous loader did, so Save writes the same bytes) and its preview, whose
+/// long side is at most `preview_max_side` (the owner's `fit_within`: aspect kept; a smaller
+/// image is not upscaled).
+///
+/// # Errors
+/// A technical message when a size does not fit `usize`.
+fn editor_image_from_rgba(rgba: image::RgbaImage, preview_max_side: usize) -> Result<EditorImage, String> {
+    let (width, height) = rgba.dimensions();
+    let (preview_width, preview_height) = fit_within(width, height, preview_max_side);
+    let preview = if (preview_width, preview_height) == (width, height) {
+        color_image_from_rgba(&rgba)?
+    } else {
+        color_image_from_rgba(&image::imageops::resize(&rgba, preview_width, preview_height, image::imageops::FilterType::Triangle))?
+    };
+    let full = color_image_from_rgba(&rgba)?;
+    Ok(EditorImage { full, preview })
+}
+
+/// `ColorImage::from_rgba_unmultiplied` of a straight-alpha image (its buffer always matches
+/// its size, so egui's length assert cannot fire).
+fn color_image_from_rgba(rgba: &image::RgbaImage) -> Result<ColorImage, String> {
+    let width = usize::try_from(rgba.width()).map_err(|err| err.to_string())?;
+    let height = usize::try_from(rgba.height()).map_err(|err| err.to_string())?;
+    Ok(ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw()))
 }
 
 fn save_color_image_png(path: &Path, image: &ColorImage) -> Result<(), String> {
@@ -1504,5 +1662,113 @@ mod persistence_tests {
         assert_eq!(state.error_message.as_deref(), Some("load failed"));
         state.load_error = None;
         assert!(state.writes_allowed());
+    }
+}
+
+#[cfg(test)]
+mod editor_image_tests {
+    use super::{
+        EditorImageKind, EditorImageLoader, EditorImageOutcome, EditorImagePoll, EditorImageSource, editor_image_from_rgba,
+        run_editor_image_job,
+    };
+    use eframe::egui;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Polls `loader` until it answers, failing after a generous deadline.
+    fn wait_answer(loader: &mut EditorImageLoader) -> EditorImagePoll {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(polled) = loader.poll() {
+                return polled;
+            }
+            assert!(Instant::now() < deadline, "the editor image job never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn failed_text(polled: EditorImagePoll) -> String {
+        match polled {
+            EditorImagePoll::Answer(_, EditorImageOutcome::Failed(text)) => text,
+            other => panic!("expected a failed answer, got {other:?}"),
+        }
+    }
+
+    /// The worker result holds the FULL image (converted exactly as the former synchronous
+    /// loader did, so Save writes the same bytes) and a preview within the bound.
+    #[test]
+    fn worker_result_holds_the_full_image_and_a_bounded_preview() -> Result<(), String> {
+        let rgba = image::RgbaImage::from_fn(5000, 300, |x, y| image::Rgba([u8::try_from(x % 256).unwrap_or(0), u8::try_from(y % 256).unwrap_or(0), 7, 128]));
+        let expected_full = egui::ColorImage::from_rgba_unmultiplied([5000, 300], rgba.as_raw());
+        let image = editor_image_from_rgba(rgba, 2048)?;
+        assert_eq!(image.full.size, [5000, 300]);
+        assert_eq!(image.full.pixels, expected_full.pixels);
+        assert_eq!(image.preview.size, [2048, 123]);
+        Ok(())
+    }
+
+    /// End to end over a real file: decode + preview on the job, a missing file is a failure.
+    #[test]
+    fn file_job_decodes_full_image_and_preview() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let path = dir.path().join("tall.png");
+        image::RgbaImage::from_pixel(10, 3000, image::Rgba([1, 2, 3, 255])).save(&path).map_err(|err| err.to_string())?;
+        match run_editor_image_job(&EditorImageSource::File(path), 1024) {
+            EditorImageOutcome::Ready(image) => {
+                assert_eq!(image.full.size, [10, 3000]);
+                assert!(image.preview.size[0] <= 1024 && image.preview.size[1] <= 1024, "{:?}", image.preview.size);
+            }
+            EditorImageOutcome::Failed(err) => return Err(err),
+        }
+        let missing = run_editor_image_job(&EditorImageSource::File(dir.path().join("absent.png")), 1024);
+        assert!(matches!(missing, EditorImageOutcome::Failed(_)));
+        Ok(())
+    }
+
+    /// `start` (what the Load / Paste buttons lead to) returns before the job runs: the job is
+    /// blocked until released, and the loader reports busy with no answer meanwhile.
+    #[test]
+    fn start_never_runs_the_job_inline() {
+        let ctx = egui::Context::default();
+        let mut loader = EditorImageLoader::default();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        loader.start(&ctx, EditorImageKind::File, move || {
+            if release_rx.recv().is_err() {
+                return EditorImageOutcome::Failed("released by drop".to_string());
+            }
+            EditorImageOutcome::Failed("done".to_string())
+        });
+        assert_eq!(loader.busy_kind(), Some(EditorImageKind::File));
+        assert!(loader.poll().is_none());
+        assert!(release_tx.send(()).is_ok());
+        assert_eq!(failed_text(wait_answer(&mut loader)), "done");
+        assert_eq!(loader.busy_kind(), None);
+    }
+
+    /// A superseded job's answer is dropped: only the latest job is applied, and a cancelled
+    /// job answers nothing.
+    #[test]
+    fn stale_answers_are_dropped() {
+        let ctx = egui::Context::default();
+        let mut loader = EditorImageLoader::default();
+        let (release_a_tx, release_a_rx) = mpsc::channel::<()>();
+        loader.start(&ctx, EditorImageKind::File, move || {
+            // Answers only after the newer job was applied.
+            if release_a_rx.recv().is_err() {
+                return EditorImageOutcome::Failed("A (released by drop)".to_string());
+            }
+            EditorImageOutcome::Failed("A".to_string())
+        });
+        loader.start(&ctx, EditorImageKind::Clipboard, || EditorImageOutcome::Failed("B".to_string()));
+        let polled = wait_answer(&mut loader);
+        assert!(matches!(&polled, EditorImagePoll::Answer(EditorImageKind::Clipboard, _)));
+        assert_eq!(failed_text(polled), "B");
+        assert!(release_a_tx.send(()).is_ok());
+
+        loader.start(&ctx, EditorImageKind::File, || EditorImageOutcome::Failed("C".to_string()));
+        loader.cancel();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(loader.poll().is_none(), "A and the cancelled C are never applied");
+        assert_eq!(loader.busy_kind(), None);
     }
 }

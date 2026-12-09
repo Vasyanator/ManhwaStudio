@@ -34,8 +34,8 @@ engines; each variant records its own. GUI-free apart from `ColorImage` as data.
 
 Contracts (the host's side lives in `host.rs`):
 - A repeated «Обработать» keeps what is pending and adds a generation, jumped to when it lands.
-  The frame has ONE `ResultLayer` (one texture); the host shows a variant through `show_result`, a
-  full upload sharing the pixels. «Применить» merges what is on screen and releases everything.
+  The frame has ONE `ResultLayer` (one tile set); the host shows a variant through `show_result`, a
+  full re-upload of its tiles. «Применить» merges what is on screen and releases everything.
 - One post-process worker, retargeted by lineage: a worker whose lineage is in the store belongs
   to the shown variant (`reconcile_postprocess` drops it otherwise); one whose lineage is not is
   LANDING, at most one exists and it outranks a re-derivation. Settling is one fact,

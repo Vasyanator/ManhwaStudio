@@ -15,7 +15,7 @@ A child of `plan.rs`; pure like its parent (no filesystem access).
 */
 
 use super::split::validate_split_routing;
-use super::{BLANK_MAX_SIDE_PX, BLANK_MIN_SIDE_PX, NewPage, NewPageContent, Permutation, SPLIT_MAX_PARTS, STITCH_MAX_SIDE_PX, STITCH_MAX_TOTAL_PX};
+use super::{BLANK_MAX_SIDE_PX, BLANK_MIN_SIDE_PX, NewPage, NewPageContent, Permutation, SPLIT_MAX_PARTS};
 use crate::crop_geometry::PageRotation;
 use crate::{PageOpError, PageOpKind, StitchPlacement};
 use std::collections::BTreeSet;
@@ -330,16 +330,10 @@ fn stitch_permutation(
             )));
         }
     }
-    if width == 0 || height == 0 || width > STITCH_MAX_SIDE_PX || height > STITCH_MAX_SIDE_PX {
-        return Err(PageOpError::InvalidOp(format!(
-            "stitched canvas {width}x{height} is outside [1, {STITCH_MAX_SIDE_PX}] per side"
-        )));
-    }
-    if u64::from(width) * u64::from(height) > STITCH_MAX_TOTAL_PX {
-        return Err(PageOpError::InvalidOp(format!(
-            "stitched canvas {width}x{height} exceeds {STITCH_MAX_TOTAL_PX} pixels"
-        )));
-    }
+    // The canvas is a page: the page-size owner decides (`STITCH_MAX_SIDE_PX` /
+    // `STITCH_MAX_TOTAL_PX` are its numbers), so a stitched page always reopens.
+    ms_raster::page_limits::check_page_size(width, height)
+        .map_err(|err| PageOpError::InvalidOp(format!("stitched canvas is not a valid page: {err}")))?;
 
     let mut old_to_new = Vec::with_capacity(old_page_count);
     let mut next_new = 0usize;

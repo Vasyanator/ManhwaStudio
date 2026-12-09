@@ -18,7 +18,8 @@ egui.workspace = true
 eframe.workspace = true
 # `OverlayRectPx`, the pixel-space overlay rectangle the patch core reports back to its host.
 ms-canvas = { path = "../ms-canvas" }
-# `WheelSlider` for the patch tool's inline parameter controls.
+# `WheelSlider` for the patch tool's inline parameter controls, and `PxRect` (via
+# `tiled_image`) for the brush segment footprint.
 ms-widgets = { path = "../ms-widgets" }
 # The unified input system: `mask_brush` declares the shared brush actions and reads them from
 # the frame's `InputFrame`; the patch core's cancel label is a binding label. Below `ms-widgets`.

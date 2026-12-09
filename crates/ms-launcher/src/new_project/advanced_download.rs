@@ -2138,8 +2138,12 @@ fn load_ribbon_pages_from_dir(dir: &Path) -> Result<Vec<RibbonPage>, AdvancedDow
 
     let mut images = Vec::with_capacity(files.len());
     for path in files {
-        let image = image::open(&path).map_err(|err| AdvancedDownloadError {
-            user_message: t!("launcher.adv_dl.open_downloaded_image_error").to_string(),
+        // A downloaded page can be page-sized: decoded under the page limits.
+        let image = ms_page_ops::page_decode::open_page_image(&path).map_err(|err| AdvancedDownloadError {
+            user_message: match &err {
+                ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => ms_project::page_too_large_message(&path, *size),
+                ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_) => t!("launcher.adv_dl.open_downloaded_image_error").to_string(),
+            },
             log_message: format!(
                 "failed to decode advanced downloader image '{}': {err}",
                 path.display()
@@ -2183,8 +2187,11 @@ fn load_auto_candidate_set_from_dir(
     let mut items = Vec::with_capacity(downloaded_items.len());
     for (id, item) in downloaded_items.into_iter().enumerate() {
         let path = dir.join(&item.file_name);
-        let image = image::open(&path).map_err(|err| AdvancedDownloadError {
-            user_message: t!("launcher.adv_dl.open_autofind_image_error").to_string(),
+        let image = ms_page_ops::page_decode::open_page_image(&path).map_err(|err| AdvancedDownloadError {
+            user_message: match &err {
+                ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => ms_project::page_too_large_message(&path, *size),
+                ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_) => t!("launcher.adv_dl.open_autofind_image_error").to_string(),
+            },
             log_message: format!(
                 "failed to decode auto candidate '{}': {err}",
                 path.display()

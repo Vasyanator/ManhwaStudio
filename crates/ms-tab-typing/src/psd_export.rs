@@ -25,6 +25,13 @@ FILE HEADER (tabs/typing/psd_export.rs)
   `custom_fonts::export::CustomFontUseKey`). The export worker installs those names before any
   page is built (`tab/export.rs`); a font whose face failed keeps its stored identity.
 
+- Container (PSD / PSB / refuse) is decided BEFORE `write_psd` by `psd_size` over an upper-bound
+  estimate of the built document (`psd_layer_extents` lists every record `ag-psd` emits, groups and
+  their dividers included): `.psb` above 30000 px per side or ~2 GiB; a page whose lengths could
+  reach 4 GiB (the port writes 32-bit PSB lengths) or above 300000 px is refused with
+  `typing.export.psd_too_large_error` and logged. The caller names the file by
+  `PsdContainer::extension`.
+
 Случай A (overlay.deform_mesh.is_none(), чистый аффин): один ВИДИМЫЙ текстовый слой
   с растровым превью (запечённый аффинный вид) + редактируемые данные текста (TySh).
 Случай B (overlay.deform_mesh.is_some(), не-аффинная деформация): два слоя —
@@ -57,6 +64,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::custom_fonts::export::CustomFontUseKey;
 use super::panel::text_params_schema;
+use super::psd_size::{PsdContainer, PsdLayerExtent, PsdSizeError, choose_psd_container, estimate_psd_encoded_bytes};
 
 use super::tab::{
     composite_overlay_at_page_position_over, composite_overlay_mesh_over_page,
@@ -210,10 +218,12 @@ fn normalize_identity(name: &str) -> String {
     name.trim().to_ascii_lowercase()
 }
 
-/// One page's `.psd` bytes plus the user-facing warnings its assembly produced.
+/// One page's `.psd` / `.psb` bytes plus the user-facing warnings its assembly produced.
 pub(super) struct TypingPagePsdBytes {
-    /// The serialized `.psd` document.
+    /// The serialized document.
     pub(super) bytes: Vec<u8>,
+    /// The container `bytes` is in; the caller names the file with its extension.
+    pub(super) container: PsdContainer,
     /// Localized, already deduplicated warning lines for the export status line. Empty in
     /// the normal case.
     pub(super) warnings: Vec<String>,
@@ -225,13 +235,28 @@ pub(super) struct TypingPagePsdBytes {
 /// ([`AmbiguousExportFont`]): each one is logged with its identity, the written name and
 /// the number of claimants, and returned as a localized line for the export status. The
 /// document itself always carries the name — a warning is never a reason to drop data.
+///
+/// The container is chosen BEFORE writing by `psd_size::choose_psd_container` over an upper-bound
+/// estimate of the built document: `.psb` above 30000 px per side or ~2 GiB, refused at 4 GiB or
+/// above 300000 px per side (the writer would panic or truncate the lengths).
+///
+/// # Errors
+/// `typing.errors.open_page_error` when the source page cannot be decoded, the composite's own
+/// errors, and `typing.export.psd_too_large_error` when the page cannot be written in any
+/// container (logged with the page, its size and the estimate).
 pub(super) fn export_typing_single_page_psd(
     job: &TypingExportPageJob,
 ) -> Result<TypingPagePsdBytes, String> {
     // Источник страницы (RGBA8) на полном разрешении.
-    let source = image::open(&job.page_path)
-        .map_err(|err| {
-            tf!("typing.errors.open_page_error", job = job.page_path.display(), err = err)
+    let source = ms_page_ops::page_decode::open_page_image(&job.page_path)
+        .map_err(|err| match err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[typing::psd_export] page {} ({}) refused by the page limits: {size}", job.page_idx, job.page_path.display()));
+                ms_project::page_too_large_message(&job.page_path, size)
+            }
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => {
+                tf!("typing.errors.open_page_error", job = job.page_path.display(), err = other)
+            }
         })?
         .to_rgba8();
     let page_w = source.width() as usize;
@@ -256,18 +281,90 @@ pub(super) fn export_typing_single_page_psd(
     debug_assert_eq!((comp_w, comp_h), (page_w, page_h));
 
     let built = build_typing_page_psd(job, page_w, page_h, source_rgba, clean_rgba, composite);
+    let container = choose_page_container(job, [page_w, page_h], &built.psd)?;
     let warnings = report_ambiguous_export_fonts(job, &built.ambiguous_fonts);
 
     let options = WriteOptions {
         // Сохраняем наши превью-пиксели текстовых слоёв, чтобы Photoshop не
         // перерисовывал текст сразу при открытии.
         invalidate_text_layers: Some(false),
+        psb: Some(container == PsdContainer::Psb),
         ..Default::default()
     };
     Ok(TypingPagePsdBytes {
         bytes: write_psd(&built.psd, &options),
+        container,
         warnings,
     })
+}
+
+/// Decides the container of the built page document `psd` (`psd_size` owns the rule) and turns a
+/// refusal into the localized export error, logged with the page and the estimate. `page_px` is
+/// the page's `[width, height]` in pixels.
+///
+/// # Errors
+/// `typing.export.psd_too_large_error` when `choose_psd_container` refuses the page.
+fn choose_page_container(job: &TypingExportPageJob, page_px: [usize; 2], psd: &Psd) -> Result<PsdContainer, String> {
+    // A side beyond `u32` saturates, which the rule then refuses as too large.
+    let page = page_px.map(|side| u32::try_from(side).unwrap_or(u32::MAX));
+    let extents = psd_layer_extents(psd);
+    let estimate = estimate_psd_encoded_bytes(page, &extents);
+    let result = choose_psd_container(page, &estimate);
+    match &result {
+        Ok(container) => ms_log::trace_log!(
+            ms_log::trace::cat::PERSIST,
+            "psd export page={} size={}x{} layers={} estimate_total={} container={:?}",
+            job.page_idx,
+            page[0],
+            page[1],
+            extents.len(),
+            estimate.total_bytes,
+            container
+        ),
+        Err(err) => log_psd_refusal(job, page, extents.len(), &estimate, err),
+    }
+    result.map_err(|_| tf!("typing.export.psd_too_large_error", page = job.page_idx.saturating_add(1)))
+}
+
+/// Logs why a page could not be written as a Photoshop file at all.
+fn log_psd_refusal(job: &TypingExportPageJob, page: [u32; 2], layer_records: usize, estimate: &super::psd_size::PsdSizeEstimate, err: &PsdSizeError) {
+    ms_log::runtime_log::log_error(format!(
+        "typing PSD export: page {} refused before writing.\nSource: {}\nSize: {}x{} px\nLayer records: {layer_records}\n\
+         Estimate (upper bound): total {} B, layer info {} B, largest channel {} B\nReason: {err}\n\
+         Possible cause: the page is too large for PSB as written by the ag-psd port (32-bit lengths) \
+         or for PSB readers; export the page as PNG",
+        job.page_idx,
+        job.page_path.display(),
+        page[0],
+        page[1],
+        estimate.total_bytes,
+        estimate.layer_info_bytes,
+        estimate.max_channel_bytes,
+    ));
+}
+
+/// Every layer record `ag-psd` writes for `psd`, in its flattened form: a pixel layer gives its own
+/// image box, a group gives two pixel-less records (the group and its closing divider). Each
+/// record is charged RGBA (4 channels); the export writes no layer masks.
+fn psd_layer_extents(psd: &Psd) -> Vec<PsdLayerExtent> {
+    /// Channels written per layer record: transparency plus RGB.
+    const LAYER_CHANNELS: u8 = 4;
+    let empty = PsdLayerExtent { width: 0, height: 0, channels: LAYER_CHANNELS };
+    let mut extents = Vec::new();
+    // Explicit stack instead of recursion: group nesting depth is data.
+    let mut pending: Vec<&Layer> = psd.children.iter().flatten().collect();
+    while let Some(layer) = pending.pop() {
+        match (&layer.children, &layer.image_data) {
+            (Some(children), _) => {
+                extents.push(empty);
+                extents.push(empty);
+                pending.extend(children.iter());
+            }
+            (None, Some(pixels)) => extents.push(PsdLayerExtent { width: pixels.width, height: pixels.height, channels: LAYER_CHANNELS }),
+            (None, None) => extents.push(empty),
+        }
+    }
+    extents
 }
 
 /// Logs every ambiguous export font with full context and turns it into ONE localized
@@ -1212,6 +1309,65 @@ mod tests {
                 .map(|font| font.name.as_str())
                 .expect("every text layer keeps a font name");
             assert_eq!(name, "Shared-Regular");
+        }
+    }
+
+    /// Deterministic noise (an LCG), so PackBits finds no runs: the RLE worst case.
+    fn noise_rgba(w: usize, h: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        (0..w * h * 4)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                state.to_be_bytes()[0]
+            })
+            .collect()
+    }
+
+    /// The container estimate is an UPPER bound of what `write_psd` really writes, in both
+    /// containers, for a small real page with full-page layers, a group and a trimmed layer.
+    #[test]
+    fn the_size_estimate_bounds_the_real_document() {
+        // Large enough that the noise pixels, not the fixed allowances, dominate the estimate.
+        let (page_w, page_h) = (1031usize, 900usize);
+        let job = TypingExportPageJob {
+            page_idx: 0,
+            page_path: PathBuf::from("unused.png"),
+            output_path: Some(PathBuf::from("unused.psd")),
+            clean_paths: None,
+            clean_overlay_rgba: None,
+            overlays: Vec::new(),
+            rasters: Vec::new(),
+            bands: Vec::new(),
+            groups: Vec::new(),
+            mask: None,
+            export_format: TypingExportFormat::Psd,
+            layers_primary_dir: None,
+            layers_fallback_dir: None,
+            font_post_script_names: FontPostScriptNames::default(),
+        };
+        let mut built = build_typing_page_psd(&job, page_w, page_h, noise_rgba(page_w, page_h, 1), Some(noise_rgba(page_w, page_h, 2)), noise_rgba(page_w, page_h, 3));
+        let mut overlay = vec![0u8; page_w * page_h * 4];
+        for (i, byte) in noise_rgba(70, 40, 4).into_iter().enumerate() {
+            let (px, channel) = (i / 4, i % 4);
+            let (x, y) = (10 + px % 70, 20 + px / 70);
+            // Alpha forced opaque so the trimmed box is exactly 70 x 40.
+            overlay[(y * page_w + x) * 4 + channel] = if channel == 3 { 255 } else { byte };
+        }
+        let text = make_baked_layer("Текст 1", page_w, page_h, &overlay, Some(false), None);
+        built.psd.children.as_mut().expect("children").push(text_group_layer("Слой текста 0", vec![text]));
+
+        let extents = psd_layer_extents(&built.psd);
+        // Source, клин, group + its divider, the text layer.
+        assert_eq!(extents.len(), 5);
+        let page = [u32::try_from(page_w).expect("small"), u32::try_from(page_h).expect("small")];
+        let estimate = estimate_psd_encoded_bytes(page, &extents);
+        assert_eq!(choose_psd_container(page, &estimate), Ok(PsdContainer::Psd));
+        for psb in [false, true] {
+            let options = WriteOptions { invalidate_text_layers: Some(false), psb: Some(psb), ..Default::default() };
+            let written = u64::try_from(write_psd(&built.psd, &options).len()).expect("fits u64");
+            assert!(estimate.total_bytes >= written, "psb={psb}: estimate {} < written {written}", estimate.total_bytes);
+            // ... and not a vacuous one: within 2x of the real size for incompressible pixels.
+            assert!(estimate.total_bytes < written.saturating_mul(2), "psb={psb}: estimate {} vs written {written}", estimate.total_bytes);
         }
     }
 

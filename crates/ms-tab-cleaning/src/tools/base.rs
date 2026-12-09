@@ -11,7 +11,9 @@ FILE HEADER (cleaning/tools/base.rs)
   - `BrushToolBase`: переиспользуемая логика кисти (радиус через единственного владельца
     `ms_tools::MaskBrush` и общие `brush.*`, hardness, subpixel coverage/strict pixel режим —
     the stroke mask is painted by the shared `ms_tools::paint_soft_line_mask`,
-    scratch-штрих, tiled preview с обновлением только dirty-тайлов, без full-size scratch texture).
+    scratch-штрих, tiled preview с обновлением только dirty-тайлов, без full-size scratch texture;
+    the preview is a `ms_widgets::tiled_image::TiledImage`, tile side capped at the backend's
+    `max_texture_side`).
   - `RetiringPreview` / `release_retiring_preview` / `drop_retiring_preview_of_page` (English):
     a committed stroke's preview keeps standing in for its render-suppressed page until the canvas
     shows the committed pixels (`CanvasView::overlay_page_settled`) or the page changed
@@ -36,7 +38,8 @@ FILE HEADER (cleaning/tools/base.rs)
     The region-editing host (`region_edit_v2/host.rs`) drives the same module, so a change to a source, to a
     requirement rule or to the detection call belongs there and reaches both hosts at once.
   - `RegionEditorSession`: состояние открытого окна region editor (target rect в overlay px,
-    изображение, texture, статус, zoom-drag).
+    изображение, его тайлы (`tiled_layer::TiledLayer`: выделение бывает высотой в страницу),
+    статус, zoom-drag). Маски редактора — `TintedMaskLayer`; мазок помечает dirty только свои тайлы.
 - Потоки:
   - Отдельный loader-thread (`spawn_region_loader_thread`) декодирует region image, чтобы не блокировать GUI;
     поток сначала проверяет общий page-кеш в `CleanOverlaysModel`, затем (при miss) декодирует страницу
@@ -157,18 +160,18 @@ use super::mask_generation::{
 };
 use crate::input::{self, CleaningLabels, StrokeModes};
 use ms_input::{ActionId, ContextId, HitPhase, InputFrame, ViewId, ViewSurface, view};
-use ms_tools::{MaskBrush, SoftDabSampling, SoftDabTip, paint_soft_line_mask};
+use ms_tools::{BrushPainter, MaskBrush, SoftDabSampling, SoftDabTip, brush_segment_footprint, paint_soft_line_mask};
+use ms_widgets::tiled_image::{EDIT_TILE_SIDE, PxRect, TiledImage, UploadBudget};
+use super::tiled_layer::{TiledLayer, TintedMaskLayer};
 use ms_widgets::{AiRequirement, WheelSlider};
 use eframe::egui;
-use egui::{Color32, Pos2, Rect, TextureHandle, TextureOptions};
-use std::collections::HashSet;
+use egui::{Color32, Pos2, Rect, TextureOptions};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use ms_thread::{self as thread, JoinHandle};
 
 const CLEANING_PREVIEW_TEXTURE_OPTIONS: TextureOptions = TextureOptions::LINEAR;
-const SCRATCH_PREVIEW_TILE_SIDE: usize = 1024;
 const REGION_EDITOR_TEXTURE_OPTIONS: TextureOptions = TextureOptions::LINEAR;
 const REGION_EDITOR_MIN_ZOOM: f32 = 0.1;
 const REGION_EDITOR_MAX_ZOOM: f32 = 8.0;
@@ -402,13 +405,6 @@ pub trait CleaningTool: Send {
     fn flush_settings_blocking(&mut self) {}
 }
 
-struct ScratchTextureTile {
-    texture: TextureHandle,
-    texture_options: TextureOptions,
-    origin_px: [usize; 2],
-    size_px: [usize; 2],
-}
-
 /// What the canvas reports, at the top of a frame, about the page of a [`RetiringPreview`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RetiringPageFacts {
@@ -513,9 +509,28 @@ struct ScratchStroke {
     base_image: egui::ColorImage,
     image: egui::ColorImage,
     mask: Vec<f32>,
-    tiles: Vec<ScratchTextureTile>,
-    dirty_tiles: HashSet<usize>,
+    /// The live preview of `image` on the GPU, tiled by the one owner of images larger than a
+    /// texture; painted rects mark their tiles dirty, the next draw re-uploads them whole. A grid
+    /// error is the owner's logged latch (`TiledImage::sync_logged`): the stroke draws no preview.
+    preview: TiledImage,
     dirty_rect: Option<OverlayRectPx>,
+}
+
+impl ScratchStroke {
+    /// A fresh stroke of `page_idx` over `overlay_rect`, starting from `base_image` (the overlay
+    /// cut under that rect): nothing painted, nothing dirty, no preview texture yet.
+    fn new(page_idx: usize, overlay_rect: OverlayRectPx, base_image: egui::ColorImage) -> Self {
+        let pixel_count = base_image.pixels.len();
+        Self {
+            page_idx,
+            overlay_rect,
+            image: base_image.clone(),
+            base_image,
+            mask: vec![0.0; pixel_count],
+            preview: TiledImage::new(format!("cleaning-scratch-preview-{page_idx}"), CLEANING_PREVIEW_TEXTURE_OPTIONS, EDIT_TILE_SIDE),
+            dirty_rect: None,
+        }
+    }
 }
 
 /// The shared base of the canvas brush tools (Замазка, Штамп): radius (through the one brush-size
@@ -736,17 +751,7 @@ impl BrushToolBase {
             return false;
         }
         let base_image = extract_overlay_chunk(overlay, expanded_rect);
-        let pixel_count = base_image.pixels.len();
-        self.install_scratch(ScratchStroke {
-            page_idx: point.page_idx,
-            overlay_rect: expanded_rect,
-            image: base_image.clone(),
-            base_image,
-            mask: vec![0.0; pixel_count],
-            tiles: Vec::new(),
-            dirty_tiles: HashSet::new(),
-            dirty_rect: None,
-        });
+        self.install_scratch(ScratchStroke::new(point.page_idx, expanded_rect, base_image));
         true
     }
 
@@ -759,7 +764,6 @@ impl BrushToolBase {
         erase: bool,
     ) -> bool {
         let strict_pixel_painting = self.strict_pixel_painting;
-        let paint_margin = self.paint_dirty_margin();
         let radius_px = self.brush.radius_px().max(1);
         let hardness = self.hardness;
         let blend_colors = self.blend_colors;
@@ -769,25 +773,29 @@ impl BrushToolBase {
         if from.page_idx != to.page_idx || stroke.page_idx != to.page_idx {
             return false;
         }
-        let Some((x0, y0, sx0, sy0)) =
-            Self::stroke_point_to_overlay_and_scratch(canvas, stroke, from, strict_pixel_painting)
-        else {
+        let Some(from_px) = Self::stroke_point_to_scratch(canvas, stroke, from, strict_pixel_painting) else {
             return false;
         };
-        let Some((x1, y1, sx1, sy1)) =
-            Self::stroke_point_to_overlay_and_scratch(canvas, stroke, to, strict_pixel_painting)
-        else {
+        let Some(to_px) = Self::stroke_point_to_scratch(canvas, stroke, to, strict_pixel_painting) else {
             return false;
         };
+        let sampling = soft_dab_sampling(strict_pixel_painting);
         paint_soft_line_mask(
             &mut stroke.mask,
             stroke.image.size,
-            egui::pos2(sx0, sy0),
-            egui::pos2(sx1, sy1),
-            SoftDabTip { radius: radius_px as i32, hardness, sampling: soft_dab_sampling(strict_pixel_painting) },
+            from_px,
+            to_px,
+            SoftDabTip { radius: radius_px as i32, hardness, sampling },
         );
-        let dirty_overlay =
-            segment_dirty_overlay_rect(x0, y0, x1, y1, paint_margin, stroke.overlay_rect);
+        // The pixel box the dabs can touch (the brush-footprint owner, `ms_tools`), in scratch
+        // px clamped to the scratch, then moved into overlay px.
+        let scratch_bounds = PxRect::new(0, 0, stroke.image.size[0], stroke.image.size[1]);
+        let dirty_overlay = brush_segment_footprint(from_px, to_px, radius_px, BrushPainter::Soft(sampling), scratch_bounds).map(|local| OverlayRectPx {
+            x: stroke.overlay_rect.x.saturating_add(local.x),
+            y: stroke.overlay_rect.y.saturating_add(local.y),
+            w: local.width,
+            h: local.height,
+        });
         if let Some(dirty_overlay) = dirty_overlay {
             apply_cleaning_brush_stroke(
                 &mut stroke.image,
@@ -818,30 +826,23 @@ impl BrushToolBase {
         if !Self::ensure_overlay_under_point(canvas, from) {
             return false;
         }
-        let Some((x0, y0, x0f, y0f)) =
-            Self::stroke_point_to_overlay(canvas, from, self.strict_pixel_painting)
-        else {
+        let Some(from_px) = Self::stroke_point_to_overlay(canvas, from, self.strict_pixel_painting) else {
             return false;
         };
-        let Some((x1, y1, x1f, y1f)) =
-            Self::stroke_point_to_overlay(canvas, to, self.strict_pixel_painting)
-        else {
+        let Some(to_px) = Self::stroke_point_to_overlay(canvas, to, self.strict_pixel_painting) else {
             return false;
         };
         let Some([overlay_w, overlay_h]) = canvas.overlay_size(page_idx) else {
             return false;
         };
-        let overlay_bounds = OverlayRectPx {
-            x: 0,
-            y: 0,
-            w: overlay_w,
-            h: overlay_h,
-        };
-        let Some(dirty_overlay) =
-            segment_dirty_overlay_rect(x0, y0, x1, y1, self.paint_dirty_margin(), overlay_bounds)
-        else {
+        let radius_px = self.brush.radius_px().max(1);
+        let sampling = soft_dab_sampling(self.strict_pixel_painting);
+        // The pixel box the dabs can touch (the brush-footprint owner, `ms_tools`), clamped to
+        // the overlay: the patch below covers exactly it.
+        let Some(dirty) = brush_segment_footprint(from_px, to_px, radius_px, BrushPainter::Soft(sampling), PxRect::new(0, 0, overlay_w, overlay_h)) else {
             return false;
         };
+        let dirty_overlay = OverlayRectPx { x: dirty.x, y: dirty.y, w: dirty.width, h: dirty.height };
         let Some(page_scene_rect) = canvas.page_scene_rect(page_idx) else {
             return false;
         };
@@ -861,13 +862,9 @@ impl BrushToolBase {
         paint_soft_line_mask(
             &mut mask,
             patch.size,
-            egui::pos2(x0f - dirty_overlay.x as f32, y0f - dirty_overlay.y as f32),
-            egui::pos2(x1f - dirty_overlay.x as f32, y1f - dirty_overlay.y as f32),
-            SoftDabTip {
-                radius: self.brush.radius_px().max(1) as i32,
-                hardness: self.hardness,
-                sampling: soft_dab_sampling(self.strict_pixel_painting),
-            },
+            egui::pos2(from_px.x - dirty_overlay.x as f32, from_px.y - dirty_overlay.y as f32),
+            egui::pos2(to_px.x - dirty_overlay.x as f32, to_px.y - dirty_overlay.y as f32),
+            SoftDabTip { radius: radius_px as i32, hardness: self.hardness, sampling },
         );
         apply_cleaning_brush_stroke(
             &mut patch,
@@ -915,18 +912,7 @@ impl BrushToolBase {
             let Some(scene_rect) = preview_scene_rect(canvas, stroke.page_idx, stroke.overlay_rect) else {
                 continue;
             };
-            ensure_scratch_tiles(stroke, ui.ctx(), texture_options);
-            upload_dirty_scratch_tiles(stroke, texture_options);
-            paint_scratch_tiles(stroke, scene_rect, ui);
-        }
-    }
-
-    fn paint_dirty_margin(&self) -> usize {
-        let radius = self.brush.radius_px().max(1);
-        if self.strict_pixel_painting {
-            radius
-        } else {
-            radius.saturating_add(1)
+            sync_and_paint_scratch_preview(stroke, ui, scene_rect, texture_options);
         }
     }
 
@@ -934,10 +920,10 @@ impl BrushToolBase {
         canvas: &CanvasView,
         point: StrokePoint,
         strict_pixel_painting: bool,
-    ) -> Option<(usize, usize, f32, f32)> {
+    ) -> Option<Pos2> {
         if strict_pixel_painting {
             let (x, y) = canvas.scene_point_to_overlay_xy(point.page_idx, point.scene_pos)?;
-            return Some((x, y, x as f32, y as f32));
+            return Some(egui::pos2(x as f32, y as f32));
         }
         let page_rect = canvas.page_scene_rect(point.page_idx)?;
         let [overlay_w, overlay_h] = canvas.overlay_size(point.page_idx)?;
@@ -948,18 +934,20 @@ impl BrushToolBase {
         let v = ((point.scene_pos.y - page_rect.top()) / page_rect.height()).clamp(0.0, 1.0);
         let x = (u * overlay_w as f32 - 0.5).clamp(0.0, overlay_w.saturating_sub(1) as f32);
         let y = (v * overlay_h as f32 - 0.5).clamp(0.0, overlay_h.saturating_sub(1) as f32);
-        Some((x.round() as usize, y.round() as usize, x, y))
+        Some(egui::pos2(x, y))
     }
 
-    fn stroke_point_to_overlay_and_scratch(
+    /// `point` in `stroke`'s scratch px (fractional, as the brush paints it); `None` outside the
+    /// scratch rect.
+    fn stroke_point_to_scratch(
         canvas: &CanvasView,
         stroke: &ScratchStroke,
         point: StrokePoint,
         strict_pixel_painting: bool,
-    ) -> Option<(usize, usize, f32, f32)> {
-        let (x, y, xf, yf) = Self::stroke_point_to_overlay(canvas, point, strict_pixel_painting)?;
-        let sx = xf - stroke.overlay_rect.x as f32;
-        let sy = yf - stroke.overlay_rect.y as f32;
+    ) -> Option<Pos2> {
+        let overlay_px = Self::stroke_point_to_overlay(canvas, point, strict_pixel_painting)?;
+        let sx = overlay_px.x - stroke.overlay_rect.x as f32;
+        let sy = overlay_px.y - stroke.overlay_rect.y as f32;
         if sx < 0.0
             || sy < 0.0
             || sx > stroke.overlay_rect.w.saturating_sub(1) as f32
@@ -967,7 +955,7 @@ impl BrushToolBase {
         {
             return None;
         }
-        Some((x, y, sx, sy))
+        Some(egui::pos2(sx, sy))
     }
 }
 
@@ -1014,7 +1002,9 @@ pub struct RegionEditorSession {
     pub page_idx: usize,
     pub target_rect_px: OverlayRectPx,
     pub image: egui::ColorImage,
-    pub texture: Option<TextureHandle>,
+    /// `image` on the GPU, tiled (a selection may be page-tall): see `tools/tiled_layer.rs`.
+    pub texture: TiledLayer,
+    /// Set by every writer of `image`: the next `ensure_region_editor_texture` re-uploads it.
     pub texture_dirty: bool,
     pub status: Option<String>,
     pub zoom: f32,
@@ -1732,29 +1722,18 @@ impl RegionEditToolBase {
         }
     }
 
-    /// Uploads (or re-uploads, when `texture_dirty`) the region image into the
-    /// editor's texture. Shared with tools that draw the region viewport
-    /// themselves instead of going through the mask editor.
+    /// Uploads the region image's tiles: every tile on the first call or after a size change,
+    /// every tile again when `texture_dirty` (the image was replaced), nothing otherwise. Shared
+    /// with tools that draw the region viewport themselves instead of going through the mask
+    /// editor. A tiling error is logged once and the image is not shown.
     pub(super) fn ensure_region_editor_texture(
         editor: &mut RegionEditorSession,
         ctx: &egui::Context,
     ) {
-        if editor.texture.is_none() {
-            let texture = ctx.load_texture(
-                format!("cleaning-region-editor-{}", editor.scroll_id),
-                editor.image.clone(),
-                REGION_EDITOR_TEXTURE_OPTIONS,
-            );
-            editor.texture = Some(texture);
-            editor.texture_dirty = false;
-            return;
+        if std::mem::take(&mut editor.texture_dirty) {
+            editor.texture.image.mark_all_dirty();
         }
-        if editor.texture_dirty {
-            if let Some(texture) = editor.texture.as_mut() {
-                texture.set(editor.image.clone(), REGION_EDITOR_TEXTURE_OPTIONS);
-            }
-            editor.texture_dirty = false;
-        }
+        editor.texture.sync_image(ctx, &editor.image, || "region editor image".to_owned());
     }
 
     pub fn draw_cursor(
@@ -1886,7 +1865,7 @@ impl RegionEditToolBase {
                                 page_idx: result.page_idx,
                                 target_rect_px: result.target_rect_px,
                                 image,
-                                texture: None,
+                                texture: TiledLayer::new(format!("cleaning-region-editor-{}", self.editor_session_id), REGION_EDITOR_TEXTURE_OPTIONS),
                                 texture_dirty: true,
                                 status: None,
                                 zoom: 1.0,
@@ -2016,11 +1995,11 @@ struct RegionInpaintEditorState {
     sample_mask_enabled: bool,
     active_mask_target: RegionInpaintMaskTarget,
     mask: egui::ColorImage,
-    mask_texture: Option<TextureHandle>,
-    mask_texture_dirty: bool,
+    /// `mask` on the GPU as tinted tiles; a stroke marks only the tiles it touches.
+    mask_texture: TintedMaskLayer,
     sample_mask: Option<egui::ColorImage>,
-    sample_mask_texture: Option<TextureHandle>,
-    sample_mask_texture_dirty: bool,
+    /// `sample_mask` on the GPU as tinted tiles; empty while there is no sample mask.
+    sample_mask_texture: TintedMaskLayer,
     last_drag_px: Option<(i32, i32)>,
     undo_stack: Vec<RegionInpaintRunSource>,
     rerun_source: Option<RegionInpaintRunSource>,
@@ -2035,12 +2014,10 @@ impl RegionInpaintEditorState {
             sample_mask_enabled,
             active_mask_target: RegionInpaintMaskTarget::Inpaint,
             mask: egui::ColorImage::filled(size, Color32::TRANSPARENT),
-            mask_texture: None,
-            mask_texture_dirty: true,
+            mask_texture: TintedMaskLayer::new(format!("cleaning-region-mask-{session_scroll_id}"), REMOVAL_MASK_PREVIEW_RGB, REGION_EDITOR_TEXTURE_OPTIONS),
             sample_mask: sample_mask_enabled
                 .then(|| egui::ColorImage::filled(size, Color32::TRANSPARENT)),
-            sample_mask_texture: None,
-            sample_mask_texture_dirty: sample_mask_enabled,
+            sample_mask_texture: TintedMaskLayer::new(format!("cleaning-region-sample-mask-{session_scroll_id}"), SAMPLE_MASK_PREVIEW_RGB, REGION_EDITOR_TEXTURE_OPTIONS),
             last_drag_px: None,
             undo_stack: Vec::new(),
             rerun_source: None,
@@ -2051,17 +2028,9 @@ impl RegionInpaintEditorState {
 
     fn reset_masks(&mut self, size: [usize; 2]) {
         self.mask = egui::ColorImage::filled(size, Color32::TRANSPARENT);
-        self.mask_texture = None;
-        self.mask_texture_dirty = true;
-        if self.sample_mask_enabled {
-            self.sample_mask = Some(egui::ColorImage::filled(size, Color32::TRANSPARENT));
-            self.sample_mask_texture = None;
-            self.sample_mask_texture_dirty = true;
-        } else {
-            self.sample_mask = None;
-            self.sample_mask_texture = None;
-            self.sample_mask_texture_dirty = false;
-        }
+        self.mask_texture.reset();
+        self.sample_mask = self.sample_mask_enabled.then(|| egui::ColorImage::filled(size, Color32::TRANSPARENT));
+        self.sample_mask_texture.reset();
         self.last_drag_px = None;
     }
 }
@@ -2530,28 +2499,13 @@ impl RegionMaskInpaintToolBase {
         let preview_size = editor.zoomed_image_size();
         let scroll_id = editor.scroll_id;
         RegionEditToolBase::draw_region_editor_scroll_area(ui, scroll_id, preview_size, |ui| {
-            let Some(texture) = editor.texture.as_ref() else {
-                return;
-            };
             // Drag-only: a drag-only widget is dragged from the press on (egui
             // `interaction.rs`), so a click without movement paints a dot, as it always did.
-            let response = ui.add(egui::Image::new((texture.id(), preview_size)).sense(egui::Sense::drag()));
-            if let Some(sample_mask_texture) = editor_state.sample_mask_texture.as_ref() {
-                ui.painter().image(
-                    sample_mask_texture.id(),
-                    response.rect,
-                    Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+            let response = editor.texture.show(ui, preview_size, egui::Sense::drag());
+            if editor_state.sample_mask.is_some() {
+                editor_state.sample_mask_texture.paint(ui.painter(), response.rect);
             }
-            if let Some(mask_texture) = editor_state.mask_texture.as_ref() {
-                ui.painter().image(
-                    mask_texture.id(),
-                    response.rect,
-                    Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
+            editor_state.mask_texture.paint(ui.painter(), response.rect);
 
             let hit = input.gesture_for(&response, &[(input::TARGET_EDITOR_IMAGE, true)]);
             let stroke = hit.filter(|hit| !editor.zoom_drag.active() && matches!(hit.phase, HitPhase::DragStarted | HitPhase::Dragging));
@@ -2564,14 +2518,21 @@ impl RegionMaskInpaintToolBase {
                 let (from_x, from_y) = editor_state.last_drag_px.unwrap_or((to_x, to_y));
                 let erase = hit.action == input::EDITOR_ERASE;
                 let paint_into_sample = editor_state.sample_mask_enabled && editor_state.active_mask_target == RegionInpaintMaskTarget::Sample;
+                // Only the tiles under the stroke are rebuilt and re-uploaded on the next sync.
+                let segment = ms_tools::LineSegmentPx { x0: from_x, y0: from_y, x1: to_x, y1: to_y };
+                let dirty = segment.footprint(brush_base.radius_px(), BrushPainter::Disc, PxRect::new(0, 0, editor.image.size[0], editor.image.size[1]));
                 if paint_into_sample {
                     if let Some(sample_mask) = editor_state.sample_mask.as_mut() {
                         brush_base.paint_mask_segment(sample_mask, from_x, from_y, to_x, to_y, erase);
-                        editor_state.sample_mask_texture_dirty = true;
+                        if let Some(dirty) = dirty {
+                            editor_state.sample_mask_texture.mark_dirty(dirty);
+                        }
                     }
                 } else {
                     brush_base.paint_mask_segment(&mut editor_state.mask, from_x, from_y, to_x, to_y, erase);
-                    editor_state.mask_texture_dirty = true;
+                    if let Some(dirty) = dirty {
+                        editor_state.mask_texture.mark_dirty(dirty);
+                    }
                 }
                 editor_state.last_drag_px = Some((to_x, to_y));
                 painted = true;
@@ -2619,58 +2580,16 @@ impl RegionMaskInpaintToolBase {
         state
     }
 
+    /// Uploads the pending tiles of the removal mask and, while the tool has one, of the sample
+    /// mask (tinted per tile straight from the masks; a tiling error is logged once per layer).
     fn ensure_mask_textures(editor_state: &mut RegionInpaintEditorState, ctx: &egui::Context) {
-        if editor_state.mask_texture.is_none() {
-            let tex = ctx.load_texture(
-                format!("cleaning-region-mask-{}", editor_state.session_scroll_id),
-                build_tinted_mask_preview(&editor_state.mask, REMOVAL_MASK_PREVIEW_RGB),
-                REGION_EDITOR_TEXTURE_OPTIONS,
-            );
-            editor_state.mask_texture = Some(tex);
-            editor_state.mask_texture_dirty = false;
-        }
-        if editor_state.mask_texture_dirty {
-            if let Some(texture) = editor_state.mask_texture.as_mut() {
-                texture.set(
-                    build_tinted_mask_preview(&editor_state.mask, REMOVAL_MASK_PREVIEW_RGB),
-                    REGION_EDITOR_TEXTURE_OPTIONS,
-                );
-            }
-            editor_state.mask_texture_dirty = false;
-        }
-
+        editor_state.mask_texture.sync(ctx, &editor_state.mask, || "region editor mask".to_owned());
         if !editor_state.sample_mask_enabled {
             editor_state.sample_mask = None;
-            editor_state.sample_mask_texture = None;
-            editor_state.sample_mask_texture_dirty = false;
-            return;
         }
-
-        if editor_state.sample_mask_texture.is_none()
-            && let Some(sample_mask) = editor_state.sample_mask.as_ref()
-        {
-            let tex = ctx.load_texture(
-                format!(
-                    "cleaning-region-sample-mask-{}",
-                    editor_state.session_scroll_id
-                ),
-                build_tinted_mask_preview(sample_mask, SAMPLE_MASK_PREVIEW_RGB),
-                REGION_EDITOR_TEXTURE_OPTIONS,
-            );
-            editor_state.sample_mask_texture = Some(tex);
-            editor_state.sample_mask_texture_dirty = false;
-        }
-        if editor_state.sample_mask_texture_dirty {
-            if let (Some(texture), Some(sample_mask)) = (
-                editor_state.sample_mask_texture.as_mut(),
-                editor_state.sample_mask.as_ref(),
-            ) {
-                texture.set(
-                    build_tinted_mask_preview(sample_mask, SAMPLE_MASK_PREVIEW_RGB),
-                    REGION_EDITOR_TEXTURE_OPTIONS,
-                );
-            }
-            editor_state.sample_mask_texture_dirty = false;
+        match editor_state.sample_mask.as_ref() {
+            Some(sample_mask) => editor_state.sample_mask_texture.sync(ctx, sample_mask, || "region editor sample mask".to_owned()),
+            None => editor_state.sample_mask_texture.reset(),
         }
     }
 
@@ -2811,7 +2730,7 @@ impl RegionMaskInpaintToolBase {
                     return false;
                 }
                 editor_state.mask = mask.to_color_image();
-                editor_state.mask_texture_dirty = true;
+                editor_state.mask_texture.mark_all_dirty();
                 editor_state.last_drag_px = None;
                 editor.status = Some(t!("cleaning.mask_editor.mask_generated_status").to_string());
                 false
@@ -2834,19 +2753,15 @@ impl RegionMaskInpaintToolBase {
         editor.image = source.image.clone();
         editor.texture_dirty = true;
         editor_state.mask = source.mask.clone();
-        editor_state.mask_texture = None;
-        editor_state.mask_texture_dirty = true;
+        editor_state.mask_texture.reset();
         if editor_state.sample_mask_enabled {
             editor_state.sample_mask = Some(source.sample_mask.clone().unwrap_or_else(|| {
                 egui::ColorImage::filled(editor.image.size, Color32::TRANSPARENT)
             }));
-            editor_state.sample_mask_texture = None;
-            editor_state.sample_mask_texture_dirty = true;
         } else {
             editor_state.sample_mask = None;
-            editor_state.sample_mask_texture = None;
-            editor_state.sample_mask_texture_dirty = false;
         }
+        editor_state.sample_mask_texture.reset();
         editor_state.last_drag_px = None;
         editor_state.rerun_source = Some(source);
         editor.status = Some(t!("cleaning.mask_editor.reverted_status").to_string());
@@ -2860,19 +2775,6 @@ const REMOVAL_MASK_PREVIEW_RGB: [u8; 3] = [ms_theme::canvas::MASK_TINT.r(), ms_t
 /// Raster tint of the sample-area mask preview: `ms_theme::canvas::OCCUPIED` as RGB bytes, the
 /// same colour its legend swatch is drawn in.
 const SAMPLE_MASK_PREVIEW_RGB: [u8; 3] = [ms_theme::canvas::OCCUPIED.r(), ms_theme::canvas::OCCUPIED.g(), ms_theme::canvas::OCCUPIED.b()];
-
-pub(super) fn build_tinted_mask_preview(mask: &egui::ColorImage, rgb: [u8; 3]) -> egui::ColorImage {
-    let mut out = egui::ColorImage::filled(mask.size, Color32::TRANSPARENT);
-    for (idx, src) in mask.pixels.iter().enumerate() {
-        let alpha = src.a();
-        if alpha == 0 {
-            continue;
-        }
-        let preview_alpha = ((alpha as f32) * 0.45).round().clamp(1.0, 255.0) as u8;
-        out.pixels[idx] = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], preview_alpha);
-    }
-    out
-}
 
 /// Applies the shared `view.*` zoom aimed at the legacy editor window `view` this frame: the zoom
 /// commands whose focus is the window, the `view.zoom` axis over it (per sample source, the
@@ -3440,8 +3342,9 @@ fn mark_scratch_dirty_rect(stroke: &mut ScratchStroke, dirty_overlay: OverlayRec
         Some(existing) => union_overlay_rect(existing, dirty_overlay),
         None => dirty_overlay,
     });
-    for tile_idx in scratch_tile_indices_for_overlay_rect(stroke, dirty_overlay) {
-        stroke.dirty_tiles.insert(tile_idx);
+    // Before the first draw this is a no-op: that draw uploads every tile anyway.
+    if let Some(local) = overlay_rect_to_local_rect(stroke.overlay_rect, dirty_overlay) {
+        stroke.preview.mark_dirty(PxRect::new(local.x, local.y, local.w, local.h));
     }
 }
 
@@ -3453,157 +3356,17 @@ fn scratch_preview_texture_options(canvas: &CanvasView) -> TextureOptions {
     }
 }
 
-fn ensure_scratch_tiles(
-    stroke: &mut ScratchStroke,
-    ctx: &egui::Context,
-    texture_options: TextureOptions,
-) {
-    if !stroke.tiles.is_empty() {
-        for (idx, tile) in stroke.tiles.iter().enumerate() {
-            if tile.texture_options != texture_options {
-                stroke.dirty_tiles.insert(idx);
-            }
-        }
-        return;
+/// Brings `stroke`'s preview textures up to date (`texture_options`, dirty tiles) and paints them
+/// stretched over `scene_rect`; tiles outside the ui's clip rect are skipped. A grid error is
+/// logged once by the owner (`TiledImage::sync_logged`) and the stroke then draws no preview.
+fn sync_and_paint_scratch_preview(stroke: &mut ScratchStroke, ui: &mut egui::Ui, scene_rect: Rect, texture_options: TextureOptions) {
+    stroke.preview.set_options(texture_options);
+    let page = stroke.page_idx;
+    // Unlimited budget: a stroke's preview must show every painted pixel in the frame it was painted.
+    if stroke.preview.sync_logged(ui.ctx(), &stroke.image, &mut UploadBudget::unlimited(), || format!("cleaning: the brush preview of page {page}")).is_some() {
+        // `ui.painter()` clips to `ui.clip_rect()`: the cull is the ui's clip rect.
+        stroke.preview.paint_fitted_clipped(ui.painter(), scene_rect, Color32::WHITE);
     }
-    let tiles_x = stroke.image.size[0].div_ceil(SCRATCH_PREVIEW_TILE_SIDE);
-    let tiles_y = stroke.image.size[1].div_ceil(SCRATCH_PREVIEW_TILE_SIDE);
-    stroke.tiles.reserve(tiles_x.saturating_mul(tiles_y));
-    for ty in 0..tiles_y {
-        for tx in 0..tiles_x {
-            let origin_x = tx * SCRATCH_PREVIEW_TILE_SIDE;
-            let origin_y = ty * SCRATCH_PREVIEW_TILE_SIDE;
-            let tile_w = (stroke.image.size[0] - origin_x).min(SCRATCH_PREVIEW_TILE_SIDE);
-            let tile_h = (stroke.image.size[1] - origin_y).min(SCRATCH_PREVIEW_TILE_SIDE);
-            let tile_img =
-                build_local_tile_image(&stroke.image, origin_x, origin_y, tile_w, tile_h);
-            let texture = ctx.load_texture(
-                format!(
-                    "cleaning-scratch-preview-{}-{}-{}",
-                    stroke.page_idx, origin_x, origin_y
-                ),
-                tile_img,
-                texture_options,
-            );
-            stroke.tiles.push(ScratchTextureTile {
-                texture,
-                texture_options,
-                origin_px: [origin_x, origin_y],
-                size_px: [tile_w, tile_h],
-            });
-        }
-    }
-}
-
-fn upload_dirty_scratch_tiles(stroke: &mut ScratchStroke, texture_options: TextureOptions) {
-    if stroke.dirty_tiles.is_empty() {
-        return;
-    }
-    let dirty_tiles = std::mem::take(&mut stroke.dirty_tiles);
-    for tile_idx in dirty_tiles {
-        let Some(tile) = stroke.tiles.get_mut(tile_idx) else {
-            continue;
-        };
-        let tile_img = build_local_tile_image(
-            &stroke.image,
-            tile.origin_px[0],
-            tile.origin_px[1],
-            tile.size_px[0],
-            tile.size_px[1],
-        );
-        tile.texture.set(tile_img, texture_options);
-        tile.texture_options = texture_options;
-    }
-}
-
-/// Paints `stroke`'s tiles stretched over `scene_rect` (where its overlay rect is on screen now).
-fn paint_scratch_tiles(stroke: &ScratchStroke, scene_rect: Rect, ui: &mut egui::Ui) {
-    let src_w = stroke.image.size[0] as f32;
-    let src_h = stroke.image.size[1] as f32;
-    if src_w <= 0.0 || src_h <= 0.0 {
-        return;
-    }
-    for tile in &stroke.tiles {
-        let ox = tile.origin_px[0] as f32;
-        let oy = tile.origin_px[1] as f32;
-        let tw = tile.size_px[0] as f32;
-        let th = tile.size_px[1] as f32;
-        let dst = Rect::from_min_size(
-            egui::pos2(
-                scene_rect.left() + scene_rect.width() * (ox / src_w),
-                scene_rect.top() + scene_rect.height() * (oy / src_h),
-            ),
-            egui::vec2(
-                scene_rect.width() * (tw / src_w),
-                scene_rect.height() * (th / src_h),
-            ),
-        );
-        ui.painter().image(
-            tile.texture.id(),
-            dst,
-            Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    }
-}
-
-fn segment_dirty_overlay_rect(
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
-    radius: usize,
-    clip: OverlayRectPx,
-) -> Option<OverlayRectPx> {
-    let min_x = x0.min(x1).saturating_sub(radius);
-    let min_y = y0.min(y1).saturating_sub(radius);
-    let max_x = x0
-        .max(x1)
-        .saturating_add(radius)
-        .min(clip.x.saturating_add(clip.w).saturating_sub(1));
-    let max_y = y0
-        .max(y1)
-        .saturating_add(radius)
-        .min(clip.y.saturating_add(clip.h).saturating_sub(1));
-    if max_x < min_x || max_y < min_y {
-        return None;
-    }
-    intersect_overlay_bounds(clip, min_x as i32, min_y as i32, max_x as i32, max_y as i32)
-}
-
-fn scratch_tile_indices_for_overlay_rect(
-    stroke: &ScratchStroke,
-    dirty_overlay: OverlayRectPx,
-) -> Vec<usize> {
-    let Some(local_x0) = dirty_overlay.x.checked_sub(stroke.overlay_rect.x) else {
-        return Vec::new();
-    };
-    let Some(local_y0) = dirty_overlay.y.checked_sub(stroke.overlay_rect.y) else {
-        return Vec::new();
-    };
-    let local_x1 = local_x0
-        .saturating_add(dirty_overlay.w)
-        .min(stroke.overlay_rect.w)
-        .saturating_sub(1);
-    let local_y1 = local_y0
-        .saturating_add(dirty_overlay.h)
-        .min(stroke.overlay_rect.h)
-        .saturating_sub(1);
-    if local_x0 > local_x1 || local_y0 > local_y1 {
-        return Vec::new();
-    }
-    let tiles_x = stroke.image.size[0].div_ceil(SCRATCH_PREVIEW_TILE_SIDE);
-    let tile_x0 = local_x0 / SCRATCH_PREVIEW_TILE_SIDE;
-    let tile_y0 = local_y0 / SCRATCH_PREVIEW_TILE_SIDE;
-    let tile_x1 = local_x1 / SCRATCH_PREVIEW_TILE_SIDE;
-    let tile_y1 = local_y1 / SCRATCH_PREVIEW_TILE_SIDE;
-    let mut out = Vec::with_capacity((tile_x1 - tile_x0 + 1) * (tile_y1 - tile_y0 + 1));
-    for ty in tile_y0..=tile_y1 {
-        for tx in tile_x0..=tile_x1 {
-            out.push(ty * tiles_x + tx);
-        }
-    }
-    out
 }
 
 fn union_overlay_rect(a: OverlayRectPx, b: OverlayRectPx) -> OverlayRectPx {
@@ -3772,58 +3535,6 @@ fn overlay_rect_to_local_rect(
     })
 }
 
-fn intersect_overlay_bounds(
-    clip: OverlayRectPx,
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-) -> Option<OverlayRectPx> {
-    let clip_left = clip.x as i32;
-    let clip_top = clip.y as i32;
-    let clip_right = clip.x.saturating_add(clip.w).saturating_sub(1) as i32;
-    let clip_bottom = clip.y.saturating_add(clip.h).saturating_sub(1) as i32;
-    let x0 = left.max(clip_left);
-    let y0 = top.max(clip_top);
-    let x1 = right.min(clip_right);
-    let y1 = bottom.min(clip_bottom);
-    if x1 < x0 || y1 < y0 {
-        return None;
-    }
-    Some(OverlayRectPx {
-        x: x0 as usize,
-        y: y0 as usize,
-        w: (x1 - x0 + 1) as usize,
-        h: (y1 - y0 + 1) as usize,
-    })
-}
-
-fn build_local_tile_image(
-    source: &egui::ColorImage,
-    origin_x: usize,
-    origin_y: usize,
-    width: usize,
-    height: usize,
-) -> egui::ColorImage {
-    let mut out = egui::ColorImage::filled([width, height], Color32::TRANSPARENT);
-    for y in 0..height {
-        let src_y = origin_y.saturating_add(y);
-        let src_row = src_y.saturating_mul(source.size[0]);
-        let dst_row = y.saturating_mul(width);
-        for x in 0..width {
-            let src_x = origin_x.saturating_add(x);
-            let src_idx = src_row.saturating_add(src_x);
-            let dst_idx = dst_row.saturating_add(x);
-            if let (Some(src_px), Some(dst_px)) =
-                (source.pixels.get(src_idx), out.pixels.get_mut(dst_idx))
-            {
-                *dst_px = *src_px;
-            }
-        }
-    }
-    out
-}
-
 fn extract_local_chunk(
     source: &egui::ColorImage,
     source_overlay_rect: OverlayRectPx,
@@ -3866,6 +3577,59 @@ fn extract_local_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Per tile of `layer`: the size of every upload queued since the last call (tile order).
+    fn queued_tile_sizes(ctx: &egui::Context, layer: &TiledLayer) -> Vec<(usize, [usize; 2])> {
+        let mut delta = ctx.tex_manager().write().take_delta();
+        let mut sizes = Vec::new();
+        if let Some(texture) = layer.image.texture() {
+            for index in 0..texture.grid().len() {
+                let Some(deltas) = texture.texture(index).and_then(|handle| delta.set.get(&handle.id())) else { continue };
+                sizes.extend(deltas.iter().map(|delta| (index, delta.image.size())));
+            }
+        }
+        // No painter applies them here; dropping unapplied deltas is a debug assertion.
+        delta.clear();
+        sizes
+    }
+
+    /// A page-tall selection (500 x 18000, far above the 2048 limit of a headless context) is
+    /// uploaded as tiles under the limit; an unchanged image uploads nothing; a replaced image
+    /// (`texture_dirty`) re-uploads every tile in place; its removal mask follows the same rule.
+    #[test]
+    fn a_tall_region_editor_image_and_mask_are_tiled() {
+        let ctx = egui::Context::default();
+        let cap = ms_widgets::tiled_image::max_texture_side(&ctx);
+        let size: [usize; 2] = [500, 18_000];
+        let tiles = size[1].div_ceil(EDIT_TILE_SIDE);
+        let mut editor = RegionEditorSession {
+            page_idx: 0,
+            target_rect_px: OverlayRectPx { x: 0, y: 0, w: size[0], h: size[1] },
+            image: egui::ColorImage::filled(size, Color32::GRAY),
+            texture: TiledLayer::new("cleaning-region-editor-test", REGION_EDITOR_TEXTURE_OPTIONS),
+            texture_dirty: true,
+            status: None,
+            zoom: 1.0,
+            scroll_id: 7,
+            zoom_drag: ms_canvas::input::ZoomDrag::default(),
+        };
+        RegionEditToolBase::ensure_region_editor_texture(&mut editor, &ctx);
+        let first = queued_tile_sizes(&ctx, &editor.texture);
+        assert_eq!(first.len(), tiles);
+        assert!(first.iter().all(|(_, tile)| tile[0] <= cap && tile[1] <= cap), "every tile under the {cap} limit");
+        RegionEditToolBase::ensure_region_editor_texture(&mut editor, &ctx);
+        assert!(queued_tile_sizes(&ctx, &editor.texture).is_empty(), "unchanged: nothing uploaded");
+        editor.texture_dirty = true;
+        RegionEditToolBase::ensure_region_editor_texture(&mut editor, &ctx);
+        assert_eq!(queued_tile_sizes(&ctx, &editor.texture).len(), tiles, "replaced: every tile again");
+
+        let mut state = RegionInpaintEditorState::new(editor.scroll_id, size, false);
+        RegionMaskInpaintToolBase::ensure_mask_textures(&mut state, &ctx);
+        let mask_uploads = queued_tile_sizes(&ctx, state.mask_texture.tiles());
+        assert_eq!(mask_uploads.len(), tiles);
+        assert!(mask_uploads.iter().all(|(_, tile)| tile[0] <= cap && tile[1] <= cap));
+        assert!(!state.sample_mask_texture.tiles().is_resident(), "no sample mask: no sample tiles");
+    }
 
     fn rect(x: usize, y: usize, w: usize, h: usize) -> OverlayRectPx {
         OverlayRectPx { x, y, w, h }
@@ -4039,17 +3803,216 @@ mod tests {
 
     /// A one-pixel scratch stroke of `page_idx`, as `begin_scratch_stroke` would cut it.
     fn test_stroke(page_idx: usize) -> ScratchStroke {
-        let image = egui::ColorImage::filled([1, 1], Color32::TRANSPARENT);
-        ScratchStroke {
-            page_idx,
-            overlay_rect: rect(0, 0, 1, 1),
-            base_image: image.clone(),
-            image,
-            mask: vec![0.0],
-            tiles: Vec::new(),
-            dirty_tiles: HashSet::new(),
-            dirty_rect: None,
+        ScratchStroke::new(page_idx, rect(0, 0, 1, 1), egui::ColorImage::filled([1, 1], Color32::TRANSPARENT))
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Scratch preview: characterization of the tiled preview upload and paint, written against
+    // the private 1024-px tiler before it moved onto `ms_widgets::tiled_image` and kept unchanged.
+    // Uploads are observed as texture deltas, draws as the frame's textured meshes, both on a
+    // windowless `egui::Context`.
+    // -----------------------------------------------------------------------------------------
+
+    const PROBE_SCREEN: Rect = Rect { min: Pos2::ZERO, max: Pos2 { x: 2000.0, y: 2000.0 } };
+
+    /// One uploaded image: whole-texture size, nearest sampling, FNV-1a hash of its pixels.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct UploadProbe {
+        size: [usize; 2],
+        nearest: bool,
+        pixels: u64,
+    }
+
+    /// One textured quad of a frame: its texture, screen rect and uv rect as bits, and tint.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct DrawProbe {
+        texture: egui::TextureId,
+        rect: [u32; 4],
+        uv: [u32; 4],
+        tint: Color32,
+    }
+
+    fn pixels_hash(image: &egui::ColorImage) -> u64 {
+        image.pixels.iter().flat_map(|px| px.to_array()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    fn rect_bits(rect: Rect) -> [u32; 4] {
+        [rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits()]
+    }
+
+    /// Runs one frame (backend limit 2048) and returns its whole-texture uploads (font atlas
+    /// excluded, sorted by id) and its textured meshes in paint order. Deltas are discarded.
+    fn probe_frame(ctx: &egui::Context, mut run: impl FnMut(&mut egui::Ui)) -> (Vec<(egui::TextureId, UploadProbe)>, Vec<DrawProbe>) {
+        let input = egui::RawInput { screen_rect: Some(PROBE_SCREEN), max_texture_side: Some(2048), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| run(ui));
+        let mut uploads: Vec<_> = output
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(id, _)| **id != egui::TextureId::default())
+            .flat_map(|(id, deltas)| {
+                deltas.iter().map(move |delta| {
+                    assert!(delta.pos.is_none(), "the preview uploads whole tiles only");
+                    let egui::ImageData::Color(image) = &delta.image;
+                    (*id, UploadProbe { size: image.size, nearest: delta.options == TextureOptions::NEAREST, pixels: pixels_hash(image) })
+                })
+            })
+            .collect();
+        uploads.sort_by_key(|(id, _)| *id);
+        output.textures_delta.clear();
+        let draws = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    let positions: Vec<Pos2> = mesh.vertices.iter().map(|v| v.pos).collect();
+                    let uvs: Vec<Pos2> = mesh.vertices.iter().map(|v| v.uv).collect();
+                    let tint = mesh.vertices.first().map_or(Color32::TRANSPARENT, |v| v.color);
+                    Some(DrawProbe { texture: mesh.texture_id, rect: rect_bits(Rect::from_points(&positions)), uv: rect_bits(Rect::from_points(&uvs)), tint })
+                }
+                _ => None,
+            })
+            .collect();
+        (uploads, draws)
+    }
+
+    /// A deterministic, non-uniform test image.
+    fn probe_image(size: [usize; 2], seed: u8) -> egui::ColorImage {
+        let mut image = egui::ColorImage::filled(size, Color32::TRANSPARENT);
+        for (index, px) in image.pixels.iter_mut().enumerate() {
+            let (x, y) = (index % size[0], index / size[0]);
+            let r = u8::try_from(x % 251).unwrap_or(u8::MAX);
+            let g = u8::try_from(y % 241).unwrap_or(u8::MAX);
+            *px = Color32::from_rgba_premultiplied(r.min(200), g.min(200), seed, 200);
         }
+        image
+    }
+
+    /// Verbatim copy of the old private tiler's tile crop: the oracle of a tile's pixels.
+    fn build_local_tile_image(
+        source: &egui::ColorImage,
+        origin_x: usize,
+        origin_y: usize,
+        width: usize,
+        height: usize,
+    ) -> egui::ColorImage {
+        let mut out = egui::ColorImage::filled([width, height], Color32::TRANSPARENT);
+        for y in 0..height {
+            let src_y = origin_y.saturating_add(y);
+            let src_row = src_y.saturating_mul(source.size[0]);
+            let dst_row = y.saturating_mul(width);
+            for x in 0..width {
+                let src_x = origin_x.saturating_add(x);
+                let src_idx = src_row.saturating_add(src_x);
+                let dst_idx = dst_row.saturating_add(x);
+                if let (Some(src_px), Some(dst_px)) =
+                    (source.pixels.get(src_idx), out.pixels.get_mut(dst_idx))
+                {
+                    *dst_px = *src_px;
+                }
+            }
+        }
+        out
+    }
+
+    /// The pixels the preview tile at `(x, y, w, h)` (stroke-local) must carry.
+    fn expected_tile(image: &egui::ColorImage, x: usize, y: usize, w: usize, h: usize, nearest: bool) -> UploadProbe {
+        UploadProbe { size: [w, h], nearest, pixels: pixels_hash(&build_local_tile_image(image, x, y, w, h)) }
+    }
+
+    /// The 1500x1100 preview's four 1024-px tiles, row-major, as `(x, y, w, h)`.
+    const PROBE_TILES: [(usize, usize, usize, usize); 4] = [(0, 0, 1024, 1024), (1024, 0, 476, 1024), (0, 1024, 1024, 76), (1024, 1024, 476, 76)];
+
+    /// Verbatim oracle of the old `paint_scratch_tiles` destination rect of a tile (its `as f32`
+    /// casts are exact here: every value is below 2^24).
+    fn expected_tile_rect(scene_rect: Rect, size: [usize; 2], tile: (usize, usize, usize, usize)) -> [u32; 4] {
+        let (src_w, src_h) = (size[0] as f32, size[1] as f32);
+        let (ox, oy, tw, th) = (tile.0 as f32, tile.1 as f32, tile.2 as f32, tile.3 as f32);
+        rect_bits(Rect::from_min_size(
+            egui::pos2(scene_rect.left() + scene_rect.width() * (ox / src_w), scene_rect.top() + scene_rect.height() * (oy / src_h)),
+            egui::vec2(scene_rect.width() * (tw / src_w), scene_rect.height() * (th / src_h)),
+        ))
+    }
+
+    fn probe_stroke() -> ScratchStroke {
+        ScratchStroke::new(0, rect(100, 50, 1500, 1100), probe_image([1500, 1100], 7))
+    }
+
+    /// The first draw uploads every tile once, with exactly its pixels, and paints each one,
+    /// row-major, stretched over its share of the scene rect; a second draw uploads nothing.
+    #[test]
+    fn the_scratch_preview_uploads_every_tile_once_and_paints_fitted_rects() {
+        let ctx = egui::Context::default();
+        let mut stroke = probe_stroke();
+        let scene_rect = Rect::from_min_size(Pos2::new(10.5, 20.25), egui::vec2(1125.0, 825.0));
+        let (uploads, draws) = probe_frame(&ctx, |ui| sync_and_paint_scratch_preview(&mut stroke, ui, scene_rect, TextureOptions::LINEAR));
+        let mut contents: Vec<UploadProbe> = uploads.iter().map(|(_, probe)| *probe).collect();
+        contents.sort();
+        let mut expected: Vec<UploadProbe> = PROBE_TILES.iter().map(|&(x, y, w, h)| expected_tile(&stroke.image, x, y, w, h, false)).collect();
+        expected.sort();
+        assert_eq!(contents, expected, "every tile uploaded once with its own pixels");
+        let by_id: std::collections::HashMap<egui::TextureId, UploadProbe> = uploads.into_iter().collect();
+        assert_eq!(draws.len(), 4);
+        for (draw, &tile) in draws.iter().zip(&PROBE_TILES) {
+            assert_eq!(by_id.get(&draw.texture), Some(&expected_tile(&stroke.image, tile.0, tile.1, tile.2, tile.3, false)), "row-major draw order");
+            assert_eq!(draw.rect, expected_tile_rect(scene_rect, [1500, 1100], tile));
+            assert_eq!(draw.uv, rect_bits(Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
+            assert_eq!(draw.tint, Color32::WHITE);
+        }
+        let (again, redraws) = probe_frame(&ctx, |ui| sync_and_paint_scratch_preview(&mut stroke, ui, scene_rect, TextureOptions::LINEAR));
+        assert!(again.is_empty(), "nothing is re-uploaded without a change");
+        assert_eq!(redraws, draws);
+    }
+
+    /// A painted rect re-uploads exactly the tiles it touches, whole and in place (same texture
+    /// ids), with the new pixels; a sampling switch re-uploads every tile in place.
+    #[test]
+    fn a_dirty_rect_reuploads_only_the_touched_tiles_in_place() {
+        let ctx = egui::Context::default();
+        let mut stroke = probe_stroke();
+        let scene_rect = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(1500.0, 1100.0));
+        let (first, _) = probe_frame(&ctx, |ui| sync_and_paint_scratch_preview(&mut stroke, ui, scene_rect, TextureOptions::LINEAR));
+        let ids: Vec<egui::TextureId> = first.iter().map(|(id, _)| *id).collect();
+        // Stroke-local rects: one across the tile 0 / tile 1 border, one inside tile 3.
+        for (x0, y0, w, h) in [(1020, 10, 8, 4), (1100, 1050, 10, 10)] {
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    stroke.image.pixels[y * 1500 + x] = Color32::from_rgba_premultiplied(1, 2, 3, 4);
+                }
+            }
+            mark_scratch_dirty_rect(&mut stroke, rect(100 + x0, 50 + y0, w, h));
+        }
+        let (dirty, draws) = probe_frame(&ctx, |ui| sync_and_paint_scratch_preview(&mut stroke, ui, scene_rect, TextureOptions::LINEAR));
+        let mut contents: Vec<UploadProbe> = dirty.iter().map(|(_, probe)| *probe).collect();
+        contents.sort();
+        let mut expected: Vec<UploadProbe> =
+            [0, 1, 3].iter().map(|&i| PROBE_TILES[i]).map(|(x, y, w, h)| expected_tile(&stroke.image, x, y, w, h, false)).collect();
+        expected.sort();
+        assert_eq!(contents, expected, "tiles 0, 1 and 3 re-uploaded whole with the painted pixels");
+        assert!(dirty.iter().all(|(id, _)| ids.contains(id)), "re-uploads land in the existing textures");
+        assert_eq!(draws.len(), 4);
+        let union = stroke.dirty_rect.map(|r| (r.x, r.y, r.w, r.h));
+        assert_eq!(union, Some((1120, 60, 90, 1050)), "the commit rect is the union of the painted rects");
+
+        let (nearest, _) = probe_frame(&ctx, |ui| sync_and_paint_scratch_preview(&mut stroke, ui, scene_rect, TextureOptions::NEAREST));
+        assert_eq!(nearest.len(), 4, "a sampling switch re-uploads every tile");
+        assert!(nearest.iter().all(|(id, probe)| ids.contains(id) && probe.nearest));
+    }
+
+    /// Named delta of the move onto `ms_widgets::tiled_image`: tiles outside the ui's clip rect
+    /// are no longer drawn (the private tiler drew every tile); the visible ones are unchanged.
+    #[test]
+    fn the_scratch_preview_skips_tiles_outside_the_clip_rect() {
+        let ctx = egui::Context::default();
+        let mut stroke = probe_stroke();
+        // 1:1 at x = 1200: the right column (x >= 2224) lies past the 2000-px screen.
+        let scene_rect = Rect::from_min_size(Pos2::new(1200.0, 0.0), egui::vec2(1500.0, 1100.0));
+        let (uploads, draws) = probe_frame(&ctx, |ui| sync_and_paint_scratch_preview(&mut stroke, ui, scene_rect, TextureOptions::LINEAR));
+        assert_eq!(uploads.len(), 4, "every tile is still uploaded");
+        let rects: Vec<[u32; 4]> = draws.iter().map(|draw| draw.rect).collect();
+        assert_eq!(rects, vec![expected_tile_rect(scene_rect, [1500, 1100], PROBE_TILES[0]), expected_tile_rect(scene_rect, [1500, 1100], PROBE_TILES[2])]);
     }
 
     fn retiring(page_idx: usize, overlay_generation: u64) -> RetiringPreview<ScratchStroke> {

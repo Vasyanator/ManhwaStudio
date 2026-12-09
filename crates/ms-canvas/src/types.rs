@@ -865,6 +865,9 @@ pub(crate) struct OverlayTextureTile {
     pub(crate) size_px: [usize; 2],
 }
 
+/// One page's clean-overlay GPU textures. `tiles[i]` is tile `i` of the row-major
+/// `TileGrid::new(size, runtime tile side)` (`OverlayRuntimeState::overlay_tile_side`); the
+/// vector grows in that order while a prepare uploads, so it may be a prefix of the grid.
 #[derive(Clone)]
 pub(crate) struct OverlayTexturePage {
     pub(crate) size: [usize; 2],
@@ -872,11 +875,15 @@ pub(crate) struct OverlayTexturePage {
     pub(crate) tiles: Vec<OverlayTextureTile>,
 }
 
+/// A full-page tiling job for the overlay prepare worker.
 #[derive(Clone)]
 pub(crate) struct OverlayPrepareRequest {
     pub(crate) page_idx: usize,
     pub(crate) job_id: u64,
     pub(crate) image: Arc<egui::ColorImage>,
+    /// Tile side in pixels (>= 1) the worker cuts `image` with: the runtime's side at request
+    /// time, taken on the GUI thread from the backend's `max_texture_side`.
+    pub(crate) tile_side: usize,
 }
 
 #[derive(Clone)]

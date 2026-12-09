@@ -65,6 +65,8 @@ the same window to the studio. This crate runs no window of its own.
   folder or archive are imported too — each becomes a one-row single-page document whose
   image is the source page, so it reuses the flattened-PSD `LayerSource::Composite` path.
   `load_source_from_bytes` is the per-file reader switch; all four scanners go through it.
+  A plain raster file is decoded through `ms_page_ops::page_decode` (page limits; refused with
+  `ms_project::page_too_large_message`).
   Layer rows carry a fourth action beside skip/source/clean: "overlay on clean"
   (`LayerImportType::OverlayOnClean`) writes no file of its own and is instead composited
   source-over onto the page's clean image at the layer's own PSD canvas offset, clipped to
@@ -80,6 +82,9 @@ the same window to the studio. This crate runs no window of its own.
   Every preview is painted over a repeating transparency checkerboard (one cached texture, one
   quad with a repeating UV rect), not over the flat dark container fill: transparent holes must
   read as holes rather than as black ink.
+  The preview itself is never one texture: the worker splits it into tiles and the GUI thread
+  uploads and paints them through `ms_widgets::tiled_image` (`psd_import_window/preview_tiles.rs`,
+  see `psd_import_window/MODULE_README.md`).
   Two deliberate non-goals of the PSB work, not gaps to be "fixed" on sight: (1) there is no PSB
   EXPORT — the typing tab's `TypingExportFormat` (`crates/ms-tab-typing/src/tab.rs`) offers `Png`/`Psd` only,
   and `psb` exists nowhere outside this module; (2) the font-card import filter stays `psd`-only

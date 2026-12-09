@@ -34,7 +34,8 @@ Key functions:
 - recover(): resolve a pending journal (called from `ProjectData::load_internal`).
 - encode_composed_png(): the pixel work of a stitch (crop, scale, blend,
   encode), of a split (one source, crop == destination, so a bit-exact copy) and
-  of a crop (rotate into the canvas, then crop). Recovery NEVER re-runs it: a
+  of a crop (rotate into the canvas, then crop). Sources are decoded through
+  `page_decode::open_page_image` (the page limits). Recovery NEVER re-runs it: a
   lost staged file fails the transaction closed, exactly like a vanished
   external insert source.
 - rotate_page_raster(): the crop's rotation — an exact pixel permutation for a
@@ -1131,7 +1132,7 @@ fn encode_composed_png(
     let mut canvas = image::RgbaImage::from_pixel(width, height, image::Rgba(background));
     for source in sources {
         let source_path = title_dir.join(&source.path);
-        let decoded = image::open(&source_path)
+        let decoded = crate::page_decode::open_page_image(&source_path)
             .map_err(|err| {
                 PageOpError::Image(format!(
                     "could not decode '{}' while composing {}: {err}",

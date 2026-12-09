@@ -107,6 +107,9 @@ FILE HEADER (crates/ms-widgets/src/lib.rs)
   - `ui_scale` (`seed_ui_scale_from_user_settings`, `ui_scale_percent`, `apply_ui_scale`,
     `apply_ui_scale_to_context`): the process-global interface scale, applied once per egui
     context by every product window and changed live by the settings slider.
+  - `tiled_image` (`TiledImage`, `paint_mapped`, `paint_deformed`, `DeformPatch`, re-exported
+    `egui_large_image` types): any image that may exceed the backend's `max_texture_side`, shown
+    as a grid of textures (affine / deformed paint, partial patch uploads).
 */
 #![warn(clippy::all)]
 
@@ -160,6 +163,10 @@ mod searchable_combo_box;
 mod seed_spin_box;
 mod spellchecked_line;
 mod text_edit_plus;
+// The one owner of "an image larger than one GPU texture": re-exports `egui-large-image` and adds
+// mapped / deformed tile paint, the whole-`ColorImage` `TiledImage` and partial patch uploads.
+// Public module: consumers import everything tiled through `ms_widgets::tiled_image`.
+pub mod tiled_image;
 mod viewport_color_selector;
 mod warning_mark;
 mod wheel_combo_box;

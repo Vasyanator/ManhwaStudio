@@ -183,12 +183,12 @@ impl TypingCreatePanelState {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 let box_size = egui::vec2(ui.available_width(), CREATE_PREVIEW_HEIGHT_PX);
                 let (preview_rect, _) = ui.allocate_exact_size(box_size, egui::Sense::hover());
-                if let Some(texture) = &self.preview_texture {
-                    let image_size = fit_size_to_box(texture.size(), preview_rect.size());
+                if let Some(texture) = &mut self.preview_texture
+                    && let Some(size) = texture.size()
+                {
+                    let image_size = fit_size_to_box(size, preview_rect.size());
                     let image_rect = Rect::from_center_size(preview_rect.center(), image_size);
-                    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                    ui.painter()
-                        .image(texture.id(), image_rect, uv, Color32::WHITE);
+                    texture.image_mut().paint_fitted_clipped(ui.painter(), image_rect, Color32::WHITE);
                 } else {
                     ui.scope_builder(
                         egui::UiBuilder::new().max_rect(preview_rect).layout(

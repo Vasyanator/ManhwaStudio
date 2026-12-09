@@ -26,7 +26,9 @@ and image decode run on an `ms_thread` worker and reach the GUI through an mpsc 
 ## Files and submodules
 - `lib.rs`: crate root — mounts the `ms-i18n` macros and declares the four modules.
 - `characters.rs`: character cards (portrait, aliases, description) over `characters.json`,
-  plus the `load_character_names` / `load_characters_for_notes` readers other crates use.
+  plus the `load_character_names` / `load_characters_for_notes` readers other crates use. The
+  editor's new image (file or clipboard) is loaded by `EditorImageLoader` (one awaited job,
+  per-job channel, detached worker).
 - `terms.rs`: glossary CRUD over `terms.json`, plus the `load_terms_for_notes` reader.
 - `notes.rs`: translation-notes tab with two sub-tabs — the prompt assembled on a worker from
   the `notes_file` template with `{charas}` / `{terms}` filled from characters and terms, and an
@@ -41,7 +43,15 @@ and image decode run on an `ms_thread` worker and reach the GUI through an mpsc 
 
 ## Contracts and invariants
 - No literal user-visible strings: every label goes through `t!` / `tf!` / `tp!`.
-- Image decode and the heavy loads above are worker-driven. Known gap (CLAUDE.md §5): the
+- Image decode and the heavy loads above are worker-driven.
+- No image reaches the GPU as one texture above `max_texture_side`: card thumbnails are
+  192 px; the character editor uploads only a worker-built preview (long side
+  `<= min(2048, max_texture_side)`, sized by `ms_widgets::tiled_image::fit_within`) while the full image is kept for Save (written as before);
+  wiki images are split into `PreparedTiles` on their load worker (side
+  `min(PORTABLE_TILE_SIDE, max_texture_side)`, chosen on the GUI thread) and shown through
+  `ms_widgets::tiled_image::TiledImage` at full resolution. The Load / Paste buttons only
+  request a job; an answer of a superseded or cancelled job (new request, reset, editor closed)
+  is dropped. Known gap (CLAUDE.md §5): the
   characters/terms tabs still load and save their roster on the GUI thread
   (`dev-docs/known_gaps.md`); those saves use `Durability::None` (atomic, no fsync). The notes
   template editor likewise writes `notes_file` on the GUI thread (`save_template`).

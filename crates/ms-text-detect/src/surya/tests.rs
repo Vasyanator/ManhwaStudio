@@ -209,7 +209,7 @@ fn empty_and_flat_heatmaps_yield_no_blocks() {
     let (blocks, mask) = postprocess_heatmap(&heat, [4, 3]).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(blocks, [] as [crate::blocks::DetectRect; 0]);
     assert_eq!(mask, BinaryMask { size: [4, 3], alpha: vec![0; 12] });
-    assert_eq!(postprocess_heatmap(&heat, [10_001, 10_000]), Err(MaskError::TooLarge { width: 10_001, height: 10_000 }));
+    assert_eq!(postprocess_heatmap(&heat, [20_001, 10_000]), Err(MaskError::TooLarge { width: 20_001, height: 10_000 }));
 }
 
 /// Fake Surya model: a quarter-resolution heatmap that is 1 on dark page pixels.

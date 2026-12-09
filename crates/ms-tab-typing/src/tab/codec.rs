@@ -2413,7 +2413,16 @@ pub(super) fn decode_overlay_from_storage_entry(
         .and_then(|name| name.to_str())
         .map(|name| name.to_string())?;
     let image_path = text_images_dir.join(&file_name);
-    let decoded = image::open(&image_path).ok()?.to_rgba8();
+    // A legacy overlay PNG is page-sized at most: decoded under the page limits, dropped (like an
+    // undecodable one) when over them.
+    let decoded = match ms_page_ops::page_decode::open_page_image(&image_path) {
+        Ok(decoded) => decoded.to_rgba8(),
+        Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+            ms_log::runtime_log::log_warn(format!("[typing::codec] overlay {} refused by the page limits: {size}", image_path.display()));
+            return None;
+        }
+        Err(ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => return None,
+    };
     let (w, h) = decoded.dimensions();
     if w == 0 || h == 0 {
         return None;

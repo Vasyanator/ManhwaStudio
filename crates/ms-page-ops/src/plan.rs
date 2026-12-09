@@ -105,6 +105,8 @@ pub(crate) const DELETED_LAYERS_PAGES_FILE: &str = "deleted_layers_pages.json";
 /// Inclusive bounds for `CreateBlank` dimensions, in pixels.
 const BLANK_MIN_SIDE_PX: u32 = 1;
 const BLANK_MAX_SIDE_PX: u32 = 20_000;
+// The blank-page dialog bound is a stricter UI bound inside the page limit, never above it.
+const _: () = assert!(BLANK_MAX_SIDE_PX <= ms_raster::page_limits::MAX_PAGE_SIDE_PX);
 
 // ---------------------------------------------------------------------------
 // Canonical page-keyed file names.
@@ -210,17 +212,18 @@ fn parse_detection_page_idx(name: &str, suffix: &str) -> Option<usize> {
 // source page, `PlacementMap`. No caller re-derives the formula.
 // ---------------------------------------------------------------------------
 
-/// Inclusive bound on either side of a stitched canvas, in pixels. Larger than
-/// `BLANK_MAX_SIDE_PX` on purpose: a stitched ribbon legitimately exceeds the
+/// Inclusive bound on either side of a stitched canvas, in pixels: the page side limit of
+/// `ms_raster::page_limits`, so the engine never writes a page the page decoder refuses.
+/// Larger than `BLANK_MAX_SIDE_PX` on purpose: a stitched ribbon legitimately exceeds the
 /// size a user would ever type into the blank-page dialog.
 ///
 /// Re-exported by `page_ops` so the stitch UI validates against the very value
 /// the engine enforces instead of a copy that can silently drift.
-pub const STITCH_MAX_SIDE_PX: u32 = 40_000;
-/// Inclusive bound on the stitched canvas area, in pixels. Caps the RGBA
-/// staging buffer of the compose step at ~800 MB. Re-exported by `page_ops`
-/// for the stitch UI's own pre-validation.
-pub const STITCH_MAX_TOTAL_PX: u64 = 200_000_000;
+pub const STITCH_MAX_SIDE_PX: u32 = ms_raster::page_limits::MAX_PAGE_SIDE_PX;
+/// Inclusive bound on the stitched canvas area, in pixels: the page area limit of
+/// `ms_raster::page_limits` (~800 MB as the compose step's RGBA staging buffer).
+/// Re-exported by `page_ops` for the stitch UI's own pre-validation.
+pub const STITCH_MAX_TOTAL_PX: u64 = ms_raster::page_limits::MAX_PAGE_PIXELS;
 /// Inclusive upper bound of a placement's uniform scale factor. Re-exported by
 /// `page_ops` for the stitch UI's own pre-validation.
 pub const STITCH_MAX_SCALE: f32 = 16.0;

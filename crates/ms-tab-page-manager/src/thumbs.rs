@@ -1162,9 +1162,17 @@ struct DecodedImageData {
 /// smaller than the bound is UPSCALED to it by the same box/nearest sampler.
 ///
 /// # Errors
-/// Returns the decode error message when the file cannot be opened or decoded.
+/// Returns the decode error message when the file cannot be opened or decoded; a file over the
+/// page limits gives the localized `ms_project::page_too_large_message`.
 fn decode_downscaled(path: &Path, long_side_px: u32) -> Result<DecodedImageData, String> {
-    let img = image::open(path).map_err(|err| err.to_string())?;
+    // The page decoder: a stitched page above `image`'s default 512 MiB budget still thumbnails.
+    let img = ms_page_ops::page_decode::open_page_image(path).map_err(|err| match err {
+        ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+            ms_log::runtime_log::log_warn(format!("[page-manager::thumbs] {} refused by the page limits: {size}", path.display()));
+            ms_project::page_too_large_message(path, size)
+        }
+        other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => other.to_string(),
+    })?;
     let full_size = (img.width(), img.height());
     let scaled = img.thumbnail(long_side_px, long_side_px).to_rgba8();
     let width = usize::try_from(scaled.width()).map_err(|err| err.to_string())?;

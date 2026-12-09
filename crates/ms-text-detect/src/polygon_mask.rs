@@ -261,8 +261,8 @@ mod tests {
 
     #[test]
     fn pixel_limit_is_refused_before_allocation() {
-        let err = rasterize_polygons([10_001, 10_000], &[]).expect_err("oversize mask");
-        assert_eq!(err, MaskError::TooLarge { width: 10_001, height: 10_000 });
+        let err = rasterize_polygons([20_001, 10_000], &[]).expect_err("oversize mask");
+        assert_eq!(err, MaskError::TooLarge { width: 20_001, height: 10_000 });
         let err = rasterize_polygons([u32::MAX, u32::MAX], &[]).expect_err("oversize mask");
         assert_eq!(err, MaskError::TooLarge { width: u32::MAX, height: u32::MAX });
     }

@@ -29,6 +29,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 
 ### Behaviour changes
 
+- **Larger pages** — pages up to 65 535 px per side and 200 megapixels now open everywhere, including text detection and stitching (the stitch height limit rose from 40 000 px); a larger image is refused with a message naming its size and the limit. PSD export writes pages taller than 30 000 px (or very large ones) as `.psb`, refuses a page too large for a Photoshop file, and a WebP save of a page taller than 16 384 px explains the WebP limit; an export where a page failed now reports the failure instead of leaving the page out.
 - **Bubble order belongs to the canvas** — the order switch in the Composition panel now sets a canvas parameter of the title, and titles keep the order they had. Composition presets no longer store the order: selecting a preset leaves it as it is, and the order no longer counts as a difference from the preset.
 - **Model downloads continue across screens** — a download started anywhere keeps running when you switch between the launcher and the studio, and any screen can show or cancel it. One model job runs at a time.
 - **FLUX.1 Fill, watermark removal and MangaOCR (PyTorch) download explicitly** — these models no longer download by themselves on the first run: their panels have the same download block as FLUX.2 and SDXL, and a run with missing files tells you which button to press. Files already on disk are recognized without downloading them again.
@@ -45,6 +46,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 
 ### Fixes
 
+- **Crash on very tall pages** — opening the Typing tab on a page with a large PS-editor layer (taller than about 16 000 px on most graphics cards) crashed the program, again after every «Restore». Layers, imported images, masks, previews and the cleaning, recognition and PSD-import editors now show such images in pieces, so long webtoon pages no longer crash anywhere; on weaker graphics cards the limit was even lower.
 - **PaddleOCR-VL did not start** — on a Python environment set up by the installer, every PaddleOCR-VL model failed with «Cannot instantiate this tokenizer from a slow version». The installer now adds the missing packages, including to an existing environment when it checks it.
 - **Painted layers could stay unsaved** — after painting on one image layer of a page and then changing the effects of another, the painted layer could be treated as saved and keep its old pixels on disk. Its changes are now saved.
 - **Undo of bubble text edits** — after undoing the first edit of a bubble its card kept showing the new text, and the next save could write it back. Undo now restores the card too; the same applies to paste and to machine translation results.
@@ -121,6 +123,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 
 ### Изменения поведения
 
+- **Страницы большего размера** — страницы до 65 535 px по стороне и 200 мегапикселей теперь открываются везде, включая детектор текста и склейку (предел высоты склейки поднят с 40 000 px); изображение больше отклоняется с сообщением, где указаны его размер и предел. Экспорт PSD сохраняет страницы выше 30 000 px (или очень большие) в `.psb`, отказывает для страницы, слишком большой для файла Photoshop, а сохранение в WebP страницы выше 16 384 px объясняет предел WebP; экспорт, в котором не удалась страница, теперь сообщает об ошибке, а не пропускает её.
 - **Порядок пузырей стал параметром холста** — переключатель порядка на панели компоновки теперь меняет параметр холста тайтла, а тайтлы сохраняют свой порядок. Пресеты компоновки больше не хранят порядок: выбор пресета его не меняет, и порядок не считается отличием от пресета.
 - **Скачивание моделей переживает смену экрана** — начатая загрузка продолжается при переходе между лаунчером и студией, показать или отменить её можно с любого экрана. Одновременно выполняется одна задача над моделями.
 - **FLUX.1 Fill, удаление водяных знаков и MangaOCR (PyTorch) скачиваются явно** — эти модели больше не загружаются сами при первом запуске: в их панелях появился тот же блок скачивания, что у FLUX.2 и SDXL, а запуск без файлов подскажет, какую кнопку нажать. Уже лежащие на диске файлы распознаются без повторной загрузки.
@@ -137,6 +140,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 
 ### Исправления
 
+- **Вылет на очень длинных страницах** — открытие вкладки «Текст» на странице с большим слоем из PS-редактора (выше примерно 16 000 px на большинстве видеокарт) роняло программу, и снова после каждого «Восстановить». Слои, импортированные картинки, маски, превью и редакторы клина, распознавания и импорта PSD теперь показывают такие изображения частями, так что длинные страницы вебтунов больше нигде не роняют программу; на слабых видеокартах предел был ещё ниже.
 - **PaddleOCR-VL не запускался** — в Python-окружении, установленном программой, все модели PaddleOCR-VL падали с ошибкой «Cannot instantiate this tokenizer from a slow version». Теперь установщик ставит недостающие пакеты, в том числе в уже установленное окружение при его проверке.
 - **Дорисованные слои могли не сохраниться** — если на странице дорисовать один растровый слой, а затем изменить эффекты другого, дорисованный слой мог считаться сохранённым, и на диске оставались старые пиксели. Теперь его изменения сохраняются.
 - **Отмена правок текста пузыря** — после отмены первой правки карточка пузыря продолжала показывать новый текст, а следующее сохранение могло вернуть его обратно. Теперь отмена восстанавливает и карточку; то же относится к вставке и результатам машинного перевода.

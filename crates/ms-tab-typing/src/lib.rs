@@ -51,6 +51,7 @@ mod custom_fonts;
 // The shared hybrid-font editor widget; reached from outside the crate only through
 // `font_admin` (re-exports), from the typing dock directly.
 mod hybrid_editor;
+mod gpu_tiles;
 // The ONLY sanctioned entry point for non-typing code into font administration
 // (loaders, imported-fonts store, display-name overrides, the `FontEntry` type). The
 // settings font-settings UI (`src/tabs/settings/typesetting/`) imports this and nothing
@@ -59,6 +60,8 @@ pub mod font_admin;
 mod mask;
 mod panel;
 mod psd_export;
+// The one owner of the PSD / PSB / refuse decision of the PSD export (pure numbers).
+mod psd_size;
 // Pure page-re-pagination engine: stitches composed export pages into same-width ribbons
 // and re-slices them into pages of a chosen aspect ratio / fixed height. GUI-free, no I/O.
 mod export_repaginate;

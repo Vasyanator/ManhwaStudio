@@ -9,7 +9,7 @@ plus the small helpers it relies on for repaint gating, pixel snapping, and
 on-screen visibility clamping.
 
 The fill pass draws a text on a «Векторный» transformation layer from its current page-vector
-product (`surface_vector_draw`, `transform_layer/vector.rs`) instead of its raster mesh.
+product (`paint_surface_vector`, `transform_layer/vector.rs`) instead of its raster mesh.
 
 A layer NEVER changes page by being dragged: a drag clamps at the page's overlay
 bound (`clamp_page_point`) and the layer keeps its `page_idx`.
@@ -330,7 +330,6 @@ impl TypingTextOverlayLayer {
             mesh_cols: usize,
             mesh_rows: usize,
             occluder_quads: Vec<[Pos2; 4]>,
-            texture: egui::TextureHandle,
             render_width_px: Option<u32>,
         }
 
@@ -400,7 +399,6 @@ impl TypingTextOverlayLayer {
                 selection_mesh_scene,
                 mesh_cols: geometry.mesh_cols,
                 mesh_rows: geometry.mesh_rows,
-                texture: overlay.texture.as_ref().expect("checked above").clone(),
                 render_width_px,
             });
         }
@@ -1536,22 +1534,12 @@ impl TypingTextOverlayLayer {
                     // A text on a «Векторный» transformation layer with a current page render: its
                     // product at its page rectangle instead of the raster warp (which stays the
                     // preview during edits and the fallback of a refused render).
-                    if let Some((texture_id, [top_left, bottom_right])) = self.surface_vector_draw(entry.idx) {
-                        // Unclamped: the product may reach off the page (the painter clips it).
-                        let scene = |p: [f32; 2]| Pos2::new(view.image_rect.left() + p[0] * view.zoom, view.image_rect.top() + p[1] * view.zoom);
-                        let (a, b) = (scene(top_left), scene(bottom_right));
-                        let rect_scene = [a, Pos2::new(b.x, a.y), Pos2::new(a.x, b.y), b];
-                        draw_textured_deform_mesh(&painter, texture_id, &rect_scene, 2, 2, composite_step_tint(step.opacity));
+                    if self.paint_surface_vector(entry.idx, &painter, view, composite_step_tint(step.opacity)) {
                         continue;
                     }
-                    draw_textured_deform_mesh(
-                        &painter,
-                        entry.texture.id(),
-                        &entry.mesh_scene,
-                        entry.mesh_cols,
-                        entry.mesh_rows,
-                        composite_step_tint(step.opacity),
-                    );
+                    if let Some(tiles) = self.overlays.get_mut(entry.idx).and_then(|overlay| overlay.texture.as_mut()) {
+                        tiles.paint_scene_mesh(&painter, &entry.mesh_scene, entry.mesh_cols, entry.mesh_rows, composite_step_tint(step.opacity));
+                    }
                 }
             }
         }

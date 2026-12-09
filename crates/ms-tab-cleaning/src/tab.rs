@@ -15,7 +15,8 @@ FILE HEADER (tabs/cleaning/tab.rs)
   - `quick_text_mask_panel_open`: видимость вкладки дока «Быстрый клин найденного текста».
     Единственный источник истины: он же гейтит оверлей текстовой маски на холсте.
   - `text_mask_textures`: tile-кэш текстовой маски для оверлея в cleaning-canvas with LRU metadata
-    for memory-pressure eviction.
+    for memory-pressure eviction; each page is a `ms_widgets::tiled_image::TiledImage` (tile side
+    capped at the backend's `max_texture_side`), never a private tiler.
   - `text_mask_load_*`: асинхронная подзагрузка масок из `text_detection`, если в shared-модели ещё нет данных.
 - `quick_clean_*`: состояние быстрого клина по маске текста (UI-параметры, фоновые job-события, прогресс).
 - `overlays_model`: shared clean-overlay model; committed edits land there and use its diff-based undo/redo history.
@@ -95,6 +96,7 @@ use ms_widgets::panel_dock::{
     DockArea, DockEdge, DockLayout, HostId, PanelAnchor, PanelDock, PanelDockState, PanelId,
     PanelNode, TabId,
 };
+use ms_widgets::tiled_image::{EDIT_TILE_SIDE, PxRect, TileContent, TileGrid, TiledImage, UploadBudget};
 use ms_widgets::{AiButton, AiCaps, AiRequirement, WheelComboBox, WheelSlider};
 use eframe::egui;
 use egui::{Color32, Pos2, Rect, Vec2};
@@ -105,7 +107,6 @@ use std::sync::{Arc, Mutex};
 use ms_thread as thread;
 
 const STROKE_OVERLAY_UPLOAD_MIN_INTERVAL_S: f64 = 1.0 / 30.0;
-const TEXT_MASK_TILE_SIDE: usize = 1024;
 const TEXT_MASK_VISUAL_ALPHA_MAX: u8 = 96;
 
 // Dock tabs of the «Клининг» program tab. Every id is a stable, non-localised
@@ -696,22 +697,26 @@ fn cleaning_quick_clean_tab_size_bounds(ctx: &egui::Context, style: &egui::Style
     )
 }
 
-#[derive(Clone)]
-struct TextMaskTextureTile {
-    texture: egui::TextureHandle,
-    origin_px: [usize; 2],
-    size_px: [usize; 2],
+/// One page's text-mask overlay on the GPU: a reconstructable display cache of the mask, tiled
+/// by the one owner of images larger than a texture (`ms_widgets::tiled_image`).
+struct TextMaskTexturePage {
+    /// Mask size `[width, height]` the tiles were built for; another size starts a new page.
+    size: [usize; 2],
+    /// The tiles. Their sampling follows the active pixel-inspection mode (switched in place,
+    /// so the mask matches the source / overlay sampling).
+    image: TiledImage,
+    last_used_frame: u64,
 }
 
-#[derive(Clone)]
-struct TextMaskTexturePage {
-    size: [usize; 2],
-    tiles: Vec<TextMaskTextureTile>,
-    last_used_frame: u64,
-    // Sampling mode the tiles were uploaded with. When the active pixel
-    // inspection mode flips, the page is rebuilt so the mask matches the
-    // source/overlay sampling instead of staying fixed at one filter.
-    texture_options: egui::TextureOptions,
+impl TextMaskTexturePage {
+    /// An empty page for a mask of `size` (no GPU work until the first draw).
+    fn new(page_idx: usize, size: [usize; 2], texture_options: egui::TextureOptions) -> Self {
+        Self {
+            size,
+            image: TiledImage::new(format!("cleaning-text-mask-{page_idx}"), texture_options, EDIT_TILE_SIDE),
+            last_used_frame: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2764,6 +2769,9 @@ struct TextMaskOverlayDrawParams<'a> {
     texture_options: egui::TextureOptions,
 }
 
+/// Draws page `page_idx`'s text mask over `page_rect`, building or refreshing its cached tiles in
+/// `textures` first. Draws nothing for an empty mask, a zero size, or a `mask_alpha` whose length
+/// is not `width * height`; a grid that cannot be built is logged once and the page stays blank.
 fn draw_text_mask_overlay_on_page(params: TextMaskOverlayDrawParams<'_>) {
     let TextMaskOverlayDrawParams {
         textures,
@@ -2789,125 +2797,36 @@ fn draw_text_mask_overlay_on_page(params: TextMaskOverlayDrawParams<'_>) {
         return;
     }
 
-    // Rebuild when size changes or when the active sampling mode flips, so the
-    // mask matches source/overlay sampling (mirror of the overlay runtime).
-    let needs_rebuild = textures
-        .get(&page_idx)
-        .map(|page| page.size != [mask_w, mask_h] || page.texture_options != texture_options)
-        .unwrap_or(true);
-    if needs_rebuild {
-        let page_tex = build_text_mask_texture_page(
-            ctx,
-            page_idx,
-            [mask_w, mask_h],
-            mask_alpha,
-            texture_options,
-        );
-        textures.insert(page_idx, page_tex);
+    // A new mask size starts a fresh tile set; a sampling switch (pixel inspection) re-uploads
+    // the tiles in place, so the mask matches the source / overlay sampling.
+    let size = [mask_w, mask_h];
+    if textures.get(&page_idx).is_none_or(|page| page.size != size) {
+        textures.insert(page_idx, TextMaskTexturePage::new(page_idx, size, texture_options));
     }
-
     let Some(page_tex) = textures.get_mut(&page_idx) else {
         return;
     };
     page_tex.last_used_frame = current_frame;
-    let src_w = page_tex.size[0] as f32;
-    let src_h = page_tex.size[1] as f32;
-    if src_w <= 0.0 || src_h <= 0.0 {
+    page_tex.image.set_options(texture_options);
+    // Every tile is built and uploaded on the first draw (unlimited budget), as the overlay always
+    // did; later draws upload nothing until the size, the sampling or the model revision changes.
+    let mut source = |_: &TileGrid, _: usize, rect: PxRect| {
+        TileContent::Image(Arc::new(build_text_mask_tile_image(size, mask_alpha, rect.x, rect.y, rect.width, rect.height)))
+    };
+    // A grid error is logged once by the owner and latched for this geometry: the page draws
+    // nothing until the mask size changes or the cache is cleared.
+    let what = || format!("cleaning: the text mask overlay of page {page_idx}");
+    if page_tex.image.sync_with_logged(ctx, size, &mut source, &mut UploadBudget::unlimited(), what).is_none() {
         return;
     }
-    // Viewport cull: the painter is already clipped to the visible page region,
-    // so skip tiles whose destination rect falls outside it. `intersects`
-    // keeps partially-visible edge tiles.
-    let viewport_rect = painter.clip_rect();
-    for tile in &page_tex.tiles {
-        let ox = tile.origin_px[0] as f32;
-        let oy = tile.origin_px[1] as f32;
-        let tw = tile.size_px[0] as f32;
-        let th = tile.size_px[1] as f32;
-        if tw <= 0.0 || th <= 0.0 {
-            continue;
-        }
-        let dst = Rect::from_min_size(
-            egui::pos2(
-                page_rect.left() + page_rect.width() * (ox / src_w),
-                page_rect.top() + page_rect.height() * (oy / src_h),
-            ),
-            egui::vec2(
-                page_rect.width() * (tw / src_w),
-                page_rect.height() * (th / src_h),
-            ),
-        );
-        if !dst.intersects(viewport_rect) {
-            continue;
-        }
-        painter.image(
-            tile.texture.id(),
-            dst,
-            Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    }
+    // Viewport cull: the painter is already clipped to the visible page region, so tiles whose
+    // destination rect misses it are skipped (partially visible edge tiles are kept).
+    page_tex.image.paint_fitted_clipped(painter, page_rect, Color32::WHITE);
 }
 
-fn build_text_mask_texture_page(
-    ctx: &egui::Context,
-    page_idx: usize,
-    size: [usize; 2],
-    alpha: &[u8],
-    texture_options: egui::TextureOptions,
-) -> TextMaskTexturePage {
-    let w = size[0];
-    let h = size[1];
-    if w == 0 || h == 0 {
-        return TextMaskTexturePage {
-            size,
-            tiles: Vec::new(),
-            last_used_frame: 0,
-            texture_options,
-        };
-    }
-
-    let mut tiles = Vec::new();
-    let mut y = 0usize;
-    while y < h {
-        let mut x = 0usize;
-        while x < w {
-            let tw = (w - x).min(TEXT_MASK_TILE_SIDE);
-            let th = (h - y).min(TEXT_MASK_TILE_SIDE);
-            let tile_img = build_text_mask_tile_image(size, alpha, x, y, tw, th);
-            let texture = ctx.load_texture(
-                format!("cleaning-text-mask-{page_idx}-{x}-{y}"),
-                tile_img,
-                texture_options,
-            );
-            tiles.push(TextMaskTextureTile {
-                texture,
-                origin_px: [x, y],
-                size_px: [tw, th],
-            });
-            x += TEXT_MASK_TILE_SIDE;
-        }
-        y += TEXT_MASK_TILE_SIDE;
-    }
-    TextMaskTexturePage {
-        size,
-        tiles,
-        last_used_frame: 0,
-        texture_options,
-    }
-}
-
+/// GPU bytes of `page_tex`'s resident tiles (RGBA, 4 bytes per pixel).
 fn text_mask_texture_page_estimated_bytes(page_tex: &TextMaskTexturePage) -> u64 {
-    let bytes = page_tex
-        .tiles
-        .iter()
-        .map(|tile| {
-            tile.size_px[0]
-                .saturating_mul(tile.size_px[1])
-                .saturating_mul(4)
-        })
-        .fold(0usize, usize::saturating_add);
-    u64::try_from(bytes).unwrap_or(u64::MAX)
+    u64::try_from(page_tex.image.resident_bytes()).unwrap_or(u64::MAX)
 }
 
 fn build_text_mask_tile_image(
@@ -3650,3 +3569,202 @@ mod tests {
 }
 
 
+
+/// Characterization of the text-mask overlay's tiled upload and paint, written against the
+/// private 1024-px tiler before it moved onto `ms_widgets::tiled_image` and kept unchanged.
+/// Uploads are observed as texture deltas, draws as the frame's textured meshes, both on a
+/// windowless `egui::Context`.
+#[cfg(test)]
+mod text_mask_overlay_tests {
+    use super::{
+        TEXT_MASK_VISUAL_ALPHA_MAX, TextMaskOverlayDrawParams, build_text_mask_tile_image, draw_text_mask_overlay_on_page,
+        text_mask_texture_page_estimated_bytes,
+    };
+    use egui::{Color32, Pos2, Rect};
+    use std::collections::HashMap;
+
+    const PROBE_SCREEN: Rect = Rect { min: Pos2::ZERO, max: Pos2 { x: 2000.0, y: 2000.0 } };
+
+    /// One uploaded image: whole-texture size, nearest sampling, FNV-1a hash of its pixels.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct UploadProbe {
+        size: [usize; 2],
+        nearest: bool,
+        pixels: u64,
+    }
+
+    /// One textured quad of a frame: its texture, screen rect and uv rect as bits, and tint.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct DrawProbe {
+        texture: egui::TextureId,
+        rect: [u32; 4],
+        uv: [u32; 4],
+        tint: Color32,
+    }
+
+    fn pixels_hash(image: &egui::ColorImage) -> u64 {
+        image.pixels.iter().flat_map(|px| px.to_array()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    fn rect_bits(rect: Rect) -> [u32; 4] {
+        [rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits()]
+    }
+
+    /// Runs one frame (backend limit 2048) and returns its whole-texture uploads (font atlas
+    /// excluded, sorted by id) and its textured meshes in paint order. Deltas are discarded.
+    fn probe_frame(ctx: &egui::Context, mut run: impl FnMut(&mut egui::Ui)) -> (Vec<(egui::TextureId, UploadProbe)>, Vec<DrawProbe>) {
+        let input = egui::RawInput { screen_rect: Some(PROBE_SCREEN), max_texture_side: Some(2048), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| run(ui));
+        let mut uploads: Vec<_> = output
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(id, _)| **id != egui::TextureId::default())
+            .flat_map(|(id, deltas)| {
+                deltas.iter().map(move |delta| {
+                    assert!(delta.pos.is_none(), "the mask overlay uploads whole tiles only");
+                    let egui::ImageData::Color(image) = &delta.image;
+                    (*id, UploadProbe { size: image.size, nearest: delta.options == egui::TextureOptions::NEAREST, pixels: pixels_hash(image) })
+                })
+            })
+            .collect();
+        uploads.sort_by_key(|(id, _)| *id);
+        output.textures_delta.clear();
+        let draws = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    let positions: Vec<Pos2> = mesh.vertices.iter().map(|v| v.pos).collect();
+                    let uvs: Vec<Pos2> = mesh.vertices.iter().map(|v| v.uv).collect();
+                    let tint = mesh.vertices.first().map_or(Color32::TRANSPARENT, |v| v.color);
+                    Some(DrawProbe { texture: mesh.texture_id, rect: rect_bits(Rect::from_points(&positions)), uv: rect_bits(Rect::from_points(&uvs)), tint })
+                }
+                _ => None,
+            })
+            .collect();
+        (uploads, draws)
+    }
+
+    /// A deterministic, non-uniform 0..=255 alpha mask.
+    fn probe_mask(size: [usize; 2]) -> Vec<u8> {
+        (0..size[0] * size[1]).map(|index| u8::try_from((index % size[0] + 3 * (index / size[0])) % 256).unwrap_or(u8::MAX)).collect()
+    }
+
+    /// The 1500x1100 mask's four 1024-px tiles, row-major, as `(x, y, w, h)`.
+    const PROBE_TILES: [(usize, usize, usize, usize); 4] = [(0, 0, 1024, 1024), (1024, 0, 476, 1024), (0, 1024, 1024, 76), (1024, 1024, 476, 76)];
+
+    fn expected_tile(size: [usize; 2], mask: &[u8], tile: (usize, usize, usize, usize), nearest: bool) -> UploadProbe {
+        let image = build_text_mask_tile_image(size, mask, tile.0, tile.1, tile.2, tile.3);
+        UploadProbe { size: [tile.2, tile.3], nearest, pixels: pixels_hash(&image) }
+    }
+
+    /// Verbatim oracle of the old overlay loop's destination rect of a tile (its `as f32` casts
+    /// are exact here: every value is below 2^24).
+    fn expected_tile_rect(page_rect: Rect, size: [usize; 2], tile: (usize, usize, usize, usize)) -> [u32; 4] {
+        let (src_w, src_h) = (size[0] as f32, size[1] as f32);
+        let (ox, oy, tw, th) = (tile.0 as f32, tile.1 as f32, tile.2 as f32, tile.3 as f32);
+        rect_bits(Rect::from_min_size(
+            egui::pos2(page_rect.left() + page_rect.width() * (ox / src_w), page_rect.top() + page_rect.height() * (oy / src_h)),
+            egui::vec2(page_rect.width() * (tw / src_w), page_rect.height() * (th / src_h)),
+        ))
+    }
+
+    /// Draws page 0's mask overlay once with the painter clipped to `clip`.
+    fn draw(
+        textures: &mut HashMap<usize, super::TextMaskTexturePage>,
+        ui: &mut egui::Ui,
+        clip: Rect,
+        page_rect: Rect,
+        size: [usize; 2],
+        mask: &[u8],
+        texture_options: egui::TextureOptions,
+    ) {
+        let ctx = ui.ctx().clone();
+        let painter = ui.painter().with_clip_rect(clip);
+        let mask_size = size.map(|side| u32::try_from(side).unwrap_or(u32::MAX));
+        draw_text_mask_overlay_on_page(TextMaskOverlayDrawParams {
+            textures,
+            ctx: &ctx,
+            painter: &painter,
+            page_idx: 0,
+            page_rect,
+            mask_size,
+            mask_alpha: mask,
+            current_frame: ctx.cumulative_frame_nr(),
+            texture_options,
+        });
+    }
+
+    /// The first draw uploads every tile once (tinted alpha, premultiplied), paints each one
+    /// row-major over its share of the page rect, and reports the page's full RGBA bytes; a
+    /// second draw uploads nothing.
+    #[test]
+    fn the_mask_overlay_uploads_every_tile_once_and_paints_fitted_rects() {
+        assert_eq!(TEXT_MASK_VISUAL_ALPHA_MAX, 96, "the oracle tiles are built with the overlay's own tint");
+        let ctx = egui::Context::default();
+        let mut textures = HashMap::new();
+        let size = [1500, 1100];
+        let mask = probe_mask(size);
+        let page_rect = Rect::from_min_size(Pos2::new(5.0, 7.0), egui::vec2(750.0, 550.0));
+        let linear = egui::TextureOptions::LINEAR;
+        let (uploads, draws) = probe_frame(&ctx, |ui| draw(&mut textures, ui, PROBE_SCREEN, page_rect, size, &mask, linear));
+        let mut contents: Vec<UploadProbe> = uploads.iter().map(|(_, probe)| *probe).collect();
+        contents.sort();
+        let mut expected: Vec<UploadProbe> = PROBE_TILES.iter().map(|&tile| expected_tile(size, &mask, tile, false)).collect();
+        expected.sort();
+        assert_eq!(contents, expected, "every tile uploaded once with its own pixels");
+        let by_id: HashMap<egui::TextureId, UploadProbe> = uploads.into_iter().collect();
+        assert_eq!(draws.len(), 4);
+        for (draw, &tile) in draws.iter().zip(&PROBE_TILES) {
+            assert_eq!(by_id.get(&draw.texture), Some(&expected_tile(size, &mask, tile, false)), "row-major draw order");
+            assert_eq!(draw.rect, expected_tile_rect(page_rect, size, tile));
+            assert_eq!(draw.uv, rect_bits(Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
+            assert_eq!(draw.tint, Color32::WHITE);
+        }
+        let page = textures.get(&0).expect("the drawn page is cached");
+        assert_eq!(text_mask_texture_page_estimated_bytes(page), 1500 * 1100 * 4);
+
+        let (again, redraws) = probe_frame(&ctx, |ui| draw(&mut textures, ui, PROBE_SCREEN, page_rect, size, &mask, linear));
+        assert!(again.is_empty(), "nothing is re-uploaded without a change");
+        assert_eq!(redraws, draws);
+    }
+
+    /// Tiles outside the painter's clip rect are not drawn; a sampling switch re-uploads every
+    /// tile with the new options; a size change rebuilds the page at the new size.
+    #[test]
+    fn the_mask_overlay_culls_rebuilds_on_sampling_and_size() {
+        let ctx = egui::Context::default();
+        let mut textures = HashMap::new();
+        let size = [1500, 1100];
+        let mask = probe_mask(size);
+        let page_rect = Rect::from_min_size(Pos2::new(5.0, 7.0), egui::vec2(750.0, 550.0));
+        let (_, _) = probe_frame(&ctx, |ui| draw(&mut textures, ui, PROBE_SCREEN, page_rect, size, &mask, egui::TextureOptions::LINEAR));
+
+        let top_left = Rect::from_min_max(Pos2::new(5.0, 7.0), Pos2::new(100.0, 100.0));
+        let (none, culled) = probe_frame(&ctx, |ui| draw(&mut textures, ui, top_left, page_rect, size, &mask, egui::TextureOptions::LINEAR));
+        assert!(none.is_empty());
+        assert_eq!(culled.len(), 1, "only the tile under the clip rect is drawn");
+        assert_eq!(culled[0].rect, expected_tile_rect(page_rect, size, PROBE_TILES[0]));
+
+        let (nearest, draws) = probe_frame(&ctx, |ui| draw(&mut textures, ui, PROBE_SCREEN, page_rect, size, &mask, egui::TextureOptions::NEAREST));
+        let mut contents: Vec<UploadProbe> = nearest.iter().map(|(_, probe)| *probe).collect();
+        contents.sort();
+        let mut expected: Vec<UploadProbe> = PROBE_TILES.iter().map(|&tile| expected_tile(size, &mask, tile, true)).collect();
+        expected.sort();
+        assert_eq!(contents, expected, "a sampling switch re-uploads every tile with the new options");
+        let by_id: HashMap<egui::TextureId, UploadProbe> = nearest.into_iter().collect();
+        assert!(draws.iter().all(|draw| by_id.contains_key(&draw.texture)), "the draw uses the re-uploaded tiles");
+
+        let small = [800, 600];
+        let small_mask = probe_mask(small);
+        let (rebuilt, draws) = probe_frame(&ctx, |ui| draw(&mut textures, ui, PROBE_SCREEN, page_rect, small, &small_mask, egui::TextureOptions::LINEAR));
+        assert_eq!(rebuilt.iter().map(|(_, probe)| *probe).collect::<Vec<_>>(), vec![expected_tile(small, &small_mask, (0, 0, 800, 600), false)]);
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].rect, rect_bits(page_rect));
+        let page = textures.get(&0).expect("the drawn page is cached");
+        assert_eq!(text_mask_texture_page_estimated_bytes(page), 800 * 600 * 4);
+    }
+}

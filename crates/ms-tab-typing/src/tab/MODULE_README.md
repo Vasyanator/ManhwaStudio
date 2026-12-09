@@ -42,7 +42,7 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
 - `panels.rs`: dock tab bodies (deformation, layers list, layout editor) and the editor lifecycle.
 - `create_upload.rs`: create rectangle, on-canvas text editor, status toasts, texture uploads.
 - `doc_layers.rs`: `LayerDoc` sync, band-Z, composite items shared by canvas and export, the
-  whole-chapter page preloader.
+  whole-chapter page preloader, the raster layers' draw (GPU tiles: `crate::gpu_tiles`).
 - `page_residency.rs`: one page's layer load, split into a disk half and a GUI-thread apply half.
 - `render_jobs.rs`: GUI-side job bookkeeping (create / edit / raster effects / shape variants,
   loader and migration workers); `render_store.rs`: their worker-side render bodies.
@@ -58,12 +58,14 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
   switch, the outline clip on canvas and in export, and the «Векторный» kind (`vector.rs`: bound
   texts drawn as derived page-vector renders by the canvas and every export).
 - `codec.rs`: overlay JSON <-> typed render params, legacy normalizers, schema-1 -> 2 upgrade.
-- `export.rs`: export routes (one-to-one / collecting), page flatten, export job polling.
+- `export.rs`: export routes (one-to-one / collecting), page flatten, export job polling; a
+  panicked or missing worker result fails the run; PSD pages chosen as PSB are written as `.psb`.
 - `flatten_to_file.rs` (native only): flatten ONE page to a file for image-set Save / Save As.
 - `autotype.rs`: auto-typing (bubble detection -> alignment) and its debug overlay.
 - `helpers.rs`: selection-to-page resolution, seed text, overlay runtime builders, legacy file IO.
 - `geometry.rs` / `mesh_geometry.rs`: pure coordinate, hit-test and deform-mesh math (no state).
-- `tests.rs`, `composite_characterization_tests.rs`: unit and characterization tests (test-only).
+- `tests.rs`, `composite_characterization_tests.rs`, `raster_tiles_tests.rs` (raster layer tiled draw):
+  unit and characterization tests (test-only).
 
 ## Contracts and invariants
 - Where each contract lives: dock, repaint, export gate, per-frame order -> `../tab.rs` header;
@@ -100,7 +102,7 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
 - Whether a bound text draws as page vectors or through its raster mesh: ONLY
   `transform_layer::vector` (`vector_route` + the render's fallback); the canvas fill pass
   (`draw_page.rs`), the PNG / PDF flatten (`export.rs`) and the PSD (`crate::psd_export`) ask it
-  through `surface_vector_draw` / `TypingExportOverlaySnapshot::surface_vector`.
+  through `paint_surface_vector` / `TypingExportOverlaySnapshot::surface_vector`.
 - When an edit is written to disk: `persist.rs` (policy: `../MODULE_README.md`, "Deferred text writes").
 - A new layer edit: record it through `undo.rs` right after it reached the doc (an unrecorded edit
   of a recorded kind breaks the shared history; rules in the `undo.rs` header).

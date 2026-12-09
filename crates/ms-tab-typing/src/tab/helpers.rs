@@ -504,14 +504,24 @@ pub(super) fn save_drawn_lines_layout_image_if_needed(
     Ok(Some(layout_path))
 }
 
+/// Decodes the image file at `path` (a picture placed as a layer, up to page size) into straight
+/// RGBA8 bytes with its width and height, under the page limits of `ms_page_ops::page_decode`.
+///
+/// # Errors
+/// `ms_project::page_too_large_message` for a file over the page limits (logged);
+/// `typing.errors.open_file_error` when it cannot be opened or decoded.
 pub(super) fn read_image_rgba_from_file(path: &Path) -> Result<(Vec<u8>, usize, usize), String> {
-    let img = image::open(path)
-        .map_err(|err| {
-            tf!(
+    let img = ms_page_ops::page_decode::open_page_image(path)
+        .map_err(|err| match err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[typing] image file {} refused by the page limits: {size}", path.display()));
+                ms_project::page_too_large_message(path, size)
+            }
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => tf!(
                 "typing.errors.open_file_error",
                 path = path.display(),
-                err = err
-            )
+                err = other
+            ),
         })?
         .to_rgba8();
     let width = img.width() as usize;

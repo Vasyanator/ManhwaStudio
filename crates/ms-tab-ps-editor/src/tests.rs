@@ -3828,3 +3828,66 @@ fn the_cut_clear_of_an_unmeshed_layer_keeps_the_affine_rule() {
     stack.layer_mut(id).expect("raster resident").deform = Some(DeformRec { cols: 1, rows: 2, points_px: vec![[0.0, 0.0], [0.0, 4.0]] });
     assert!(cut_clear_pixels(stack.layer(id).expect("raster resident"), all, |_, _| true).is_none(), "invalid mesh");
 }
+
+/// Resident tiles of every stack layer, in stack order, counted as the meshes its cache draws.
+fn resident_layer_tiles(ps: &mut PsEditorTabState, ctx: &egui::Context) -> Vec<usize> {
+    let view = viewport::ViewTransform {
+        viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0)),
+        zoom: 1.0,
+        center_world: Vec2::ZERO,
+    };
+    let ids: Vec<LayerId> = ps.stack.as_ref().map(|stack| stack.layers().iter().map(|layer| layer.id).collect()).unwrap_or_default();
+    ids.into_iter()
+        .map(|id| {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                if let (Some(stack), Some(cache)) = (ps.stack.as_ref(), ps.render_cache.get_mut(&id))
+                    && let Some(layer) = stack.layer(id)
+                {
+                    cache.draw(ui.painter(), &view, 1.0, layer);
+                }
+            });
+            let meshes = output.shapes.iter().filter(|clipped| matches!(clipped.shape, egui::Shape::Mesh(_))).count();
+            output.drop_without_applying_deltas();
+            meshes
+        })
+        .collect()
+}
+
+/// Characterization: ONE per-frame tile budget (`TILE_UPLOAD_BUDGET_PER_FRAME`) is shared by every
+/// layer in stack order, so a tall page's first upload spreads over frames.
+#[test]
+fn upload_layers_shares_one_tile_budget_across_layers_in_stack_order() {
+    // 3x2 tiles per base layer at the 1024 side: 12 tiles, 8 per frame.
+    let page = [2100, 1100];
+    let mut ps = PsEditorTabState {
+        stack: Some(LayerStack::new(0, page, filled(page, Color32::WHITE), filled(page, Color32::TRANSPARENT))),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    ps.sync_render_cache();
+    ps.upload_layers(&ctx);
+    assert_eq!(resident_layer_tiles(&mut ps, &ctx), vec![6, 2]);
+    ps.upload_layers(&ctx);
+    assert_eq!(resident_layer_tiles(&mut ps, &ctx), vec![6, 6]);
+}
+
+/// A layer whose image was resized loses its old-size tiles in `sync_render_cache` itself, even
+/// on a frame whose upload budget never reaches it.
+#[test]
+fn sync_render_cache_frees_the_tiles_of_a_resized_layer() {
+    let page = [1500, 1300];
+    let mut ps = PsEditorTabState {
+        stack: Some(LayerStack::new(0, page, filled(page, Color32::WHITE), filled(page, Color32::TRANSPARENT))),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    ps.sync_render_cache();
+    ps.upload_layers(&ctx);
+    assert_eq!(resident_layer_tiles(&mut ps, &ctx), vec![4, 4]);
+    let clean_id = ps.stack.as_ref().and_then(|stack| stack.layers().get(1)).map(|layer| layer.id).expect("clean base layer");
+    if let Some(layer) = ps.stack.as_mut().and_then(|stack| stack.layer_mut(clean_id)) {
+        layer.image = filled([10, 10], Color32::TRANSPARENT);
+    }
+    ps.sync_render_cache();
+    assert_eq!(resident_layer_tiles(&mut ps, &ctx), vec![4, 0], "no old-size tile draws through the resized layer");
+}

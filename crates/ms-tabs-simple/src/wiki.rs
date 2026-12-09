@@ -25,7 +25,13 @@ Main structs:
 Background work (GUI-safe):
 - wiki scan (`spawn_scan_thread`) runs in a worker thread.
 - markdown read+parse (`spawn_document_load_thread`) runs in a worker thread.
-- image decode (`spawn_image_load_thread`) runs in worker threads per unique image.
+- image decode (`spawn_image_load_thread`) runs in worker threads per unique image; the
+  same worker splits the decoded image into `PreparedTiles` (side chosen on the GUI thread:
+  `min(PORTABLE_TILE_SIDE, max_texture_side)`), so no texture side can exceed the backend
+  limit. The GUI thread only uploads the prepared tiles once (`TiledImage::sync_prepared`)
+  and paints them fitted (`paint_fitted_clipped`) at full resolution. The upload stays the plain
+  `sync_prepared`, not the logged family: one attempt per loaded file, and its failure is the
+  cache entry's state, shown inline.
 All results are delivered via channels and polled from `draw()`.
 
 Inline rendering notes:
@@ -63,7 +69,9 @@ Image rendering notes:
 */
 
 use eframe::egui;
-use egui::{ColorImage, TextureOptions};
+use egui::TextureOptions;
+use ms_log::runtime_log;
+use ms_widgets::tiled_image::{Alpha, PORTABLE_TILE_SIDE, PreparedTiles, TiledImage, UploadBudget, tile_side_for};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -111,8 +119,10 @@ struct WikiImageSpec {
     width_percent: Option<f32>,
 }
 
+/// Image cache record. `tiles` is set once the worker's tiles were uploaded; its grid never
+/// has a tile side above the backend's `max_texture_side`.
 struct WikiImageEntry {
-    texture: Option<egui::TextureHandle>,
+    tiles: Option<TiledImage>,
     original_size: egui::Vec2,
     pending: bool,
     error: Option<String>,
@@ -161,8 +171,9 @@ const WIKI_QUOTE_BAR_WIDTH: f32 = 3.0;
 /// Owned render instruction for one slot of an image row, decoupled from the
 /// image cache so the egui layout closure does not need to borrow the tab state.
 enum WikiRowItem {
+    /// A loaded image: its cache key (drawn from the tile cache) and display size.
     Image {
-        texture: egui::TextureId,
+        key: String,
         size: egui::Vec2,
     },
     Pending(String),
@@ -188,11 +199,10 @@ enum WikiDocLoadResult {
 }
 
 enum WikiImageLoadResult {
+    /// Decoded and split on the worker; boxed, the tiles hold the whole image.
     Ok {
         key: String,
-        width: usize,
-        height: usize,
-        rgba: Vec<u8>,
+        tiles: Box<PreparedTiles>,
     },
     Err {
         key: String,
@@ -436,8 +446,9 @@ impl WikiTabState {
     /// would overflow. Loaded images are vertically centered against the tallest
     /// one; pending or failed images render an inline placeholder in their slot.
     fn draw_image_row(&mut self, ui: &mut egui::Ui, specs: &[WikiImageSpec]) {
+        let tile_side = tile_side_for(ui.ctx(), PORTABLE_TILE_SIDE);
         for spec in specs {
-            self.ensure_image_loading(&spec.source);
+            self.ensure_image_loading(ui.ctx(), &spec.source, tile_side);
         }
 
         let available = ui.available_width().max(1.0);
@@ -470,11 +481,17 @@ impl WikiTabState {
 
         // `ui.horizontal` uses `Align::Center`, so the shorter image is
         // vertically centered against the taller one automatically.
+        let image_cache = &mut self.image_cache;
         ui.horizontal(|ui| {
             for item in &items {
                 match item {
-                    WikiRowItem::Image { texture, size } => {
-                        ui.add(egui::Image::new((*texture, *size)));
+                    WikiRowItem::Image { key, size } => {
+                        let rect = ui.allocate_exact_size(*size, egui::Sense::hover()).0;
+                        if let Some(tiles) = image_cache.get_mut(key).and_then(|entry| entry.tiles.as_mut()) {
+                            // The slot is allocated even without tiles (a failed upload keeps the
+                            // row's layout), so this is the owner's clipped paint, not `show`.
+                            tiles.paint_fitted_clipped(ui.painter(), rect, egui::Color32::WHITE);
+                        }
                     }
                     WikiRowItem::Pending(source) => {
                         ui.horizontal(|ui| {
@@ -509,7 +526,7 @@ impl WikiTabState {
         let native = self
             .image_cache
             .get(&spec.source)
-            .filter(|entry| entry.texture.is_some())
+            .filter(|entry| entry.tiles.is_some())
             .map(|entry| entry.original_size)
             .filter(|size| size.x > 0.0 && size.y > 0.0)?;
         let fraction = spec
@@ -533,9 +550,9 @@ impl WikiTabState {
         let Some(entry) = self.image_cache.get(&spec.source) else {
             return WikiRowItem::Missing(spec.source.clone());
         };
-        if let (Some(size), Some(texture)) = (display_size, entry.texture.as_ref()) {
+        if let (Some(size), Some(_)) = (display_size, entry.tiles.as_ref()) {
             return WikiRowItem::Image {
-                texture: texture.id(),
+                key: spec.source.clone(),
                 size: size * shrink,
             };
         }
@@ -552,21 +569,21 @@ impl WikiTabState {
     }
 
     /// Inserts a pending cache entry for `source` and starts its background
-    /// decode if the image is not already tracked.
-    fn ensure_image_loading(&mut self, source: &str) {
+    /// decode + split into `tile_side`-pixel tiles if the image is not already tracked.
+    fn ensure_image_loading(&mut self, ctx: &egui::Context, source: &str, tile_side: usize) {
         if self.image_cache.contains_key(source) {
             return;
         }
         self.image_cache.insert(
             source.to_owned(),
             WikiImageEntry {
-                texture: None,
+                tiles: None,
                 original_size: egui::vec2(1.0, 1.0),
                 pending: true,
                 error: None,
             },
         );
-        self.spawn_image_load_thread(source.to_owned());
+        self.spawn_image_load_thread(ctx, source.to_owned(), tile_side);
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -635,23 +652,22 @@ impl WikiTabState {
     fn poll_image_results(&mut self, ctx: &egui::Context) {
         loop {
             match self.image_rx.try_recv() {
-                Ok(WikiImageLoadResult::Ok {
-                    key,
-                    width,
-                    height,
-                    rgba,
-                }) => {
+                Ok(WikiImageLoadResult::Ok { key, mut tiles }) => {
+                    // A key no longer in the cache (list refreshed, other file) is stale: dropped.
                     if let Some(entry) = self.image_cache.get_mut(&key) {
-                        let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                        let texture = ctx.load_texture(
-                            format!("wiki-img-{key}"),
-                            image,
-                            TextureOptions::LINEAR,
-                        );
-                        entry.texture = Some(texture);
-                        entry.original_size = egui::vec2(width as f32, height as f32);
+                        let [width, height] = tiles.grid().image_size();
                         entry.pending = false;
-                        entry.error = None;
+                        match upload_wiki_image(ctx, &key, &mut tiles) {
+                            Ok(uploaded) => {
+                                entry.tiles = Some(uploaded);
+                                entry.original_size = egui::vec2(width as f32, height as f32);
+                                entry.error = None;
+                            }
+                            Err(error) => {
+                                runtime_log::log_warn(format!("[wiki] image tile upload failed: source={key} size={width}x{height} error={error}"));
+                                entry.error = Some(error);
+                            }
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -707,27 +723,29 @@ impl WikiTabState {
         spawn_document_load_thread(path, tx);
     }
 
-    fn spawn_image_load_thread(&self, key: String) {
+    /// Decodes `key` (local path or http(s) URL) and splits it into `tile_side`-pixel tiles on a
+    /// detached worker; the answer is polled by `poll_image_results`, and `ctx` repainted.
+    fn spawn_image_load_thread(&self, ctx: &egui::Context, key: String, tile_side: usize) {
         let tx = self.image_tx.clone();
+        let ctx = ctx.clone();
         ms_thread::spawn(move || {
             let load = if key.starts_with("http://") || key.starts_with("https://") {
                 load_remote_image_rgba(&key)
             } else {
                 load_local_image_rgba(Path::new(&key))
             };
-            match load {
-                Ok((w, h, rgba)) => {
-                    let _ = tx.send(WikiImageLoadResult::Ok {
-                        key,
-                        width: w,
-                        height: h,
-                        rgba,
-                    });
+            let result = match load.and_then(|(w, h, rgba)| prepare_wiki_image_tiles(&rgba, [w, h], tile_side)) {
+                Ok(tiles) => WikiImageLoadResult::Ok { key, tiles: Box::new(tiles) },
+                Err(error) => {
+                    runtime_log::log_warn(format!("[wiki] image load failed: source={key} error={error}"));
+                    WikiImageLoadResult::Err { key, error }
                 }
-                Err(err) => {
-                    let _ = tx.send(WikiImageLoadResult::Err { key, error: err });
-                }
+            };
+            if tx.send(result).is_err() {
+                // The tab was dropped while the image loaded; nothing waits for it.
+                return;
             }
+            ctx.request_repaint();
         });
     }
 }
@@ -1351,6 +1369,26 @@ fn load_remote_image_rgba(url: &str) -> Result<(usize, usize, Vec<u8>), String> 
     Ok((w as usize, h as usize, image.into_raw()))
 }
 
+/// Worker side of a wiki image: splits straight-alpha RGBA8 pixels of `size` (`[width,
+/// height]`) into `tile_side`-pixel tiles (no tile side above `tile_side`).
+///
+/// # Errors
+/// The technical message of a buffer / size mismatch, a zero tile side or too many tiles.
+fn prepare_wiki_image_tiles(rgba: &[u8], size: [usize; 2], tile_side: usize) -> Result<PreparedTiles, String> {
+    PreparedTiles::from_rgba(rgba, size, Alpha::Unmultiplied, tile_side).map_err(|error| error.to_string())
+}
+
+/// GUI side of a wiki image: uploads every prepared tile at once (a static image, uploaded
+/// once, like the former single texture) into a new `TiledImage` named after `key`.
+///
+/// # Errors
+/// The technical message when the prepared grid cannot be materialized.
+fn upload_wiki_image(ctx: &egui::Context, key: &str, tiles: &mut PreparedTiles) -> Result<TiledImage, String> {
+    let mut image = TiledImage::new(format!("wiki-img-{key}"), TextureOptions::LINEAR, PORTABLE_TILE_SIDE);
+    image.sync_prepared(ctx, tiles, &mut UploadBudget::unlimited()).map_err(|error| error.to_string())?;
+    Ok(image)
+}
+
 #[cfg(target_arch = "wasm32")]
 fn load_remote_image_rgba(_url: &str) -> Result<(usize, usize, Vec<u8>), String> {
     Err(t!("wiki.remote_image_web_unavailable").to_string())
@@ -1635,5 +1673,49 @@ mod tests {
             ),
             r"wiki\images\1_ Лента картинок и её параметры\1.png"
         );
+    }
+
+    /// A 500x20000 wiki image (one texture would exceed 16384) is split on the worker side at
+    /// the side the GUI picks for a backend limited to 1024 (the lowest a headless context
+    /// accepts), and uploaded as tiles none of which exceeds that limit.
+    #[test]
+    fn tall_wiki_image_uploads_tiles_within_the_backend_limit() {
+        use super::{PORTABLE_TILE_SIDE, prepare_wiki_image_tiles, tile_side_for, upload_wiki_image};
+        use eframe::egui;
+
+        let ctx = egui::Context::default();
+        let size = [500_usize, 20_000];
+        let rgba: Vec<u8> = (0..size[0] * size[1] * 4).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput { screen_rect: Some(screen), max_texture_side: Some(1024), ..Default::default() };
+        let mut uploaded = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            let tile_side = tile_side_for(ui.ctx(), PORTABLE_TILE_SIDE);
+            assert_eq!(tile_side, 1024);
+            let mut tiles = match prepare_wiki_image_tiles(&rgba, size, tile_side) {
+                Ok(tiles) => tiles,
+                Err(error) => panic!("split failed: {error}"),
+            };
+            uploaded = Some(upload_wiki_image(ui.ctx(), "probe", &mut tiles));
+        });
+        let uploads: Vec<[usize; 2]> = output
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(id, _)| **id != egui::TextureId::default())
+            .flat_map(|(_, deltas)| deltas.iter().map(|delta| delta.image.size()))
+            .collect();
+        // No renderer applies the deltas; egui debug-asserts that they are consumed.
+        output.textures_delta.clear();
+        assert!(matches!(&uploaded, Some(Ok(image)) if image.size() == Some(size)));
+        // 1 column x ceil(20000 / 1024) = 20 rows.
+        assert_eq!(uploads.len(), 20);
+        assert!(uploads.iter().all(|tile| tile[0] <= 1024 && tile[1] <= 1024), "{uploads:?}");
+    }
+
+    /// A buffer that does not match its declared size is refused on the worker side.
+    #[test]
+    fn mismatched_wiki_buffer_is_an_error() {
+        assert!(super::prepare_wiki_image_tiles(&[0_u8; 12], [2, 2], 1024).is_err());
     }
 }

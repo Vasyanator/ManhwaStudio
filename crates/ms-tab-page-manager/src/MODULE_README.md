@@ -223,6 +223,9 @@ draw(ctx, ui, project, page_infos, textures, op_in_progress) -> Vec<PageManagerA
   replaced) plus `bind_fit` for the as-is mismatch warning.
 
 ## Contracts and invariants
+- Every decode of a page-sized file here (thumbnails and previews in `thumbs.rs`, the viewer's
+  clean, a bound clean in `clean.rs`) goes through `ms_page_ops::page_decode` (page limits); a
+  file over them is logged and reported with `ms_project::page_too_large_message`.
 - The tab is NOT a `CanvasView` and must not become one; it OWNS no page
   textures beyond its own thumbnails, the bounded preview cache and the page
   viewer's single clean. A source page is never decoded here: the viewer shows it

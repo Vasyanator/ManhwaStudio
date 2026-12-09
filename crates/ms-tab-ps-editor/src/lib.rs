@@ -36,7 +36,8 @@ Architecture:
 - `layers`: ordered layer stack with two locked base layers (source + clean) and user raster
   layers above them.
 - `page_loader`: background worker that produces the two base-layer images for the active page.
-- `layer_render`: per-layer tiled texture cache (budgeted upload, dirty tiles).
+- `layer_render`: per-layer tiled texture cache (`LayerTiles` over `ms_widgets::tiled_image`;
+  budgeted upload, dirty tiles).
 - `tools`: `PsTool` trait + the selection / brush / transform / deform / patch tools; the tab routes
   pointer input to the active tool.
   Tool-gesture lifecycle is the TAB's job: `set_active_tool` (the only writer of `active_tool_idx`)
@@ -186,7 +187,7 @@ use ms_models::layer_model::history::{GroupMetaValue, LayerEditOp, LifecycleDir,
 use ms_models::layer_model::surface::PlacementIntent;
 use eframe::egui;
 use egui::{Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
-use layer_render::TiledTexture;
+use layer_render::LayerTiles;
 use layers::{GroupId, Layer, LayerGroup, LayerId, LayerKind, LayerStack, LayerTransform};
 use ms_actions::ApplyDirection;
 use ms_thread as thread;
@@ -203,7 +204,8 @@ use tools::select::{SelectMode, SelectTool};
 use tools::transform::TransformTool;
 use tools::{PsTool, PsToolContext, PsToolId, PsToolSection, ToolOutcome, TouchSelectionInput};
 
-/// Max layer tiles uploaded to the GPU per frame across all layers (spreads big-page uploads).
+/// Max layer tiles uploaded to the GPU per frame across all layers (spreads big-page uploads); one
+/// `UploadBudget::tiles_only` of this size is shared by every layer in `upload_layers`.
 const TILE_UPLOAD_BUDGET_PER_FRAME: usize = 8;
 
 /// Screen-space length (px) of one dash of the selection marquee. Black and white runs alternate
@@ -226,7 +228,8 @@ const MARQUEE_MIN_RUN_PX: f32 = 1e-3;
 const MARQUEE_MAX_RUNS: usize = 20_000;
 
 /// Tile edge (px) used to partition the `RasterDiff` of a recorded raster pixel edit. Matches the
-/// 1024px tiling used by `layer_render::TiledTexture` and the clean-overlay history.
+/// 1024px tiling of the layer GPU tiles (`ms_widgets::tiled_image::EDIT_TILE_SIDE`) and the
+/// clean-overlay history.
 const PS_UNDO_TILE_SIDE: u32 = 1024;
 
 /// Number of text characters shown in a text-layer row preview (`Текст (preview)`) in the layers
@@ -432,7 +435,7 @@ pub struct PsEditorTabState {
     stack: Option<LayerStack>,
     selection: Option<Selection>,
     /// Per-layer tiled GPU caches, keyed by layer id.
-    render_cache: HashMap<LayerId, TiledTexture>,
+    render_cache: HashMap<LayerId, LayerTiles>,
     /// Layers the current selection overlaps, computed when the selection context menu opens
     /// (bottom-to-top order). Drives the copy/cut "from layer(s)" picker.
     clip_touched_layers: Vec<LayerId>,
@@ -508,9 +511,9 @@ pub struct PsEditorTabState {
     /// Set by the "100%" button; consumed in `draw_canvas` where the real canvas rect is known.
     pending_actual_size: bool,
     /// «Сглаживание»: bilinear (`true`, the default and the historic behaviour) vs NEAREST sampling
-    /// of EVERY PS-editor texture — layer tiles (`TiledTexture`) and typing text overlays alike, so
+    /// of EVERY PS-editor texture — layer tiles (`LayerTiles`) and typing text overlays alike, so
     /// a magnified page reads consistently. A flip re-uploads the affected textures; see
-    /// `TiledTexture::set_options` for why re-upload beats a second handle per tile.
+    /// `LayerTiles::set_options` for why re-upload beats a second handle per tile.
     ///
     /// Deliberately NOT persisted: it is a per-session viewing aid, and nothing else in this tab's
     /// UI state survives a restart except the dock arrangement and its panel-visibility flags.

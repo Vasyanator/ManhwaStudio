@@ -1989,9 +1989,17 @@ fn crop_image_with_placement(
     page_cache: &mut PageImageCache,
 ) -> Result<(DynamicImage, Option<CropPlacement>), String> {
     if let Some(image_override_png) = request.image_override_png.as_ref() {
-        return image::load_from_memory(image_override_png)
+        // The advanced-recognition override is a crop of the page that can cover all of it, so
+        // it is decoded under the page limits.
+        return ms_page_ops::page_decode::decode_page_image(image_override_png)
             .map(|image| (image, None))
-            .map_err(|err| tf!("translation.ocr.decode_overlay_error", err = err));
+            .map_err(|err| match err {
+                ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                    ms_log::runtime_log::log_warn(format!("[ocr] override image of page {} refused by the page limits: {size}", request.page_path.display()));
+                    ms_project::page_too_large_message(&request.page_path, size)
+                }
+                other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => tf!("translation.ocr.decode_overlay_error", err = other),
+            });
     }
     let source = page_cache.get_or_load(&request.page_path)?;
     let (img_w, img_h) = source.dimensions();
@@ -2285,8 +2293,12 @@ impl PageImageCache {
                 .ok_or_else(|| t!("translation.ocr.cache_get_error").to_string());
         }
 
-        let image = image::open(path).map_err(|err| {
-            tf!("translation.ocr.open_image_error", path = path.display(), err = err)
+        let image = ms_page_ops::page_decode::open_page_image(path).map_err(|err| match err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[ocr] {} refused by the page limits: {size}", path.display()));
+                ms_project::page_too_large_message(path, size)
+            }
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => tf!("translation.ocr.open_image_error", path = path.display(), err = other),
         })?;
         let approx_bytes = approx_image_size_bytes(&image);
         let key = path.to_path_buf();

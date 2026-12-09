@@ -83,7 +83,17 @@ impl Default for ZamazkaTool {
         let (result_tx, result_rx) = mpsc::channel::<(usize, Option<egui::ColorImage>)>();
         thread::spawn(move || {
             while let Ok((page_idx, path)) = request_rx.recv() {
-                let loaded = image::open(&path).ok().map(|img| {
+                // The source page, decoded under the page limits; a failure leaves no image, as
+                // before, and an oversized page is logged.
+                let decoded = match ms_page_ops::page_decode::open_page_image(&path) {
+                    Ok(img) => Some(img),
+                    Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+                        ms_log::runtime_log::log_warn(format!("[cleaning::zamazka] page {} refused by the page limits: {size}", path.display()));
+                        None
+                    }
+                    Err(ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => None,
+                };
+                let loaded = decoded.map(|img| {
                     let rgba = img.to_rgba8();
                     egui::ColorImage::from_rgba_unmultiplied(
                         [rgba.width() as usize, rgba.height() as usize],

@@ -137,12 +137,20 @@ use ms_actions::ActionHistory;
 use ms_log::trace::cat;
 
 /// Decodes a PNG at `path` into an unmultiplied `ColorImage`, mirroring the raster load path's
-/// decode. Returns `None` if the file is absent or undecodable.
+/// decode (`ms_page_ops::page_decode`, page limits). Returns `None` if the file is absent or
+/// undecodable; a file over the page limits is logged first.
 fn read_png(path: &Path) -> Option<ColorImage> {
     if !path.is_file() {
         return None;
     }
-    let rgba = image::open(path).ok()?.to_rgba8();
+    let rgba = match ms_page_ops::page_decode::open_page_image(path) {
+        Ok(image) => image.to_rgba8(),
+        Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+            ms_log::runtime_log::log_warn(format!("[layer_doc] layer raster {} refused by the page limits: {size}", path.display()));
+            return None;
+        }
+        Err(ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => return None,
+    };
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }

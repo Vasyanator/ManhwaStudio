@@ -35,8 +35,14 @@ const CLASSIC_OTSU_NO_SPLIT: u8 = 127;
 /// # Errors
 /// A localized message when the file cannot be decoded or decodes to an empty image.
 pub(super) fn detect_page_classic(path: &Path) -> Result<TextDetectorPageResult, String> {
-    let img = image::open(path).map_err(|err| {
-        tf!("translation.text_detector.open_image_error", path = path.display(), err = err)
+    let img = ms_page_ops::page_decode::open_page_image(path).map_err(|err| match err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[text-detector::classic] {} refused by the page limits: {size}", path.display()));
+                ms_project::page_too_large_message(path, size)
+            }
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => {
+                tf!("translation.text_detector.open_image_error", path = path.display(), err = other)
+            }
     })?;
     let gray = img.to_luma8();
     if gray.width() == 0 || gray.height() == 0 {

@@ -11,7 +11,9 @@ Key structures:
   behind `from_extension`, the per-format dialog filter `extensions` and the format list
   `save_formats`).
 - `ImageEncoding`: format + JPEG quality + `AlphaPolicy` + optional ICC profile to embed.
-- `EncodeError`: typed encode failure with a technical (non-localized) `Display`.
+- `EncodeError`: typed encode failure with a technical (non-localized) `Display`; a side above
+  the format's limit (`ImageSaveFormat::max_side`: WebP 16384, JPEG 65535, PNG none) is the typed
+  `SideTooLarge`, refused before any encoding work.
 
 Key functions:
 - `encode_rgba()`: RGBA8 image -> encoded file bytes in memory (no I/O).
@@ -41,6 +43,10 @@ const RGBA_CHANNELS: usize = 4;
 const RGB_CHANNELS: usize = 3;
 /// Inclusive range of the JPEG quality knob (1 = smallest file, 100 = best).
 const JPEG_QUALITY_RANGE: std::ops::RangeInclusive<u8> = 1..=100;
+/// Largest side, in pixels, the lossless WebP encoder accepts (inclusive; image-webp 0.2 encoder).
+const WEBP_MAX_SIDE_PX: u32 = 16_384;
+/// Largest side, in pixels, a baseline JPEG can store (16-bit dimension fields).
+const JPEG_MAX_SIDE_PX: u32 = 65_535;
 
 /// Every file extension (lowercase, without the dot) a save target may carry, with the format it
 /// names. The ONE table behind [`ImageSaveFormat::from_extension`], the «Сохранить как» dialog's
@@ -98,6 +104,19 @@ impl ImageSaveFormat {
             Self::Png => "PNG",
             Self::Jpeg => "JPEG",
             Self::WebpLossless => "WebP",
+        }
+    }
+
+    /// The largest side, in pixels, this format can store (inclusive), or `None` when the format
+    /// itself has no practical side limit (PNG). [`encode_rgba`] refuses a larger image with
+    /// [`EncodeError::SideTooLarge`] before encoding, so callers can show a clear message instead of
+    /// an encoder error.
+    #[must_use]
+    pub fn max_side(self) -> Option<u32> {
+        match self {
+            Self::Png => None,
+            Self::Jpeg => Some(JPEG_MAX_SIDE_PX),
+            Self::WebpLossless => Some(WEBP_MAX_SIDE_PX),
         }
     }
 
@@ -173,6 +192,19 @@ pub enum EncodeError {
         /// Actual buffer length in bytes.
         len: usize,
     },
+    /// A side of the image exceeds what `format` can store ([`ImageSaveFormat::max_side`]); checked
+    /// before any encoding work.
+    #[error("{width}x{height} px exceeds the {format} side limit of {max} px", format = .format.name())]
+    SideTooLarge {
+        /// Format being written.
+        format: ImageSaveFormat,
+        /// Image width in pixels.
+        width: u32,
+        /// Image height in pixels.
+        height: u32,
+        /// The format's largest side, inclusive.
+        max: u32,
+    },
     /// Flattening over white for JPEG rejected the buffer.
     #[error("flattening RGBA8 over white failed: {0}")]
     OverWhite(#[from] ms_raster::RasterError),
@@ -201,7 +233,8 @@ pub enum EncodeError {
 ///
 /// # Errors
 /// `InvalidJpegQuality` for a JPEG quality outside `1..=100`; `BufferLength` when the backing
-/// buffer is not exactly `width * height * 4` bytes; `OverWhite` if the over-white flatten rejects
+/// buffer is not exactly `width * height * 4` bytes; `SideTooLarge` when a side exceeds
+/// `enc.format.max_side()` (nothing is encoded); `OverWhite` if the over-white flatten rejects
 /// the buffer; `Encoder` when the format encoder fails (e.g. zero or oversized dimensions).
 pub fn encode_rgba<C>(rgba: &ImageBuffer<Rgba<u8>, C>, enc: &ImageEncoding) -> Result<Vec<u8>, EncodeError>
 where
@@ -215,6 +248,11 @@ where
     let expected = usize::try_from(width).ok().zip(usize::try_from(height).ok()).and_then(|(w, h)| w.checked_mul(h)).and_then(|px| px.checked_mul(RGBA_CHANNELS));
     if expected != Some(raw.len()) {
         return Err(EncodeError::BufferLength { width, height, len: raw.len() });
+    }
+    if let Some(max) = enc.format.max_side()
+        && (width > max || height > max)
+    {
+        return Err(EncodeError::SideTooLarge { format: enc.format, width, height, max });
     }
     let encoder_error = |source: image::ImageError| EncodeError::Encoder { format: enc.format, width, height, source };
     let mut out = Vec::new();
@@ -469,6 +507,29 @@ mod tests {
         let raw = vec![0u8; 2 * 2 * 4 + 1];
         let img = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(2, 2, raw.as_slice()).expect("from_raw accepts a longer container");
         assert!(matches!(encode_rgba(&img, &encoding(ImageSaveFormat::Png, AlphaPolicy::KeepRgba)), Err(EncodeError::BufferLength { width: 2, height: 2, len: 17 })));
+    }
+
+    #[test]
+    fn side_limits_are_refused_before_encoding() {
+        assert_eq!(ImageSaveFormat::Png.max_side(), None);
+        assert_eq!(ImageSaveFormat::Jpeg.max_side(), Some(65_535));
+        assert_eq!(ImageSaveFormat::WebpLossless.max_side(), Some(16_384));
+        // 16385 x 1 is tiny (64 KiB) but one pixel past the WebP limit on either side.
+        for (width, height) in [(16_385u32, 1u32), (1, 16_385)] {
+            let img = RgbaImage::new(width, height);
+            let result = encode_rgba(&img, &encoding(ImageSaveFormat::WebpLossless, AlphaPolicy::KeepRgba));
+            assert!(matches!(result, Err(EncodeError::SideTooLarge { format: ImageSaveFormat::WebpLossless, width: w, height: h, max: 16_384 }) if w == width && h == height), "{width}x{height}: {result:?}");
+        }
+        // Exactly at the limit is accepted by the encoder.
+        let at_limit = RgbaImage::new(16_384, 1);
+        assert!(encode_rgba(&at_limit, &encoding(ImageSaveFormat::WebpLossless, AlphaPolicy::KeepRgba)).is_ok());
+        // The refusal comes first: even an invalid JPEG quality is not looked at.
+        let tall = RgbaImage::new(1, 65_536);
+        let enc = ImageEncoding { jpeg_quality: 0, ..encoding(ImageSaveFormat::Jpeg, AlphaPolicy::KeepRgba) };
+        assert!(matches!(encode_rgba(&tall, &enc), Err(EncodeError::SideTooLarge { format: ImageSaveFormat::Jpeg, max: 65_535, .. })));
+        // PNG has no side limit here.
+        let png = encode_rgba(&RgbaImage::new(1, 70_000), &encoding(ImageSaveFormat::Png, AlphaPolicy::KeepRgba));
+        assert!(png.is_ok(), "{png:?}");
     }
 
     #[test]

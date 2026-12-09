@@ -912,11 +912,15 @@ impl BatchExecutor {
             )
         })?;
 
-        let img = image::load_from_memory(&bytes).map_err(|err| {
-            ExecError::new(
-                t!("launcher.batch.exec.decode_downloaded_image_error"),
+        let img = ms_page_ops::page_decode::decode_page_image(&bytes).map_err(|err| match err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => ExecError::new(
+                ms_project::page_too_large_message(std::path::Path::new(url), size),
                 format!("quick_downloader: decode image: {err}"),
-            )
+            ),
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => ExecError::new(
+                t!("launcher.batch.exec.decode_downloaded_image_error"),
+                format!("quick_downloader: decode image: {other}"),
+            ),
         })?;
 
         Ok(vec![img.to_rgba8()])
@@ -1269,8 +1273,14 @@ fn load_images_from_dir(dir: &Path) -> Result<Vec<RgbaImage>, String> {
 
     let mut images = Vec::with_capacity(entries.len());
     for path in &entries {
-        let img = image::open(path)
-            .map_err(|e| format!("open '{}': {e}", path.display()))?
+        let img = ms_page_ops::page_decode::open_page_image(path)
+            .map_err(|e| match e {
+                ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                    ms_log::runtime_log::log_warn(format!("[batch] '{}' refused by the page limits: {size}", path.display()));
+                    ms_project::page_too_large_message(path, size)
+                }
+                other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => format!("open '{}': {other}", path.display()),
+            })?
             .to_rgba8();
         images.push(img);
     }

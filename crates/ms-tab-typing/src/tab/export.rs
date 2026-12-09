@@ -75,7 +75,13 @@ More contracts:
   write location and `export_typing_pages` commits it on the export worker only after the whole output
   was written; a failed run is never committed, a commit failure is reported like any export failure.
 - `encode_export_page_png` encodes through `image_encode` with `KeepRgba` and no ICC and must stay
-  byte-identical to a bare `PngEncoder` (guarded by a test here).
+  byte-identical to a bare `PngEncoder` (guarded by a test here); encode failures map through
+  `export_encode_error_text` (a format side limit has its own message).
+- No silent page loss: the one-to-one pool fails the run with `typing.export.worker_failed_error`
+  when a worker's join fails (payload logged) or fewer results than pages arrived; the collecting
+  pool guards the same through `TypingComposeReport` + `export_incomplete_pages`.
+- PSD pages are dispatched as `<stem>.psd`; `export_typing_single_page` writes `<stem>.psb` when the
+  `psd_size` rule chose PSB (decided on the worker, after the page was built).
 - KNOWN GAP (accepted, single-image Phase 0): `psd_export.rs` lists EVERY text snapshot as a plain
   visible PSD layer; see its header.
 */
@@ -232,7 +238,7 @@ pub(super) fn export_typing_pages(
     // the one format that cannot (PSD).
     let repaginate = repaginate_settings.enabled.then_some(repaginate_settings);
     let mut result = match route {
-        TypingExportRoute::StreamedFiles { .. } => export_typing_pages_streamed(jobs, destination_name, progress_tx),
+        TypingExportRoute::StreamedFiles { .. } => export_typing_pages_streamed(jobs, destination_name, progress_tx, export_typing_single_page),
         TypingExportRoute::RepaginatedPng { dir } => {
             // The file NAMES of a re-paginated run need the run's final page count up front —
             // it selects the zero padding, and a padding that widened halfway through would
@@ -263,14 +269,25 @@ pub(super) fn export_typing_pages(
     Ok(result)
 }
 
-/// The historical ONE-TO-ONE pipeline: a pool of workers pops pages and each composes,
-/// encodes and writes its own output file.
+/// How a one-to-one worker exports one page (compose, encode, write; returns its warnings).
+///
+/// Every real export passes [`export_typing_single_page`]; the parameter exists so the pool's
+/// handling of a worker that UNWINDS is testable, as for [`TypingComposeFn`].
+type TypingPageExportFn = fn(TypingExportPageJob) -> Result<Vec<String>, String>;
+
+/// The historical ONE-TO-ONE pipeline: a pool of workers pops pages and each exports its own
+/// output file through `export_page` ([`export_typing_single_page`] in every real run).
 ///
 /// Nothing is collected, so results may arrive in any order and peak memory is bounded by the
 /// worker count. A page that fails does NOT abort the run — every other page is still written
 /// and the first error is reported at the end — because the output files are independent of
 /// one another.
-fn export_typing_pages_streamed(jobs: Vec<TypingExportPageJob>, destination_name: String, progress_tx: mpsc::Sender<TypingExportEvent>) -> Result<TypingExportResult, String> {
+///
+/// # Errors
+/// `typing.export.worker_failed_error` when a worker panicked (its join failed; the payload is
+/// logged) or fewer results than pages arrived — a page that silently vanished is a failure,
+/// never a shorter success; otherwise the first page error.
+fn export_typing_pages_streamed(jobs: Vec<TypingExportPageJob>, destination_name: String, progress_tx: mpsc::Sender<TypingExportEvent>, export_page: TypingPageExportFn) -> Result<TypingExportResult, String> {
     let total = jobs.len();
     let worker_count = export_worker_count(jobs.len());
     let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
@@ -288,7 +305,7 @@ fn export_typing_pages_streamed(jobs: Vec<TypingExportPageJob>, destination_name
                 let Some(job) = job else {
                     break;
                 };
-                if tx.send(export_typing_single_page(job)).is_err() {
+                if tx.send(export_page(job)).is_err() {
                     break;
                 }
             }
@@ -323,8 +340,25 @@ fn export_typing_pages_streamed(jobs: Vec<TypingExportPageJob>, destination_name
         // report to and the run finishes quietly, so the send result is deliberately ignored.
         let _ = progress_tx.send(TypingExportEvent::Progress { done: processed, total });
     }
+    // A worker that panics sends nothing for the page it held and dies; the others keep draining
+    // the queue (if every worker died, the rest of the queue is never exported). Both show up only
+    // here: as a failed join and as fewer results than pages.
+    let mut panicked_workers = 0usize;
     for handle in worker_handles {
-        let _ = handle.join();
+        if let Err(payload) = handle.join() {
+            panicked_workers = panicked_workers.saturating_add(1);
+            ms_log::runtime_log::log_error(format!(
+                "[typing] export: a one-to-one export worker panicked.\nDestination: {destination_name}\nPanic: {}\nPages reported: {processed} of {total}",
+                panic_payload_message(payload.as_ref())
+            ));
+        }
+    }
+    if panicked_workers > 0 || processed != total {
+        ms_log::runtime_log::log_error(format!(
+            "[typing] export failed: not every page was exported.\nDestination: {destination_name}\nWritten: {exported}\nReported: {processed} of {total}\nPanicked workers: {panicked_workers}\nFirst page error: {}",
+            first_error.as_deref().unwrap_or("<none>")
+        ));
+        return Err(tf!("typing.export.worker_failed_error", done = exported, total = total));
     }
     if let Some(err) = first_error {
         return Err(err);
@@ -988,9 +1022,10 @@ pub(super) fn repaginated_output_page_count(sizes: &[(u32, u32)], settings: &Typ
 ///
 /// # Errors
 /// `typing.errors.save_page_error` when `rgba` is not exactly `width_px * height_px * 4` bytes
-/// or the encoder rejects the buffer or its dimensions.
+/// or the encoder rejects the buffer or its dimensions; an encoder side-limit refusal maps through
+/// [`export_encode_error_text`] (PNG has no side limit today, so it is not reached).
 fn encode_export_page_png(rgba: &[u8], width_px: u32, height_px: u32, output_path: &Path) -> Result<Vec<u8>, String> {
-    let save_error = |err: &dyn std::fmt::Display| tf!("typing.errors.save_page_error", job = output_path.display(), err = err);
+    let save_error = |err: &crate::image_encode::EncodeError| export_encode_error_text(err, output_path);
     // Borrowing the page in an `ImageBuffer` view avoids copying it; a short buffer is rejected
     // here, a long one by `encode_rgba`.
     let page = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(width_px, height_px, rgba)
@@ -1005,6 +1040,24 @@ fn encode_export_page_png(rgba: &[u8], width_px: u32, height_px: u32, output_pat
     crate::image_encode::encode_rgba(&page, &encoding).map_err(|err| save_error(&err))
 }
 
+/// The localized export text of an encode failure for the file at `output_path`: a format side
+/// limit gets its own message (`typing.export.format_side_limit_error`, naming the output file as
+/// the page, since a re-paginated output page has no source page number), every other failure
+/// `typing.errors.save_page_error` with the technical cause. Both are logged with context.
+fn export_encode_error_text(err: &crate::image_encode::EncodeError, output_path: &Path) -> String {
+    ms_log::runtime_log::log_error(format!("[typing] export: encoding a page failed.\nOutput: {}\nError: {err}", output_path.display()));
+    match err {
+        crate::image_encode::EncodeError::SideTooLarge { format, width, height, max } => {
+            let page = output_path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| output_path.display().to_string());
+            tf!("typing.export.format_side_limit_error", page = page, width = width, height = height, format = format.label(), max = max)
+        }
+        crate::image_encode::EncodeError::InvalidJpegQuality(_)
+        | crate::image_encode::EncodeError::BufferLength { .. }
+        | crate::image_encode::EncodeError::OverWhite(_)
+        | crate::image_encode::EncodeError::Encoder { .. } => tf!("typing.errors.save_page_error", job = output_path.display(), err = err),
+    }
+}
+
 /// Exports ONE page one-to-one — composes it, encodes it and writes its own file — and returns
 /// the localized warnings its assembly produced (empty in the normal case; PNG never produces
 /// any).
@@ -1015,8 +1068,10 @@ fn encode_export_page_png(rgba: &[u8], width_px: u32, height_px: u32, output_pat
 /// # Errors
 /// `typing.errors.export_destination_mismatch` when the job did not come from a one-to-one
 /// route (no output path, or the PDF format, neither of which can write a per-page file);
-/// `typing.errors.save_page_error` when the page cannot be encoded or written; whatever the
-/// composite or the PSD writer reports otherwise.
+/// `typing.errors.save_page_error` when the page cannot be encoded or written;
+/// `typing.export.psd_too_large_error` when a PSD page fits no Photoshop container; whatever the
+/// composite or the PSD writer reports otherwise. A PSD page that the size rule puts into the
+/// large-document format is written next to the planned path with the `.psb` extension.
 pub(super) fn export_typing_single_page(job: TypingExportPageJob) -> Result<Vec<String>, String> {
     // Unreachable by construction: `resolve_export_route` sends only the one-to-one routes
     // here and those build every job with an output path. Failing closed beats guessing a
@@ -1037,6 +1092,9 @@ pub(super) fn export_typing_single_page(job: TypingExportPageJob) -> Result<Vec<
         }
         TypingExportFormat::Psd => {
             let built = super::super::psd_export::export_typing_single_page_psd(&job)?;
+            // The dispatcher named the file `<stem>.psd`; a page the size rule puts into the large
+            // document format is written as `<stem>.psb` instead (`psd_size` owns that decision).
+            let output_path = output_path.with_extension(built.container.extension());
             ms_storage::global::storage()
                 .write(output_path.to_string_lossy().as_ref(), &built.bytes)
                 .map_err(|err| tf!("typing.errors.save_page_error", job = output_path.display(), err = err))?;
@@ -1215,9 +1273,15 @@ pub(super) fn load_clean_overlay_rgba_from_disk(
         .map_err(|err| {
             tf!("typing.errors.open_clean_overlay_error", clean_overlay_path = clean_overlay_path.display(), err = err)
         })?;
-    let clean = image::load_from_memory(&bytes)
-        .map_err(|err| {
-            tf!("typing.errors.open_clean_overlay_error", clean_overlay_path = clean_overlay_path.display(), err = err)
+    let clean = ms_page_ops::page_decode::decode_page_image(&bytes)
+        .map_err(|err| match err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[typing::export] clean overlay {} refused by the page limits: {size}", clean_overlay_path.display()));
+                ms_project::page_too_large_message(clean_overlay_path, size)
+            }
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => {
+                tf!("typing.errors.open_clean_overlay_error", clean_overlay_path = clean_overlay_path.display(), err = other)
+            }
         })?
         .to_rgba8();
     Ok(Some(clean))
@@ -1874,9 +1938,15 @@ pub(crate) fn resolve_flatten_input(job: &TypingExportPageJob) -> Result<Flatten
         .map_err(|err| {
             tf!("typing.errors.open_page_error", job = job.page_path.display(), err = err)
         })?;
-    let source = image::load_from_memory(&page_bytes)
-        .map_err(|err| {
-            tf!("typing.errors.open_page_error", job = job.page_path.display(), err = err)
+    let source = ms_page_ops::page_decode::decode_page_image(&page_bytes)
+        .map_err(|err| match err {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[typing::export] page {} ({}) refused by the page limits: {size}", job.page_idx, job.page_path.display()));
+                ms_project::page_too_large_message(&job.page_path, size)
+            }
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => {
+                tf!("typing.errors.open_page_error", job = job.page_path.display(), err = other)
+            }
         })?
         .to_rgba8();
 
@@ -2288,6 +2358,80 @@ mod png_encode_tests {
     fn export_png_rejects_a_mismatched_buffer_instead_of_panicking() {
         assert!(encode_export_page_png(&[0u8; 15], 2, 2, Path::new("page.png")).is_err());
         assert!(encode_export_page_png(&[0u8; 17], 2, 2, Path::new("page.png")).is_err());
+    }
+
+    /// A format side limit is its own message naming the size, the format and the limit, not the
+    /// generic save error.
+    #[test]
+    fn a_side_limit_maps_to_its_own_message() {
+        let err = crate::image_encode::EncodeError::SideTooLarge { format: crate::image_encode::ImageSaveFormat::WebpLossless, width: 760, height: 20_000, max: 16_384 };
+        let text = export_encode_error_text(&err, Path::new("/home/u/out/012.webp"));
+        assert_eq!(text, tf!("typing.export.format_side_limit_error", page = "012.webp", width = 760, height = 20_000, format = "WebP", max = 16_384));
+        assert!(text.contains("16384") && text.contains("WebP"), "{text}");
+    }
+}
+
+/// The one-to-one pool's failure handling: a worker that unwinds is a reported failure, never a
+/// page that silently goes missing from a "successful" run. No file is touched: the page export
+/// is injected.
+#[cfg(test)]
+mod streamed_export_tests {
+    use super::*;
+
+    /// Page index whose export unwinds in [`export_panicking_on_page_one`].
+    const PANICKING_PAGE_IDX: usize = 1;
+
+    fn export_panicking_on_page_one(job: TypingExportPageJob) -> Result<Vec<String>, String> {
+        assert_ne!(job.page_idx, PANICKING_PAGE_IDX, "deliberate test panic while exporting a page");
+        Ok(Vec::new())
+    }
+
+    fn export_ok(_job: TypingExportPageJob) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    fn jobs(count: usize) -> Vec<TypingExportPageJob> {
+        (0..count)
+            .map(|page_idx| TypingExportPageJob {
+                page_idx,
+                page_path: PathBuf::from(format!("page{page_idx}.png")),
+                output_path: Some(PathBuf::from(format!("page{page_idx}.psd"))),
+                clean_paths: None,
+                clean_overlay_rgba: None,
+                overlays: Vec::new(),
+                rasters: Vec::new(),
+                bands: Vec::new(),
+                groups: Vec::new(),
+                mask: None,
+                export_format: TypingExportFormat::Psd,
+                layers_primary_dir: None,
+                layers_fallback_dir: None,
+                font_post_script_names: crate::psd_export::FontPostScriptNames::default(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_panicking_page_worker_fails_the_streamed_run() {
+        let (progress_tx, progress_rx) = mpsc::channel::<TypingExportEvent>();
+        let outcome = export_typing_pages_streamed(jobs(4), "out".to_owned(), progress_tx, export_panicking_on_page_one);
+        drop(progress_rx);
+        let Err(err) = outcome else {
+            panic!("a page lost to a panicking worker must fail the run");
+        };
+        // With two or more workers the survivors drain the queue (3 written); a single-worker pool
+        // dies with the rest of the queue (1 written). Either way the run is a failure.
+        let candidates: Vec<String> = (1..=3).map(|done| tf!("typing.export.worker_failed_error", done = done, total = 4)).collect();
+        assert!(candidates.contains(&err), "{err}");
+    }
+
+    #[test]
+    fn a_clean_streamed_run_reports_every_page() {
+        let (progress_tx, progress_rx) = mpsc::channel::<TypingExportEvent>();
+        let outcome = export_typing_pages_streamed(jobs(3), "out".to_owned(), progress_tx, export_ok).expect("no page fails");
+        assert_eq!((outcome.exported, outcome.total), (3, 3));
+        let last = progress_rx.try_iter().last();
+        assert!(matches!(last, Some(TypingExportEvent::Progress { done: 3, total: 3 })), "the last progress event reports every page");
     }
 }
 

@@ -667,7 +667,7 @@ fn raster_and_text_page(ctx: &egui::Context, raster_z: u32, text_z: u32) -> Typi
     layer.groups_by_page.insert(0, vec![group("hidden", false, 1.0)]);
     layer.raster_layers_by_page.insert(0, vec![raster_runtime("r", 8, None)]);
     let mut text = text_runtime("t", 0, [4, 4], None);
-    text.texture = Some(ctx.load_texture("hit_t", ColorImage::filled([4, 4], Color32::WHITE), egui::TextureOptions::LINEAR));
+    text.texture = GpuTiles::uploaded(ctx, "hit_t", &ColorImage::filled([4, 4], Color32::WHITE));
     layer.overlays = vec![text];
     layer
 }
@@ -765,11 +765,7 @@ fn topmost_overlay_at_skips_overlays_the_composite_plan_omits() {
     let mut high = text_runtime("high", 0, [4, 4], None);
     high.group_uid = Some("hidden".into());
     for runtime in [&mut low, &mut high] {
-        runtime.texture = Some(ctx.load_texture(
-            format!("hit_{}", runtime.uid),
-            ColorImage::filled([4, 4], Color32::WHITE),
-            egui::TextureOptions::LINEAR,
-        ));
+        runtime.texture = GpuTiles::uploaded(&ctx, format!("hit_{}", runtime.uid), &ColorImage::filled([4, 4], Color32::WHITE));
     }
     layer.overlays = vec![low, high];
     let view = PageView {

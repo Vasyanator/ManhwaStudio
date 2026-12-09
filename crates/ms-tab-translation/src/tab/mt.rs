@@ -22,7 +22,9 @@ Notes:
   quietly: the panel shows the sticky `MtStopNotice` with the provider error behind a toggle
   instead of an `Error` toast; other failures keep the toast.
 - The request preview runs on a worker (it decodes images) and is shown in the debug «Полный
-  запрос» window, opened from the AI API tab's button context menu.
+  запрос» window, opened from the AI API tab's button context menu. Its images are shown as
+  `ms_widgets::tiled_image::TiledImage`s (`draw_mt_request_preview_image`): a crop may exceed one
+  GPU texture. Only the on-screen copy is tiled; the request bytes are untouched.
 - The AI API connection blocks of the OCR and MT panels (key save / delete, metadata refresh)
   bypass both controllers: one `ms_ai_api::AiApiTaskRunner` per panel (`ocr_ai_api_tasks`,
   `mt_ai_api_tasks`), events applied in `poll_ai_api_events` (a model replaced by a refresh
@@ -32,12 +34,13 @@ Notes:
 use ms_canvas::CanvasView;
 use ms_project::bubble_order::bubble_order_value;
 use ms_project::{Bubble, ProjectData};
-use crate::machine_translation::{AiMtImageMode, AiMtOptions, MtControllerEvent, MtImageArea, MtImageInput, MtImageSource, MtRequestPreviewPart, MtTranslateItem, MtTranslateRequest, build_ai_mt_request_preview, character_for_bubble, whole_minutes_ceil};
+use crate::machine_translation::{AiMtImageMode, AiMtOptions, MtControllerEvent, MtImageArea, MtImageInput, MtImageSource, MtRequestPreviewImage, MtRequestPreviewPart, MtTranslateItem, MtTranslateRequest, build_ai_mt_request_preview, character_for_bubble, whole_minutes_ceil};
 use ms_ai_api::{ImageInputSupport, image_input_support, is_probable_quota_or_limit_error};
 use crate::panels::bubbles::bubble_extra_string;
 use crate::panels::machine_translation::{MtPanelProgress, MtPanelTab, MtStopNotice};
 use eframe::egui;
 use ms_theme::Severity;
+use ms_widgets::tiled_image::{PORTABLE_TILE_SIDE, TiledImage, UploadBudget};
 use serde_json::Value;
 use std::sync::mpsc;
 use ms_thread as thread;
@@ -587,7 +590,8 @@ impl TranslationTabState {
                     preview,
                     scope_label,
                     open: true,
-                    image_textures: vec![None; image_count],
+                    // `TiledImage` owns GPU textures and is not `Clone`.
+                    image_textures: (0..image_count).map(|_| None).collect(),
                 });
             }
             Ok(Err(error)) => {
@@ -608,7 +612,7 @@ impl TranslationTabState {
 
     /// Draws the debug "Полный запрос ИИ перевода" window: system prompt, then the first batch user
     /// message with image binaries rendered inline at their exact positions. Images are uploaded to
-    /// GPU textures lazily on first display.
+    /// tiled GPU textures lazily on first display (`draw_mt_request_preview_image`).
     pub(super) fn draw_ai_mt_request_preview_window(&mut self, ctx: &egui::Context) {
         let Some(window) = self.mt_request_preview.as_mut() else {
             return;
@@ -653,30 +657,7 @@ impl TranslationTabState {
                                 MtRequestPreviewPart::Image(image) => {
                                     ui.label(tf!("translation.tab.bubble_image_summary", image = image.bubble_id, image_2 = image.width, image_3 = image.height, image_4 = image.png_byte_len / 1024));
                                     if let Some(slot) = image_textures.get_mut(image_idx) {
-                                        let texture = slot.get_or_insert_with(|| {
-                                            let dims = [
-                                                usize::try_from(image.width).unwrap_or(0),
-                                                usize::try_from(image.height).unwrap_or(0),
-                                            ];
-                                            let color = egui::ColorImage::from_rgba_unmultiplied(
-                                                dims, &image.rgba,
-                                            );
-                                            ui.ctx().load_texture(
-                                                format!(
-                                                    "mt-request-preview-{}-{image_idx}",
-                                                    image.bubble_id
-                                                ),
-                                                color,
-                                                egui::TextureOptions::LINEAR,
-                                            )
-                                        });
-                                        // Fit the long edge to a readable width, never upscaling.
-                                        let max_w = ui.available_width().min(360.0);
-                                        let w = image.width.max(1) as f32;
-                                        let h = image.height.max(1) as f32;
-                                        let scale = (max_w / w).min(1.0);
-                                        let size = egui::vec2(w * scale, h * scale);
-                                        ui.add(egui::Image::new((texture.id(), size)));
+                                        draw_mt_request_preview_image(ui, slot, image, image_idx);
                                     }
                                     ui.add_space(8.0);
                                     image_idx += 1;
@@ -704,6 +685,57 @@ impl TranslationTabState {
         self.mt_panel_options.active_tab == MtPanelTab::AiApi
             && self.mt_panel_options.ai_include_existing_translation
     }
+}
+
+/// On-screen size (points) of a `width` x `height` px request-preview image: the width fitted to
+/// `min(available_width, 360)`, aspect kept, never upscaled.
+fn mt_request_preview_display_size(available_width: f32, width: u32, height: u32) -> egui::Vec2 {
+    let max_w = available_width.min(360.0);
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let scale = (max_w / w).min(1.0);
+    egui::vec2(w * scale, h * scale)
+}
+
+/// Draws one request-preview image (`image_idx`-th of the window) at
+/// [`mt_request_preview_display_size`]. Its GPU tiles are built in `slot` on first display, all at
+/// once, from the decoded pixels: tiles of at most `PORTABLE_TILE_SIDE`, never above the backend's
+/// `max_texture_side`, so a page-tall crop cannot exceed one texture. Only the on-screen copy is
+/// tiled; the bytes sent to the API are untouched. A grid that cannot be built is logged by the
+/// owner (`TiledImage::sync_logged`), an `rgba` buffer that does not match the size here; either
+/// way only once (the image is synced only when its slot is created) and its space stays blank.
+fn draw_mt_request_preview_image(ui: &mut egui::Ui, slot: &mut Option<TiledImage>, image: &MtRequestPreviewImage, image_idx: usize) {
+    let tiles = match slot {
+        Some(tiles) => tiles,
+        None => {
+            let tiles = slot.insert(TiledImage::new(
+                format!("mt-request-preview-{}-{image_idx}", image.bubble_id),
+                egui::TextureOptions::LINEAR,
+                PORTABLE_TILE_SIDE,
+            ));
+            let dims = [usize::try_from(image.width).unwrap_or(0), usize::try_from(image.height).unwrap_or(0)];
+            let expected_len = dims[0].checked_mul(dims[1]).and_then(|pixels| pixels.checked_mul(4));
+            if expected_len != Some(image.rgba.len()) {
+                ms_log::runtime_log::log_error(format!(
+                    "[mt-preview] image {image_idx} of bubble {} is {}x{} but carries {} rgba bytes; it is not shown",
+                    image.bubble_id,
+                    image.width,
+                    image.height,
+                    image.rgba.len()
+                ));
+            } else {
+                let color = egui::ColorImage::from_rgba_unmultiplied(dims, &image.rgba);
+                // Unlimited budget: the image is static, so every tile is uploaded on its first
+                // display and never again.
+                // The report is not needed: the draw shows whatever is resident (nothing after a
+                // failure, which the owner logged).
+                tiles.sync_logged(ui.ctx(), &color, &mut UploadBudget::unlimited(), || format!("mt-preview image {image_idx} of bubble {}", image.bubble_id));
+            }
+            tiles
+        }
+    };
+    let size = mt_request_preview_display_size(ui.available_width(), image.width, image.height);
+    tiles.show(ui, size, egui::Sense::hover(), egui::Color32::WHITE);
 }
 
 fn mt_image_input_for_bubble(bubble: &Bubble) -> Option<MtImageInput> {
@@ -837,5 +869,87 @@ fn format_context_chars(chars: usize) -> String {
         format!("{}.{:01}k", chars / 1_000, (chars % 1_000) / 100)
     } else {
         chars.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The AI MT request preview's on-screen image: display size (characterized on the former
+    //! single-texture code) and the tiled upload against a windowless `egui::Context`.
+
+    use super::{MtRequestPreviewImage, draw_mt_request_preview_image, mt_request_preview_display_size};
+    use eframe::egui;
+    use ms_widgets::tiled_image::TiledImage;
+
+    /// Recorded from the former inline formula: the width fits `min(available, 360)`, the aspect
+    /// is kept, a small image is never upscaled.
+    #[test]
+    fn characterization_display_size() {
+        let tall = mt_request_preview_display_size(800.0, 500, 40000);
+        assert!((tall.x - 360.0).abs() < 1e-3 && (tall.y - 28800.0).abs() < 1e-2, "{tall:?}");
+        assert_eq!(mt_request_preview_display_size(800.0, 200, 100), egui::vec2(200.0, 100.0));
+        assert_eq!(mt_request_preview_display_size(100.0, 400, 200), egui::vec2(100.0, 50.0));
+        assert_eq!(mt_request_preview_display_size(800.0, 0, 0), egui::vec2(1.0, 1.0));
+    }
+
+    /// Runs one frame drawing `image` from `slot` with the backend limited to `max_side`; returns
+    /// the frame's uploads `(texture, size)` (font atlas excluded) and the number of textured
+    /// meshes drawn. Deltas are discarded (no renderer).
+    fn frame(ctx: &egui::Context, slot: &mut Option<TiledImage>, image: &MtRequestPreviewImage, max_side: usize) -> (Vec<(egui::TextureId, [usize; 2])>, usize) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput { screen_rect: Some(screen), max_texture_side: Some(max_side), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| draw_mt_request_preview_image(ui, slot, image, 0));
+        let uploads = output
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(id, _)| **id != egui::TextureId::default())
+            .flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.image.size())))
+            .collect();
+        output.textures_delta.clear();
+        let meshes = output
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default()))
+            .count();
+        (uploads, meshes)
+    }
+
+    fn probe_image(width: u32, height: u32) -> MtRequestPreviewImage {
+        let len = usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4;
+        MtRequestPreviewImage { bubble_id: 7, width, height, png_byte_len: 0, rgba: (0..len).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect() }
+    }
+
+    /// A 500x40000 crop (one texture would exceed 16384) is uploaded as tiles within the backend
+    /// limit (1024 here, the lowest a headless context accepts), drawn, and never re-uploaded.
+    #[test]
+    fn tall_crop_uploads_tiles_within_the_limit() {
+        let ctx = egui::Context::default();
+        let image = probe_image(500, 40000);
+        let mut slot = None;
+        let (uploads, meshes) = frame(&ctx, &mut slot, &image, 1024);
+        // 1 column x ceil(40000 / 1024) = 40 rows.
+        assert_eq!(uploads.len(), 40);
+        assert!(uploads.iter().all(|(_, size)| size[0] <= 1024 && size[1] <= 1024), "{uploads:?}");
+        assert!(meshes > 0, "the visible tiles are drawn");
+        assert_eq!(slot.as_ref().and_then(TiledImage::size), Some([500, 40000]));
+        let (again, _) = frame(&ctx, &mut slot, &image, 1024);
+        assert!(again.is_empty(), "a static image is uploaded once");
+    }
+
+    /// An `rgba` buffer that does not match the size is refused once: nothing uploaded or
+    /// drawn, no panic, and later frames do not retry.
+    #[test]
+    fn mismatched_buffer_is_left_blank() {
+        let ctx = egui::Context::default();
+        let mut image = probe_image(20, 20);
+        image.rgba.truncate(10);
+        let mut slot = None;
+        for _ in 0..2 {
+            let (uploads, meshes) = frame(&ctx, &mut slot, &image, 2048);
+            assert!(uploads.is_empty());
+            assert_eq!(meshes, 0);
+        }
+        assert!(slot.is_some_and(|tiles| tiles.size().is_none()));
     }
 }

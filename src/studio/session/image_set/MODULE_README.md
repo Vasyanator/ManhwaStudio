@@ -140,8 +140,9 @@ An image set (2+ pages):
 - Save / dirty / JPEG-options rules: `machine.rs`.
 - What a save writes (format, alpha, ICC) or the dispatch order: `controller.rs::dispatch` / `tick`.
 - Top-bar buttons, the format panel and status texts: `controller.rs` (`draw_top_bar`,
-  `draw_format_panel`, `status_text`, `error_text`); which formats exist and their labels:
-  `ImageSaveFormat` in `crates/ms-tab-typing/src/image_encode.rs`.
+  `draw_format_panel`, `status_text`, `error_text`); which formats exist, their labels and side
+  limits (`max_side`; a page above it is the typed `SaveError::FormatSideLimit`, never an encoder
+  error): `ImageSaveFormat` in `crates/ms-tab-typing/src/image_encode.rs`.
 - Exit dialog wording or buttons: `dialogs.rs::draw_exit_dialog`; the close choreography itself:
   `../mod.rs` (`SessionMode::draw_exit_dialog`, `close_image_set_discarding`, `before_shutdown`),
   `src/studio/staging_writers.rs` (`quiesce_discarding`) and `src/studio/shutdown.rs`.

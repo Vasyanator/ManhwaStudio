@@ -32,6 +32,8 @@ caller-specific Otsu default) are thin adapters at the call site, never variants
   in `ms-ai-api` sends `k*W x k*H` and maps the answer back with them).
 - `alpha.rs`: `rgba_over_white_to_rgb`, straight RGBA8 over opaque white appended as RGB8 (the
   typing tab's PDF image streams; JPEG saves of alpha-less outputs).
+- `page_limits.rs` (public module `page_limits`): the one owner of the page size —
+  `MAX_PAGE_SIDE_PX` (65535), `MAX_PAGE_PIXELS` (200 M), `check_page_size` / `PageSizeError`.
 - `distance.rs`: `squared_distance_to_mask` / `squared_distance_with_costs` + `EDT_COST_INF` / `EDT_MAX_DIMENSION`,
   the Felzenszwalb-Huttenlocher squared Euclidean distance transform in `f32` (the text
   renderer's glow / dry-media effects through its `image_ops.rs` adapters, the example
@@ -76,6 +78,16 @@ caller-specific Otsu default) are thin adapters at the call site, never variants
   scanline index distinctly) is `DimensionTooLarge`, checked before the length; a length mismatch
   (overflow included) is `LengthMismatch`; the renderer's historical all-INF fallback is its own
   adapter and covers both.
+- **Page size (`page_limits`)**: a page is accepted exactly when each side is in
+  `1..=MAX_PAGE_SIDE_PX` (65535, the JPEG side limit, so every accepted page can be saved as PNG
+  and JPEG) and `width * height <= MAX_PAGE_PIXELS` (200 M, ~800 MB as RGBA8). `check_page_size`
+  tests zero side, then side, then area, and reports the first failing rule with the rejected
+  size. Every producer and reader of page-sized images takes its bound from here: the page
+  decoder (`ms_page_ops::page_decode`, which turns these numbers into `image::Limits`), the
+  stitch planner (`ms_page_ops::STITCH_MAX_SIDE_PX` / `STITCH_MAX_TOTAL_PX` are aliases), text
+  detection and region masks (`ms_text_detect::mask::MAX_MASK_PIXELS`). A second page bound
+  anywhere is a defect; a stricter dialog bound (`BLANK_MAX_SIDE_PX`) must assert that it is
+  at most this one.
 - Shape and parameter errors are typed `RasterError` variants; sizes use checked arithmetic and
   no public function panics.
 - No I/O, no logging, no threads, no global state: callers log.
@@ -93,5 +105,7 @@ caller-specific Otsu default) are thin adapters at the call site, never variants
 - To change the distance transform, edit `distance.rs`; any arithmetic change alters rendered
   glow / dry-media pixels and the region feather, so both characterization digests must be
   re-pinned knowingly.
+- To change the largest accepted page, edit `page_limits.rs`; the decoder limits, the stitch
+  caps, text detection and region masks all follow, and their tests pin the agreement.
 - A new primitive belongs here only if it is generic (no detector, tab or UI semantics) and has,
   or replaces, more than one implementation.

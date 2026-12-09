@@ -73,8 +73,9 @@ pub struct SdxlEngine {
     saver: SettingsSaver<SdxlPersisted>,
     /// Progress of the run in flight, written by the worker and read by the panel.
     progress: Arc<Mutex<SdxlSharedProgress>>,
-    /// The uploaded latent preview, `None` while none has been produced.
-    preview_texture: Option<egui::TextureHandle>,
+    /// The uploaded latent preview (tiled: its size follows the region's, which SDXL does not
+    /// bound), `None` while none has been produced.
+    preview_texture: Option<TiledLayer>,
     /// `SdxlSharedProgress::preview_seq` of the preview currently uploaded, so an unchanged
     /// preview is never re-uploaded to the GPU.
     preview_uploaded_seq: u64,

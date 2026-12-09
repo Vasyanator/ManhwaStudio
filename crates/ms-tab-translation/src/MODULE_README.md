@@ -89,11 +89,19 @@ canvas pointer drivers are `tab/canvas_input.rs`, the advanced window's gestures
   composition presets, OCR language catalogs.
 - `adv_rec.rs`: the advanced-recognition window (async crop preparation, brush overlay, rotation,
   zoom, local selection OCR); its brush and the detector mask brush take the shared
-  `ms_tools::mask_brush` actions (`brush_input_active` / `apply_brush_input`).
+  `ms_tools::mask_brush` actions (`brush_input_active` / `apply_brush_input`). The preview and
+  its overlay are `ms_widgets::tiled_image::TiledImage`s (a selection or its rotated box may
+  exceed one texture); strokes patch only the reachable preview pixels (reach: the brush owner's
+  `ms_tools::LineSegmentPx::footprint`, rotated locally). Tiling failures use the owner's logged
+  family (`TiledImage::*_logged`); no private latch. Tests: `adv_rec/tests.rs`.
 - `ocr_model_download.rs`, `model_download_status.rs` (`pub`): compatibility paths only
   (nothing lives there; `ms-tab-cleaning` imports them).
 
 ## Contracts and invariants
+- Page-sized decodes (`adv_rec.rs` page load, `ocr.rs` page cache and the advanced-recognition
+  override PNG, `machine_translation.rs` external image / page crop and the preview re-decodes)
+  go through `ms_page_ops::page_decode` (page limits of `ms_raster::page_limits`); an oversized
+  file is logged and refused with `ms_project::page_too_large_message`.
 - Input action ids are persistence keys (`user_config` -> `Hotkeys`): never rename one. Every
   declared command has an execute arm (`host/tests.rs`); `input/tests.rs` pins the set; the
   root's `input_registry_golden` only checks the merged registry.

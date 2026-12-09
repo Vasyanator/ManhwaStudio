@@ -55,6 +55,8 @@ Main types:
 Internal submodules:
 - `types`: passive canvas types and DTO/runtime payload structs.
 - `helpers`: stateless helpers for geometry, overlay tiling, hashing, and text sizing.
+- `image_bubble_preview`: image-bubble preview source spec, per-bubble preview state and the
+  background decode worker (decode, crop, downscale to a bounded texture).
 - `scene`: page strip, viewport draw pipeline, page interactions, and floating controls.
 - `bubble_runtime`: bubble runtime bucket (state, model sync, clipboard, history, pending writes).
 - `bubble_merge`: the bubble menu's "merge with previous / next": neighbour rule, text join, drain.
@@ -73,7 +75,7 @@ Internal submodules:
 
 Key constants:
 - `TEXT_UPSERT_DEBOUNCE_SECS`: debounce for text writes to shared bubbles model.
-- `OVERLAY_TILE_SIDE`: tile size for overlay texture partitioning.
+- `OVERLAY_TILE_SIDE`: preferred overlay tile side; the grid itself is `ms_widgets::tiled_image::TileGrid`.
 - `OVERLAY_UPLOAD_TILE_BUDGET_PER_FRAME` / `OVERLAY_UPLOAD_BYTES_BUDGET_PER_FRAME`:
   per-frame GPU upload budgets to keep UI responsive.
 - `OVERLAY_FULL_REBUILD_DIRTY_TILES_THRESHOLD`: threshold to switch partial/full dirty updates.
@@ -298,15 +300,11 @@ use ms_widgets::{
     queue_word_to_global_exceptions, queue_word_to_project_exceptions, show_hangul_keyboard,
 };
 use eframe::egui;
-use egui::{Pos2, Rect, TextureHandle, Vec2};
+use egui::{Pos2, Rect, Vec2};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use web_time::{Duration, Instant};
-// UNIX_EPOCH is only used to diff a `std::fs` mtime (std SystemTime), so it stays std.
-use std::time::UNIX_EPOCH;
+use web_time::Instant;
 
 /// Viewport of one canvas in a form another canvas can restore (cross-tab viewport sync).
 ///
@@ -351,6 +349,7 @@ mod bubble_merge;
 mod bubble_on_top_ui;
 mod bubble_runtime;
 mod helpers;
+mod image_bubble_preview;
 pub mod input;
 mod overlay_runtime;
 /// Shared per-source-pixel inspection grid. `pub(crate)` because the PS editor
@@ -391,6 +390,8 @@ pub use self::types::{
 };
 
 const TEXT_UPSERT_DEBOUNCE_SECS: f64 = 1.0;
+/// Preferred side in pixels of the clean-overlay tile grid (`ms_widgets::tiled_image::TileGrid`).
+/// The runtime uses it capped at the backend's `max_texture_side` (`tile_side_for`, GUI thread).
 const OVERLAY_TILE_SIDE: usize = 1024;
 const OVERLAY_UPLOAD_TILE_BUDGET_PER_FRAME: usize = 2;
 const OVERLAY_UPLOAD_BYTES_BUDGET_PER_FRAME: usize = 8 * 1024 * 1024;
@@ -413,12 +414,6 @@ const HANGUL_KEYBOARD_DEFAULT_HEIGHT_PX: f32 = 360.0;
 /// Floor for the image-bubble preview zoom factor: when zoomed out, the preview
 /// image never shrinks below 20% of its fit-to-bubble size.
 const IMAGE_BUBBLE_PREVIEW_MIN_ZOOM_SCALE: f32 = 0.2;
-
-/// How long a cached external image-bubble file fingerprint (`len:mtime`) stays valid
-/// before the next preview-key check re-stats the file. Bounds external-file `fs::metadata`
-/// calls to once per bubble per interval instead of once per frame; an external file edit is
-/// still picked up within this window.
-const IMAGE_BUBBLE_META_THROTTLE: Duration = Duration::from_secs(1);
 
 /// Minimum device pixels per source pixel at which pixel inspection (NEAREST
 /// sampling plus the pixel grid) becomes useful.
@@ -902,10 +897,9 @@ pub struct CanvasView {
     overlay_runtime: OverlayRuntimeState,
     scene: CanvasSceneState,
     settings_runtime: CanvasSettingsRuntime,
-    image_bubble_preview_cache: HashMap<i64, ImageBubblePreviewCacheEntry>,
-    // Throttled per-bubble external file fingerprint (`len:mtime`) plus the instant it was
-    // last refreshed, so the preview key is not stat-ing the filesystem every frame.
-    image_bubble_meta_cache: HashMap<i64, (Instant, String)>,
+    /// Image-bubble previews: per-bubble state and the background decode worker
+    /// (`image_bubble_preview.rs`).
+    image_bubble_previews: image_bubble_preview::ImageBubblePreviews,
     pixel_sampling_nearest: bool,
     pixel_grid_visible: bool,
     /// Per-frame content of the collapsible bottom-center keyboard-shortcut hint. Set by the
@@ -934,8 +928,7 @@ impl Default for CanvasView {
             overlay_runtime: OverlayRuntimeState::default(),
             scene: CanvasSceneState::default(),
             settings_runtime: CanvasSettingsRuntime::default(),
-            image_bubble_preview_cache: HashMap::new(),
-            image_bubble_meta_cache: HashMap::new(),
+            image_bubble_previews: image_bubble_preview::ImageBubblePreviews::default(),
             pixel_sampling_nearest: false,
             pixel_grid_visible: false,
             bottom_hint: None,
@@ -945,13 +938,6 @@ impl Default for CanvasView {
             bubble_index: bubble_index::FrameBubbleIndex::default(),
         }
     }
-}
-
-struct ImageBubblePreviewCacheEntry {
-    key: String,
-    texture: Option<TextureHandle>,
-    size_px: [usize; 2],
-    error: Option<String>,
 }
 
 impl Drop for CanvasView {
@@ -2568,73 +2554,33 @@ impl CanvasView {
         self.bubble_runtime.selected_bubble
     }
 
-    /// Ensures the cached preview texture for `bubble` matches its current crop/source key.
+    /// Applies finished preview decodes, then makes sure `bubble`'s preview for its current
+    /// crop/source key is shown or requested from the preview worker.
     ///
-    /// Idempotent: a no-op when the cached entry already matches the key, and skipped entirely
-    /// while the image-area rect/area/anchor is being dragged so the crop refreshes once on
-    /// release instead of re-decoding every frame. Must be called before reading
-    /// `image_bubble_preview_height` so layout packing and the draw pass see the same `size_px`
-    /// within one frame. The only heavy work (decode + GPU upload) runs solely on a key change.
-    /// Returns the throttled `len:mtime` fingerprint of an external image-bubble file.
-    ///
-    /// Page-crop bubbles do not read an external file, so this returns an empty string for
-    /// them without touching the filesystem. For external bubbles the file is stat-ed at most
-    /// once per `IMAGE_BUBBLE_META_THROTTLE`; in between, the last fingerprint is reused so the
-    /// per-frame preview-key check does no I/O. A file edit is still detected on the next
-    /// refresh after the throttle window elapses.
-    fn image_bubble_external_fingerprint(
-        &mut self,
-        project: &ProjectData,
-        bubble: &Bubble,
-    ) -> String {
-        let source_type = bubble
-            .extra
-            .get("image_source_type")
-            .and_then(Value::as_str)
-            .unwrap_or("external");
-        if source_type == "page_crop" {
-            return String::new();
-        }
-        let now = Instant::now();
-        if let Some((checked_at, fingerprint)) = self.image_bubble_meta_cache.get(&bubble.id)
-            && now.duration_since(*checked_at) < IMAGE_BUBBLE_META_THROTTLE
-        {
-            return fingerprint.clone();
-        }
-        let path = bubble
-            .extra
-            .get("image_path")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let resolved_path = resolve_image_bubble_path(project, path);
-        let fingerprint = image_bubble_file_fingerprint(&resolved_path);
-        self.image_bubble_meta_cache
-            .insert(bubble.id, (now, fingerprint.clone()));
-        fingerprint
-    }
-
+    /// No file I/O or decode on this (GUI) thread: a key change queues one worker job, the
+    /// result is uploaded as one texture bounded by `IMAGE_BUBBLE_PREVIEW_MAX_SIDE` and the
+    /// backend's `max_texture_side` when it arrives. A matching key sends nothing (except the
+    /// throttled external-file revalidation); skipped while the image-area rect/area/anchor is
+    /// dragged so the crop refreshes once on release. Call before `image_bubble_preview_height`
+    /// so layout packing and the draw pass see the same `size_px` within one frame.
     pub(crate) fn ensure_image_bubble_preview_loaded(
         &mut self,
         ctx: &egui::Context,
         project: &ProjectData,
         bubble: &Bubble,
     ) {
-        // Use the live runtime image-area rect as the crop so the preview tracks rect edits. The
-        // reload is gated while the rect is being dragged/resized, so the crop refreshes once on
-        // release (cheap) rather than re-decoding every frame during the drag.
-        let crop_override = self.image_bubble_runtime_crop(bubble);
-        let external_fingerprint = self.image_bubble_external_fingerprint(project, bubble);
-        let key = image_bubble_preview_key(project, bubble, crop_override, &external_fingerprint);
-        let manipulating = self.is_image_rect_manipulated(bubble.id);
-        let needs_load = !manipulating
-            && self
-                .image_bubble_preview_cache
-                .get(&bubble.id)
-                .is_none_or(|entry| entry.key != key);
-        if needs_load {
-            let entry = load_image_bubble_preview(ctx, project, bubble, &key, crop_override);
-            self.image_bubble_preview_cache.insert(bubble.id, entry);
+        self.image_bubble_previews.poll(ctx);
+        // The request is gated while the rect is being dragged/resized, so the crop refreshes once
+        // on release rather than queueing a decode every frame during the drag.
+        if self.is_image_rect_manipulated(bubble.id) {
+            return;
         }
+        // Use the live runtime image-area rect as the crop so the preview tracks rect edits.
+        let crop_override = self.image_bubble_runtime_crop(bubble);
+        let spec = image_bubble_preview::preview_spec(project, bubble, crop_override);
+        // Read on the GUI thread: the worker bounds the image to the backend's texture limit too.
+        let max_side = ms_widgets::tiled_image::tile_side_for(ctx, image_bubble_preview::IMAGE_BUBBLE_PREVIEW_MAX_SIDE);
+        self.image_bubble_previews.ensure(ctx, bubble.id, spec, max_side, Instant::now());
     }
 
     pub(crate) fn draw_image_bubble_preview(
@@ -2648,28 +2594,34 @@ impl CanvasView {
         // The preview is pre-loaded at the start of the aside layout pass so layout and draw agree
         // on `size_px`; ensure here too in case this path is reached without that pre-load.
         self.ensure_image_bubble_preview_loaded(ui.ctx(), project, bubble);
-        let Some(entry) = self.image_bubble_preview_cache.get(&bubble.id) else {
+        let Some(shown) = self.image_bubble_previews.shown(bubble.id) else {
             return;
         };
-        if let Some(texture) = entry.texture.as_ref() {
-            let max_h = self.state.bubble_max_width.max(self.state.bubble_min_width);
-            // Shared size helper keeps the drawn size identical to the reserved layout height.
-            let size =
-                image_bubble_preview_size(entry.size_px, available_width, max_h, self.state.zoom);
-            // Keep the preview closest to the page strip: left-side bubbles sit to the left of the
-            // page, so right-align their preview; right-side bubbles keep the default left-align.
-            match side {
-                ms_project::Side::Left => {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+        match shown {
+            image_bubble_preview::PreviewShown::Ready { texture, size_px } => {
+                let max_h = self.state.bubble_max_width.max(self.state.bubble_min_width);
+                // Shared size helper keeps the drawn size identical to the reserved layout height.
+                // `size_px` is the source size; the (possibly downscaled) texture is stretched to it.
+                let size =
+                    image_bubble_preview_size(*size_px, available_width, max_h, self.state.zoom);
+                // Keep the preview closest to the page strip: left-side bubbles sit to the left of the
+                // page, so right-align their preview; right-side bubbles keep the default left-align.
+                match side {
+                    ms_project::Side::Left => {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            ui.add(egui::Image::new((texture.id(), size)));
+                        });
+                    }
+                    ms_project::Side::Right => {
                         ui.add(egui::Image::new((texture.id(), size)));
-                    });
-                }
-                ms_project::Side::Right => {
-                    ui.add(egui::Image::new((texture.id(), size)));
+                    }
                 }
             }
-        } else if let Some(error) = entry.error.as_ref() {
-            ui.colored_label(ms_theme::status::ERROR, error);
+            image_bubble_preview::PreviewShown::Failed { error } => {
+                ui.colored_label(ms_theme::status::ERROR, error);
+            }
+            // Nothing is drawn until the worker answers; the layout reserves the fallback height.
+            image_bubble_preview::PreviewShown::Loading => {}
         }
     }
 
@@ -2715,11 +2667,12 @@ impl CanvasView {
     // texture is available; call `ensure_image_bubble_preview_loaded` earlier in the same frame so
     // the cache is populated before packing.
     fn image_bubble_preview_height(&self, bid: i64, available_width: f32) -> Option<f32> {
-        let entry = self.image_bubble_preview_cache.get(&bid)?;
-        entry.texture.as_ref()?;
+        let image_bubble_preview::PreviewShown::Ready { size_px, .. } = self.image_bubble_previews.shown(bid)? else {
+            return None;
+        };
         let max_h = self.state.bubble_max_width.max(self.state.bubble_min_width);
         // Same helper as the draw pass, so the reserved slot height equals the drawn preview height.
-        Some(image_bubble_preview_size(entry.size_px, available_width, max_h, self.state.zoom).y)
+        Some(image_bubble_preview_size(*size_px, available_width, max_h, self.state.zoom).y)
     }
 
     fn hook_bubble_for_runtime(&self, project: &ProjectData, runtime: &RuntimeBubble) -> Bubble {
@@ -3118,211 +3071,6 @@ fn read_system_clipboard_text() -> Option<String> {
             None
         }
     }
-}
-
-/// Builds the cache key identifying a rendered image-bubble preview.
-///
-/// For `page_crop` bubbles the key is derived purely from the crop page index and rect.
-/// For `external` bubbles it embeds the resolved path plus `external_fingerprint`, a
-/// throttled `len:mtime` of the source file produced by `image_bubble_external_fingerprint`
-/// (the caller stats the file at most once per `IMAGE_BUBBLE_META_THROTTLE` so the key is
-/// not stat-ing the filesystem every frame). A changed file still eventually invalidates the
-/// preview once the throttle window elapses.
-fn image_bubble_preview_key(
-    project: &ProjectData,
-    bubble: &Bubble,
-    crop_override: Option<[f32; 4]>,
-    external_fingerprint: &str,
-) -> String {
-    let source_type = bubble
-        .extra
-        .get("image_source_type")
-        .and_then(Value::as_str)
-        .unwrap_or("external");
-    if source_type == "page_crop" {
-        let page_idx = bubble
-            .extra
-            .get("crop_page_idx")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::try_from(bubble.img_idx).unwrap_or(u64::MAX));
-        // Prefer the live runtime crop rect so the preview key changes as the image-area rect is
-        // edited; fall back to the persisted crop rect.
-        let rect = crop_override.map_or_else(
-            || {
-                bubble
-                    .extra
-                    .get("crop_rect")
-                    .map_or_else(String::new, Value::to_string)
-            },
-            |rect| format!("{rect:?}"),
-        );
-        return format!("crop:{page_idx}:{rect}");
-    }
-    let path = bubble
-        .extra
-        .get("image_path")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let resolved_path = resolve_image_bubble_path(project, path);
-    format!(
-        "external:{}:{external_fingerprint}",
-        resolved_path.display()
-    )
-}
-
-/// Stats `path` and returns a `len:mtime_nanos` fingerprint, or an empty string when the
-/// file is missing or has no readable mtime. Used to detect external image-bubble changes.
-fn image_bubble_file_fingerprint(path: &Path) -> String {
-    fs::metadata(path)
-        .ok()
-        .map(|metadata| {
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_nanos());
-            format!("{}:{modified}", metadata.len())
-        })
-        .unwrap_or_default()
-}
-
-fn load_image_bubble_preview(
-    ctx: &egui::Context,
-    project: &ProjectData,
-    bubble: &Bubble,
-    key: &str,
-    crop_override: Option<[f32; 4]>,
-) -> ImageBubblePreviewCacheEntry {
-    match load_image_bubble_color_image(project, bubble, crop_override) {
-        Ok(image) => {
-            let size_px = image.size;
-            let texture = ctx.load_texture(
-                format!("image-bubble-preview-{}-{key}", bubble.id),
-                image,
-                egui::TextureOptions::LINEAR,
-            );
-            ImageBubblePreviewCacheEntry {
-                key: key.to_string(),
-                texture: Some(texture),
-                size_px,
-                error: None,
-            }
-        }
-        Err(error) => ImageBubblePreviewCacheEntry {
-            key: key.to_string(),
-            texture: None,
-            size_px: [1, 1],
-            error: Some(error),
-        },
-    }
-}
-
-fn load_image_bubble_color_image(
-    project: &ProjectData,
-    bubble: &Bubble,
-    crop_override: Option<[f32; 4]>,
-) -> Result<egui::ColorImage, String> {
-    let source_type = bubble
-        .extra
-        .get("image_source_type")
-        .and_then(Value::as_str)
-        .unwrap_or("external");
-    if source_type == "page_crop" {
-        return load_image_bubble_crop(project, bubble, crop_override);
-    }
-    let raw_path = bubble
-        .extra
-        .get("image_path")
-        .and_then(Value::as_str)
-        .filter(|path| !path.trim().is_empty())
-        .ok_or_else(|| t!("canvas.image_bubble.no_image").to_string())?;
-    let path = resolve_image_bubble_path(project, raw_path);
-    let image = image::open(&path)
-        .map_err(|err| tf!("canvas.image_bubble.open_error", path = path.display(), err = err))?
-        .to_rgba8();
-    color_image_from_rgba(image)
-}
-
-fn load_image_bubble_crop(
-    project: &ProjectData,
-    bubble: &Bubble,
-    crop_override: Option<[f32; 4]>,
-) -> Result<egui::ColorImage, String> {
-    let page_idx = bubble
-        .extra
-        .get("crop_page_idx")
-        .and_then(Value::as_u64)
-        .and_then(|raw| usize::try_from(raw).ok())
-        .unwrap_or(bubble.img_idx);
-    let page = project
-        .pages
-        .iter()
-        .find(|page| page.idx == page_idx)
-        .ok_or_else(|| tf!("canvas.image_bubble.crop_page_not_found", page_idx = page_idx + 1))?;
-    let source = image::open(&page.path)
-        .map_err(|err| tf!("canvas.image_bubble.open_page_error", page = page.path.display(), err = err))?
-        .to_rgba8();
-    let rect = crop_override.unwrap_or_else(|| image_bubble_crop_rect(bubble));
-    let width = source.width().max(1);
-    let height = source.height().max(1);
-    let max_x = width as f32;
-    let max_y = height as f32;
-    let x1 = (rect[0] * max_x).floor().clamp(0.0, (max_x - 1.0).max(0.0)) as u32;
-    let y1 = (rect[1] * max_y).floor().clamp(0.0, (max_y - 1.0).max(0.0)) as u32;
-    let x2 = (rect[2] * max_x).ceil().clamp(x1 as f32 + 1.0, max_x) as u32;
-    let y2 = (rect[3] * max_y).ceil().clamp(y1 as f32 + 1.0, max_y) as u32;
-    let cropped = image::imageops::crop_imm(&source, x1, y1, x2 - x1, y2 - y1).to_image();
-    color_image_from_rgba(cropped)
-}
-
-fn color_image_from_rgba(image: image::RgbaImage) -> Result<egui::ColorImage, String> {
-    let w = usize::try_from(image.width()).map_err(|_| t!("canvas.image_bubble.too_wide").to_string())?;
-    let h = usize::try_from(image.height()).map_err(|_| t!("canvas.image_bubble.too_tall").to_string())?;
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        [w, h],
-        image.as_raw(),
-    ))
-}
-
-fn resolve_image_bubble_path(project: &ProjectData, raw_path: &str) -> PathBuf {
-    let path = PathBuf::from(raw_path);
-    if path.is_absolute() {
-        path
-    } else {
-        let unsaved_path = project.paths.unsaved_dir.join(&path);
-        if unsaved_path.exists() {
-            return unsaved_path;
-        }
-        let saved_path = project.project_dir.join(&path);
-        if saved_path.exists() {
-            return saved_path;
-        }
-        unsaved_path
-    }
-}
-
-fn image_bubble_crop_rect(bubble: &Bubble) -> [f32; 4] {
-    let mut rect = [
-        bubble.img_u - 0.05,
-        bubble.img_v - 0.05,
-        bubble.img_u + 0.05,
-        bubble.img_v + 0.05,
-    ];
-    if let Some(items) = bubble.extra.get("crop_rect").and_then(Value::as_array)
-        && items.len() == 4
-    {
-        for (idx, item) in items.iter().enumerate() {
-            if let Some(value) = item.as_f64() {
-                rect[idx] = value as f32;
-            }
-        }
-    }
-    [
-        rect[0].min(rect[2]).clamp(0.0, 1.0),
-        rect[1].min(rect[3]).clamp(0.0, 1.0),
-        rect[0].max(rect[2]).clamp(0.0, 1.0),
-        rect[1].max(rect[3]).clamp(0.0, 1.0),
-    ]
 }
 
 #[cfg(test)]

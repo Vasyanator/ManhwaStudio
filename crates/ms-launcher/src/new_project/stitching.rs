@@ -8,7 +8,9 @@ Main responsibilities:
 - port the legacy Python stitch/split flow from `modules/new_project/stitching.py`;
 - merge vertically contiguous pages, compute recommended cut positions, and support manual cut apply;
 - selectively merge adjacent pages whose bottom edge does not look like a safe cut band;
-- keep long-running image processing off the GUI thread.
+- keep long-running image processing off the GUI thread;
+- refuse any produced page the page-size owner would not accept (`check_stitch_page_size`);
+- decode reference pages through `ms_page_ops::page_decode` (page limits).
 
 Key structures:
 - StitchController
@@ -259,6 +261,10 @@ fn stitch_split(
         .into_iter()
         .map(|image| image.image)
         .collect::<Vec<_>>();
+    // Both modes produce pages `unified width` x at most `Hmax`: refuse before any work when the
+    // page-size owner would not accept that size (the side alone is clamped in the options).
+    let max_page_height = u32::try_from(options.target_height).unwrap_or(u32::MAX);
+    check_stitch_page_size(unified_width(&rgba_images), max_page_height)?;
     if options.mode == StitchSplitMode::HeterogeneousBottoms {
         return stitch_heterogeneous_bottoms(names, rgba_images, options, progress_tx);
     }
@@ -361,6 +367,8 @@ fn stitch_heterogeneous_bottoms(
             current = stitch_two_pages_without_width_normalization(&current, &images[index]);
             index += 1;
         }
+        // A merge run is not bounded by `Hmax`: the produced page itself must be a valid page.
+        check_stitch_page_size(current.width(), current.height())?;
 
         pages.push(ImportedImage {
             name: names
@@ -805,16 +813,45 @@ fn split_tape_by_cuts(tape: &RgbaImage, cuts: &[usize]) -> anyhow::Result<Vec<Rg
     Ok(segments)
 }
 
-fn unify_widths(images: &[RgbaImage]) -> (Vec<RgbaImage>, u32) {
+/// The width every image is normalized to by [`unify_widths`]: the most frequent width (ties
+/// to the larger), 1 for no images.
+fn unified_width(images: &[RgbaImage]) -> u32 {
     let mut width_counts = HashMap::<u32, usize>::new();
     for image in images {
         *width_counts.entry(image.width()).or_default() += 1;
     }
-    let target_width = width_counts
+    width_counts
         .into_iter()
         .max_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)))
         .map(|(width, _)| width)
-        .unwrap_or(1);
+        .unwrap_or(1)
+}
+
+/// Refuses a stitched page of `width` x `height` that the page-size owner
+/// (`ms_page_ops::page_decode::check_page_size`) would not accept, so every produced page reopens.
+///
+/// # Errors
+/// A [`StitchError`] with `launcher.new_project.stitch.page_too_large_error`, filled from the
+/// rejected size and the page limits (logged).
+fn check_stitch_page_size(width: u32, height: u32) -> Result<(), StitchError> {
+    ms_page_ops::page_decode::check_page_size(width, height).map_err(|err| {
+        let [width, height] = err.size();
+        ms_log::runtime_log::log_warn(format!("[new-project] stitch refused: {err}"));
+        stitch_error(
+            tf!(
+                "launcher.new_project.stitch.page_too_large_error",
+                width = width,
+                height = height,
+                max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX,
+                max_mp = ms_project::MAX_PAGE_MEGAPIXELS
+            ),
+            format!("stitched page is not a valid page: {err}"),
+        )
+    })
+}
+
+fn unify_widths(images: &[RgbaImage]) -> (Vec<RgbaImage>, u32) {
+    let target_width = unified_width(images);
 
     let normalized = images
         .par_iter()
@@ -851,7 +888,8 @@ fn load_reference_images(
     let mut images = Vec::with_capacity(paths.len());
     for (index, path) in paths.iter().enumerate() {
         let _ = send_stitch_progress(progress_tx, "decode", index, total);
-        match image::open(path) {
+        // The page decoder (page limits): a reference above them is skipped like an undecodable one.
+        match ms_page_ops::page_decode::open_page_image(path) {
             Ok(image) => images.push(LoadedReferenceImage {
                 name: path
                     .file_name()
@@ -1764,6 +1802,28 @@ mod tests {
             prefer_up_first: true,
             mode: StitchSplitMode::HeterogeneousBottoms,
         }
+    }
+
+    /// A ribbon whose width times `Hmax` exceeds the page area limit is refused before any
+    /// stitching work, in both stitch modes, with the dedicated localized message.
+    #[test]
+    fn stitch_refuses_width_times_hmax_over_the_page_area() {
+        let expected = tf!(
+            "launcher.new_project.stitch.page_too_large_error",
+            width = 20_000,
+            height = 10_001,
+            max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX,
+            max_mp = ms_project::MAX_PAGE_MEGAPIXELS
+        );
+        for mode in [StitchSplitMode::AutoCut, StitchSplitMode::HeterogeneousBottoms] {
+            let (tx, _rx) = mpsc::channel();
+            let options = StitchOptions { parts: None, target_height: 10_001, band_rows: 4, tolerance: 15, search_radius: 10, prefer_up_first: true, mode };
+            let images = vec![StitchInputImage { name: "001.png".to_string(), image: solid_image(20_000, 4, 255) }];
+            // 20000 x 10001 = 200.02 M pixels, over `MAX_PAGE_PIXELS`; each side is inside the limit.
+            let Err(err) = stitch_split(images, options, &tx) else { panic!("{mode:?}: area over the page limit") };
+            assert_eq!(err.user_message, expected, "{mode:?}");
+        }
+        assert!(check_stitch_page_size(20_000, 10_000).is_ok());
     }
 
     #[test]

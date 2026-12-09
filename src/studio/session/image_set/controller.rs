@@ -822,6 +822,7 @@ fn error_text(err: &SaveError) -> String {
         SaveError::NoPage => t!("single_image.save.no_page_error").to_owned(),
         SaveError::Compose(message) => tf!("single_image.save.compose_error", err = message),
         SaveError::Encode(message) => tf!("single_image.save.encode_error", err = message),
+        SaveError::FormatSideLimit { format, width, height, max } => tf!("app.save.image_format_side_limit_error", width = width, height = height, format = format.label(), max = max),
         SaveError::Write { path, reason, .. } => tf!("single_image.save.write_error", path = path.display(), err = reason),
         SaveError::WorkerLost => t!("single_image.save.worker_lost_error").to_owned(),
         SaveError::QualityNotPersisted(message) => tf!("single_image.save.quality_persist_error", err = message),

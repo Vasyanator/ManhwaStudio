@@ -21,7 +21,7 @@ on top of them:
 
 ```
 geometry.rs        pure maths      size constraints, hitbox, viewport clamp, page transition, arrow
-layers.rs          pixels          MaskStack (N L8 layers + the RGBA marks layer, one undo history) and ResultLayer
+layers.rs          pixels          MaskStack (N L8 layers + the RGBA marks layer, one undo history) and ResultLayer, all shown as GPU tiles
 input.rs           hit geometry    handle rects, and the move/resize maths a drag performs
 render.rs          paint only      strokes, handles, chrome plates, status text, off-screen arrow
 frame.rs           the pass        RegionFrame: state, the per-frame pass, the reported intent
@@ -63,7 +63,8 @@ the only hook that owns the context, the canvas and the project at once:
 - `size_oracle.rs`: TEST ONLY — a frozen copy of the original four size rules and the sweep
   `assert_equivalent_to_legacy`; permanent, never refactored with `geometry.rs`.
 - `layers.rs`: `MaskLayerSpec`, `MaskStack` (mask layers, the marks layer, one undo history),
-  `hollow_rect_boxes`, `ResultLayer` with `Lineage` / `ResultPatch`. No brush size policy.
+  `hollow_rect_boxes`, `ResultLayer` with `Lineage` / `ResultPatch`; each layer's GPU side is a
+  `ms_widgets::tiled_image::TiledImage` (through the shared `../tiled_layer.rs` `TiledLayer`). No brush size policy.
 - `input.rs`: `HandleKind`, handle hit rects and arcs, `moved_rect_px` / `resized_rect_px`; every
   drag is measured from an anchor captured on `drag_started`.
 - `render.rs`: local chrome colours and every paint call (state colours are `ms_theme::canvas`
@@ -120,6 +121,12 @@ Each rule is stated in full in the header of the file named.
   (`pub(super)`); brush radius policy from `ms_tools::MaskBrush`.
 - **A mask that did not come from the brush enters through `MaskStack::set_active_from_alpha`**;
   «Заполнить обведённое» is `fill_enclosed_in_active` over `ms_raster::fill_enclosed` (`layers.rs`).
+- **No frame-sized texture**: a frame may be page-tall (LaMa / SDXL set no `max_side`), so masks,
+  marks and the result are uploaded as tiles of `EDIT_TILE_SIDE` capped at `max_texture_side`
+  through the one owner `ms_widgets::tiled_image`; a brush stroke or a result patch uploads only
+  `dirty ∩ tile` per touched resident tile (`TiledImage::patch`). A tiling error is logged once
+  per layer geometry by the owner's latch (`TiledImage::sync_logged` / `patch_logged`) and that
+  layer draws nothing (`layers.rs`).
 - **The marks layer is annotation, not a mask layer**, sharing one ordered undo history with the
   masks (`layers.rs`); the marks brush value is a diameter (`frame.rs`).
 - Every `t!` key of the framework lives under `cleaning.region_frame.*`; the host's own under

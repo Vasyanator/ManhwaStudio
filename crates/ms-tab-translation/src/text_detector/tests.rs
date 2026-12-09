@@ -423,10 +423,10 @@ fn detect_errors_map_to_localized_texts() {
         detect_error_message(EngineKind::Paddle, &DetectError::Plan(PlanError::EmptyImage { width: 0, height: 3 })),
         tf!("translation.text_detector.page_empty_error", w = 0, h = 3)
     );
-    let too_large = PlanError::TooLarge { width: 20_000, height: 20_000, max: 100_000_000 };
+    let too_large = PlanError::TooLarge { width: 20_000, height: 20_000, max: 200_000_000 };
     assert_eq!(
         detect_error_message(EngineKind::Paddle, &DetectError::Plan(too_large)),
-        tf!("translation.text_detector.page_too_large_error", w = 20_000, h = 20_000, max = 100_000_000)
+        tf!("translation.text_detector.page_too_large_error", w = 20_000, h = 20_000, max = 200_000_000)
     );
     let mask = DetectError::Mask(MaskError::TooLarge { width: 7, height: 9 });
     assert_eq!(
@@ -859,4 +859,53 @@ fn batch_end_events_release_busy_and_batch_running() {
     assert!(matches!(controller.poll_events().as_slice(), [TextDetectorControllerEvent::DetectFailed { .. }]));
     assert!(!controller.is_busy());
     assert!(!controller.is_batch_running());
+}
+
+/// A PNG with a valid RGBA8 header of any size and no pixel data (one empty `IDAT`): the
+/// page decoder refuses an oversized one from the header, without allocating its pixels.
+fn header_only_png(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        let len = u32::try_from(data.len()).unwrap_or_else(|_| panic!("chunk length"));
+        png.extend_from_slice(&len.to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&crc32(&body).to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    chunk(b"IEND", &[]);
+    png
+}
+
+/// A page over the page limits is refused from its header by both detector page decodes, with
+/// the shared localized message.
+#[test]
+fn oversized_pages_are_refused_with_the_page_limit_message() {
+    use ms_page_ops::page_decode::{MAX_PAGE_SIDE_PX, PageSizeError};
+    let path = std::env::temp_dir().join(format!("ms_text_detector_page_limit_{}.png", std::process::id()));
+    std::fs::write(&path, header_only_png(10, 70_000)).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+    let expected = ms_project::page_too_large_message(&path, PageSizeError::SideTooLarge { width: 10, height: 70_000, max_side: MAX_PAGE_SIDE_PX });
+    let pipeline = super::pipeline::decode_page_rgb(&path);
+    let classic = super::classic::detect_page_classic(&path);
+    if let Err(err) = std::fs::remove_file(&path) {
+        eprintln!("could not remove {}: {err}", path.display());
+    }
+    assert!(matches!(pipeline, Err(super::pipeline::DetectFailure::Failed(ref message)) if *message == expected));
+    assert!(matches!(classic, Err(ref message) if *message == expected));
 }

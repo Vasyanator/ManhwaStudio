@@ -12,7 +12,8 @@ Key structures:
 
 Notes:
 Source pixels are reused from `CleanOverlaysModel`'s page cache when present and decoded with
-`image::open` otherwise (then stored back into the cache). The clean overlay is read via
+`ms_page_ops::page_decode::open_page_image` (page limits; an oversized page is refused with
+`ms_project::page_too_large_message`) otherwise (then stored back into the cache). The clean overlay is read via
 `overlay_rgba`; an absent overlay yields a fully transparent clean layer of the source size. The
 model lock is never held across image decode.
 
@@ -130,9 +131,16 @@ fn load_page(
     let source_rgba = match cached {
         Some(image) => image,
         None => {
-            let decoded = image::open(&request.page_path)
-                .map_err(|err| {
-                    tf!("ps_editor.page_loader.open_error", path = request.page_path.display(), err = err)
+            // The page decoder (page limits), not `image`'s 512 MiB default.
+            let decoded = ms_page_ops::page_decode::open_page_image(&request.page_path)
+                .map_err(|err| match err {
+                    ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                        ms_log::runtime_log::log_warn(format!("[ps_editor::page_loader] page {} ({}) refused by the page limits: {size}", request.page_idx, request.page_path.display()));
+                        ms_project::page_too_large_message(&request.page_path, size)
+                    }
+                    other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => {
+                        tf!("ps_editor.page_loader.open_error", path = request.page_path.display(), err = other)
+                    }
                 })?
                 .to_rgba8();
             let decoded = Arc::new(decoded);

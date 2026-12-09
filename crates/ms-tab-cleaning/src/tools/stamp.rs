@@ -48,6 +48,10 @@ FILE HEADER (cleaning/tools/stamp.rs)
     `base::RetiringPreview`. `draw_cursor` paints the markers and the cursor only.
   - Если сторона scratch-превью больше safe-порога (`16k`), инструмент не создаёт giant texture в `egui`,
     а показывает превью инкрементально через `replace_overlay_region_local`, обходя лимит texture size.
+  - Scratch preview (English): below that threshold the scratch is a `tiled_layer::TiledLayer`
+    (tiles of `EDIT_TILE_SIDE` capped at the backend's `max_texture_side`, since the scratch is the
+    visible page part and can be page-tall); a stamped segment marks only its tiles dirty
+    (`scratch_local_dirty_rect`), the next draw re-uploads those tiles whole.
 - Потоки:
   - Отдельный worker декодирует alt-страницу в `RgbaImage` и отправляет результат через channel.
 */
@@ -59,13 +63,15 @@ use super::base::{
 };
 use crate::input::{self, CleaningLabels};
 use ms_canvas::{CanvasView, OverlayRectPx};
-use ms_tools::LineSegmentPx;
+use ms_tools::{BrushPainter, LineSegmentPx};
 use ms_input::{ActionId, ContextId, InputFrame};
 use ms_models::SessionCapabilities;
 use ms_project::ProjectData;
 use ms_widgets::{WheelComboBox, WheelSlider, WheelSpinBox};
 use eframe::egui;
 use egui::{Color32, Rect, TextureHandle, TextureOptions};
+use super::tiled_layer::TiledLayer;
+use ms_widgets::tiled_image::PxRect;
 use image::RgbaImage;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -177,9 +183,9 @@ struct StampScratch {
     base_image: egui::ColorImage,
     image: egui::ColorImage,
     mask: Vec<f32>,
-    texture: Option<TextureHandle>,
-    texture_options: TextureOptions,
-    texture_dirty: bool,
+    /// `image` on the GPU, tiled; unused when `preview_into_canvas`. Stamped segments mark
+    /// their tiles dirty, the next draw re-uploads them whole.
+    preview: TiledLayer,
     preview_into_canvas: bool,
     painted: bool,
 }
@@ -243,7 +249,8 @@ impl Default for StampTool {
                     error: None,
                 };
 
-                match image::open(&request.path) {
+                // The source page, decoded under the page limits.
+                match ms_page_ops::page_decode::open_page_image(&request.path) {
                     Ok(decoded) => {
                         let rgba = decoded.to_rgba8();
                         let size = [rgba.width() as usize, rgba.height() as usize];
@@ -258,7 +265,11 @@ impl Default for StampTool {
                             result.error = Some(tf!("cleaning.tools.stamp.source_size_mismatch_error", width = size[0], height = size[1], expected_width = request.overlay_size[0], expected_height = request.overlay_size[1]));
                         }
                     }
-                    Err(error) => {
+                    Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+                        ms_log::runtime_log::log_warn(format!("[cleaning::stamp] page {} refused by the page limits: {size}", request.path.display()));
+                        result.error = Some(ms_project::page_too_large_message(&request.path, size));
+                    }
+                    Err(error @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_))) => {
                         result.error = Some(tf!("cleaning.tools.stamp.open_error", request = request.path.display(), error = error));
                     }
                 }
@@ -699,9 +710,7 @@ impl StampTool {
             base_image: image.clone(),
             image,
             mask: vec![0.0; mask_len],
-            texture: None,
-            texture_options: STAMP_PREVIEW_TEXTURE_OPTIONS,
-            texture_dirty: true,
+            preview: TiledLayer::new("cleaning-stamp-scratch-preview", STAMP_PREVIEW_TEXTURE_OPTIONS),
             preview_into_canvas,
             painted: false,
         });
@@ -794,11 +803,18 @@ impl StampTool {
                     hardness,
                 );
             }
-            scratch.texture_dirty = true;
             scratch.painted = true;
+            // The pixel box the stamp's discs can touch (the brush-footprint owner, `ms_tools`;
+            // `Disc` covers this painter's `c - r ..= c + r - 1` discs), clamped to the scratch.
+            let o = scratch.overlay_rect;
+            let dirty = segment
+                .footprint(radius, BrushPainter::Disc, PxRect::new(o.x, o.y, o.w, o.h))
+                .map(|rect| OverlayRectPx { x: rect.x, y: rect.y, w: rect.width, h: rect.height });
             if scratch.preview_into_canvas {
-                dirty_overlay =
-                    segment_dirty_overlay_rect(x0, y0, x1, y1, radius, scratch.overlay_rect);
+                dirty_overlay = dirty;
+            } else if let Some(local) = dirty.and_then(|dirty| scratch_local_dirty_rect(scratch.overlay_rect, dirty)) {
+                // Before the first draw this is a no-op: that draw uploads every tile anyway.
+                scratch.preview.image.mark_dirty(local);
             }
         }
 
@@ -1525,8 +1541,8 @@ impl CleaningTool for StampTool {
     }
 }
 
-/// Uploads (when changed) and paints one stamp scratch's preview texture over the CURRENT rect of
-/// its overlay region. A scratch that previews into the canvas has no texture and paints nothing.
+/// Uploads (when changed) and paints one stamp scratch's preview tiles over the CURRENT rect of
+/// its overlay region. A scratch that previews into the canvas has no tiles and paints nothing.
 fn draw_stamp_scratch(scratch: &mut StampScratch, ui: &mut egui::Ui, canvas: &CanvasView) {
     if scratch.preview_into_canvas {
         return;
@@ -1539,31 +1555,27 @@ fn draw_stamp_scratch(scratch: &mut StampScratch, ui: &mut egui::Ui, canvas: &Ca
     } else {
         STAMP_PREVIEW_TEXTURE_OPTIONS
     };
-    if scratch.texture.is_none() {
-        let texture = ui.ctx().load_texture(
-            "cleaning-stamp-scratch-preview",
-            scratch.image.clone(),
-            texture_options,
-        );
-        scratch.texture = Some(texture);
-        scratch.texture_options = texture_options;
-        scratch.texture_dirty = false;
-    } else if scratch.texture_dirty || scratch.texture_options != texture_options {
-        if let Some(texture) = scratch.texture.as_mut() {
-            texture.set(scratch.image.clone(), texture_options);
-        }
-        scratch.texture_options = texture_options;
-        scratch.texture_dirty = false;
-    }
-    let Some(texture) = scratch.texture.as_ref() else {
-        return;
-    };
-    ui.painter().image(
-        texture.id(),
-        scene_rect,
-        Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
+    sync_stamp_scratch_preview(scratch, ui.ctx(), texture_options);
+    scratch.preview.paint(ui.painter(), scene_rect);
+}
+
+/// Brings the scratch's preview tiles up to date: the sampling (`texture_options`, a switch
+/// re-uploads every tile in place) and the tiles marked dirty by stamped segments; every tile
+/// on the first call. A tiling error is logged once and the preview is not shown.
+fn sync_stamp_scratch_preview(scratch: &mut StampScratch, ctx: &egui::Context, texture_options: TextureOptions) {
+    scratch.preview.image.set_options(texture_options);
+    let page_idx = scratch.page_idx;
+    scratch.preview.sync_image(ctx, &scratch.image, || format!("stamp preview of page {page_idx}"));
+}
+
+/// The part of `dirty` (page overlay pixels) inside the scratch region `scratch_rect`, in
+/// scratch-local pixels; `None` when they do not overlap.
+fn scratch_local_dirty_rect(scratch_rect: OverlayRectPx, dirty: OverlayRectPx) -> Option<PxRect> {
+    let x0 = dirty.x.max(scratch_rect.x);
+    let y0 = dirty.y.max(scratch_rect.y);
+    let x1 = dirty.x.saturating_add(dirty.w).min(scratch_rect.x.saturating_add(scratch_rect.w));
+    let y1 = dirty.y.saturating_add(dirty.h).min(scratch_rect.y.saturating_add(scratch_rect.h));
+    (x0 < x1 && y0 < y1).then(|| PxRect::new(x0 - scratch_rect.x, y0 - scratch_rect.y, x1 - x0, y1 - y0))
 }
 
 fn list_alt_version_dirs(base_dir: &Path) -> Vec<String> {
@@ -2037,30 +2049,6 @@ fn erase_stamp_circle_to_image(
     }
 }
 
-fn segment_dirty_overlay_rect(
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
-    radius: usize,
-    clip: OverlayRectPx,
-) -> Option<OverlayRectPx> {
-    let min_x = x0.min(x1).saturating_sub(radius);
-    let min_y = y0.min(y1).saturating_sub(radius);
-    let max_x = x0
-        .max(x1)
-        .saturating_add(radius)
-        .min(clip.x.saturating_add(clip.w).saturating_sub(1));
-    let max_y = y0
-        .max(y1)
-        .saturating_add(radius)
-        .min(clip.y.saturating_add(clip.h).saturating_sub(1));
-    if max_x < min_x || max_y < min_y {
-        return None;
-    }
-    intersect_overlay_bounds(clip, min_x as i32, min_y as i32, max_x as i32, max_y as i32)
-}
-
 fn intersect_overlay_bounds(
     clip: OverlayRectPx,
     left: i32,
@@ -2407,6 +2395,72 @@ fn lerp_color_premultiplied(from: Color32, to: Color32, t: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stamp scratch over `overlay_rect` holding `image` (tests of the preview upload only).
+    fn scratch_of(overlay_rect: OverlayRectPx, image: egui::ColorImage) -> StampScratch {
+        let len = image.pixels.len();
+        StampScratch {
+            page_idx: 0,
+            overlay_rect,
+            scene_rect: Rect::NOTHING,
+            base_image: image.clone(),
+            image,
+            mask: vec![0.0; len],
+            preview: TiledLayer::new("cleaning-stamp-test", STAMP_PREVIEW_TEXTURE_OPTIONS),
+            preview_into_canvas: false,
+            painted: false,
+        }
+    }
+
+    /// Indices of the tiles of `scratch`'s preview with an upload queued since the last call.
+    fn uploaded_tiles(ctx: &egui::Context, scratch: &StampScratch) -> Vec<(usize, [usize; 2])> {
+        let mut delta = ctx.tex_manager().write().take_delta();
+        let mut tiles = Vec::new();
+        if let Some(texture) = scratch.preview.image.texture() {
+            for index in 0..texture.grid().len() {
+                let Some(deltas) = texture.texture(index).and_then(|handle| delta.set.get(&handle.id())) else { continue };
+                tiles.extend(deltas.iter().map(|delta| (index, delta.image.size())));
+            }
+        }
+        // No painter applies them here; dropping unapplied deltas is a debug assertion.
+        delta.clear();
+        tiles
+    }
+
+    /// The dirty part of a segment is clipped to the scratch and moved into its local pixels.
+    #[test]
+    fn a_dirty_overlay_rect_maps_into_scratch_local_pixels() {
+        let scratch = OverlayRectPx { x: 100, y: 2000, w: 50, h: 60 };
+        assert_eq!(scratch_local_dirty_rect(scratch, OverlayRectPx { x: 110, y: 2010, w: 5, h: 6 }), Some(PxRect::new(10, 10, 5, 6)));
+        assert_eq!(scratch_local_dirty_rect(scratch, OverlayRectPx { x: 90, y: 2050, w: 20, h: 30 }), Some(PxRect::new(0, 50, 10, 10)), "clipped to the scratch");
+        assert_eq!(scratch_local_dirty_rect(scratch, OverlayRectPx { x: 0, y: 0, w: 10, h: 10 }), None, "outside");
+    }
+
+    /// A page-tall scratch (below the 16000 px into-canvas threshold, far above the 2048 limit of
+    /// a headless context) goes up as tiles under the limit; a stamped segment re-uploads only
+    /// the tiles it marked; a sampling switch re-uploads every tile.
+    #[test]
+    fn a_tall_scratch_is_tiled_and_a_segment_re_uploads_only_its_tiles() {
+        let ctx = egui::Context::default();
+        let cap = ms_widgets::tiled_image::max_texture_side(&ctx);
+        let rect = OverlayRectPx { x: 0, y: 0, w: 700, h: 15_000 };
+        let mut scratch = scratch_of(rect, egui::ColorImage::filled([700, 15_000], Color32::RED));
+        sync_stamp_scratch_preview(&mut scratch, &ctx, STAMP_PREVIEW_TEXTURE_OPTIONS);
+        let first = uploaded_tiles(&ctx, &scratch);
+        assert_eq!(first.len(), 15_000_usize.div_ceil(ms_widgets::tiled_image::EDIT_TILE_SIDE));
+        assert!(first.iter().all(|(_, size)| size[0] <= cap && size[1] <= cap), "every tile under the {cap} limit");
+
+        let segment = LineSegmentPx { x0: 300, y0: 3070, x1: 300, y1: 3076 };
+        let Some(dirty) = segment.footprint(8, BrushPainter::Disc, PxRect::new(rect.x, rect.y, rect.w, rect.h)) else { panic!("inside") };
+        let Some(local) = scratch_local_dirty_rect(rect, OverlayRectPx { x: dirty.x, y: dirty.y, w: dirty.width, h: dirty.height }) else { panic!("inside") };
+        scratch.preview.image.mark_dirty(local);
+        sync_stamp_scratch_preview(&mut scratch, &ctx, STAMP_PREVIEW_TEXTURE_OPTIONS);
+        assert_eq!(uploaded_tiles(&ctx, &scratch).iter().map(|(index, _)| *index).collect::<Vec<_>>(), vec![2, 3], "only the tiles across y = 3072");
+        sync_stamp_scratch_preview(&mut scratch, &ctx, STAMP_PREVIEW_TEXTURE_OPTIONS);
+        assert!(uploaded_tiles(&ctx, &scratch).is_empty(), "nothing pending: nothing uploaded");
+        sync_stamp_scratch_preview(&mut scratch, &ctx, TextureOptions::NEAREST);
+        assert_eq!(uploaded_tiles(&ctx, &scratch).len(), first.len(), "a sampling switch re-uploads every tile");
+    }
 
     /// Tolerance of one 8-bit step, expressed in the normalized `0..=1` range.
     const ONE_STEP: f32 = 1.0 / 255.0;

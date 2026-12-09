@@ -48,6 +48,9 @@ ms-models = { path = "../ms-models" }
 ms-platform = { path = "../ms-platform" }
 # The chapter domain model the tab reads pages and bubbles from.
 ms-project = { path = "../ms-project" }
+# The one page-decode entry (`page_decode`: page-size limits checked on the header first)
+# every page-sized decode of this tab goes through.
+ms-page-ops = { path = "../ms-page-ops" }
 # Host-environment probes: AI-backend capability/device reporting, the model registry and
 # the system clipboard image reader behind the advanced-recognition window.
 ms-sysprobe = { path = "../ms-sysprobe" }

@@ -13,7 +13,9 @@ Key items:
 - `can_start_waifu2x`, `can_start_reline`, `can_start_image_processing`.
 
 Notes:
-A parse failure sets the window's error status and returns `None`; no fallback values.
+A parse failure sets the window's error status and returns `None`; no fallback values. The
+stitch `Hmax` is clamped to the page side limit (`ms_page_ops::page_decode::MAX_PAGE_SIDE_PX`);
+width x `Hmax` is checked against the page area by the stitch worker (`stitching.rs`).
 Part of the `window` module split: methods are `impl NewProjectWindowState` blocks over the
 type declared in `mod.rs`; items are `pub(super)` and reach siblings through `mod.rs`.
 */
@@ -43,7 +45,14 @@ impl NewProjectWindowState {
             }
         };
 
+        // The stitched output is a page: its height never exceeds the page side limit
+        // (`ms_raster::page_limits`, via `ms_page_ops::page_decode`), or the page could not reopen.
+        let max_page_side = usize::try_from(ms_page_ops::page_decode::MAX_PAGE_SIDE_PX).unwrap_or(usize::MAX);
         let target_height = match parse_positive(&self.stitch_target_height, "Hmax") {
+            Ok(value) if value > max_page_side => {
+                ms_log::runtime_log::log_info(format!("[new-project] stitch Hmax {value} clamped to the page side limit {max_page_side}"));
+                max_page_side
+            }
             Ok(value) => value,
             Err(message) => {
                 self.last_error = Some(message);

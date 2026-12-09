@@ -23,16 +23,25 @@ Key types:
 - `AdvancedRecognitionQuickSelection`: transient in-window selection used for quick OCR crop.
 
 Notes:
+- The preview (crop rotated on the CPU, plus the paint overlay) can be larger than one GPU
+  texture: a page-tall selection, or any selection whose rotated bounding box grows. Both images
+  are `ms_widgets::tiled_image::TiledImage`s drawn fitted (`sync_adv_rec_tiles`); a brush stroke
+  re-uploads only the preview pixels it can reach (`TiledImage::patch_logged`; the reach is the
+  owner's `ms_tools::LineSegmentPx::footprint`, mapped through the rotation here). A tiling
+  failure follows the owner's log-once policy (`TiledImage::*_logged`): the preview is not drawn
+  while either image is latched failed for its geometry.
+- Tests: `adv_rec/tests.rs`.
 - The module intentionally owns only window/crop-preview state.
 - OCR dispatch and bubble creation stay in the tab (`tab.rs` + `tab/`), which already owns OCR controller/canvas logic.
 */
 
 use ms_input::{AxisSource, HitPhase, InputFrame, ViewId, ViewSurface, publish_view_surface, view};
-use ms_tools::{MaskBrush, SoftDabSampling, SoftDabTip, paint_soft_line_mask};
+use ms_tools::{BrushPainter, LineSegmentPx, MaskBrush, SoftDabSampling, SoftDabTip, paint_soft_line_mask};
 use ms_widgets::WheelSlider;
+use ms_widgets::tiled_image::{EDIT_TILE_SIDE, PxRect, TiledImage, UploadBudget};
 use eframe::egui;
 use egui::color_picker::{self, Alpha};
-use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions};
+use egui::{Color32, ColorImage, Pos2, Rect, TextureOptions};
 use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage, RgbaImage};
 use rayon::prelude::*;
 use std::io::Cursor;
@@ -116,10 +125,14 @@ struct AdvancedRecognitionSession {
     working_overlay_image: ColorImage,
     preview_base_image: ColorImage,
     preview_overlay_image: ColorImage,
-    base_texture: Option<TextureHandle>,
-    base_texture_dirty: bool,
-    overlay_texture: Option<TextureHandle>,
-    overlay_texture_dirty: bool,
+    /// GPU tiles of `preview_base_image` (a rotated selection may exceed one texture side).
+    base_tiles: TiledImage,
+    /// `preview_base_image` changed since its last upload: every base tile is re-cropped.
+    base_tiles_dirty: bool,
+    /// GPU tiles of `preview_overlay_image`.
+    overlay_tiles: TiledImage,
+    /// What of `preview_overlay_image` changed since its last upload.
+    overlay_dirty: AdvRecOverlayDirty,
     text: String,
     last_quick_result: String,
     status: Option<String>,
@@ -140,6 +153,38 @@ struct AdvancedRecognitionSession {
     brush_stroke_erase: bool,
     rotation_degrees: f32,
     quick_selection: Option<AdvancedRecognitionQuickSelection>,
+}
+
+/// The part of the preview overlay that still has to reach its GPU tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdvRecOverlayDirty {
+    /// The tiles match `preview_overlay_image`.
+    Clean,
+    /// Only these preview pixels changed (brush strokes): uploaded in place (`TiledImage::patch`).
+    Region(PxRect),
+    /// The whole overlay changed (new session, rotation): every tile is re-cropped.
+    All,
+}
+
+impl AdvRecOverlayDirty {
+    /// Adds `rect` (preview pixels) to the pending change; an empty rect changes nothing.
+    fn add_region(&mut self, rect: PxRect) {
+        if rect.is_empty() {
+            return;
+        }
+        *self = match *self {
+            Self::Clean => Self::Region(rect),
+            Self::Region(pending) => Self::Region(px_rect_union(pending, rect)),
+            Self::All => Self::All,
+        };
+    }
+}
+
+/// The smallest rect covering both non-empty rects.
+fn px_rect_union(a: PxRect, b: PxRect) -> PxRect {
+    let [a_max_x, a_max_y] = a.max_exclusive();
+    let [b_max_x, b_max_y] = b.max_exclusive();
+    PxRect::from_min_max_exclusive([a.x.min(b.x), a.y.min(b.y)], [a_max_x.max(b_max_x), a_max_y.max(b_max_y)])
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -206,6 +251,41 @@ impl AdvancedRecognitionQuickSelection {
 }
 
 impl AdvancedRecognitionSession {
+    /// A fresh session over the loaded crop `image`: no rotation, an empty overlay, zoom 1, the
+    /// brush off; nothing is on the GPU until the first draw. `scroll_id` keys the preview's
+    /// scroll area and its texture names.
+    fn new(selection: AdvancedRecognitionSelection, image: ColorImage, scroll_id: u64) -> Self {
+        Self {
+            selection,
+            working_overlay_image: ColorImage::filled(image.size, Color32::TRANSPARENT),
+            preview_overlay_image: ColorImage::filled(image.size, Color32::TRANSPARENT),
+            working_base_image: image.clone(),
+            preview_base_image: image,
+            base_tiles: TiledImage::new(format!("translation_adv_rec_{scroll_id}"), ADV_REC_TEXTURE_OPTIONS, EDIT_TILE_SIDE),
+            base_tiles_dirty: true,
+            overlay_tiles: TiledImage::new(format!("translation_adv_rec_overlay_{scroll_id}"), ADV_REC_TEXTURE_OPTIONS, EDIT_TILE_SIDE),
+            overlay_dirty: AdvRecOverlayDirty::All,
+            text: String::new(),
+            last_quick_result: String::new(),
+            status: None,
+            zoom: 1.0,
+            scroll_id,
+            zoom_drag: ms_canvas::input::ZoomDrag::default(),
+            active_request_id: None,
+            brush_enabled: false,
+            brush: MaskBrush::default(),
+            brush_color: Color32::from_rgba_unmultiplied(255, 0, 0, 255),
+            brush_hardness: 1.0,
+            brush_last_drag_px: None,
+            brush_last_drag_erase: false,
+            brush_stroke_base_image: None,
+            brush_stroke_mask: Vec::new(),
+            brush_stroke_erase: false,
+            rotation_degrees: 0.0,
+            quick_selection: None,
+        }
+    }
+
     fn set_zoom(&mut self, value: f32) -> bool {
         let clamped = value.clamp(ADV_REC_MIN_ZOOM, ADV_REC_MAX_ZOOM);
         if (clamped - self.zoom).abs() <= f32::EPSILON {
@@ -236,8 +316,8 @@ impl AdvancedRecognitionSession {
         );
         self.preview_base_image = preview_base_image;
         self.preview_overlay_image = preview_overlay_image;
-        self.base_texture_dirty = true;
-        self.overlay_texture_dirty = true;
+        self.base_tiles_dirty = true;
+        self.overlay_dirty = AdvRecOverlayDirty::All;
         self.brush_last_drag_px = None;
         self.brush_last_drag_erase = false;
         self.brush_stroke_base_image = None;
@@ -245,11 +325,13 @@ impl AdvancedRecognitionSession {
         self.brush_stroke_erase = false;
     }
 
-    fn refresh_preview_overlay(&mut self) {
+    /// Re-derives the preview overlay after a brush edit of `changed` (working pixels) and
+    /// queues only the preview pixels that edit can reach for upload.
+    fn refresh_preview_overlay(&mut self, changed: PxRect) {
         let config = self.rotation_config();
         self.preview_overlay_image =
             rotate_color_image_with_config(&self.working_overlay_image, config, true);
-        self.overlay_texture_dirty = true;
+        self.overlay_dirty.add_region(config.source_rect_to_preview_rect(changed));
     }
 
     fn rotation_config(&self) -> RotationRasterConfig {
@@ -541,41 +623,7 @@ impl AdvancedRecognitionWindow {
                     match result.image {
                         Ok(image) => {
                             self.session_id = self.session_id.saturating_add(1);
-                            self.session = Some(AdvancedRecognitionSession {
-                                selection: result.selection,
-                                working_overlay_image: ColorImage::filled(
-                                    image.size,
-                                    Color32::TRANSPARENT,
-                                ),
-                                preview_overlay_image: ColorImage::filled(
-                                    image.size,
-                                    Color32::TRANSPARENT,
-                                ),
-                                working_base_image: image.clone(),
-                                preview_base_image: image,
-                                base_texture: None,
-                                base_texture_dirty: true,
-                                overlay_texture: None,
-                                overlay_texture_dirty: true,
-                                text: String::new(),
-                                last_quick_result: String::new(),
-                                status: None,
-                                zoom: 1.0,
-                                scroll_id: self.session_id,
-                                zoom_drag: ms_canvas::input::ZoomDrag::default(),
-                                active_request_id: None,
-                                brush_enabled: false,
-                                brush: MaskBrush::default(),
-                                brush_color: Color32::from_rgba_unmultiplied(255, 0, 0, 255),
-                                brush_hardness: 1.0,
-                                brush_last_drag_px: None,
-                                brush_last_drag_erase: false,
-                                brush_stroke_base_image: None,
-                                brush_stroke_mask: Vec::new(),
-                                brush_stroke_erase: false,
-                                rotation_degrees: 0.0,
-                                quick_selection: None,
-                            });
+                            self.session = Some(AdvancedRecognitionSession::new(result.selection, image, self.session_id));
                             self.force_center_after_load = true;
                             self.load_error = None;
                         }
@@ -666,7 +714,7 @@ fn draw_adv_rec_window_contents(
     });
 
     ui.separator();
-    ensure_adv_rec_texture(session, ui.ctx());
+    sync_adv_rec_tiles(session, ui.ctx());
 
     ui.horizontal(|ui| {
         let brush_button = ui.add(egui::Button::new(t!("translation.common.brush_label")).selected(session.brush_enabled));
@@ -703,21 +751,15 @@ fn draw_adv_rec_window_contents(
         .max_height((ui.available_height() - 210.0).max(120.0))
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                let Some(base_texture) = session.base_texture.as_ref() else {
+                // Either image latched failed (owner's log-once policy): neither is drawn, and
+                // the preview takes no input, as with a missing preview.
+                if session.base_tiles.is_failed() || session.overlay_tiles.is_failed() {
                     return;
-                };
-                let response = ui.add(
-                    egui::Image::new((base_texture.id(), preview_size))
-                        .sense(egui::Sense::click_and_drag()),
-                );
-                if let Some(overlay_texture) = session.overlay_texture.as_ref() {
-                    ui.painter().image(
-                        overlay_texture.id(),
-                        response.rect,
-                        Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
                 }
+                // The rect and sense of the former `egui::Image` widget; base, then overlay over
+                // the same rect, both fitted and culled to the scroll area's clip rect.
+                let response = session.base_tiles.show(ui, preview_size, egui::Sense::click_and_drag(), Color32::WHITE);
+                session.overlay_tiles.paint_fitted_clipped(ui.painter(), response.rect, Color32::WHITE);
                 if let Some(image_action) = handle_adv_rec_image_input(ui, session, &response, input) {
                     action = Some(image_action);
                 }
@@ -785,40 +827,39 @@ fn draw_adv_rec_window_contents(
     action
 }
 
-fn ensure_adv_rec_texture(session: &mut AdvancedRecognitionSession, ctx: &egui::Context) {
-    if session.base_texture.is_none() {
-        session.base_texture = Some(ctx.load_texture(
-            format!("translation_adv_rec_{}", session.scroll_id),
-            session.preview_base_image.clone(),
-            ADV_REC_TEXTURE_OPTIONS,
-        ));
-        session.base_texture_dirty = false;
-    } else if session.base_texture_dirty
-        && let Some(texture) = session.base_texture.as_mut()
-    {
-        texture.set(session.preview_base_image.clone(), ADV_REC_TEXTURE_OPTIONS);
-        session.base_texture_dirty = false;
+/// Brings the preview's GPU tiles up to date before they are drawn: every base tile after a
+/// rotation or a new session, the whole overlay likewise, and after brush strokes only the
+/// changed overlay pixels, uploaded in place into resident tiles (`TiledImage::patch`). Tiles are
+/// at most `EDIT_TILE_SIDE` and never above the backend's `max_texture_side`. A grid that cannot
+/// be built, or a refused patch, follows the owner's log-once policy (`TiledImage::*_logged`):
+/// that image is latched failed for its geometry and the preview is not drawn while it is.
+fn sync_adv_rec_tiles(session: &mut AdvancedRecognitionSession, ctx: &egui::Context) {
+    let page = session.selection.page_idx;
+    let rotation = session.rotation_degrees;
+    if session.base_tiles_dirty {
+        // A new rotation may keep the preview size, so an unchanged grid is re-cropped too.
+        session.base_tiles.mark_all_dirty();
+        session.base_tiles_dirty = false;
     }
-
-    if session.overlay_texture.is_none() {
-        session.overlay_texture = Some(ctx.load_texture(
-            format!("translation_adv_rec_overlay_{}", session.scroll_id),
-            session.preview_overlay_image.clone(),
-            ADV_REC_TEXTURE_OPTIONS,
-        ));
-        session.overlay_texture_dirty = false;
+    let overlay_dirty = std::mem::replace(&mut session.overlay_dirty, AdvRecOverlayDirty::Clean);
+    match overlay_dirty {
+        AdvRecOverlayDirty::Clean => {}
+        AdvRecOverlayDirty::Region(rect) => {
+            if !session.overlay_tiles.patch_logged(&session.preview_overlay_image, rect, || format!("adv-rec preview overlay of page {page}, rotation {rotation:.0} deg")) {
+                return;
+            }
+        }
+        AdvRecOverlayDirty::All => session.overlay_tiles.mark_all_dirty(),
+    }
+    // Unlimited budget: the preview is shown whole on its first frame, as the single texture
+    // was; later frames upload only tiles a rebuild or `mark_all_dirty` left pending.
+    let mut budget = UploadBudget::unlimited();
+    if session.base_tiles.sync_logged(ctx, &session.preview_base_image, &mut budget, || format!("adv-rec preview base of page {page}, rotation {rotation:.0} deg")).is_none() {
         return;
     }
-    if !session.overlay_texture_dirty {
-        return;
-    }
-    if let Some(texture) = session.overlay_texture.as_mut() {
-        texture.set(
-            session.preview_overlay_image.clone(),
-            ADV_REC_TEXTURE_OPTIONS,
-        );
-        session.overlay_texture_dirty = false;
-    }
+    // The report is not needed: the overlay draws whatever is resident, and a failure is latched
+    // in the owner and read by the draw through `is_failed`.
+    session.overlay_tiles.sync_logged(ctx, &session.preview_overlay_image, &mut budget, || format!("adv-rec preview overlay of page {page}, rotation {rotation:.0} deg"));
 }
 
 /// The preview's pointer gestures for one frame: the quick-selection rect while the brush is off
@@ -950,9 +991,19 @@ fn paint_adv_rec_brush_to(session: &mut AdvancedRecognitionSession, pointer_pos:
         },
     );
     apply_adv_rec_brush_stroke(session);
-    session.refresh_preview_overlay();
+    session.refresh_preview_overlay(adv_rec_segment_footprint(session.working_overlay_image.size, (from_x, from_y), (to_x, to_y), session.brush.radius_px()));
     session.brush_last_drag_px = Some((to_x, to_y));
     session.brush_last_drag_erase = erase;
+}
+
+/// The working pixels a soft brush segment `from` -> `to` of `radius` px (dab centres snapped to
+/// pixels, as `paint_soft_line_mask` is called here) can change in an image of `size`: the
+/// brush owner's footprint (`ms_tools::LineSegmentPx::footprint`), or an empty rect when the
+/// segment misses the image. The caller maps it through the rotation into preview pixels.
+fn adv_rec_segment_footprint(size: [usize; 2], from: (i32, i32), to: (i32, i32), radius: usize) -> PxRect {
+    LineSegmentPx { x0: from.0, y0: from.1, x1: to.0, y1: to.1 }
+        .footprint(radius, BrushPainter::Soft(SoftDabSampling::SnappedPixelCentres), PxRect::new(0, 0, size[0], size[1]))
+        .unwrap_or_default()
 }
 
 /// Applies this frame's shared `view.*` input aimed at the preview (`adv_rec_view_id`): zoom
@@ -1412,7 +1463,7 @@ fn spawn_adv_rec_loader_thread() -> (
                     Err(t!("translation.adv_rec.cache_internal_error").to_string())
                 }
             } else {
-                match image::open(&request.page_path) {
+                match ms_page_ops::page_decode::open_page_image(&request.page_path) {
                     Ok(decoded) => {
                         cached_page = Some((request.page_path.clone(), decoded.to_rgba8()));
                         crop_page_image_to_color_image(
@@ -1421,7 +1472,11 @@ fn spawn_adv_rec_loader_thread() -> (
                             &request.page_path,
                         )
                     }
-                    Err(err) => Err(tf!("translation.adv_rec.open_image_error", request = request.page_path.display(), err = err)),
+                    Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+                        ms_log::runtime_log::log_warn(format!("[adv_rec] page {} refused by the page limits: {size}", request.page_path.display()));
+                        Err(ms_project::page_too_large_message(&request.page_path, size))
+                    }
+                    Err(err @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_))) => Err(tf!("translation.adv_rec.open_image_error", request = request.page_path.display(), err = err)),
                 }
             };
             if result_tx
@@ -1538,6 +1593,37 @@ impl RotationRasterConfig {
         }
     }
 
+    /// The preview pixels whose nearest source sample (`fill_rotated_row`) can lie in `rect`
+    /// (source pixels), clipped to the preview: the rect grown by one pixel, its corners rotated
+    /// forward, the bounding box grown by one more pixel. Conservative (covers every such pixel);
+    /// the identity rotation answers `rect` clipped.
+    fn source_rect_to_preview_rect(self, rect: PxRect) -> PxRect {
+        if rect.is_empty() {
+            return PxRect::new(0, 0, 0, 0);
+        }
+        if self.identity {
+            return rect.intersect(PxRect::new(0, 0, self.dst_w, self.dst_h));
+        }
+        let [max_x, max_y] = rect.max_exclusive();
+        // Pixel coordinates of a page crop stay far below 2^24, so the f32 conversions are exact.
+        let (x0, y0) = (rect.x as f32 - 1.0, rect.y as f32 - 1.0);
+        let (x1, y1) = (max_x as f32, max_y as f32);
+        let mut lo = egui::vec2(f32::INFINITY, f32::INFINITY);
+        let mut hi = egui::vec2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (sx, sy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            let rel_x = sx - self.src_center.x;
+            let rel_y = sy - self.src_center.y;
+            // Forward rotation: the inverse of `fill_rotated_row`'s preview -> source map.
+            let px = rel_x * self.cos_a - rel_y * self.sin_a + self.dst_center.x;
+            let py = rel_x * self.sin_a + rel_y * self.cos_a + self.dst_center.y;
+            lo = lo.min(egui::vec2(px, py));
+            hi = hi.max(egui::vec2(px, py));
+        }
+        let min = [preview_px_floor(lo.x - 1.0, self.dst_w), preview_px_floor(lo.y - 1.0, self.dst_h)];
+        let max = [preview_px_floor(hi.x + 2.0, self.dst_w), preview_px_floor(hi.y + 2.0, self.dst_h)];
+        PxRect::from_min_max_exclusive(min, max)
+    }
+
     fn preview_px_to_source_px(self, preview_x: usize, preview_y: usize) -> Option<(i32, i32)> {
         if self.dst_w == 0 || self.dst_h == 0 {
             return None;
@@ -1561,6 +1647,15 @@ impl RotationRasterConfig {
         }
         Some((rounded_x, rounded_y))
     }
+}
+
+/// `value.floor()` clamped to `0..=limit`; NaN maps to 0.
+fn preview_px_floor(value: f32, limit: usize) -> usize {
+    if value.is_nan() || value <= 0.0 {
+        return 0;
+    }
+    // `f32 as usize` saturates; the value is non-negative and clamped to `limit` right after.
+    (value.floor() as usize).min(limit)
 }
 
 fn rotate_color_image_with_config(
@@ -1642,3 +1737,6 @@ fn color_image_to_rgba_image(image: &ColorImage) -> Result<RgbaImage, String> {
     RgbaImage::from_raw(width, height, raw)
         .ok_or_else(|| t!("translation.adv_rec.build_rgba_error").to_string())
 }
+
+#[cfg(test)]
+mod tests;

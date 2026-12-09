@@ -31,7 +31,7 @@ use ms_thread as thread;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
@@ -445,7 +445,10 @@ fn load_from_file(
             total: 1,
         });
         let image = decode_image_path(path).map_err(|err| SourceLoadError {
-            user_message: t!("launcher.new_project.source.open_image_error").to_string(),
+            user_message: match &err {
+                PathDecodeError::TooLarge(message) => message.clone(),
+                PathDecodeError::Other(_) => t!("launcher.new_project.source.open_image_error").to_string(),
+            },
             log_message: format!("failed to decode image '{}': {err}", path.display()),
         })?;
         return Ok(ImportedImageBatch {
@@ -747,18 +750,48 @@ fn decode_images_from_paths(
     (images, skipped)
 }
 
-fn decode_image_path(path: &Path) -> Result<DynamicImage, String> {
-    let format = guess_image_format_from_path(path)?.ok_or_else(|| {
-        format!(
+/// Why [`decode_image_path`] failed.
+#[derive(Debug)]
+enum PathDecodeError {
+    /// Over the page limits; the payload is the localized `ms_project::page_too_large_message`.
+    TooLarge(String),
+    /// Unknown signature, unreadable file or corrupt data (technical text for the log).
+    Other(String),
+}
+
+impl std::fmt::Display for PathDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(message) | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PathDecodeError {}
+
+/// Decodes the image at `path`, its format taken from the content signature, under the page
+/// limits (`ms_page_ops::page_decode`).
+///
+/// # Errors
+/// [`PathDecodeError::TooLarge`] for an image over the page limits (logged),
+/// [`PathDecodeError::Other`] for every other failure.
+fn decode_image_path(path: &Path) -> Result<DynamicImage, PathDecodeError> {
+    let format = guess_image_format_from_path(path).map_err(PathDecodeError::Other)?.ok_or_else(|| {
+        PathDecodeError::Other(format!(
             "unsupported or unknown image signature '{}'",
             path.display()
-        )
+        ))
     })?;
     let file =
-        File::open(path).map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
-    ImageReader::with_format(BufReader::new(file), format)
-        .decode()
-        .map_err(|err| format!("failed to decode '{}': {err}", path.display()))
+        File::open(path).map_err(|err| PathDecodeError::Other(format!("failed to open '{}': {err}", path.display())))?;
+    let decoder = ms_page_ops::page_decode::page_decoder(ImageReader::with_format(BufReader::new(file), format)).map_err(|err| match err {
+        ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+            ms_log::runtime_log::log_warn(format!("[new-project] source image {} refused by the page limits: {size}", path.display()));
+            PathDecodeError::TooLarge(ms_project::page_too_large_message(path, size))
+        }
+        other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => PathDecodeError::Other(format!("failed to decode '{}': {other}", path.display())),
+    })?;
+    DynamicImage::from_decoder(decoder).map_err(|err| PathDecodeError::Other(format!("failed to decode '{}': {err}", path.display())))
 }
 
 fn guess_image_format_from_path(path: &Path) -> Result<Option<ImageFormat>, String> {
@@ -1154,10 +1187,16 @@ fn list_images_sorted(folder: &Path) -> Result<Vec<PathBuf>, SourceLoadError> {
 }
 
 fn decode_image_bytes(bytes: &[u8], name: &str) -> Option<ImportedImage> {
-    let reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let image = reader.decode().ok()?;
+    // An archive entry is a page: decoded under the page limits; one over them is logged and
+    // skipped like an undecodable entry.
+    let image = match ms_page_ops::page_decode::decode_page_image(bytes) {
+        Ok(image) => image,
+        Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+            ms_log::runtime_log::log_warn(format!("[new-project] archive image '{name}' refused by the page limits: {size}"));
+            return None;
+        }
+        Err(ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => return None,
+    };
     Some(ImportedImage {
         name: Path::new(name)
             .file_name()
@@ -1590,6 +1629,53 @@ mod tests {
     use image::Rgba;
     use ms_platform::file_dialog::{Picked, PickedFile};
     use std::error::Error;
+
+    /// A PNG with a valid RGBA8 header of any size and no pixel data (one empty `IDAT`): the
+    /// page decoder refuses an oversized one from the header, without allocating its pixels.
+    fn header_only_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+            let len = u32::try_from(data.len()).unwrap_or_else(|_| panic!("chunk length"));
+            png.extend_from_slice(&len.to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            png.extend_from_slice(&body);
+            png.extend_from_slice(&crc32(&body).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(b"IHDR", &ihdr);
+        chunk(b"IDAT", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        chunk(b"IEND", &[]);
+        png
+    }
+
+    /// A source image over the page limits is refused from its header with the shared
+    /// localized message; an archive entry over them is skipped.
+    #[test]
+    fn oversized_sources_are_refused_with_the_page_limit_message() -> Result<(), Box<dyn Error>> {
+        use ms_page_ops::page_decode::{MAX_PAGE_SIDE_PX, PageSizeError};
+        let path = std::env::temp_dir().join(format!("manhwastudio_page_limit_decode_{}.png", std::process::id()));
+        fs::write(&path, header_only_png(10, 70_000))?;
+        let result = decode_image_path(&path);
+        fs::remove_file(&path)?;
+        let expected = ms_project::page_too_large_message(&path, PageSizeError::SideTooLarge { width: 10, height: 70_000, max_side: MAX_PAGE_SIDE_PX });
+        assert!(matches!(result, Err(PathDecodeError::TooLarge(ref message)) if *message == expected), "{result:?}");
+        assert!(decode_image_bytes(&header_only_png(20_100, 10_000), "big.png").is_none());
+        Ok(())
+    }
 
     #[test]
     fn decode_image_path_uses_signature_when_extension_is_wrong() -> Result<(), Box<dyn Error>> {

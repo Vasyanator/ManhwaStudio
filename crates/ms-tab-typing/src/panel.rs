@@ -193,7 +193,7 @@ use cosmic_text::{Attrs, FontSystem, Metrics, fontdb};
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_selection::visuals::paint_text_selection;
-use egui::{Align, Color32, ColorImage, Id, Rect, TextureHandle, TextureOptions, Vec2};
+use egui::{Align, Color32, ColorImage, Id, Rect, Vec2};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2665,7 +2665,8 @@ struct TypingCreatePanelState {
     /// completed yet. Answers a different question from `FontEntry.coverage`
     /// (static per-font language support); see `panel/font_coverage.rs`.
     preview_font_fallbacks: FontFallbackReport,
-    preview_texture: Option<TextureHandle>,
+    /// The last completed preview render as GPU tiles (a text render has no height cap).
+    preview_texture: Option<crate::gpu_tiles::GpuTiles>,
     preview_size: [usize; 2],
     text_selection_char_range: Option<Range<usize>>,
     pending_text_selection_restore: Option<Range<usize>>,

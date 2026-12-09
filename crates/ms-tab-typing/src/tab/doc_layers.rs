@@ -6,7 +6,8 @@ Unified layer-document integration for the typing tab: projecting the shared
 `LayerDoc` into this tab's per-page runtime state and routing edits back to it.
 Covers band-Z reordering (text + raster interleaved, one-step moves as well as the
 absolute "directly above this node" placement a duplicate needs), page-size resolution,
-raster-layer loading, doc<->tab sync/route helpers, single-raster drawing, unified
+raster-layer loading, doc<->tab sync/route helpers, single-raster drawing (as GPU tiles,
+`crate::gpu_tiles::GpuTiles`, so a layer larger than one texture never reaches the backend whole), unified
 hit-testing, per-frame canvas bookkeeping, layout-editor state queries, and the
 GPU-cache snapshot/eviction methods on `TypingTextOverlayLayer`.
 
@@ -727,7 +728,7 @@ impl TypingTextOverlayLayer {
 
         // Texture, binding and mesh of each projected raster: a texture also carries the outline clip
         // of a warp-enabled binding, so it is kept only while the clip it was cut with still holds.
-        type PrevRaster = (egui::TextureHandle, Option<ms_models::layer_model::manifest::SurfaceBindingRec>, Option<Vec<[f32; 2]>>);
+        type PrevRaster = (GpuTiles, Option<ms_models::layer_model::manifest::SurfaceBindingRec>, Option<Vec<[f32; 2]>>);
         let mut prev_rasters: HashMap<String, PrevRaster> = self
             .raster_layers_by_page
             .remove(&page_idx)
@@ -1105,11 +1106,13 @@ impl TypingTextOverlayLayer {
         true
     }
 
-    /// Draws a single cached read-only PS raster layer (by page + index) into `painter`, lazily
-    /// uploading its texture via `ctx`. Uses the same page-px -> scene mapping (`scene_from_page_px`)
+    /// Draws a single cached read-only PS raster layer (by page + index) into `painter` as GPU
+    /// tiles (`GpuTiles`, each side at most the backend's `max_texture_side`), uploading the
+    /// pending tiles via `ctx` first. Uses the same page-px -> scene mapping (`scene_from_page_px`)
     /// as the text overlays. `opacity` is the composite-plan step opacity (the layer's own opacity
-    /// folded with its PS group, finite and in `(0, 1]`): the caller only passes rasters the plan keeps,
-    /// so visibility is not re-checked here. The tint applies to the affine quad AND the deform mesh.
+    /// folded with its PS group, finite and in `(0, 1]`): the caller only passes rasters the plan
+    /// keeps, so visibility is not re-checked here. The tint applies to the affine quads AND the
+    /// deform meshes. A layer whose tile grid cannot be built is logged once and not drawn.
     pub(super) fn draw_one_raster_layer(
         &mut self,
         ctx: &egui::Context,
@@ -1131,77 +1134,29 @@ impl TypingTextOverlayLayer {
         if w == 0 || h == 0 {
             return;
         }
+        let TypingRasterLayer { uid, image, clipped_image, texture, deform, transform, .. } = layer;
         // The clipped image while a clip applies (page mask and / or the transformation-layer outline;
         // precomputed in `prepare_raster_mask_clips`, which clears it when none does), else the plain
-        // display image.
-        let upload_image = layer
-            .clipped_image
-            .as_ref()
-            .unwrap_or(&layer.image)
-            .clone();
-        let texture = layer.texture.get_or_insert_with(|| {
-            ctx.load_texture(
-                "typing_ps_raster_layer",
-                upload_image,
-                TextureOptions::LINEAR,
-            )
-        });
-        let texture_id = texture.id();
-        // Deformed raster: positioned by its cols×rows mesh (absolute page px), exactly like a
-        // deformed text overlay. The affine transform does not apply while deformed.
-        if let Some(grid) = &layer.deform
-            && grid.cols >= 2
-            && grid.rows >= 2
-            && grid.points_px.len() == grid.cols * grid.rows
-        {
-            let mesh_scene: Vec<Pos2> = grid
-                .points_px
-                .iter()
-                .map(|p| view.scene_from_page_px(*p))
-                .collect();
-            draw_textured_deform_mesh(
-                painter,
-                texture_id,
-                &mesh_scene,
-                grid.cols,
-                grid.rows,
-                tint,
-            );
+        // display image. Borrowed: only the tiles still pending are cropped from it, so a resident
+        // layer copies no pixels per frame.
+        let source = clipped_image.as_ref().unwrap_or(image);
+        let tiles = texture.get_or_insert_with(|| GpuTiles::new(format!("typing_ps_raster_layer-p{page_idx}-{uid}")));
+        if !tiles.sync(ctx, source) {
             return;
         }
-        // Transform: center in page px, uniform scale, rotation (radians). Corners are the
-        // image quad centered on (cx, cy), scaled and rotated, then mapped page-px -> scene.
-        let cx = layer.transform.cx;
-        let cy = layer.transform.cy;
-        let scale = layer.transform.scale;
-        let (sin_a, cos_a) = layer.transform.rotation.sin_cos();
-        let hw = w as f32 * 0.5 * scale;
-        let hh = h as f32 * 0.5 * scale;
-        // Local corner offsets (top-left, top-right, bottom-right, bottom-left).
-        let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
-        let mut quad = [Pos2::ZERO; 4];
-        for (i, (dx, dy)) in corners.iter().enumerate() {
-            let rx = dx * cos_a - dy * sin_a;
-            let ry = dx * sin_a + dy * cos_a;
-            quad[i] = view.scene_from_page_px([cx + rx, cy + ry]);
+        // Deformed raster: positioned by its cols×rows mesh (absolute page px), exactly like a
+        // deformed text overlay. The affine transform does not apply while deformed. A degenerate
+        // grid falls through to the affine draw.
+        if let Some(rec) = deform.as_ref() {
+            let mesh_scene: Vec<Pos2> = rec.points_px.iter().map(|p| view.scene_from_page_px(*p)).collect();
+            if tiles.paint_scene_mesh(painter, &mesh_scene, rec.cols, rec.rows, tint) {
+                return;
+            }
         }
-        let mut mesh = Mesh::with_texture(texture.id());
-        let uvs = [
-            Pos2::new(0.0, 0.0),
-            Pos2::new(1.0, 0.0),
-            Pos2::new(1.0, 1.0),
-            Pos2::new(0.0, 1.0),
-        ];
-        for i in 0..4 {
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: quad[i],
-                uv: uvs[i],
-                color: tint,
-            });
-        }
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        painter.add(egui::Shape::mesh(mesh));
+        // Affine: the footprint owner (`geometry::affine_footprint_quad`, row-major TL, TR, BL, BR in
+        // page px), mapped to scene.
+        let quad = ms_models::layer_model::geometry::affine_footprint_quad(transform, [w, h]).map(|p| view.scene_from_page_px(p));
+        tiles.paint_scene_quad(painter, quad, tint);
     }
 
     /// Unified band Z for a raster (by uid) on `page_idx`, by the owner rule `ordering::band_z`: the Z
@@ -1926,4 +1881,14 @@ pub(super) fn composite_step_tint(opacity: f32) -> Color32 {
     }
     // Clamped to 1..=255 just above, so the float -> u8 conversion cannot truncate or wrap.
     Color32::from_white_alpha(scaled.min(255.0) as u8)
+}
+
+impl TypingRasterLayer {
+    /// Queues a re-upload of the layer's tiles on its next draw (its display or clipped pixels
+    /// changed); nothing to do before the first draw.
+    pub(super) fn invalidate_texture(&mut self) {
+        if let Some(tiles) = &mut self.texture {
+            tiles.mark_all_dirty();
+        }
+    }
 }

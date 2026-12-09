@@ -171,7 +171,8 @@ mod tests {
         let err = decode_mask_png(b"not a png at all").expect_err("non-PNG blob");
         let detail = png_wire::decode_png_luma8(b"not a png at all").expect_err("non-PNG blob");
         assert_eq!(err, tf!("cleaning.png.decode_mask_error", err = detail));
-        let oversize = gray_png(10_001, 10_000, 0);
-        assert_eq!(decode_mask_png(&oversize), Err(tf!("cleaning.png.mask_too_large_error", w = 10_001, h = 10_000)));
+        // One row over the page area limit (`ms_raster::page_limits::MAX_PAGE_PIXELS`, 200 M).
+        let oversize = gray_png(20_001, 10_000, 0);
+        assert_eq!(decode_mask_png(&oversize), Err(tf!("cleaning.png.mask_too_large_error", w = 20_001, h = 10_000)));
     }
 }

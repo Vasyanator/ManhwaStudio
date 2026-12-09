@@ -911,8 +911,8 @@ impl TypingTextOverlayLayer {
 
     /// Computes the clipped DISPLAY image of every raster with a clip — the page mask (mask clip on)
     /// and / or the outline of its transformation layer (warp-enabled binding) — whose clipped image
-    /// is not yet cached, and drops its GPU texture so `draw_one_raster_layer` re-uploads the clipped
-    /// version. Runs before the overlay upload (which already has the mask layer). Mirrors the overlay
+    /// is not yet cached, and invalidates its GPU tiles (`TypingRasterLayer::invalidate_texture`) so
+    /// `draw_one_raster_layer` re-uploads the clipped version. Runs before the overlay upload (which already has the mask layer). Mirrors the overlay
     /// clip path (`clip_overlay_rgba_if_needed` with the layer's deform mesh as page-relative UV; an
     /// affine raster uses an identity quad mesh derived from its transform). A raster with nothing
     /// left inside its clips shows EMPTY.
@@ -969,7 +969,7 @@ impl TypingTextOverlayLayer {
                 let Some(page_size) = mask_page_size.filter(|_| mask_clip) else {
                     if applied {
                         layer.clipped_image = Some(clipped);
-                        layer.texture = None;
+                        layer.invalidate_texture();
                     }
                     continue;
                 };
@@ -1004,7 +1004,7 @@ impl TypingTextOverlayLayer {
                 if applied {
                     layer.clipped_image = Some(clipped);
                     // Force re-upload with the clipped pixels.
-                    layer.texture = None;
+                    layer.invalidate_texture();
                 }
             }
         }
@@ -1080,19 +1080,10 @@ impl TypingTextOverlayLayer {
                 [overlay.size_px[0], overlay.size_px[1]],
                 &display_rgba,
             );
-            if let Some(texture) = overlay.texture.as_mut() {
-                texture.set(image, egui::TextureOptions::LINEAR);
-            } else {
-                let texture = ctx.load_texture(
-                    format!(
-                        "typing-text-overlay-{}-{}-{}",
-                        overlay.page_idx, idx, overlay.file_name
-                    ),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                );
-                overlay.texture = Some(texture);
-            }
+            // Kept even when the grid is refused (logged once by `GpuTiles`): the overlay is then not
+            // drawn, and it is not re-queued every frame.
+            let label = format!("typing-text-overlay-{}-{}-{}", overlay.page_idx, idx, overlay.file_name);
+            overlay.texture.get_or_insert_with(|| GpuTiles::new(label)).upload(ctx, &image);
             overlay.display_texture_stale = false;
             // Its «Векторный» product shows the same clips: re-clip it too.
             self.transform_layers.vector.mark_texture_stale(&overlay.uid);

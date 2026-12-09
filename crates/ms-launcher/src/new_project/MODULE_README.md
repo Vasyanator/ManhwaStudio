@@ -96,6 +96,14 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
 - Imported pages preserve stable natural ordering before ribbon construction: `compare_import_names`
   (all-numeric `X` / `X_Y` stems by number, everything else by `crate::natural_sort::natural_name_cmp`).
 - Source images are decoded from real bytes, not from filename labels.
+- Page-sized decodes (stitch reference pages, Reline outputs, batch folder / URL inputs) go
+  through `ms_page_ops::page_decode` (page limits; an oversized image is refused with
+  `ms_project::page_too_large_message`), and the stitch `Hmax` is clamped to
+  `MAX_PAGE_SIDE_PX`; `stitching.rs` `check_stitch_page_size` (the owner's `check_page_size`,
+  message `launcher.new_project.stitch.page_too_large_error`) refuses, in every stitch mode, a
+  unified width x `Hmax` that is not a valid page, and in the heterogeneous-bottoms mode also each
+  merged page, so every produced page reopens. Downloads (quick, advanced),
+  source files and archives (`open_source.rs`) decode through the same page decoder.
 - Ribbon pages retain original pixels and crop metadata so crop/restore operations are
   non-destructive.
 - Ribbon and crop-editor previews are tiled ONLY through `ribbon.rs` (`paint_ribbon_tiles`, backed

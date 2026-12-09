@@ -416,7 +416,15 @@ fn load_bound_clean(file: &Path, page_path: &Path) -> Result<Option<(Arc<RgbaIma
     let clean_assign::CleanPageFit::Matches { size: [width, height] } = fit else {
         return Ok(None);
     };
-    let rgba = image::open(file).map_err(|error| format!("could not decode clean image '{}': {error}", file.display()))?.to_rgba8();
+    let rgba = ms_page_ops::page_decode::open_page_image(file)
+        .map_err(|error| match error {
+            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
+                ms_log::runtime_log::log_warn(format!("[page-manager::clean] bound clean {} refused by the page limits: {size}", file.display()));
+                ms_project::page_too_large_message(file, size)
+            }
+            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => format!("could not decode clean image '{}': {other}", file.display()),
+        })?
+        .to_rgba8();
     if [rgba.width(), rgba.height()] != [width, height] {
         return Err(format!("clean image '{}' decoded at {}x{}, header said {width}x{height}", file.display(), rgba.width(), rgba.height()));
     }

@@ -18,6 +18,10 @@ FILE HEADER (tabs/cleaning/tools/mod.rs)
     catalog, its availability rules, the detection worker and the watermark plumbing. Shared
     by `base.rs` (the detached mask-inpaint editors), `region_edit_v2::host` (the hosted
     tools' mask stack) and `watermark_removal`.
+  - `tiled_layer` — the GPU side of every image a tool shows that may exceed one texture
+    (`TiledLayer`, `TintedMaskLayer` over `ms_widgets::tiled_image`) and the one mask tint
+    rule; used by `base.rs`, `stamp.rs`, `watermark_removal`, `ai_editor` (SDXL preview) and
+    `region_edit_v2::layers`.
   - `region_png` — the localized face of `ms_tools::png_wire`: the one encoder of the region
     and mask PNGs the Flux-Fill tool and the AI-editor engines send to the backend.
   - `backend_call` — the one owner of the plain backend call: the `image ++ mask` request
@@ -40,6 +44,9 @@ FILE HEADER (tabs/cleaning/tools/mod.rs)
     over `ms_ai_api::image_edit` (hosted image-edit models; no backend, no Torch).
 */
 mod base;
+
+// The GPU side of images that may exceed one texture (selection images, masks, scratches).
+mod tiled_layer;
 
 mod mask_generation;
 

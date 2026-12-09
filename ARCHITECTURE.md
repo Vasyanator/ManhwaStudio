@@ -82,12 +82,9 @@ shared wiki view). The studio never references
 - `ms-theme` — sole owner of semantic colours over egui's dark theme.
 - `ms-gifs` — embedded animated hints, streaming decoder.
 - `ms-raster` — generic raster primitives with one owner each: polygon scanline fill
-  (re-exported as `ms_tools::fill_polygon_spans`; also the transformation layer's anti-aliased
-  outline coverage in `ms-models`), square binary dilation, enclosed-hole fill,
-  Otsu threshold,
-  integer replicate upscale / box downscale, RGBA-over-white to RGB
-  (used by PDF export and JPEG encoding), exact Euclidean distance transform (text-render
-  effects, region-edit feather).
+  (re-exported as `ms_tools::fill_polygon_spans`), square binary dilation, enclosed-hole fill,
+  Otsu threshold, integer replicate upscale / box downscale, RGBA-over-white to RGB, exact
+  Euclidean distance transform, and the app's page-size limits (`page_limits`).
 - `ms-log` — session log (`runtime_log`) and opt-in trace log (`trace_log!` / `trace_scope!`).
 - `ms-text-detect` — GUI-free text-detection domain (block sort and cap, mask normalization, DB
   postprocess, glyph mask, per-engine scale/tiling plan, tile stitching and the runner pipeline
@@ -134,7 +131,8 @@ shared wiki view). The studio never references
   the AI region editors (`flux2_weight_format`, `flux3_weight_format`, `edit_weight_format`).
 - `ms-text-render` — the production text renderer (cosmic-text shaping, vector-first glyph
   raster, effects); re-exported to the typing crate as `render_next`.
-- `ms-page-ops` — journalled structural page operations; owns `Page` and `ProjectPaths`.
+- `ms-page-ops` — journalled structural page operations; owns `Page` and `ProjectPaths` and
+  the one decode entry for page-sized images (`page_decode`).
 - `ms-sysprobe` — system probes, app-managed AI model catalogue, Hugging Face token, the one
   PCI display-device walk and AMD PCI device id -> gfx table (`amd_adapters`), the OS / CPU /
   GPU fact sheet behind the launcher's system-information view (`system_facts`);
@@ -161,7 +159,7 @@ shared wiki view). The studio never references
 - `ms-project` — `ProjectData`, `ComicType`, `CanvasSettings`, project scan, save-merge, the bubble
   reading order (`bubble_order`: `BubbleOrderMode`, the one comparator).
 - `ms-widgets` — project widget set (`panel_dock`, `Wheel*`, `AiButton`, spellchecked edits),
-  `ui_fonts`, `ui_scale`.
+  `ui_fonts`, `ui_scale`, `tiled_image` (GPU tiling over `egui-large-image`).
 - `ms-native-runtime` — process-global native ONNX manager (sessions, LRU, crash guard).
 - `ms-local-ai` — GUI-free local-AI facts: `local_ai` (which local runtimes the process may use:
   `--no-ai` + platform, the route-availability rule, the effective runtime) and
@@ -696,7 +694,9 @@ logged error); the GUI thread only polls and applies results.
 **Shared state**
 - Cross-tab state lives only in the `Arc<Mutex<_>>` models `StudioApp` creates and shares with the tabs.
 - `CanvasView` is the one canvas engine; tab behaviour plugs in via `CanvasHooks`.
-- One owner per rule: the page <-> clean binding (`clean_binding` + `clean_assign`), Python
+- One owner per rule: any image that may exceed `max_texture_side` reaches the GPU only as tiles
+  (`ms_widgets::tiled_image`); page-size limits (`ms_raster::page_limits`) and page decode
+  (`ms_page_ops::page_decode`); the page <-> clean binding (`clean_binding` + `clean_assign`), Python
   lookup and spawn (`ms_sysprobe::python_manager`), semantic colours (`ms-theme`), `winit`
   (`ms-window-geometry`), OS integration records (`ms-os-integration`), glyph rendering fonts
   (`ms-fonts` + `ms-text-render`), atomic file replacement (`ms_atomic_file`), the app's Python package set and whether a spec is satisfied (`ms_installer::python_deps`), a layer's effective geometry — footprint quad,

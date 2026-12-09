@@ -59,7 +59,7 @@ is never written without its commit.
 
 use crate::studio::PendingCloseAction;
 use crate::project::PixelDigest;
-use crate::tabs::typing::image_encode::ImageSaveFormat;
+use crate::tabs::typing::image_encode::{EncodeError, ImageSaveFormat};
 use crate::tabs::typing::{FlattenDestination, FlattenToFileError};
 use ms_platform::file_dialog::{FolderTarget, SaveTarget as DialogTarget};
 use std::collections::{HashSet, VecDeque};
@@ -220,6 +220,18 @@ pub(super) enum SaveError {
     Compose(String),
     /// The composed page could not be encoded (technical detail).
     Encode(String),
+    /// The page is larger than the chosen format can store (`ImageSaveFormat::max_side`); nothing
+    /// was encoded or written.
+    FormatSideLimit {
+        /// The chosen format.
+        format: ImageSaveFormat,
+        /// Page width in pixels.
+        width: u32,
+        /// Page height in pixels.
+        height: u32,
+        /// The format's largest side, inclusive.
+        max: u32,
+    },
     /// The file could not be written; the previous file is intact.
     Write {
         /// The path the write was attempted at.
@@ -243,7 +255,10 @@ impl SaveError {
             FlattenToFileError::Busy => Self::Busy,
             FlattenToFileError::NoSuchPage(_) => Self::NoPage,
             FlattenToFileError::Compose(message) => Self::Compose(message.clone()),
-            FlattenToFileError::Encode(encode) => Self::Encode(encode.to_string()),
+            FlattenToFileError::Encode(encode) => match encode {
+                EncodeError::SideTooLarge { format, width, height, max } => Self::FormatSideLimit { format: *format, width: *width, height: *height, max: *max },
+                EncodeError::InvalidJpegQuality(_) | EncodeError::BufferLength { .. } | EncodeError::OverWhite(_) | EncodeError::Encoder { .. } => Self::Encode(encode.to_string()),
+            },
             FlattenToFileError::Write { path, reason, permission_denied } => Self::Write { path: path.clone(), reason: reason.clone(), permission_denied: *permission_denied },
             FlattenToFileError::WorkerLost => Self::WorkerLost,
         }
@@ -1280,6 +1295,16 @@ pub(super) fn save_as_suggestion(source_path: &Path, target: Option<&SaveTarget>
 
 #[cfg(test)]
 mod tests {
+    /// A format side limit keeps its numbers for the dedicated message; other encode failures
+    /// keep their technical text.
+    #[test]
+    fn a_side_limit_flatten_error_maps_to_its_own_save_error() {
+        let side = FlattenToFileError::Encode(EncodeError::SideTooLarge { format: ImageSaveFormat::WebpLossless, width: 760, height: 20_000, max: 16_384 });
+        assert_eq!(SaveError::from_flatten(&side), SaveError::FormatSideLimit { format: ImageSaveFormat::WebpLossless, width: 760, height: 20_000, max: 16_384 });
+        let quality = FlattenToFileError::Encode(EncodeError::InvalidJpegQuality(0));
+        assert!(matches!(SaveError::from_flatten(&quality), SaveError::Encode(_)));
+    }
+
     use super::*;
 
     fn png(path: &str) -> SaveTarget {

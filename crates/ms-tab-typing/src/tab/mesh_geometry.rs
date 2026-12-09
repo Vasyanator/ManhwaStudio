@@ -7,8 +7,8 @@ overlay editing (selection/handle drawing, quad/mesh sampling, pointer target
 resolution, page/scene/UV conversions and clamping). No `self`, no state.
 
 Main responsibilities:
-- draw selection paths, transform/bend/frame/grid handles, and textured deform
-  mesh wireframes;
+- draw selection paths, transform/bend/frame/grid handles, and deform-mesh
+  wireframes (textured meshes are drawn through `crate::gpu_tiles`);
 - hit-test transform handles and classify pointer targets across text/raster
   overlays (`unified_topmost_pointer_target` compares by the composite owner's
   `ordering::composite_rank`; callers pass only items the composite plan keeps)
@@ -392,25 +392,18 @@ pub(super) fn draw_grid_handles(
     }
 }
 
-/// The four scene-space corners of a raster layer's image quad (top-left, top-right, bottom-right,
-/// bottom-left), from its `TransformRec` (center page px, uniform scale, rotation radians). Mirrors
-/// the corner math in `draw_one_raster_layer`.
+/// The four scene-space corners of a raster layer's image quad, CLOCKWISE top-left, top-right,
+/// bottom-right, bottom-left (the order `point_in_quad` hit-tests take), from its `TransformRec`
+/// (center page px, uniform scale, rotation radians). The corners are the footprint owner's
+/// (`geometry::affine_footprint_quad`) mapped to scene, the same points `draw_one_raster_layer`
+/// draws, so the hit-test quad and the drawn quad agree bit for bit.
 pub(super) fn raster_quad_scene(
     transform: &ms_models::layer_model::manifest::TransformRec,
     size: [usize; 2],
     view: PageView,
 ) -> [Pos2; 4] {
-    let (sin_a, cos_a) = transform.rotation.sin_cos();
-    let hw = size[0] as f32 * 0.5 * transform.scale;
-    let hh = size[1] as f32 * 0.5 * transform.scale;
-    let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
-    let mut quad = [Pos2::ZERO; 4];
-    for (i, (dx, dy)) in corners.iter().enumerate() {
-        let rx = dx * cos_a - dy * sin_a;
-        let ry = dx * sin_a + dy * cos_a;
-        quad[i] = view.scene_from_page_px([transform.cx + rx, transform.cy + ry]);
-    }
-    quad
+    let [tl, tr, bl, br] = ms_models::layer_model::geometry::affine_footprint_quad(transform, size).map(|p| view.scene_from_page_px(p));
+    [tl, tr, br, bl]
 }
 
 /// The 4 corner scene points of a deform mesh grid (TL, TR, BR, BL), for perspective-handle drag.
@@ -813,74 +806,6 @@ pub(super) fn sample_control_axis_to_surface(
         .clamp(0.0, (surface_count - 1) as f32) as usize
 }
 
-/// Paints a `cols`x`rows` textured deform-mesh quad grid into `painter`.
-///
-/// `mesh_scene` holds the scene-space vertex positions in row-major order and
-/// must have exactly `cols * rows` entries; UVs are assigned uniformly across
-/// `[0,1]`. `tint` is a PREMULTIPLIED per-vertex color multiplied into the
-/// sampled texel: pass `Color32::WHITE` for unchanged opaque rendering, or a
-/// premultiplied white with reduced alpha (`Color32::from_white_alpha`) to fade
-/// the whole quad. Does nothing when the grid is degenerate (`cols < 2`,
-/// `rows < 2`, or the vertex count mismatches).
-pub(super) fn draw_textured_deform_mesh(
-    painter: &egui::Painter,
-    texture_id: egui::TextureId,
-    mesh_scene: &[Pos2],
-    cols: usize,
-    rows: usize,
-    tint: Color32,
-) {
-    if let Some(mesh) = build_textured_deform_mesh(texture_id, mesh_scene, cols, rows, tint) {
-        painter.add(egui::Shape::mesh(mesh));
-    }
-}
-
-/// Builds the row-major `cols`x`rows` textured deform-mesh quad grid.
-///
-/// See `draw_textured_deform_mesh` for the parameter contract. Returns `None`
-/// when the grid is degenerate (`cols < 2`, `rows < 2`, or `mesh_scene.len()`
-/// does not equal `cols * rows`); otherwise every emitted vertex carries `tint`.
-fn build_textured_deform_mesh(
-    texture_id: egui::TextureId,
-    mesh_scene: &[Pos2],
-    cols: usize,
-    rows: usize,
-    tint: Color32,
-) -> Option<Mesh> {
-    if cols < 2 || rows < 2 || mesh_scene.len() != cols.saturating_mul(rows) {
-        return None;
-    }
-
-    let mut mesh = Mesh::with_texture(texture_id);
-    mesh.reserve_vertices(mesh_scene.len());
-    mesh.reserve_triangles((cols - 1) * (rows - 1) * 2);
-
-    for row in 0..rows {
-        let t = row as f32 / (rows - 1) as f32;
-        for col in 0..cols {
-            let s = col as f32 / (cols - 1) as f32;
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: mesh_scene[row * cols + col],
-                uv: Pos2::new(s, t),
-                color: tint,
-            });
-        }
-    }
-
-    for row in 0..(rows - 1) {
-        for col in 0..(cols - 1) {
-            let i0 = (row * cols + col) as u32;
-            let i1 = i0 + 1;
-            let i2 = ((row + 1) * cols + col) as u32;
-            let i3 = i2 + 1;
-            mesh.add_triangle(i0, i1, i2);
-            mesh.add_triangle(i2, i1, i3);
-        }
-    }
-
-    Some(mesh)
-}
-
 /// Test fixture: a `cols × rows` control grid (row-major, page px) over the box `origin + size`,
 /// bowed downward in the middle (a parabola in `tu`) so a resample to another density moves its
 /// interior points. Every coordinate is a multiple of 1/64 (exact in f32 and through JSON).
@@ -897,56 +822,6 @@ pub(super) fn bowed_grid_points(cols: usize, rows: usize, origin: [f32; 2], size
         }
     }
     points
-}
-
-#[cfg(test)]
-mod mesh_tint_tests {
-    use super::*;
-
-    /// The egui triangle mesh of a stored mesh is built at the STORED density (B4: no resample on
-    /// load or draw): a 33×33 grid yields 33×33 vertices at the grid's own positions with the layer
-    /// UV `(col / 32, row / 32)`, and two triangles per cell.
-    #[test]
-    fn build_textured_deform_mesh_draws_a_dense_grid_at_its_own_density() {
-        let (cols, rows) = (33usize, 33usize);
-        let scene: Vec<Pos2> = bowed_grid_points(cols, rows, [10.0, 20.0], [320.0, 160.0])
-            .into_iter()
-            .map(|p| Pos2::new(p[0], p[1]))
-            .collect();
-        let mesh = build_textured_deform_mesh(egui::TextureId::default(), &scene, cols, rows, Color32::WHITE)
-            .expect("a 33x33 grid is non-degenerate");
-        assert_eq!(mesh.vertices.len(), cols * rows);
-        assert_eq!(mesh.indices.len(), (cols - 1) * (rows - 1) * 2 * 3);
-        for (col, row) in [(0usize, 0usize), (32, 0), (16, 16), (7, 25), (32, 32)] {
-            let vertex = mesh.vertices[row * cols + col];
-            assert_eq!(vertex.pos, scene[row * cols + col], "({col}, {row}) position");
-            assert_eq!(vertex.uv, Pos2::new(col as f32 / 32.0, row as f32 / 32.0), "({col}, {row}) uv");
-        }
-    }
-
-    #[test]
-    fn build_textured_deform_mesh_applies_tint_to_every_vertex() {
-        let scene = [
-            Pos2::new(0.0, 0.0),
-            Pos2::new(1.0, 0.0),
-            Pos2::new(0.0, 1.0),
-            Pos2::new(1.0, 1.0),
-        ];
-        let tint = Color32::from_white_alpha(128);
-        let mesh = build_textured_deform_mesh(egui::TextureId::default(), &scene, 2, 2, tint)
-            .expect("2x2 grid is non-degenerate");
-        assert_eq!(mesh.vertices.len(), 4);
-        assert!(mesh.vertices.iter().all(|v| v.color == tint));
-    }
-
-    #[test]
-    fn build_textured_deform_mesh_rejects_degenerate_grid() {
-        let scene = [Pos2::new(0.0, 0.0)];
-        assert!(
-            build_textured_deform_mesh(egui::TextureId::default(), &scene, 1, 1, Color32::WHITE)
-                .is_none()
-        );
-    }
 }
 
 pub(super) fn bilinear_quad_point(quad: [Pos2; 4], s: f32, t: f32) -> Pos2 {

@@ -26,7 +26,7 @@ Main items:
   and the draw compare against that.
 - `SurfaceVectorRenders` — per text uid, the latest-wins worker job (cancelled by a newer key),
   its outcome and the clipped canvas texture; `TypingTextOverlayLayer::{drive_surface_vector_renders,
-  poll_surface_vector_renders, upload_surface_vector_textures, surface_vector_draw,
+  poll_surface_vector_renders, upload_surface_vector_textures, paint_surface_vector,
   export_surface_vector, surface_vector_fallbacks}`.
 - Export side: `SurfaceVectorExport` (a ready product, or the inputs to render it on the export
   worker), `resolve_surface_vector`, `export_vector_clipped_rgba`, `PsdTextCase`.
@@ -406,7 +406,8 @@ struct VectorEntry {
 
 enum VectorStatus {
     Pending,
-    Ready { pixels: VectorPixels, texture: Option<egui::TextureHandle>, texture_stale: bool },
+    // The tiles are boxed: `GpuTiles` is large and `Pending` / `Fallback` are the common states.
+    Ready { pixels: VectorPixels, texture: Option<Box<GpuTiles>>, texture_stale: bool },
     Fallback(VectorFallback),
 }
 
@@ -772,29 +773,33 @@ impl TypingTextOverlayLayer {
             uploaded = uploaded.saturating_add(rgba.len());
             let image = ColorImage::from_rgba_unmultiplied(pixels.size_px, &rgba);
             if let Some(VectorEntry { status: VectorStatus::Ready { texture, texture_stale, .. }, .. }) = self.transform_layers.vector.entries.get_mut(&uid) {
-                match texture.as_mut() {
-                    Some(handle) => handle.set(image, TextureOptions::LINEAR),
-                    None => *texture = Some(ctx.load_texture(format!("typing-surface-vector-{uid}"), image, TextureOptions::LINEAR)),
-                }
+                // Kept even when the grid is refused (logged once by `GpuTiles`), so the product is
+                // not re-clipped every frame.
+                texture.get_or_insert_with(|| Box::new(GpuTiles::new(format!("typing-surface-vector-{uid}")))).upload(ctx, &image);
                 *texture_stale = false;
             }
         }
         uploaded
     }
 
-    /// What the canvas draws for overlay `idx` instead of its raster warp: the texture of its current
-    /// product (current = its key as hashed by this frame's drive) and the product's page rectangle
-    /// (`None`: draw the raster warp).
-    #[must_use]
-    pub(in crate::tab) fn surface_vector_draw(&self, idx: usize) -> Option<(egui::TextureId, [[f32; 2]; 2])> {
-        match self.transform_layers.vector.entries.get(&self.overlays.get(idx)?.uid)? {
+    /// Draws, for overlay `idx`, its current product (current = its key as hashed by this frame's
+    /// drive) over the product's page rectangle (unclamped: it may reach off the page, the painter
+    /// clips it) instead of its raster warp, tinted by `tint`. Returns `false` (nothing drawn: draw
+    /// the raster warp) when there is no current uploaded product. A one-tile product draws the
+    /// former 2x2 rectangle mesh exactly.
+    pub(in crate::tab) fn paint_surface_vector(&mut self, idx: usize, painter: &egui::Painter, view: PageView, tint: egui::Color32) -> bool {
+        let Some(uid) = self.overlays.get(idx).map(|overlay| overlay.uid.as_str()) else { return false };
+        match self.transform_layers.vector.entries.get_mut(uid) {
             // A stale texture (a re-clip pending, uploaded before the draw) still shows: no
             // one-frame flash of the raster on a mask edit.
-            VectorEntry { key, seen_key: Some(seen), status: VectorStatus::Ready { pixels, texture: Some(texture), .. }, .. } if key == seen => {
+            Some(VectorEntry { key, seen_key: Some(seen), status: VectorStatus::Ready { pixels, texture: Some(texture), .. }, .. }) if key == seen => {
                 let mesh = pixels.rect_mesh();
-                Some((texture.id(), [mesh.points_px[0], mesh.points_px[3]]))
+                let (top_left, bottom_right) = (mesh.points_px[0], mesh.points_px[3]);
+                let scene = |p: [f32; 2]| Pos2::new(view.image_rect.left() + p[0] * view.zoom, view.image_rect.top() + p[1] * view.zoom);
+                let (a, b) = (scene(top_left), scene(bottom_right));
+                texture.paint_scene_mesh(painter, &[a, Pos2::new(b.x, a.y), Pos2::new(a.x, b.y), b], 2, 2, tint)
             }
-            VectorEntry { .. } => None,
+            Some(VectorEntry { .. }) | None => false,
         }
     }
 
@@ -933,9 +938,10 @@ mod tests {
     #[test]
     fn product_textures_are_accounted_and_evictable() {
         let ctx = egui::Context::default();
-        let texture = ctx.load_texture("test", ColorImage::new([2, 2], vec![egui::Color32::WHITE; 4]), TextureOptions::LINEAR);
+        let texture = GpuTiles::uploaded(&ctx, "test", &ColorImage::new([2, 2], vec![egui::Color32::WHITE; 4])).map(Box::new);
+        assert!(texture.is_some());
         let mut renders = SurfaceVectorRenders::default();
-        insert(&mut renders, "a", VectorStatus::Ready { pixels: pixels(), texture: Some(texture), texture_stale: false });
+        insert(&mut renders, "a", VectorStatus::Ready { pixels: pixels(), texture, texture_stale: false });
         insert(&mut renders, "b", VectorStatus::Pending);
         assert_eq!(renders.texture_bytes(), vec![("a", 16)], "only held textures count");
         assert!(renders.evict_texture("a"));

@@ -41,8 +41,8 @@ images. They perform bounds clipping and return early on invalid binary-mask dim
 - `mask_brush.rs` (public module): `MaskBrush`, internal ColorImage painting helpers, binary-mask
   painting helpers, the ONE soft stroke-mask painter `paint_soft_line_mask` (`SoftDabTip`,
   `SoftDabSampling`: Cleaning brushes and Translation advanced recognition; a second copy in a
-  tab is a defect), cursor drawing, and the shared brush input set (`declarations`,
-  `BRUSH_ACTIVE`, `apply_input`).
+  tab is a defect), the segment footprint `brush_segment_footprint` (`BrushPainter`), cursor
+  drawing, and the shared brush input set (`declarations`, `BRUSH_ACTIVE`, `apply_input`).
 - `sor.rs`: `red_black_sor_sweeps`, the ONE red-black SOR kernel of the project. Consumers are the
   cleaning tab's gradient fill and `patch/membrane.rs`.
 - `overlay_pixel.rs`: `overlay_pixel_for_final_color`, which solves the DENSE overlay pixel that
@@ -63,6 +63,13 @@ images. They perform bounds clipping and return early on invalid binary-mask dim
 - `paint_binary_mask_segment` writes `0` when erasing and `255` when painting into a
   `BinaryMaskMut` whose `data` holds at least `width * height` bytes; a shorter buffer or a zero
   dimension is a no-op.
+- `brush_segment_footprint(from, to, radius, painter, bounds)` (integer form
+  `LineSegmentPx::footprint`) is the ONE "pixel box a brush segment can touch" rule (dirty
+  marking after a stroke): the union of the named painter's own
+  per-dab loop bounds over the segment's dab centres, clamped to `bounds`, hence a superset of
+  every pixel it writes (pinned by sweep tests against the painters). A tab never re-derives brush
+  reach; a painter change here re-verifies those tests. Rotation or other mappings of the box stay
+  with the caller.
 - `fill_polygon_spans` emits `span(y, x0, x1)` with an INCLUSIVE `x0..=x1`, already clamped to the
   caller's `width`/`height`, in increasing `y`, and never inverted. Insideness is sampled at the
   scanline centre `y + 0.5` under the even-odd rule. These sampling rules are a CONTRACT, not an
@@ -88,8 +95,8 @@ images. They perform bounds clipping and return early on invalid binary-mask dim
   behind `PatchHost`.
 
 ## Editing map
-- To change shared brush radius controls (their bindings, laws or context), cursor rendering, or
-  stroke stamping, edit `mask_brush.rs` (bindings changes also show in the studio golden test
+- To change shared brush radius controls (their bindings, laws or context), cursor rendering,
+  stroke stamping or the segment footprint, edit `mask_brush.rs` (bindings changes also show in the studio golden test
   `input_registry_golden`).
 - To change lasso/polygon fill semantics (both the PS-editor selection and the cleaning tools),
   edit `crates/ms-raster/src/polygon.rs`; `ms_tools::fill_polygon_spans` is only a re-export.

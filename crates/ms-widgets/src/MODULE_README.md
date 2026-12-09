@@ -9,7 +9,7 @@ thread. The catalogue of which widget to pick for what is `egui-docs/04-widgets.
 ## Crate boundary
 - `ms-widgets` knows NOTHING about the project domain. It may depend on `ms-config`, `ms-log`,
   `ms-i18n`, `ms-text-util`, `ms-sysprobe`, `ms-gifs`, `ms-thread`, `ms-theme`, `ms-docstore`,
-  `ms-atomic-file`, `ms-platform` (`hf_access_hint` opens pages through `shell_open`), `ms-fonts` and `ms-download` (the last two native-only) and `ms-sdcpp`
+  `ms-atomic-file`, `ms-platform` (`hf_access_hint` opens pages through `shell_open`), `ms-fonts` and `ms-download` (the last two native-only), the external `egui-large-image` (`tiled_image`) and `ms-sdcpp`
   (desktop only, not wasm, not Android: `AiButton`'s sd.cpp readiness). It may NOT depend on `ms-project`, `ms-models`,
   `ms-canvas`, `ms-input` or anything in `src/` — they depend on IT.
 - The root package re-exports the crate as `crate::widgets` and the leaves `crate::ui_fonts`,
@@ -32,6 +32,10 @@ Each file's header carries its full contract; one line each here.
   Separate/Embedded decision; embedded windows stack per viewport and only the topmost draws
   (`covers_host`).
 - `marked_scroll/` — `MarkedScrollArea`, vertical scroll with marks on the bar and an item gutter.
+- `tiled_image/` — THE owner of images larger than one GPU texture: re-exports `egui-large-image`
+  and adds `TiledImage` (with the one "tiling failed -> log once, draw nothing" policy and the
+  `show` widget), `paint_mapped`, `paint_deformed` (`DeformPatch`), patch uploads and
+  `fit_within` (bounded preview size).
 - `../examples/` — widget demos as Cargo examples (own readme).
 
 **Process-wide owners**
@@ -143,5 +147,6 @@ Each file's header carries its full contract; one line each here.
   `armed_delete_button.rs`.
 - Jamo keyboard: `hangul_keyboard.rs` (syllable arithmetic: `crates/ms-text-util/src/hangul.rs`).
 - UI fonts / scale: `ui_fonts.rs` / `ui_scale.rs`.
+- An image that may exceed `max_texture_side`: `tiled_image/` (read its readme first).
 - Panel docking: `panel_dock/` (read its readme first). Finger gestures on canvases:
   `crates/ms-input/src/touch/`, not this crate.

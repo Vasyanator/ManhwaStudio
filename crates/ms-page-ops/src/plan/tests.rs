@@ -502,6 +502,30 @@ fn stitch_rejects_bad_selections_and_canvases() {
     }
 }
 
+/// The stitch planner accepts exactly the canvases the page decoder accepts: a stitched page
+/// always reopens, and nothing the decoder would open is refused as a canvas.
+#[test]
+fn stitch_canvas_bounds_match_the_page_decoder() {
+    use crate::page_decode::{MAX_PAGE_PIXELS, MAX_PAGE_SIDE_PX, check_page_size};
+    assert_eq!(STITCH_MAX_SIDE_PX, MAX_PAGE_SIDE_PX);
+    assert_eq!(STITCH_MAX_TOTAL_PX, MAX_PAGE_PIXELS);
+    let sizes = [
+        (1, 1),
+        (4_000, 34_000),
+        (20_000, 10_000),
+        (20_001, 10_000),
+        (MAX_PAGE_SIDE_PX, 3_000),
+        (MAX_PAGE_SIDE_PX, 3_052),
+        (MAX_PAGE_SIDE_PX + 1, 10),
+        (10, 70_000),
+        (0, 10),
+    ];
+    for (w, h) in sizes {
+        let planned = permutation_for_op(&stitch_op(vec![whole_page(0, 0, 0, [10, 10]), whole_page(1, 0, 0, [10, 10])], w, h), 3);
+        assert_eq!(planned.is_ok(), check_page_size(w, h).is_ok(), "canvas {w}x{h}: planner and decoder disagree");
+    }
+}
+
 #[test]
 fn placement_map_maps_every_coordinate_space() {
     // A 100x200 page, cropped to its lower-right 60x150 quadrant, doubled,

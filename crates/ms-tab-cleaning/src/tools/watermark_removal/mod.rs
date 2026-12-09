@@ -66,7 +66,7 @@ Key items:
   via `config::watermark_removal_settings_path`), loaded/saved on worker threads.
 - `WatermarkSessionState`: per-region-editor state the tool owns itself, because
   it lives in the private `RegionInpaintEditorState` for mask tools: the run
-  channel, the undo stack of the last runs, and the mask preview texture.
+  channel, the undo stack of the last runs, and the mask overlay (tinted tiles, `tiled_layer::TintedMaskLayer`).
 - `ChapterState` / `ChapterCatalog` / `ChapterMark`: the chapter mode's catalog and
   its UI state. `ChapterCatalog::kinds` is the slice the engine's
   `find_matching_kind` runs on, index-aligned with `ChapterCatalog::marks`.
@@ -122,7 +122,7 @@ use crate::watermark_chapter::{
     Occurrence, PixelRect, RemovalResidual, SampleParams, SampleVerdict, WatermarkKind,
 };
 use eframe::egui;
-use egui::TextureHandle;
+use crate::tools::tiled_layer::{TiledLayer, TintedMaskLayer};
 use image::RgbaImage;
 use ms_thread as thread;
 use serde::{Deserialize, Serialize};
@@ -241,19 +241,31 @@ struct WatermarkJobResult {
 ///
 /// Mask tools keep the equivalent inside the private `RegionInpaintEditorState`;
 /// a `RegionEditToolBase`-only tool has to own it, so this struct holds the run
-/// channel, the undo stack and the mask-preview texture, and is reset whenever
+/// channel, the undo stack and the mask-preview tiles, and is reset whenever
 /// the editor opens a new region (`sync_session`).
-#[derive(Default)]
 struct WatermarkSessionState {
     /// `scroll_id` of the editor session this state belongs to.
     scroll_id: Option<u64>,
     /// Region images from before each applied run, most recent last.
     undo_stack: Vec<egui::ColorImage>,
-    /// Tinted overlay built from the last predicted mask.
-    mask_preview: Option<egui::ColorImage>,
-    /// Texture of `mask_preview`; cleared (not patched) whenever it changes.
-    mask_texture: Option<TextureHandle>,
+    /// The last predicted mask (region-sized, alpha = mask), shown as the overlay.
+    mask: Option<egui::ColorImage>,
+    /// `mask` on the GPU as tinted tiles (the region may be page-tall); reset whenever the
+    /// mask is replaced.
+    mask_texture: TintedMaskLayer,
     run_rx: Option<Receiver<WatermarkJobResult>>,
+}
+
+impl Default for WatermarkSessionState {
+    fn default() -> Self {
+        Self {
+            scroll_id: None,
+            undo_stack: Vec::new(),
+            mask: None,
+            mask_texture: TintedMaskLayer::new("cleaning-watermark-mask", WATERMARK_MASK_PREVIEW_RGB, egui::TextureOptions::LINEAR),
+            run_rx: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -298,11 +310,12 @@ struct ChapterPreview {
     imprint: egui::ColorImage,
 }
 
-/// GPU textures of one mark's preview, rebuilt whenever its `revision` changes.
+/// GPU tiles of one mark's preview, rebuilt whenever its `revision` changes. Tiled because a
+/// mark's size is bounded only on capture: an imported library entry is bounded by bytes.
 struct ChapterPreviewTextures {
     revision: u64,
-    alpha: TextureHandle,
-    imprint: TextureHandle,
+    alpha: TiledLayer,
+    imprint: TiledLayer,
 }
 
 /// The chapter's own calibration of one mark, parked while a library entry supplies it.

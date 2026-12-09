@@ -121,6 +121,10 @@ tests through this crate's `test-support` feature rather than `#[cfg(test)]`; th
 it from its `[dev-dependencies]`, so no production build carries them.
 
 ## Contracts and invariants
+- Page-sized rasters read here (an attached clean in `clean_assign::load_clean_for_attach`,
+  layer PNGs in `layer_model::layer_doc` / `layer_model::persist::png`) are decoded through
+  `ms_page_ops::page_decode` (page limits of `ms_raster::page_limits`), never a bare `image` call;
+  an oversized file is logged (and, for the attach, refused with `ms_project::page_too_large_message`).
 - Every `clean_assign` public function that accesses images or files is synchronous and must run
   on a worker thread. Unreadable clean images remain visible to callers as diagnostic orphans.
 - The page <-> clean binding (canonical `<stem>.png` name, exact-size fit) is decided only by

@@ -58,6 +58,9 @@ web-time.workspace = true
 ms-thread = { path = "../ms-thread" }
 # Aggregated context on the panel-layout persistence path (`anyhow::bail!`).
 anyhow.workspace = true
+# `tiled_image`: the tiling engine (grid, CPU split, budgeted dirty-aware uploads, culled paint) of
+# every image that may exceed one GPU texture. A standalone egui-only crate: no `ms-*` edges.
+egui-large-image.workspace = true
 
 # The bundled `fonts/ui` stack `ui_fonts.rs` installs. Native-only, with the SAME
 # gate the binary used: `ms-fonts` resolves a directory next to the executable and

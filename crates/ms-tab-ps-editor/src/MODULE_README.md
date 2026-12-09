@@ -21,7 +21,8 @@ project page -> page_loader (worker): source + clean ColorImage + DecodedPagePay
              -> poll_loader: brief doc lock to insert_decoded_page (never a decode under the lock)
              -> LayerStack (Source + Clean base layers); sync_view_from_doc projects the user
                 rasters, texts and bands from the shared LayerDoc (the source of truth)
-             -> per-layer TiledTexture cache (sized to the layer image, budgeted upload)
+             -> per-layer LayerTiles cache over ms_widgets::tiled_image (sized to the layer
+                image, one shared per-frame tile budget)
              -> draw_canvas: composite bottom -> top, each layer local -> page -> screen
 tool input  -> active PsTool::interact -> ToolOutcome (dirty rect / selection change)
             -> tile invalidation; marquee from Selection::outline_loops
@@ -73,10 +74,17 @@ in sibling files, each an `impl PsEditorTabState` block or free functions reache
 - `layers.rs`: `LayerStack`, `Layer`, `LayerKind`, `LayerTransform`, `LayerGroup`; base-layer
   invariants, grouping, persisted default names.
 - `selection.rs`: `Selection` mask, `SelectionOp`, pixel-edge outline tracer.
-- `text_layers.rs`: `PsTextLayer`, the typing overlays' runtime, kept out of `LayerStack`.
+- `text_layers.rs`: `PsTextLayer`, the typing overlays' runtime, kept out of `LayerStack`; drawn
+  through its own `LayerTiles` (affine quad, or the control-point mesh split per tile with
+  `DeformSubdivision::ControlLines`).
 - `viewport.rs`: `PsViewport` camera and `ViewTransform`; `canvas_touch.rs`: finger input.
-- `layer_render.rs`: `TiledTexture`, `DeformPatch`, page checkerboard.
-- `page_loader.rs`: base-layer + user-payload decode worker.
+- `layer_render.rs`: `LayerTiles` (PS glue over the shared `ms_widgets::tiled_image::TiledImage`:
+  dirty rects, affine / deform mapping, opacity tint), page checkerboard. Tiling itself (grid,
+  tile side `min(1024, max_texture_side)`, budgeted upload, per-tile deform patches) and the
+  grid-error policy (`TiledImage::sync_logged`: logged once, failing geometry latched) are never
+  re-implemented here.
+- `page_loader.rs`: base-layer + user-payload decode worker; the source page is decoded through
+  `ms_page_ops::page_decode` (page limits).
 - `studio_tab.rs`: `impl StudioTab` (only `default_dock_layout`).
 - `tools/`: `PsTool` and the brush, selection, transform, deform and patch tools — own
   `MODULE_README.md`.
@@ -102,6 +110,8 @@ ends up underneath (panels are `Order::Foreground` areas, the canvas paints `Ord
 `egui-docs/06-overlays.md`), so its input gate uses THIS frame's panel rects.
 
 ## Contracts and invariants
+- **No texture in this crate is uploaded outside `LayerTiles`** (rasters and overlays alike): any
+  image here can exceed the GPU's maximum texture side.
 - **The doc is the source of truth and the persist source.** A page is read from disk once (the
   loader's decode, inserted into the doc); every later state, text pin meta included, comes from the
   doc. When the doc holds the page, persistence writes FROM THE DOC, never from the stack. Layer
@@ -191,7 +201,8 @@ A transformation layer («Слой трансформации», doc `NodeKind::
   writes nothing.
 - **Every CPU read of the composite samples as drawn**: `composite::PageSampler` samples a layer
   with a mesh (its own or a binding's materialized warp) through that mesh (`WarpedLayer`
-  rasterizes the same `layer_render::DeformPatch` triangles `draw_deform` draws, only inside the
+  rasterizes the same `ms_widgets::tiled_image::DeformPatch` triangles (`DeformSubdivision::Uniform`)
+  `LayerTiles::draw_deform` draws, only inside the
   box the caller reads), any other layer through its affine transform. Its users: merge-down
   (`composite_to_page`; the merged lower layer is written flat, mesh-free and unbound,
   `set_node_geometry(NodeGeometry::new(identity, None))`), selection copy / cut and the patch tool

@@ -31,8 +31,9 @@ Main types:
   режима ручного редактирования строк детектора (выбор/перетаскивание/resize).
 - `TextDetectorMaskStrokeState`: runtime состояние штриха кисти в режиме
   ручного редактирования маски детектора.
-- `TextDetectorMaskTextureTile` / `TextDetectorMaskTexturePage`: tiled GPU mask textures
-  for visualizing text-detector alpha masks, including LRU metadata for cache eviction.
+- `TextDetectorMaskTexturePage`: one page's detector-mask overlay on the GPU, tiled by the one
+  owner of images larger than a texture (`ms_widgets::tiled_image::TiledImage`), with LRU
+  metadata for cache eviction.
 - `TextDetectionStorageEvent` / `DetectionLoad`: async load/save result for `text_detection`
   disk storage; a load lists the pages whose files could not be read, which Save then keeps
   untouched (`load_failed_detection_pages`).
@@ -41,7 +42,6 @@ Main types:
 
 Key constants:
 - `FOOTER_PATCH_DEBOUNCE_SECS`: debounce before flushing footer patches into model.
-- `TEXT_DETECTOR_MASK_TILE_SIDE`: tile size for text-detector mask textures.
 - `TEXT_DETECTOR_MASK_TEXTURE_OPTIONS`: texture sampling for mask tiles.
 - `TEXT_DETECTOR_MASK_VISUAL_ALPHA_MAX`: max overlay alpha used when drawing detector mask.
 - `footer_additional_character_names()`: built-in extra names for footer character picker.
@@ -146,6 +146,7 @@ use ms_ai_api::neurolate::NeurolateKeyPanel;
 use crate::text_detector::{RegionDetection, TextDetectorPageResult, TextDetectorRect, TranslationTextDetectorController};
 use ms_tools::MaskBrush;
 use ms_widgets::AutocompleteLine;
+use ms_widgets::tiled_image::{EDIT_TILE_SIDE, TiledImage};
 use eframe::egui;
 use egui::{Pos2, Rect};
 use ms_theme::Severity;
@@ -219,7 +220,6 @@ const FOOTER_PATCH_DEBOUNCE_SECS: f64 = 0.25;
 /// Bubble `extra` key holding a hint bubble's "show outside the translation tab" flag.
 /// Wire key, deliberately not localized (`dev-docs/i18n_exclusions.md`).
 const HINT_SHOW_OUTSIDE_EXTRA_KEY: &str = "hint_show_outside_translation";
-const TEXT_DETECTOR_MASK_TILE_SIDE: usize = 1024;
 const TEXT_DETECTOR_MASK_TEXTURE_OPTIONS: egui::TextureOptions = egui::TextureOptions::NEAREST;
 const TEXT_DETECTOR_MASK_VISUAL_ALPHA_MAX: u8 = 96;
 /// Built-in extra character-name suggestions for the bubble footer picker.
@@ -272,8 +272,10 @@ struct MtRequestPreviewWindow {
     preview: MtRequestPreview,
     scope_label: String,
     open: bool,
-    /// One lazily-loaded texture per `MtRequestPreviewPart::Image`, indexed by image order.
-    image_textures: Vec<Option<egui::TextureHandle>>,
+    /// One lazily-uploaded tiled texture per `MtRequestPreviewPart::Image`, indexed by image
+    /// order (a crop may exceed one GPU texture). `Some` without a size after the first upload
+    /// means the image could not be tiled (logged once) and stays blank.
+    image_textures: Vec<Option<TiledImage>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -353,18 +355,32 @@ struct TextDetectorMaskStrokeState {
     last_scene_pos: Pos2,
 }
 
-#[derive(Clone)]
-struct TextDetectorMaskTextureTile {
-    texture: egui::TextureHandle,
-    origin_px: [usize; 2],
-    size_px: [usize; 2],
+/// One page's detector-mask overlay on the GPU: a reconstructable display cache of the shared
+/// text mask, tiled by `ms_widgets::tiled_image` (tile side `min(EDIT_TILE_SIDE,
+/// max_texture_side)`), so a mask of any size never becomes one oversized texture.
+struct TextDetectorMaskTexturePage {
+    /// Mask size `[width, height]` the tiles were built for; another size starts a new page.
+    size: [usize; 2],
+    /// The tiles (`TEXT_DETECTOR_MASK_TEXTURE_OPTIONS`); brush edits mark their tiles dirty and
+    /// the next draw re-uploads them in place.
+    image: TiledImage,
+    /// `Context::cumulative_frame_nr` of the last draw, for the GPU cache's LRU eviction.
+    last_used_frame: u64,
+    /// The grid could not be built for `size` (logged once): the page draws nothing until the
+    /// mask size changes or the cache is cleared.
+    grid_failed: bool,
 }
 
-#[derive(Clone)]
-struct TextDetectorMaskTexturePage {
-    size: [usize; 2],
-    tiles: Vec<TextDetectorMaskTextureTile>,
-    last_used_frame: u64,
+impl TextDetectorMaskTexturePage {
+    /// An empty page for a mask of `size` (no GPU work until the first draw).
+    fn new(page_idx: usize, size: [usize; 2]) -> Self {
+        Self {
+            size,
+            image: TiledImage::new(format!("text-detector-mask-{page_idx}"), TEXT_DETECTOR_MASK_TEXTURE_OPTIONS, EDIT_TILE_SIDE),
+            last_used_frame: 0,
+            grid_failed: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -951,6 +967,8 @@ impl TranslationTabState {
     }
 }
 
+/// Inputs of one detector-mask overlay draw (`detection_mask::draw_text_detector_mask_overlay_on_page`):
+/// the page cache, the clipped painter, the page's screen rect and the mask (`width * height` bytes).
 struct TextDetectorMaskOverlayDrawParams<'a> {
     textures: &'a mut HashMap<usize, TextDetectorMaskTexturePage>,
     ctx: &'a egui::Context,

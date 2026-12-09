@@ -4,7 +4,7 @@ File: crates/ms-tab-ps-editor/src/tools/deform.rs
 Purpose:
 Mesh-deform tool for the PS-like editor. It gives a raster layer the same warp mechanism text
 layers already have: a `cols`×`rows` grid of control points (absolute page px) that the renderer
-maps the image through (see `layer_render::TiledTexture::draw_deform`). Entering the tool on a
+maps the image through (see `layer_render::LayerTiles::draw_deform`). Entering the tool on a
 raster with no deform initializes an identity grid spanning its current affine footprint, so the
 placement is unchanged until the user drags a handle. Base layers are locked and ignored.
 

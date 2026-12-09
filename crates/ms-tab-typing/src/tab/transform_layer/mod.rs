@@ -761,7 +761,7 @@ impl TypingTextOverlayLayer {
         if let Some(layers) = self.raster_layers_by_page.get_mut(&page_idx) {
             for layer in layers.iter_mut().filter(|layer| layer.uid == uid || layer.surface_binding.as_ref().is_some_and(|b| b.surface_uid == uid)) {
                 layer.clip_stale = true;
-                layer.texture = None;
+                layer.invalidate_texture();
             }
         }
     }

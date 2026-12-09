@@ -39,6 +39,8 @@ ms-memory = { path = "../ms-memory" }
 ms-models = { path = "../ms-models" }
 # The chapter domain model the page loader reads pages from.
 ms-project = { path = "../ms-project" }
+# The one page-decode entry (`page_decode`) the page loader opens source pages through.
+ms-page-ops = { path = "../ms-page-ops" }
 # The studio root's order-free per-tab hook trait (`StudioTab`), implemented in
 # `studio_tab.rs`. It sits below this crate (its own layer line under the tab crates).
 ms-studio-tab = { path = "../ms-studio-tab" }

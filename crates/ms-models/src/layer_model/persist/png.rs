@@ -27,7 +27,15 @@ fn read_png(path: &Path) -> Option<ColorImage> {
     let bytes = ms_storage::global::storage()
         .read(path.to_string_lossy().as_ref())
         .ok()?;
-    let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    // The page decoder (page limits): a page-sized layer above `image`'s 512 MiB default loads.
+    let rgba = match ms_page_ops::page_decode::decode_page_image(&bytes) {
+        Ok(image) => image.to_rgba8(),
+        Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
+            ms_log::runtime_log::log_warn(format!("[layer_model::persist] layer raster {} refused by the page limits: {size}", path.display()));
+            return None;
+        }
+        Err(ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => return None,
+    };
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }

@@ -33,7 +33,7 @@ runners, region helpers, the panel's plan notice), cloud OCR polygon masks).
   `total_cmp`, stable) and `finalize_blocks` (sort, then cap at `MAX_DETECTED_BLOCKS` = 2500).
   Used by every detector path and by the tab's block merge and stored-result reload.
 - `mask.rs`: `binary_alpha_from_gray` (decoded `GrayImage` -> `BinaryMask`, zero area -> empty,
-  `MaskError::TooLarge` above `MAX_MASK_PIXELS` = 100 M), plus `exceeds_pixel_limit` and
+  `MaskError::TooLarge` above `MAX_MASK_PIXELS` = the page bound `ms_raster::page_limits::MAX_PAGE_PIXELS`, 200 M), plus `exceeds_pixel_limit` and
   `normalize_binary_alpha` for callers that guard before allocating (classic mask promotion).
 - `polygon_mask.rs`: `MaskPolygon` (outer ring + its own hole rings, page pixels, f32) and
   `rasterize_polygons([w, h], &[MaskPolygon]) -> Result<BinaryMask, MaskError>` (both re-exported

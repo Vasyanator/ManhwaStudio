@@ -9,7 +9,7 @@ wrapper that the studio root holds is `host.rs` (`TranslationTab`); the panels i
 
 ## Architecture
 - `tab.rs` (parent) owns the shared runtime types (`OcrToast`, `OcrPendingBubbleInsert`,
-  `TextDetectorOcrTask`, the detector line / mask edit states, mask texture tiles,
+  `TextDetectorOcrTask`, the detector line / mask edit states, the mask texture page,
   `TextDetectionStorageEvent`, `TranslationSettingsSaveRequest`, ...), the constants, the
   `TranslationTabState` struct, its lifecycle (`new`, `Default`, `Drop` joining the settings saver)
   and the host-facing API (input frame hand-off, brush input, host setters, GPU cache eviction).
@@ -33,11 +33,16 @@ wrapper that the studio root holds is `host.rs` (`TranslationTab`); the panels i
 - `detection_storage.rs`: detector controller events and the `text_detection` disk storage
   (lazy load, Save, worker IO, directory policy); the file format is `text_detector/storage.rs`.
 - `detection_mask.rs`: detector status and edit modes, the sync with the shared `TextMaskModel`,
-  mask painting, mask / line overlays, detector geometry and the tiled mask textures.
+  mask painting, mask / line overlays, detector geometry and the tiled mask textures. The mask
+  overlay of a page is one `ms_widgets::tiled_image::TiledImage` (the owner of images larger than
+  a texture: tile side `min(EDIT_TILE_SIDE, max_texture_side)`); a brush edit only marks its
+  bounding box dirty and the next draw re-uploads those tiles in place; a grid error is logged
+  once and that page's overlay is not drawn; the cache is reconstructable (GPU eviction drops
+  it). Never upload a mask as one texture.
 - `detection_ocr.rs`: detected-block queries, detector runs (page / all), the sequential
   detector-block OCR batch (dispatch, delayed retry, finish, abort).
 - `mt.rs`: MT and AI API events, MT scopes and starts, AI MT options, the request preview worker
-  and window, image-bubble MT inputs.
+  and window (its images are tiled `TiledImage`s, on screen only), image-bubble MT inputs.
 - `canvas_hooks.rs`: `impl CanvasHooks for TranslationTabState`, the image / hint footer halves,
   canvas toasts, image-bubble file and crop helpers.
 - `settings_io.rs`: title settings hydration (OCR, MT, composition, text detector), the coalescing

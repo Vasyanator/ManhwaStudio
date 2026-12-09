@@ -629,15 +629,10 @@ impl TypingCreatePanelState {
                         self.preview_size,
                         image.rgba.as_slice(),
                     );
-                    if let Some(texture) = &mut self.preview_texture {
-                        texture.set(color_image, TextureOptions::LINEAR);
-                    } else {
-                        self.preview_texture = Some(ctx.load_texture(
-                            PREVIEW_TEXTURE_ID,
-                            color_image,
-                            TextureOptions::LINEAR,
-                        ));
-                    }
+                    // Kept even when the grid is refused (logged once by `GpuTiles`).
+                    self.preview_texture
+                        .get_or_insert_with(|| crate::gpu_tiles::GpuTiles::new(PREVIEW_TEXTURE_ID))
+                        .upload(ctx, &color_image);
                     // Replaced together with the texture: both describe this one
                     // finished render, so the diagnostic can never outlive the
                     // pixels it explains.

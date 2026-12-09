@@ -33,6 +33,8 @@ Key functions:
 - recover_pending_page_op(): resolve an interrupted transaction at project load.
 - clean_binding::{clean_overlay_file_name, classify_clean_fit}: the page <-> clean-overlay
   binding rule (canonical name and exact-size fit), owned here for every layer above.
+- page_decode::{open_page_image, decode_page_image, page_decoder}: the one decode entry for
+  page-sized images under the page limits of `ms_raster::page_limits`.
 - chapter_docs::chapter_doc_for_write(): the `DocRef` (with the chapter-format hint) every
   writer of a chapter's `layers` / bubbles document uses; chapter_doc_durability(): its
   staging-vs-committed durability.
@@ -62,6 +64,9 @@ pub mod chapter_docs;
 pub mod clean_binding;
 mod fs_exec;
 mod json_remap;
+// The one decode entry for page-sized images (explicit `image::Limits` from
+// `ms_raster::page_limits`, header-first size refusal); every page reader above uses it.
+pub mod page_decode;
 mod plan;
 
 // The stitch UI pre-validates a layout before it can request the operation. It

@@ -133,7 +133,7 @@ impl PsEditorTabState {
     /// runtime/GPU/UI state is preserved and matched by uid:
     ///
     /// - Rasters: each doc Raster node is reconciled onto the `LayerStack` raster with the same uid
-    ///   (its `LayerId` — and thus its `render_cache` `TiledTexture` — is preserved); a node without a
+    ///   (its `LayerId` — and thus its `render_cache` `LayerTiles` — is preserved); a node without a
     ///   matching stack raster gets a fresh layer, and a stack raster whose uid left the doc is
     ///   removed. The render-cache tile is dropped (forcing re-upload) only when the node's
     ///   `generation` or image size changed. The stack's raster order is set to the doc z order.

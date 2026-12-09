@@ -60,8 +60,8 @@ layer, a wrong-length coverage buffer is refused (never padded); the write goes 
 builds `edit_op::raster_pixels_diff` FIRST (the push and the next projection sync `base_image` and
 would erase the "before"), then the doc push records one `RasterPixels` step; `Clean` goes to
 `write_clean_region_to_model`; `Source` does nothing. `ToolOutcome::dirty` becomes
-`TiledTexture::mark_dirty_rect` in layer-local pixels; `sync_render_cache` rebuilds a layer's grid
-when its image size changed.
+`LayerTiles::mark_dirty_rect` in layer-local pixels; `sync_render_cache` frees a layer's tiles
+when its image size changed, and its next budgeted upload rebuilds the grid.
 
 Pixel inspection is MANUAL here («Сглаживание» / «Сетка пикселей», plain non-persisted bools):
 `layer_texture_options` is the one sampling decision, followed by every layer grid (reconciled
@@ -79,6 +79,8 @@ A child of the crate root (`lib.rs`); reaches the root's types, constants and im
 */
 
 use super::*;
+
+use ms_widgets::tiled_image::UploadBudget;
 
 impl PsEditorTabState {
     /// Whether `pointer_pos` is inside one of THIS frame's drawn dock panels.
@@ -994,6 +996,10 @@ impl PsEditorTabState {
     }
 
     /// Ensures a render cache entry exists for every current layer and drops stale ones.
+    ///
+    /// A layer whose image was resized (e.g. a freshly cropped clip) has its tiles freed HERE,
+    /// every frame, even when this frame's upload budget never reaches it: the old-size tiles must
+    /// not keep drawing through the new layer transform. Its next upload rebuilds the grid.
     pub(crate) fn sync_render_cache(&mut self) {
         let Some(stack) = &self.stack else {
             return;
@@ -1002,16 +1008,12 @@ impl PsEditorTabState {
         self.render_cache.retain(|id, _| ids.contains(id));
         for layer in stack.layers() {
             let size = layer.image.size;
-            // Recreate the cache when a layer's image was resized (e.g. a freshly cropped clip).
-            let needs_new = self
+            let cache = self
                 .render_cache
-                .get(&layer.id)
-                .is_none_or(|cache| !cache.matches_size(size));
-            if needs_new {
-                self.render_cache.insert(
-                    layer.id,
-                    TiledTexture::new(size, format!("ps_layer_{}", layer.id)),
-                );
+                .entry(layer.id)
+                .or_insert_with(|| LayerTiles::new(format!("ps_layer_{}", layer.id)));
+            if cache.size().is_some_and(|built| built != size) {
+                cache.clear();
             }
         }
     }
@@ -1021,17 +1023,17 @@ impl PsEditorTabState {
     /// Also reconciles every cache with the current «Сглаживание» mode BEFORE the budgeted sweep,
     /// and does so over the whole cache rather than inside the budgeted loop: the loop stops once
     /// the budget is spent, so a mode change announced there would silently skip the layers that
-    /// did not fit this frame. `TiledTexture::set_options` is a no-op unless the mode really
+    /// did not fit this frame. `LayerTiles::set_options` is a no-op unless the mode really
     /// changed, so this costs one comparison per layer per frame.
     ///
-    /// A fully spent budget means tiles are still waiting, so this REQUESTS the next frame. Without
-    /// that, a «Сглаживание» flip — which re-dirties every tile of every layer at once — would
-    /// convert only `TILE_UPLOAD_BUDGET_PER_FRAME` tiles and stop: the checkbox lives in a dock
-    /// panel away from the canvas, `draw_canvas` repaints only on canvas hover / pan / a pending
-    /// job, and egui's `Checkbox` requests no repaint of its own, so an idle app would keep a page
-    /// split between the two sampling modes until some unrelated repaint arrived. A layer whose
-    /// image no longer matches its cache uploads nothing and therefore spends no budget, so this
-    /// cannot become a self-feeding repaint loop.
+    /// ONE `UploadBudget` of `TILE_UPLOAD_BUDGET_PER_FRAME` tiles is shared by every layer in stack
+    /// order. A fully spent budget means tiles may still be waiting, so this REQUESTS the next
+    /// frame. Without that, a «Сглаживание» flip — which re-dirties every tile of every layer at
+    /// once — would convert only `TILE_UPLOAD_BUDGET_PER_FRAME` tiles and stop: the checkbox lives
+    /// in a dock panel away from the canvas, `draw_canvas` repaints only on canvas hover / pan / a
+    /// pending job, and egui's `Checkbox` requests no repaint of its own, so an idle app would keep
+    /// a page split between the two sampling modes until some unrelated repaint arrived. A layer
+    /// that uploads nothing spends no budget, so this cannot become a self-feeding repaint loop.
     pub(crate) fn upload_layers(&mut self, ctx: &egui::Context) {
         let options = self.layer_texture_options();
         for cache in self.render_cache.values_mut() {
@@ -1040,17 +1042,16 @@ impl PsEditorTabState {
         let Some(stack) = &self.stack else {
             return;
         };
-        let mut budget = TILE_UPLOAD_BUDGET_PER_FRAME;
+        let mut budget = UploadBudget::tiles_only(TILE_UPLOAD_BUDGET_PER_FRAME);
         for layer in stack.layers() {
-            if budget == 0 {
+            if budget.tiles_left() == 0 {
                 break;
             }
             if let Some(cache) = self.render_cache.get_mut(&layer.id) {
-                let uploaded = cache.upload_budgeted(ctx, &layer.image, budget);
-                budget = budget.saturating_sub(uploaded);
+                cache.upload_budgeted(ctx, &layer.image, &mut budget);
             }
         }
-        if budget == 0 {
+        if budget.tiles_left() == 0 {
             ctx.request_repaint();
         }
     }
@@ -1089,7 +1090,7 @@ impl PsEditorTabState {
                 if opacity <= 0.0 {
                     continue;
                 }
-                if let Some(cache) = self.render_cache.get(&layer.id) {
+                if let Some(cache) = self.render_cache.get_mut(&layer.id) {
                     cache.draw(&painter, view, opacity, layer);
                 }
             }
@@ -1122,7 +1123,7 @@ impl PsEditorTabState {
             match step {
                 PsStep::Raster { id, opacity } => {
                     if let (Some(stack), Some(cache)) =
-                        (self.stack.as_ref(), self.render_cache.get(&id))
+                        (self.stack.as_ref(), self.render_cache.get_mut(&id))
                         && let Some(layer) = stack.layer(id)
                     {
                         if layer.deform.is_some() {

@@ -158,10 +158,10 @@ fn is_plain_file_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':']) && !Path::new(name).is_absolute()
 }
 
-/// Decodes a stored mask as 8-bit gray. Errors name the file when it cannot be decoded or has
-/// a zero dimension.
+/// Decodes a stored mask as 8-bit gray under the page limits (a mask is page-sized). Errors name
+/// the file when it cannot be decoded, is over the page limits or has a zero dimension.
 fn read_mask(path: &Path) -> Result<image::GrayImage, String> {
-    let gray = image::open(path).map_err(|err| format!("{}: {err}", path.display()))?.to_luma8();
+    let gray = ms_page_ops::page_decode::open_page_image(path).map_err(|err| format!("{}: {err}", path.display()))?.to_luma8();
     if gray.width() == 0 || gray.height() == 0 {
         return Err(format!("{}: the mask is empty", path.display()));
     }

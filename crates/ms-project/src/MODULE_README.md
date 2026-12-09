@@ -63,12 +63,16 @@ joined onto a chapter or title directory.
   whose lock it can acquire. `estimate_image_set` (header-only RGBA8 size) +
   `needs_size_confirmation` (thresholds from `ms_config::single_image`) decide whether a large
   set asks first. `open_image_set` decodes each file in order (format from content, TGA by
-  extension; EXIF orientation baked in; ICC kept; animated sources open their first frame) into
+  extension; decoded through `ms_page_ops::page_decode::page_decoder`, so an oversized page is a
+  per-file `TooLarge` skip; EXIF orientation baked in; ICC kept; animated sources open their first frame) into
   `<root>/title/chapter/src/{i:03}.png`, records its `SourceImageFacts` with the `PixelDigest`
   of the written RGBA8, skips (and lists as `SkippedSource`) files that cannot be opened, seeds
   `comic_type = pages`, runs the regular `ProjectData::load` and sets the session. Uses
   `std::fs` directly like `project_scan.rs`. Errors are `SingleImageError` (`user_message()`
   localized `project.single_image.*`, `Display` technical).
+- `page_decode_text.rs`: `page_too_large_message`, the ONE localized text
+  (`project.page.decode_too_large_error`) for a page refused by `ms_page_ops::page_decode`
+  (`PageDecodeError::TooLarge`); every caller above `ms-page-ops` uses it.
 - `pixel_digest.rs` (every target): `PixelDigest`, SHA-256 over `width_le ‖ height_le ‖ RGBA8`
   — the ONE "same pixels" test of the image-set mode (open records it per page, the typing
   flatten recomputes it so Save skips an unchanged page).
@@ -130,7 +134,8 @@ joined onto a chapter or title directory.
 - **Storage seam.** Every read, write, rename, directory listing and existence check of the LOAD path
   goes through `ms_storage::global::storage()`, not `std::fs`, so the same pipeline
   serves the native filesystem and the in-memory web store. Images are decoded from
-  in-memory bytes and encoded to a buffer before being handed to the seam; there is
+  in-memory bytes through `ms_page_ops::page_decode::decode_page_image` (page limits; an
+  oversized page fails the conversion with `page_too_large_message`, never a silent skip) and encoded to a buffer before being handed to the seam; there is
   no `copy`, so a copy is read + write. The one native-specific call is
   `canonicalize()` on the incoming project dir, which has no seam analog and runs
   before the virtual layer applies.

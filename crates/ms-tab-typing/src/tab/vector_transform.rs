@@ -13,7 +13,8 @@ Main responsibilities:
 - own the vector-transform pointer interaction (handle / brush / whole-mesh-move drags) against the
   working mesh;
 - Phase 3b LIVE PREVIEW: render (once, off-thread) the UN-WARPED base of the overlay and, during an
-  active drag, texture it onto the working mesh via `draw_textured_deform_mesh` so the text bends in
+  active drag, texture it onto the working mesh via `GpuTiles::paint_scene_mesh` (`paint_vector_base`;
+  a no-warp base draws the overlay's own display tiles) so the text bends in
   real time; the plain baked PNG is hidden for that overlay while the warped preview draws. Falls back
   to the Phase-3a wireframe-only draw while the base is not ready. The un-warped base is REQUIRED so the
   mesh warp maps un-warped → warped exactly once (texturing the already-warped baked PNG would
@@ -216,9 +217,11 @@ impl TypingTextOverlayLayer {
                 overlay_idx,
                 size_px: overlay.size_px,
                 rgba: overlay.source_rgba.clone(),
-                // Reuse the already-uploaded display texture (avoids a re-upload); the resident `rgba`
-                // above lets `draw_vector_transform_overlay` re-upload if the handle is later evicted.
-                texture: overlay.texture.clone(),
+                // Draw through the already-uploaded display tiles (avoids a re-upload); the resident
+                // `rgba` above lets `draw_vector_transform_overlay` upload its own tiles if the
+                // overlay's are evicted.
+                texture: None,
+                reuses_overlay_texture: true,
             });
             self.vector_transform_base_rx = None;
             return;
@@ -291,6 +294,7 @@ impl TypingTextOverlayLayer {
                     size_px: result.size_px,
                     rgba: result.rgba,
                     texture: None,
+                    reuses_overlay_texture: false,
                 });
                 true
             }
@@ -302,17 +306,22 @@ impl TypingTextOverlayLayer {
         }
     }
 
-    /// Ensure the un-warped base texture for `overlay_idx` is uploaded and return its `TextureId`, or
-    /// `None` when no base pixels are available. Uploads lazily on the GUI thread from the resident
-    /// `rgba`, so an evicted or not-yet-uploaded handle is rebuilt without a re-render.
-    fn ensure_vector_base_texture_uploaded(
-        &mut self,
-        ctx: &egui::Context,
-        overlay_idx: usize,
-    ) -> Option<egui::TextureId> {
-        let base = self.vector_transform_base.as_mut()?;
+    /// Draws the un-warped base of `overlay_idx` warped onto the `cols x rows` scene mesh (untinted);
+    /// nothing when no base pixels are available. A base that reuses the overlay's display image draws
+    /// the overlay's resident tiles; otherwise (or once those were evicted) its own tiles are uploaded
+    /// lazily on the GUI thread from the resident `rgba`, so an evicted or not-yet-uploaded texture is
+    /// rebuilt without a re-render.
+    fn paint_vector_base(&mut self, ctx: &egui::Context, painter: &egui::Painter, overlay_idx: usize, mesh_scene: &[Pos2], cols: usize, rows: usize) {
+        let Some(base) = self.vector_transform_base.as_mut() else { return };
         if base.overlay_idx != overlay_idx {
-            return None;
+            return;
+        }
+        if base.reuses_overlay_texture
+            && base.texture.is_none()
+            && let Some(tiles) = self.overlays.get_mut(overlay_idx).and_then(|overlay| overlay.texture.as_mut())
+        {
+            tiles.paint_scene_mesh(painter, mesh_scene, cols, rows, Color32::WHITE);
+            return;
         }
         if base.texture.is_none() {
             if base.rgba.is_empty()
@@ -320,16 +329,17 @@ impl TypingTextOverlayLayer {
                 || base.size_px[1] == 0
                 || base.rgba.len() != base.size_px[0] * base.size_px[1] * 4
             {
-                return None;
+                return;
             }
             let image = egui::ColorImage::from_rgba_unmultiplied(base.size_px, base.rgba.as_slice());
-            base.texture = Some(ctx.load_texture(
-                format!("typing-vector-transform-base-{overlay_idx}"),
-                image,
-                egui::TextureOptions::LINEAR,
-            ));
+            // Kept even when the grid is refused (logged once by `GpuTiles`): no per-frame retry.
+            let mut tiles = GpuTiles::new(format!("typing-vector-transform-base-{overlay_idx}"));
+            tiles.sync(ctx, &image);
+            base.texture = Some(tiles);
         }
-        base.texture.as_ref().map(egui::TextureHandle::id)
+        if let Some(tiles) = base.texture.as_mut() {
+            tiles.paint_scene_mesh(painter, mesh_scene, cols, rows, Color32::WHITE);
+        }
     }
 
     /// Whether the live warped-texture preview should be drawn for `overlay_idx` this frame: VECTOR
@@ -855,16 +865,7 @@ impl TypingTextOverlayLayer {
             .map(|m| scene_mesh_points(m, view))
             .unwrap_or(mesh_scene);
         if drag_active {
-            if let Some(base_tex_id) = self.ensure_vector_base_texture_uploaded(ctx, overlay_idx) {
-                draw_textured_deform_mesh(
-                    painter,
-                    base_tex_id,
-                    &mesh_scene,
-                    mesh.cols,
-                    mesh.rows,
-                    Color32::WHITE,
-                );
-            }
+            self.paint_vector_base(ctx, painter, overlay_idx, &mesh_scene, mesh.cols, mesh.rows);
             draw_textured_deform_mesh_wire(painter, &mesh_scene, mesh.cols, mesh.rows);
         }
         match self.deform_mode {
