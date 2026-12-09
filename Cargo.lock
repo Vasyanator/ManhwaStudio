@@ -3401,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "manhwastudio_rs"
-version = "367.0.0"
+version = "392.0.0"
 dependencies = [
  "ag-psd",
  "android_logger",
