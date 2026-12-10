@@ -27,7 +27,7 @@ Control flow per pass: `poll` (mod.rs) calls the `poll_*` methods — the contro
 `jobs.rs`, the clipboard/capture polls in `capture.rs`, the folder-dialog polls with their areas
 (`ribbon_view.rs` cut-like folder, `save.rs` save folder); `show_content` draws `show_contents` -> `show_left_panel` (left_panel.rs) and
 `show_viewer_panel` (ribbon_view.rs), then the dialogs (crop editor, auto review, screen-capture
-overlay, overwrite confirm).
+overlay, overwrite confirm, Reline code confirm, width mismatch).
 
 ## Files and submodules
 - `mod.rs`: types, constants, entry points, tutorial hooks.
@@ -48,12 +48,17 @@ overlay, overwrite confirm).
 - `jobs.rs`: `start_*` / `poll_*` for every controller, `show_reline_code_confirm` (the question a
   waiting Reline worker asked, dropped with the window), `handle_window_closed`, the test-chapter
   site check (wasm/native twins), progress stage/operation titles, stitch status names.
+- `width_mismatch.rs`: the question shown when a stitch run was refused on pages of different
+  widths (off-width page list, cancel / scale to most common, widest, narrowest / split; no split
+  for a cut like a reference) and `rerun_stitch`, the one re-run path of every stitch entry (a
+  re-run that cannot start says so in the status line).
 - `save.rs`: save section, project-catalog selection helpers, the save launch flow and the
   overwrite check.
 - `widgets.rs`: progress display, section/field/combo helpers, sized buttons,
   `close_batch_window`.
 - `prefs.rs`: `user_config` preferences of the window (URL presets, Reline UI mode, ribbon width).
-- `tests.rs`: unit tests (close paths, quick-download cancel, ribbon geometry, overwrite check).
+- `tests.rs`: unit tests (close paths, quick-download cancel, ribbon geometry, overwrite check,
+  width-mismatch dismiss).
 
 ## Contracts and invariants
 - The GUI thread only polls: decode, I/O, downloads, processing and saving run in the parent
@@ -65,6 +70,11 @@ overlay, overwrite confirm).
   check the crate with and without `--features tutorial`.
 - Ribbon and crop-editor images are painted only through `ribbon::paint_ribbon_tiles`.
 - The batch child window has one close path, `close_batch_window` (`widgets.rs`).
+- Every stitch entry starts through `start_stitch_split_with` / `start_cut_like_reference_with`
+  (`ribbon_view.rs`), which record the run (`last_stitch_run`) so a width-mismatch answer re-runs
+  it with the chosen policy, close an open width question (a new run supersedes it), and leave the
+  manual-cut guides alone (`poll_stitch` replaces them only when a run completes); the plain `start_stitch_split` / `start_cut_like_reference` start
+  with `WidthMismatchPolicy::Refuse`, so different widths are always asked about first.
 
 ## Editing map
 - New window state or a new mode enum: `mod.rs`.
@@ -75,6 +85,6 @@ overlay, overwrite confirm).
 - Clipboard / screen capture: `capture.rs`.
 - Advanced downloader or auto review: `advanced_ui.rs`.
 - Stitch / waifu2x / Reline controls: `processing_ui.rs`; their option parsing: `options.rs`;
-  starting and polling the runs: `jobs.rs`.
+  starting and polling the runs: `jobs.rs`; the width-mismatch question: `width_mismatch.rs`.
 - Save form or save flow: `save.rs`.
 - Persisted window preferences: `prefs.rs`.

@@ -24,6 +24,7 @@ can be round-tripped even when new fields are added.
 
 use super::node_defs::NodeDefs;
 use super::types::{DataType, NodeParams, SocketKind, SocketSpec};
+use crate::new_project::stitching::{WidthMismatchPolicy, WidthTarget};
 use serde_json::{Value, json};
 
 // ─── Model structs ────────────────────────────────────────────────────────────
@@ -482,6 +483,7 @@ fn params_to_flat_json(params: &NodeParams) -> Value {
             search_radius,
             prefer_up_first,
             auto_cut,
+            width_mismatch,
         } => {
             json!({
                 "parts": parts,
@@ -491,6 +493,7 @@ fn params_to_flat_json(params: &NodeParams) -> Value {
                 "search_radius": search_radius,
                 "prefer_up_first": prefer_up_first,
                 "auto_cut": auto_cut,
+                "width_mismatch": width_mismatch_to_json(*width_mismatch),
             })
         }
         NodeParams::Waifu2x {
@@ -574,6 +577,7 @@ fn params_from_flat_json(key: &str, v: &Value) -> Option<NodeParams> {
             search_radius: u64_field("search_radius", 3000) as usize,
             prefer_up_first: bool_field("prefer_up_first", true),
             auto_cut: bool_field("auto_cut", true),
+            width_mismatch: width_mismatch_from_json(v.get("width_mismatch").and_then(Value::as_str)),
         }),
         "waifu2x" => Some(NodeParams::Waifu2x {
             scale: u64_field("scale", 2) as u32,
@@ -598,11 +602,37 @@ fn params_from_flat_json(key: &str, v: &Value) -> Option<NodeParams> {
     }
 }
 
+/// Graph-JSON id of the stitch node's width-mismatch policy. The ids are persistence keys of
+/// saved graphs: never rename or translate them.
+fn width_mismatch_to_json(policy: WidthMismatchPolicy) -> &'static str {
+    match policy {
+        WidthMismatchPolicy::Refuse => "stop",
+        WidthMismatchPolicy::Scale(WidthTarget::MostCommon) => "scale_most_common",
+        WidthMismatchPolicy::Scale(WidthTarget::Widest) => "scale_widest",
+        WidthMismatchPolicy::Scale(WidthTarget::Narrowest) => "scale_narrowest",
+        WidthMismatchPolicy::Split => "split",
+    }
+}
+
+/// Reverse of [`width_mismatch_to_json`]. A missing field (graphs saved before the parameter
+/// existed) or an unknown id reads as `Refuse`: the node stops with an error naming the pages
+/// instead of changing them in a way the graph never asked for.
+fn width_mismatch_from_json(id: Option<&str>) -> WidthMismatchPolicy {
+    match id {
+        Some("scale_most_common") => WidthMismatchPolicy::Scale(WidthTarget::MostCommon),
+        Some("scale_widest") => WidthMismatchPolicy::Scale(WidthTarget::Widest),
+        Some("scale_narrowest") => WidthMismatchPolicy::Scale(WidthTarget::Narrowest),
+        Some("split") => WidthMismatchPolicy::Split,
+        _ => WidthMismatchPolicy::Refuse,
+    }
+}
+
 // ─── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
-    use super::{GraphModel, GraphVariable};
+    use super::{GraphModel, GraphVariable, params_from_flat_json, params_to_flat_json};
+    use crate::new_project::stitching::{WidthMismatchPolicy, WidthTarget};
     use crate::new_project::batch_processing::node_defs::NodeDefs;
     use crate::new_project::batch_processing::types::{DataType, NodeParams, SocketKind};
     use serde_json::Value;
@@ -734,5 +764,39 @@ mod tests {
         assert!(defs.socket_spec("stitch_split", "Картинки").is_some());
         assert!(defs.socket_spec("waifu2x", "Картинки").is_some());
         assert!(defs.socket_spec("variable_write", "Значение").is_some());
+    }
+
+    /// A stitch node saved before the width-mismatch parameter existed loads with the default
+    /// "stop with an error" policy, and every policy round-trips through its persisted id.
+    #[test]
+    fn stitch_node_width_mismatch_defaults_and_round_trips() {
+        let legacy = serde_json::json!({
+            "parts": null, "target_height": 4000, "band_rows": 5, "tolerance": 10,
+            "search_radius": 3000, "prefer_up_first": true, "auto_cut": true,
+        });
+        let Some(NodeParams::StitchSplit { width_mismatch, auto_cut, target_height, .. }) = params_from_flat_json("stitch_split", &legacy) else {
+            panic!("legacy stitch node loads")
+        };
+        assert_eq!(width_mismatch, WidthMismatchPolicy::Refuse);
+        assert!(auto_cut);
+        assert_eq!(target_height, 4000);
+
+        for policy in [
+            WidthMismatchPolicy::Refuse,
+            WidthMismatchPolicy::Scale(WidthTarget::MostCommon),
+            WidthMismatchPolicy::Scale(WidthTarget::Widest),
+            WidthMismatchPolicy::Scale(WidthTarget::Narrowest),
+            WidthMismatchPolicy::Split,
+        ] {
+            let Some(NodeParams::StitchSplit { parts, target_height, band_rows, tolerance, search_radius, prefer_up_first, auto_cut, .. }) = NodeParams::default_for_key("stitch_split") else {
+                panic!("stitch node has defaults")
+            };
+            let params = NodeParams::StitchSplit { parts, target_height, band_rows, tolerance, search_radius, prefer_up_first, auto_cut, width_mismatch: policy };
+            let flat = params_to_flat_json(&params);
+            let Some(NodeParams::StitchSplit { width_mismatch, .. }) = params_from_flat_json("stitch_split", &flat) else {
+                panic!("{policy:?}: stitch node reloads")
+            };
+            assert_eq!(width_mismatch, policy);
+        }
     }
 }

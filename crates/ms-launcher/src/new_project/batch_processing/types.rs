@@ -16,6 +16,7 @@ NodeParams uses struct variants so every field is checked at compile time,
 avoiding the stringly-typed dict approach of the Python implementation.
 */
 
+use crate::new_project::stitching::WidthMismatchPolicy;
 use image::RgbaImage;
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -253,6 +254,10 @@ pub enum NodeParams {
         search_radius: usize,
         prefer_up_first: bool,
         auto_cut: bool,
+        /// What the node does with input pages of different widths; persisted as
+        /// `width_mismatch` (`graph.rs`), missing in older graphs = `Refuse` (stop with an error).
+        #[serde(default)]
+        width_mismatch: WidthMismatchPolicy,
     },
     Waifu2x {
         scale: u32,
@@ -347,6 +352,7 @@ impl NodeParams {
                 search_radius: 3000,
                 prefer_up_first: true,
                 auto_cut: true,
+                width_mismatch: WidthMismatchPolicy::Refuse,
             }),
             "waifu2x" => Some(Self::Waifu2x {
                 scale: 2,

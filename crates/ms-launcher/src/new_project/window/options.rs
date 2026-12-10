@@ -23,7 +23,9 @@ type declared in `mod.rs`; items are `pub(super)` and reach siblings through `mo
 use super::*;
 
 impl NewProjectWindowState {
-    pub(super) fn parse_stitch_options(&mut self, mode: StitchSplitMode) -> Option<StitchOptions> {
+    /// Parses the stitch fields into options for `mode` with `width_policy`; on an invalid field
+    /// shows its error and returns `None`.
+    pub(super) fn parse_stitch_options(&mut self, mode: StitchSplitMode, width_policy: WidthMismatchPolicy) -> Option<StitchOptions> {
         let parts = if self.stitch_parts.trim().is_empty() {
             None
         } else {
@@ -93,6 +95,7 @@ impl NewProjectWindowState {
             search_radius,
             prefer_up_first: self.stitch_prefer_up,
             mode,
+            width_policy,
         })
     }
 

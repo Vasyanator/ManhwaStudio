@@ -7,6 +7,9 @@ Reusable project catalog and save workers for the New Project launcher window.
 Main responsibilities:
 - scan the configured projects root for titles and chapters on a background thread;
 - save ribbon pages as zero-padded PNG files into project `src`, `alt_vers`, or any folder;
+- refuse a save into a project (`src` / `alt_vers`) when a page violates the page-size limit
+  (`ms_page_ops::page_decode::check_page_size`), before anything is written, since the project
+  could not open it; a picked folder (plain image export) takes any size;
 - keep filesystem work off the GUI thread and stream structured progress back to the UI.
 
 Key structures:
@@ -394,6 +397,14 @@ fn run_save_request(
         });
     }
 
+    // Before any directory is created or cleared: a refused save leaves the target untouched.
+    match &request.target {
+        ProjectSaveTarget::ProjectSource { .. } | ProjectSaveTarget::AltVersion { .. } => {
+            check_project_page_sizes(&request.images)?;
+        }
+        ProjectSaveTarget::Folder { .. } => {}
+    }
+
     send_progress(&tx, "prepare", 0, 0);
     let resolved = resolve_target(projects_root, &request.target)?;
     fs::create_dir_all(&resolved.output_dir).map_err(|err| ProjectSaveError {
@@ -431,6 +442,56 @@ fn run_save_request(
         target_dir: resolved.output_dir,
         saved_images,
         open_selection: resolved.open_selection,
+    })
+}
+
+/// Upper bound on the oversized pages a refusal message lists; the rest are counted.
+const OVERSIZED_PAGES_LISTED: usize = 10;
+
+/// Refuses a save into a project when any page is not a valid page for the page-size owner
+/// (`ms_page_ops::page_decode::check_page_size`): the project could not open it. Reads only the
+/// dimensions of images already in memory.
+///
+/// # Errors
+/// A [`ProjectSaveError`] with `launcher.new_project.io.save_page_too_large_error` naming the
+/// oversized pages by their 1-based number (the saved file's number) and size; every rejected
+/// page is logged.
+fn check_project_page_sizes(images: &[ProjectSaveImage]) -> Result<(), ProjectSaveError> {
+    let oversized = images
+        .iter()
+        .enumerate()
+        .filter_map(|(index, page)| {
+            ms_page_ops::page_decode::check_page_size(page.image.width(), page.image.height())
+                .err()
+                .map(|err| (index.saturating_add(1), page.image.width(), page.image.height(), err))
+        })
+        .collect::<Vec<_>>();
+    if oversized.is_empty() {
+        return Ok(());
+    }
+    let log_message = oversized
+        .iter()
+        .map(|(number, _, _, err)| format!("page {number}: {err}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut pages = oversized
+        .iter()
+        .take(OVERSIZED_PAGES_LISTED)
+        .map(|(number, width, height, _)| tf!("launcher.new_project.io.save_page_too_large_item", number = number, width = width, height = height))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hidden = oversized.len().saturating_sub(OVERSIZED_PAGES_LISTED);
+    if hidden > 0 {
+        pages.push_str(&tf!("launcher.new_project.io.save_page_too_large_more", count = hidden));
+    }
+    Err(ProjectSaveError {
+        user_message: tf!(
+            "launcher.new_project.io.save_page_too_large_error",
+            pages = pages,
+            max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX,
+            max_mp = ms_project::MAX_PAGE_MEGAPIXELS
+        ),
+        log_message: format!("project save refused, pages over the page-size limit: {log_message}"),
     })
 }
 
@@ -580,6 +641,38 @@ mod tests {
         assert_eq!(success.target_dir, folder);
         assert!(folder.join("001.png").is_file() && folder.join("002.png").is_file());
         assert!(success.open_selection.is_none());
+        Ok(())
+    }
+
+    /// A save into a project refuses a page over the page-size limit before writing anything
+    /// (the project directory is not even created), naming the page; a folder export accepts it.
+    #[test]
+    fn project_save_refuses_an_oversized_page_and_folder_export_accepts_it() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX.saturating_add(1);
+        let images = vec![ProjectSaveImage { image: RgbaImage::new(2, 2) }, ProjectSaveImage { image: RgbaImage::new(1, side) }];
+        let request = ProjectSaveRequest {
+            target: ProjectSaveTarget::ProjectSource { title: "T".to_string(), chapter: "C".to_string() },
+            images: images.clone(),
+        };
+        let (tx, _rx) = mpsc::channel();
+        let Err(err) = run_save_request(root.path(), request, tx) else { panic!("oversized page must be refused") };
+        // Catalog-independent: the expected text is built from the same keys.
+        let expected = tf!(
+            "launcher.new_project.io.save_page_too_large_error",
+            pages = tf!("launcher.new_project.io.save_page_too_large_item", number = 2, width = 1, height = side),
+            max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX,
+            max_mp = ms_project::MAX_PAGE_MEGAPIXELS
+        );
+        assert_eq!(err.user_message, expected);
+        assert!(err.log_message.contains("page 2"), "{}", err.log_message);
+        assert!(!root.path().join("T").exists(), "nothing is written");
+
+        let folder = root.path().join("export");
+        let request = ProjectSaveRequest { target: ProjectSaveTarget::Folder { target: FolderTarget::for_test(folder.clone()) }, images };
+        let (tx, _rx) = mpsc::channel();
+        let success = run_save_request(root.path(), request, tx).map_err(|err| std::io::Error::other(err.log_message))?;
+        assert_eq!(success.saved_images, 2);
         Ok(())
     }
 }

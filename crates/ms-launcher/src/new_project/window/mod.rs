@@ -27,7 +27,8 @@ responsive while the ribbon updates. Ribbon and crop-editor page images are pain
 their tiling.
 File dialogs are non-blocking `ms_platform::file_dialog` requests polled every frame (their
 trigger buttons are disabled while one is open), and overwriting a non-empty save folder is
-confirmed through the in-app `ConfirmModal` (`overwrite_confirm`).
+confirmed through the in-app `ConfirmModal` (`overwrite_confirm`). A stitch refused on pages of
+different widths asks the user through the width-mismatch modal (`width_mismatch_prompt`).
 */
 
 use egui::{
@@ -73,7 +74,8 @@ use crate::new_project::ribbon::{
 };
 use crate::new_project::stitching::{
     ManualCutGuide, StitchController, StitchEvent, StitchInputImage, StitchOptions, StitchRequest,
-    StitchSplitMode, StitchSuccessKind,
+    ReferenceWidthPolicy, StitchSplitMode, StitchSuccessKind, WidthMismatch, WidthMismatchPolicy,
+    WidthTarget,
 };
 use crate::new_project::waifu2x::{
     Waifu2xController, Waifu2xEvent, Waifu2xInputImage, Waifu2xOptions,
@@ -105,6 +107,7 @@ mod save;
 #[cfg(test)]
 mod tests;
 mod widgets;
+mod width_mismatch;
 
 // Free helpers that siblings call, re-imported here so every sibling (`use super::*`) and the
 // tests resolve them by their bare names. Helpers used only inside their own file stay private
@@ -166,6 +169,35 @@ const AUTO_REVIEW_CARD_FOOTER_HEIGHT: f32 = 34.0;
 struct PendingOverwrite {
     modal: ConfirmModal,
     launch: SaveLaunch,
+}
+
+/// A stitch run the window started, kept so a run refused on a width mismatch can be started
+/// again, unchanged except for the width policy the user picked (`width_mismatch.rs`).
+#[derive(Debug, Clone)]
+enum StitchRun {
+    /// `start_stitch_split_with` in that mode (stitch only, auto cut, manual-cut preview,
+    /// uneven bottoms).
+    Split(StitchSplitMode),
+    /// `start_cut_like_reference_with` on that folder, with the status line it showed. Its
+    /// question offers no split (`ReferenceWidthPolicy`).
+    CutLikeReference { reference_dir: PathBuf, status_message: String },
+}
+
+/// The open width-mismatch question: the refused run and the pages the worker reported.
+struct PendingWidthMismatch {
+    run: StitchRun,
+    mismatch: WidthMismatch,
+}
+
+/// The user's answer to the width-mismatch dialog in the current frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WidthMismatchAnswer {
+    /// Still open: show it again next frame.
+    Pending,
+    /// Cancel, Escape or a backdrop click: the pages stay unchanged.
+    Cancel,
+    /// Start the refused run again with this policy (`Scale`, or `Split` where offered).
+    Rerun(WidthMismatchPolicy),
 }
 
 /// One save to start once its destination is settled: where it goes, what happens after it
@@ -691,6 +723,10 @@ pub struct NewProjectWindowState {
     overwrite_confirm: Option<PendingOverwrite>,
     /// The open question about a Reline checkpoint that can run code: the worker waits for it.
     reline_code_confirm: Option<ConfirmModal>,
+    /// The last stitch run started, re-run with the user's choice after a width mismatch.
+    last_stitch_run: Option<StitchRun>,
+    /// The open width-mismatch question (pages of different widths); the run produced nothing.
+    width_mismatch_prompt: Option<PendingWidthMismatch>,
     pending_open_wiki_guide: bool,
     /// The batch-processing window, a child of this one (`show_children`).
     batch_window: EmbeddedWindowState,
@@ -864,6 +900,8 @@ impl NewProjectWindowState {
             save_folder_dialog: None,
             overwrite_confirm: None,
             reline_code_confirm: None,
+            last_stitch_run: None,
+            width_mismatch_prompt: None,
             pending_open_wiki_guide: false,
             batch_window: EmbeddedWindowState::new(),
             batch_processing: BatchProcessingWindowState::new(),
@@ -986,6 +1024,7 @@ impl NewProjectWindowState {
         self.show_screen_capture_overlay(ctx);
         self.show_overwrite_confirm(ctx);
         self.show_reline_code_confirm(ctx);
+        self.show_width_mismatch_dialog(ctx);
         // Overlay last so it draws on top within THIS window.
         #[cfg(feature = "tutorial")]
         self.tutorial.render(ctx);

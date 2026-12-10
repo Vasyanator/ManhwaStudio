@@ -3,7 +3,8 @@ File: crates/ms-launcher/src/new_project/window/tests.rs
 
 Purpose:
 Unit tests of the New Project window: batch child-window close path, quick-download
-cancellation, ribbon geometry helpers and the overwrite-confirm check.
+cancellation, ribbon geometry helpers, the overwrite-confirm check and the width-mismatch
+dialog's dismiss answer.
 */
 
 use super::{
@@ -12,6 +13,9 @@ use super::{
     ribbon_scale_base_px,
 };
 use super::save::needs_overwrite_confirm;
+use super::width_mismatch::width_mismatch_modal;
+use super::WidthMismatchAnswer;
+use crate::new_project::stitching::{OffWidthPage, WidthMismatch};
 use std::sync::mpsc;
 
 fn quick_download_progress() -> Option<OperationProgress> {
@@ -234,4 +238,28 @@ fn folder_with_entries_needs_overwrite_confirm() -> std::io::Result<()> {
     std::fs::write(dir.path().join("001.png"), b"x")?;
     assert!(needs_overwrite_confirm(dir.path())?);
     Ok(())
+}
+
+/// The width-mismatch dialog stays open until answered, and Escape reads as Cancel (the pages
+/// stay unchanged), never as a policy.
+#[test]
+fn escape_cancels_the_width_mismatch_dialog() {
+    let mismatch = WidthMismatch {
+        page_count: 3,
+        majority_width: 800,
+        widest: 800,
+        narrowest: 690,
+        segment_count: 2,
+        off_width: vec![OffWidthPage { index: 2, name: "003.png".to_string(), width: 690 }],
+    };
+    let ctx = egui::Context::default();
+    let frame = |events: Vec<egui::Event>| {
+        let mut answer = WidthMismatchAnswer::Pending;
+        let input = egui::RawInput { events, ..egui::RawInput::default() };
+        ctx.run_ui(input, |ui| answer = width_mismatch_modal(ui.ctx(), &mismatch, true)).drop_without_applying_deltas();
+        answer
+    };
+    assert_eq!(frame(Vec::new()), WidthMismatchAnswer::Pending);
+    let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    assert_eq!(frame(vec![escape]), WidthMismatchAnswer::Cancel);
 }

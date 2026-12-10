@@ -1,13 +1,25 @@
 /*
-File: src/launcher/new_project/stitching.rs
+File: crates/ms-launcher/src/new_project/stitching.rs
 
 Purpose:
-Background stitch/split pipeline for the New Project launcher window.
+Background stitch/split pipeline for the New Project launcher window and the batch stitch node.
 
 Main responsibilities:
-- port the legacy Python stitch/split flow from `modules/new_project/stitching.py`;
-- merge vertically contiguous pages, compute recommended cut positions, and support manual cut apply;
-- selectively merge adjacent pages whose bottom edge does not look like a safe cut band;
+- the one owner of the width decision of every stitch entry (stitch only, auto cut, manual-cut
+  preview, uneven-bottoms merge, cut like a reference): pages of one width are stitched as they
+  are; pages of different widths are never rescaled silently, they follow the request's
+  `WidthMismatchPolicy` (`resolve_widths`): `Refuse` stops the run with a `WidthMismatch` (the
+  window asks the user, the batch node fails naming the pages), `Scale` resamples every page
+  proportionally to the most common / widest / narrowest width, `Split` cuts the sequence at every
+  width change into same-width segments that are processed independently, outputs in order (a
+  requested part count is for the whole chapter, shared by segment height: `distribute_parts`);
+  cut like a reference takes `ReferenceWidthPolicy`, which has no split;
+- stitch the pages of one segment into one tape by stacking them edge to edge
+  (`concat_vertical`); stitching never searches for overlaps, trims or blends, so the tape height
+  is the sum of the page heights and every tape row is a source row;
+- compute recommended cut positions on that tape and support manual cut apply;
+- selectively stack adjacent pages whose bottom edge does not look like a safe cut band;
+- cut a tape like a reference chapter (`cut_like_reference`, top-offset auto-alignment);
 - keep long-running image processing off the GUI thread;
 - refuse any produced page the page-size owner would not accept (`check_stitch_page_size`);
 - decode reference pages through `ms_page_ops::page_decode` (page limits).
@@ -16,19 +28,22 @@ Key structures:
 - StitchController
 - StitchRequest
 - StitchOptions
+- WidthMismatchPolicy / WidthTarget / WidthMismatch
 - StitchEvent
 
 Notes:
-The implementation intentionally follows the old Python heuristics, but uses lightweight
-Rust image processing primitives instead of OpenCV/Numpy.
+The cut heuristics follow the legacy Python flow (`modules/new_project/stitching.py`) with
+lightweight Rust image processing primitives instead of OpenCV/Numpy. Its overlap merge with
+cross-fade is deliberately not ported: abutting webtoon strips were mistaken for overlaps.
 */
 
 use crate::new_project::ribbon::{ImportedImage, RibbonPage, build_ribbon_pages};
-use image::imageops::{FilterType, overlay, resize};
-use image::{GrayImage, ImageBuffer, Luma, Rgba, RgbaImage};
+use image::imageops::{FilterType, resize};
+use image::{GrayImage, ImageBuffer, Luma, RgbaImage};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use ms_thread as thread;
@@ -53,6 +68,98 @@ pub struct StitchOptions {
     pub search_radius: usize,
     pub prefer_up_first: bool,
     pub mode: StitchSplitMode,
+    /// What to do when the input pages differ in width (see [`WidthMismatchPolicy`]).
+    pub width_policy: WidthMismatchPolicy,
+}
+
+/// The width every page is resampled to under [`WidthMismatchPolicy::Scale`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidthTarget {
+    /// The most frequent width (ties to the larger width).
+    MostCommon,
+    /// The largest width among the pages.
+    Widest,
+    /// The smallest width among the pages.
+    Narrowest,
+}
+
+/// How a stitch run treats input pages of different widths. Pages of one width are stitched
+/// unchanged under every policy. The default is `Refuse`: different widths are never changed
+/// without an explicit choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidthMismatchPolicy {
+    /// Stop before any work and report the [`WidthMismatch`]: the New Project window asks the
+    /// user, the batch node fails with an error naming the off-width pages.
+    #[default]
+    Refuse,
+    /// Resample every page proportionally (aspect kept, never cropped) to the target width.
+    Scale(WidthTarget),
+    /// Cut the sequence at every width change; each run of consecutive same-width pages is
+    /// processed on its own and the outputs are concatenated in page order.
+    Split,
+}
+
+/// The width policies the cut-like-reference entry accepts: a reference chapter is one sequence of
+/// page heights, so splitting the tape where the width changes is not offered there, and this
+/// type makes [`WidthMismatchPolicy::Split`] unrepresentable for that entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceWidthPolicy {
+    /// See [`WidthMismatchPolicy::Refuse`].
+    Refuse,
+    /// See [`WidthMismatchPolicy::Scale`].
+    Scale(WidthTarget),
+}
+
+impl From<ReferenceWidthPolicy> for WidthMismatchPolicy {
+    fn from(policy: ReferenceWidthPolicy) -> Self {
+        match policy {
+            ReferenceWidthPolicy::Refuse => Self::Refuse,
+            ReferenceWidthPolicy::Scale(target) => Self::Scale(target),
+        }
+    }
+}
+
+/// One input page whose width differs from the most common width.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffWidthPage {
+    /// Zero-based position of the page in the input sequence.
+    pub index: usize,
+    /// The page's name (file name or ribbon label).
+    pub name: String,
+    /// The page width in pixels.
+    pub width: u32,
+}
+
+/// The pages of a stitch request do not share one width (reported under
+/// [`WidthMismatchPolicy::Refuse`]). Holds everything the question to the user needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WidthMismatch {
+    /// Number of input pages.
+    pub page_count: usize,
+    /// The most frequent width (ties to the larger), the width the off-width pages differ from.
+    pub majority_width: u32,
+    /// The largest page width.
+    pub widest: u32,
+    /// The smallest page width.
+    pub narrowest: u32,
+    /// How many same-width segments [`WidthMismatchPolicy::Split`] would produce.
+    pub segment_count: usize,
+    /// Every page whose width is not `majority_width`, in input order (never empty).
+    pub off_width: Vec<OffWidthPage>,
+}
+
+impl WidthMismatch {
+    /// The width [`WidthMismatchPolicy::Scale`] with `target` resamples every page to.
+    #[must_use]
+    pub fn target_width(&self, target: WidthTarget) -> u32 {
+        match target {
+            WidthTarget::MostCommon => self.majority_width,
+            WidthTarget::Widest => self.widest,
+            WidthTarget::Narrowest => self.narrowest,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +178,8 @@ pub enum StitchRequest {
     CutLikeReference {
         images: Vec<StitchInputImage>,
         reference_dir: PathBuf,
+        /// What to do when the input pages differ in width (no split for this entry).
+        width_policy: ReferenceWidthPolicy,
     },
     ApplyManualCutsToPages {
         images: Vec<StitchInputImage>,
@@ -119,6 +228,9 @@ pub enum StitchEvent {
         user_message: String,
         log_message: String,
     },
+    /// The run was refused under [`WidthMismatchPolicy::Refuse`]: nothing was produced and the
+    /// ribbon must stay unchanged; the caller asks the user and may re-run with another policy.
+    WidthMismatch(WidthMismatch),
     WorkerDisconnected,
 }
 
@@ -128,13 +240,36 @@ struct StitchError {
     log_message: String,
 }
 
+/// Why a stitch request produced no pages: an error, or a refused width mismatch.
+#[derive(Debug)]
+enum StitchFault {
+    Failed(StitchError),
+    WidthMismatch(WidthMismatch),
+}
+
+impl From<StitchError> for StitchFault {
+    fn from(err: StitchError) -> Self {
+        Self::Failed(err)
+    }
+}
+
+/// Error of [`run_stitch_split_sync`].
+#[derive(Debug)]
+pub enum StitchSyncError {
+    /// The pages differ in width under [`WidthMismatchPolicy::Refuse`]; the caller words the
+    /// error (the page list: [`width_mismatch_page_list`]).
+    WidthMismatch { mismatch: WidthMismatch, log_message: String },
+    /// Any other failure (technical description for the log).
+    Failed { log_message: String },
+}
+
 enum StitchWorkerEvent {
     Progress {
         stage: &'static str,
         current: usize,
         total: usize,
     },
-    Finished(Result<StitchSuccess, StitchError>),
+    Finished(Result<StitchSuccess, StitchFault>),
 }
 
 impl StitchController {
@@ -174,11 +309,15 @@ impl StitchController {
                         ctx.request_repaint();
                         return Some(StitchEvent::Completed(success));
                     }
-                    Err(err) => {
+                    Err(StitchFault::Failed(err)) => {
                         return Some(StitchEvent::Failed {
                             user_message: err.user_message,
                             log_message: err.log_message,
                         });
+                    }
+                    Err(StitchFault::WidthMismatch(mismatch)) => {
+                        ctx.request_repaint();
+                        return Some(StitchEvent::WidthMismatch(mismatch));
                     }
                 },
                 Err(mpsc::TryRecvError::Empty) => {
@@ -210,10 +349,10 @@ fn spawn_stitch_worker(request: StitchRequest) -> Receiver<StitchWorkerEvent> {
                 "[new-project] failed to spawn stitch worker: {err}"
             ));
             if tx
-                .send(StitchWorkerEvent::Finished(Err(StitchError {
+                .send(StitchWorkerEvent::Finished(Err(StitchFault::Failed(StitchError {
                     user_message: t!("launcher.new_project.stitch.start_error").to_string(),
                     log_message: format!("failed to spawn stitch worker: {err}"),
-                })))
+                }))))
                 .is_err()
             {
                 ms_log::runtime_log::log_warn("[new-project] failed to deliver stitch spawn error");
@@ -226,7 +365,7 @@ fn spawn_stitch_worker(request: StitchRequest) -> Receiver<StitchWorkerEvent> {
 fn run_stitch_request(
     request: StitchRequest,
     progress_tx: &Sender<StitchWorkerEvent>,
-) -> Result<StitchSuccess, StitchError> {
+) -> Result<StitchSuccess, StitchFault> {
     match request {
         StitchRequest::StitchSplit { images, options } => {
             stitch_split(images, options, progress_tx)
@@ -234,114 +373,141 @@ fn run_stitch_request(
         StitchRequest::CutLikeReference {
             images,
             reference_dir,
-        } => cut_like_reference(images, &reference_dir, progress_tx),
+            width_policy,
+        } => cut_like_reference(images, &reference_dir, width_policy, progress_tx),
         StitchRequest::ApplyManualCutsToPages { images, cut_guides } => {
-            apply_manual_cuts_to_pages(images, cut_guides, progress_tx)
+            apply_manual_cuts_to_pages(images, cut_guides, progress_tx).map_err(StitchFault::from)
         }
     }
 }
 
+/// Stitch-split entry: resolves the page widths by `options.width_policy` ([`resolve_widths`]),
+/// then runs `options.mode` on every same-width segment and concatenates the outputs in order
+/// (one segment unless the policy is [`WidthMismatchPolicy::Split`] and the widths differ).
+///
+/// # Errors
+/// Zero images, a refused width mismatch ([`StitchFault::WidthMismatch`]), a segment whose
+/// `width` x `Hmax` the page-size owner rejects (checked before any stitching), or a failed
+/// stitch / cut.
 fn stitch_split(
     images: Vec<StitchInputImage>,
     options: StitchOptions,
     progress_tx: &Sender<StitchWorkerEvent>,
-) -> Result<StitchSuccess, StitchError> {
+) -> Result<StitchSuccess, StitchFault> {
     if images.is_empty() {
         return Err(stitch_error(
             t!("launcher.new_project.open_or_download_chapter_error"),
             "stitch requested with zero images",
-        ));
+        )
+        .into());
     }
 
-    let names = images
-        .iter()
-        .map(|image| image.name.clone())
-        .collect::<Vec<_>>();
-    let rgba_images = images
-        .into_iter()
-        .map(|image| image.image)
-        .collect::<Vec<_>>();
-    // Both modes produce pages `unified width` x at most `Hmax`: refuse before any work when the
-    // page-size owner would not accept that size (the side alone is clamped in the options).
+    let (names, rgba_images): (Vec<String>, Vec<RgbaImage>) =
+        images.into_iter().map(|image| (image.name, image.image)).unzip();
+    send_stitch_progress(progress_tx, "normalize", 0, rgba_images.len().max(1));
+    let segments = resolve_widths(names.clone(), rgba_images, options.width_policy)?;
+    send_stitch_progress(progress_tx, "normalize", 1, 1);
+    // The cut modes produce pages `segment width` x at most `Hmax` (stitch only and the manual-cut
+    // preview produce one tape per segment, which may be taller: saving into a project refuses
+    // such a page, `project_io.rs`). Refuse before any work when the page-size owner would not
+    // accept `segment width` x `Hmax` (the side alone is clamped in the options).
     let max_page_height = u32::try_from(options.target_height).unwrap_or(u32::MAX);
-    check_stitch_page_size(unified_width(&rgba_images), max_page_height)?;
-    if options.mode == StitchSplitMode::HeterogeneousBottoms {
-        return stitch_heterogeneous_bottoms(names, rgba_images, options, progress_tx);
+    for segment in &segments {
+        check_stitch_page_size(segment.width(), max_page_height)?;
     }
+    let kind = match options.mode {
+        StitchSplitMode::HeterogeneousBottoms => {
+            let mut pages = Vec::new();
+            for segment in segments {
+                pages.extend(stitch_heterogeneous_bottoms(segment.names, segment.images, options, progress_tx)?);
+            }
+            send_stitch_progress(progress_tx, "preview", 0, pages.len().max(1));
+            return Ok(StitchSuccess {
+                pages: build_ribbon_pages(pages),
+                cut_guides: Vec::new(),
+                kind: StitchSuccessKind::HeterogeneousBottoms,
+            });
+        }
+        StitchSplitMode::AutoCut => StitchSuccessKind::AutoCut,
+        StitchSplitMode::ManualCutPreview => StitchSuccessKind::ManualPreview,
+        StitchSplitMode::StitchOnly => StitchSuccessKind::StitchOnly,
+    };
 
-    let (tape, cuts) =
-        build_stitched_tape_and_cuts(&rgba_images, options, progress_tx).map_err(|err| {
-            stitch_error(
-                t!("launcher.new_project.stitch.stitch_cut_error"),
-                format!("stitch_split failed: {err}"),
-            )
-        })?;
-
-    match options.mode {
-        StitchSplitMode::AutoCut => {
-            let _ = send_stitch_progress(progress_tx, "split", 0, 1);
-            let segments = split_tape_by_cuts(&tape, &cuts).map_err(|err| {
+    // A requested part count is for the whole chapter: shared among the segments by height.
+    let parts_per_segment = segment_parts(options.parts, &segments);
+    let mut imported = Vec::new();
+    let mut cut_guides = Vec::new();
+    for (segment_index, (segment, parts)) in segments.into_iter().zip(parts_per_segment).enumerate() {
+        let segment_options = StitchOptions { parts, ..options };
+        let (tape, cuts) = build_stitched_tape_and_cuts(&segment.images, segment_options, progress_tx)
+            .map_err(|err| {
                 stitch_error(
-                    t!("launcher.new_project.stitch.cut_ribbon_error"),
-                    format!("split_tape_by_cuts failed: {err}"),
+                    t!("launcher.new_project.stitch.stitch_cut_error"),
+                    format!("stitch_split failed on width segment {segment_index}: {err}"),
                 )
             })?;
-            let imported = segments
-                .into_iter()
-                .enumerate()
-                .map(|(index, image)| ImportedImage {
+        if options.mode == StitchSplitMode::AutoCut {
+            send_stitch_progress(progress_tx, "split", 0, 1);
+            let parts = split_tape_by_cuts(&tape, &cuts).map_err(|err| {
+                stitch_error(
+                    t!("launcher.new_project.stitch.cut_ribbon_error"),
+                    format!("split_tape_by_cuts failed on width segment {segment_index}: {err}"),
+                )
+            })?;
+            for image in parts {
+                // Output pages take the input names by their position in the whole output.
+                let index = imported.len();
+                imported.push(ImportedImage {
                     name: names
                         .get(index)
                         .cloned()
                         .unwrap_or_else(|| format_stitch_segment_name(index)),
                     image: image::DynamicImage::ImageRgba8(image),
-                })
-                .collect::<Vec<_>>();
-            let _ = send_stitch_progress(progress_tx, "preview", 0, imported.len().max(1));
-            Ok(StitchSuccess {
-                pages: build_ribbon_pages(imported),
-                cut_guides: Vec::new(),
-                kind: StitchSuccessKind::AutoCut,
-            })
-        }
-        StitchSplitMode::ManualCutPreview | StitchSplitMode::StitchOnly => {
-            let tape_name = names
+                });
+            }
+        } else {
+            if options.mode == StitchSplitMode::ManualCutPreview {
+                // The guides belong to this segment's tape, the `segment_index`-th output page.
+                cut_guides.extend(
+                    cuts.into_iter()
+                        .skip(1)
+                        .take_while(|cut| *cut > 0)
+                        .map(|y| ManualCutGuide { page_index: segment_index, y }),
+                );
+            }
+            let tape_name = segment
+                .names
                 .first()
                 .map(|name| format!("stitched-{name}"))
                 .unwrap_or_else(|| "stitched-tape.png".to_string());
-            let _ = send_stitch_progress(progress_tx, "preview", 0, 1);
-            let cut_guides = if options.mode == StitchSplitMode::ManualCutPreview {
-                cuts.into_iter()
-                    .skip(1)
-                    .take_while(|cut| *cut > 0)
-                    .map(|y| ManualCutGuide { page_index: 0, y })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            Ok(StitchSuccess {
-                pages: build_ribbon_pages(vec![ImportedImage {
-                    name: tape_name,
-                    image: image::DynamicImage::ImageRgba8(tape),
-                }]),
-                cut_guides,
-                kind: if options.mode == StitchSplitMode::ManualCutPreview {
-                    StitchSuccessKind::ManualPreview
-                } else {
-                    StitchSuccessKind::StitchOnly
-                },
-            })
+            imported.push(ImportedImage {
+                name: tape_name,
+                image: image::DynamicImage::ImageRgba8(tape),
+            });
         }
-        StitchSplitMode::HeterogeneousBottoms => unreachable!("handled before full stitch"),
     }
+
+    send_stitch_progress(progress_tx, "preview", 0, imported.len().max(1));
+    Ok(StitchSuccess {
+        pages: build_ribbon_pages(imported),
+        cut_guides,
+        kind,
+    })
 }
 
+/// "Stitch only at uneven spots" on one same-width segment: walks the pages and stacks the next
+/// page directly below the current one ([`stack_vertical`], no overlap search or blend) while the
+/// current page's bottom band is not uniform; each run becomes one page.
+///
+/// # Errors
+/// Zero images, a produced page the page-size owner rejects (refused before allocating it), or a
+/// failed stack (pages of different widths).
 fn stitch_heterogeneous_bottoms(
     names: Vec<String>,
     images: Vec<RgbaImage>,
     options: StitchOptions,
     progress_tx: &Sender<StitchWorkerEvent>,
-) -> Result<StitchSuccess, StitchError> {
+) -> Result<Vec<ImportedImage>, StitchError> {
     if images.is_empty() {
         return Err(stitch_error(
             t!("launcher.new_project.open_or_download_chapter_error"),
@@ -349,11 +515,7 @@ fn stitch_heterogeneous_bottoms(
         ));
     }
 
-    let _ = send_stitch_progress(progress_tx, "normalize", 0, images.len().max(1));
-    let (images, _) = unify_widths(&images);
-    let _ = send_stitch_progress(progress_tx, "normalize", images.len(), images.len().max(1));
-
-    let _ = send_stitch_progress(progress_tx, "stitch", 0, images.len().max(1));
+    send_stitch_progress(progress_tx, "stitch", 0, images.len().max(1));
     let mut pages = Vec::new();
     let mut index = 0usize;
     while index < images.len() {
@@ -364,10 +526,25 @@ fn stitch_heterogeneous_bottoms(
         while index < images.len()
             && bottom_is_heterogeneous_cut_area(&current, options.band_rows, options.tolerance)
         {
-            current = stitch_two_pages_without_width_normalization(&current, &images[index]);
+            let next = &images[index];
+            // A merge run is not bounded by `Hmax`: refuse before allocating a page the
+            // page-size owner would reject (a saturated sum is far over the limit as well).
+            check_stitch_page_size(current.width(), current.height().saturating_add(next.height()))?;
+            current = stack_vertical(&current, next).ok_or_else(|| {
+                stitch_error(
+                    t!("launcher.new_project.stitch.stitch_cut_error"),
+                    format!(
+                        "heterogeneous-bottom stack failed: {}x{} over {}x{} (width mismatch or height overflow)",
+                        current.width(),
+                        current.height(),
+                        next.width(),
+                        next.height()
+                    ),
+                )
+            })?;
             index += 1;
         }
-        // A merge run is not bounded by `Hmax`: the produced page itself must be a valid page.
+        // A single unmerged page is not covered by the per-stack check above.
         check_stitch_page_size(current.width(), current.height())?;
 
         pages.push(ImportedImage {
@@ -377,15 +554,9 @@ fn stitch_heterogeneous_bottoms(
                 .unwrap_or_else(|| format_stitch_segment_name(start_index)),
             image: image::DynamicImage::ImageRgba8(current),
         });
-        let _ = send_stitch_progress(progress_tx, "stitch", index, images.len().max(1));
+        send_stitch_progress(progress_tx, "stitch", index, images.len().max(1));
     }
-
-    let _ = send_stitch_progress(progress_tx, "preview", 0, pages.len().max(1));
-    Ok(StitchSuccess {
-        pages: build_ribbon_pages(pages),
-        cut_guides: Vec::new(),
-        kind: StitchSuccessKind::HeterogeneousBottoms,
-    })
+    Ok(pages)
 }
 
 fn apply_manual_cuts_to_pages(
@@ -393,7 +564,7 @@ fn apply_manual_cuts_to_pages(
     cut_guides: Vec<ManualCutGuide>,
     progress_tx: &Sender<StitchWorkerEvent>,
 ) -> Result<StitchSuccess, StitchError> {
-    let _ = send_stitch_progress(progress_tx, "split", 0, images.len().max(1));
+    send_stitch_progress(progress_tx, "split", 0, images.len().max(1));
     let mut guides_by_page: HashMap<usize, Vec<usize>> = HashMap::new();
     for guide in cut_guides {
         guides_by_page
@@ -435,7 +606,7 @@ fn apply_manual_cuts_to_pages(
                     image: image::DynamicImage::ImageRgba8(segment),
                 }),
         );
-        let _ = send_stitch_progress(progress_tx, "split", page_index + 1, segment_count.max(1));
+        send_stitch_progress(progress_tx, "split", page_index + 1, segment_count.max(1));
     }
 
     if imported.is_empty() {
@@ -444,7 +615,7 @@ fn apply_manual_cuts_to_pages(
             "manual cuts across pages produced zero segments",
         ));
     }
-    let _ = send_stitch_progress(progress_tx, "preview", 0, imported.len().max(1));
+    send_stitch_progress(progress_tx, "preview", 0, imported.len().max(1));
     Ok(StitchSuccess {
         pages: build_ribbon_pages(imported),
         cut_guides: Vec::new(),
@@ -452,16 +623,26 @@ fn apply_manual_cuts_to_pages(
     })
 }
 
+/// Cuts the stitched pages like the reference chapter in `reference_dir`: after the reference
+/// loaded, the page widths are resolved by `width_policy` ([`resolve_widths`]; never split, so
+/// one width results), the pages are stacked into one tape, top-aligned to the first reference
+/// page and cut into the reference page heights.
+///
+/// # Errors
+/// Zero images, an unreadable / empty / mixed-width reference, a refused width mismatch
+/// ([`StitchFault::WidthMismatch`]), or a tape that yields no page.
 fn cut_like_reference(
     images: Vec<StitchInputImage>,
     reference_dir: &Path,
+    width_policy: ReferenceWidthPolicy,
     progress_tx: &Sender<StitchWorkerEvent>,
-) -> Result<StitchSuccess, StitchError> {
+) -> Result<StitchSuccess, StitchFault> {
     if images.is_empty() {
         return Err(stitch_error(
             t!("launcher.new_project.open_or_download_chapter_error"),
             "cut_like_reference requested with zero source images",
-        ));
+        )
+        .into());
     }
 
     let reference_images = load_reference_images(reference_dir, progress_tx).map_err(|err| {
@@ -480,7 +661,8 @@ fn cut_like_reference(
                 "reference dir '{}' does not contain supported images",
                 reference_dir.display()
             ),
-        ));
+        )
+        .into());
     }
 
     let reference_widths = reference_images
@@ -499,13 +681,10 @@ fn cut_like_reference(
                 reference_dir.display(),
                 reference_widths,
             ),
-        ));
+        )
+        .into());
     }
 
-    let current_images = images
-        .into_iter()
-        .map(|image| image.image)
-        .collect::<Vec<_>>();
     let reference_heights = reference_images
         .iter()
         .map(|image| image.image.height() as usize)
@@ -518,32 +697,70 @@ fn cut_like_reference(
                 "reference dir '{}' produced zero total height",
                 reference_dir.display()
             ),
-        ));
+        )
+        .into());
     }
 
-    let _ = send_stitch_progress(progress_tx, "normalize", 0, current_images.len().max(1));
-    let (normalized, _) = unify_widths(&current_images);
-    let _ = send_stitch_progress(
-        progress_tx,
-        "normalize",
-        current_images.len(),
-        current_images.len().max(1),
-    );
+    let (names, current_images): (Vec<String>, Vec<RgbaImage>) =
+        images.into_iter().map(|image| (image.name, image.image)).unzip();
+    send_stitch_progress(progress_tx, "normalize", 0, current_images.len().max(1));
+    let segments = resolve_widths(names, current_images, width_policy.into())?;
+    send_stitch_progress(progress_tx, "normalize", 1, 1);
+    // `ReferenceWidthPolicy` has no split, so `resolve_widths` returns exactly one segment.
+    let [segment] = <[WidthSegment; 1]>::try_from(segments).map_err(|segments| {
+        stitch_error(
+            t!("launcher.new_project.stitch.stitch_before_cut_error"),
+            format!("cut_like_reference expected one width segment, got {}", segments.len()),
+        )
+    })?;
 
-    let _ = send_stitch_progress(progress_tx, "stitch", 0, normalized.len().max(1));
-    let superframes = stitch_sequence(&normalized);
+    let parts = cut_tape_like_reference(&segment.images, &reference_images, &reference_heights, reference_dir, progress_tx)?;
+    let imported = parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| ImportedImage {
+            name: reference_images
+                .get(index)
+                .map(|image| image.name.clone())
+                .unwrap_or_else(|| format_stitch_segment_name(index)),
+            image: image::DynamicImage::ImageRgba8(part),
+        })
+        .collect::<Vec<_>>();
+
+    send_stitch_progress(progress_tx, "split", imported.len(), imported.len().max(1));
+    send_stitch_progress(
+        progress_tx,
+        "preview",
+        imported.len(),
+        imported.len().max(1),
+    );
+    Ok(StitchSuccess {
+        pages: build_ribbon_pages(imported),
+        cut_guides: Vec::new(),
+        kind: StitchSuccessKind::ReferenceCut,
+    })
+}
+
+/// Cuts the pages like the reference: stacks the same-width `superframes` into a tape (no overlap
+/// search, no blend), crops the top so it aligns with the first reference page
+/// ([`detect_reference_crop_offset`]) and cuts consecutive `reference_heights` from it; a tail
+/// shorter than the next reference height is dropped (logged when a whole page is missing).
+///
+/// # Errors
+/// No frames, a zero-height tape, a failed compose, or zero produced pages.
+fn cut_tape_like_reference(
+    superframes: &[RgbaImage],
+    reference_images: &[LoadedReferenceImage],
+    reference_heights: &[usize],
+    reference_dir: &Path,
+    progress_tx: &Sender<StitchWorkerEvent>,
+) -> Result<Vec<RgbaImage>, StitchError> {
     if superframes.is_empty() {
         return Err(stitch_error(
             t!("launcher.new_project.stitch.stitch_before_cut_error"),
             "cut_like_reference produced zero superframes",
         ));
     }
-    let _ = send_stitch_progress(
-        progress_tx,
-        "stitch",
-        normalized.len(),
-        normalized.len().max(1),
-    );
 
     let tape_height = superframes
         .iter()
@@ -556,14 +773,20 @@ fn cut_like_reference(
         ));
     }
 
-    let _ = send_stitch_progress(progress_tx, "compose", 0, superframes.len().max(1));
-    let mut tape = compose_superframes(&superframes, progress_tx).map_err(|err| {
+    send_stitch_progress(progress_tx, "compose", 0, superframes.len().max(1));
+    let mut tape = compose_superframes(superframes, progress_tx).map_err(|err| {
         stitch_error(
             t!("launcher.new_project.stitch.assemble_stitched_error"),
             format!("failed to compose stitched tape for reference cut: {err}"),
         )
     })?;
-    let crop_offset = detect_reference_crop_offset(&tape, &reference_images[0].image);
+    let Some(first_reference) = reference_images.first() else {
+        return Err(stitch_error(
+            t!("launcher.new_project.stitch.example_no_images_error"),
+            format!("reference dir '{}' has no images to align to", reference_dir.display()),
+        ));
+    };
+    let crop_offset = detect_reference_crop_offset(&tape, &first_reference.image);
     if crop_offset > 0 && crop_offset < tape.height() as usize {
         ms_log::runtime_log::log_info(format!(
             "[new-project] auto-aligned reference cut by cropping {} px from top for '{}'",
@@ -583,7 +806,7 @@ fn cut_like_reference(
     let mut segments = Vec::with_capacity(reference_heights.len());
     let mut offset = 0usize;
     let mut cut_incomplete = false;
-    for &height in &reference_heights {
+    for &height in reference_heights {
         let next = offset.saturating_add(height);
         if next > tape.height() as usize {
             cut_incomplete = true;
@@ -607,6 +830,7 @@ fn cut_like_reference(
     }
 
     if cut_incomplete {
+        let reference_total = reference_heights.iter().sum::<usize>();
         let avg_ref_height = reference_total / reference_heights.len().max(1);
         let short_by = reference_total.saturating_sub(tape.height() as usize);
         if short_by > 0 && short_by >= avg_ref_height {
@@ -619,50 +843,25 @@ fn cut_like_reference(
         }
     }
 
-    let imported = segments
-        .into_iter()
-        .enumerate()
-        .map(|(index, segment)| ImportedImage {
-            name: reference_images
-                .get(index)
-                .map(|image| image.name.clone())
-                .unwrap_or_else(|| format_stitch_segment_name(index)),
-            image: image::DynamicImage::ImageRgba8(segment),
-        })
-        .collect::<Vec<_>>();
-    let _ = send_stitch_progress(progress_tx, "split", imported.len(), imported.len().max(1));
-    let _ = send_stitch_progress(
-        progress_tx,
-        "preview",
-        imported.len(),
-        imported.len().max(1),
-    );
-    Ok(StitchSuccess {
-        pages: build_ribbon_pages(imported),
-        cut_guides: Vec::new(),
-        kind: StitchSuccessKind::ReferenceCut,
-    })
+    Ok(segments)
 }
 
+/// Builds the stitched tape of one same-width segment (the pages stacked edge to edge, height =
+/// their sum) and the cut positions on it (tape rows, first 0, last the tape height).
+///
+/// # Errors
+/// No images, a zero-height tape, or a failed compose (pages of different widths).
 fn build_stitched_tape_and_cuts(
     images: &[RgbaImage],
     options: StitchOptions,
     progress_tx: &Sender<StitchWorkerEvent>,
 ) -> anyhow::Result<(RgbaImage, Vec<usize>)> {
-    let _ = send_stitch_progress(progress_tx, "normalize", 0, images.len().max(1));
-    let (normalized, _width) = unify_widths(images);
-    let _ = send_stitch_progress(progress_tx, "normalize", images.len(), images.len().max(1));
-    let _ = send_stitch_progress(progress_tx, "stitch", 0, normalized.len().max(1));
-    let superframes = stitch_sequence(&normalized);
+    // Each page is one frame of the tape, unchanged: stitching never searches for overlaps,
+    // merges, trims or blends; `compose_superframes` stacks the frames edge to edge.
+    let superframes = images;
     if superframes.is_empty() {
         anyhow::bail!("no stitched superframes produced");
     }
-    let _ = send_stitch_progress(
-        progress_tx,
-        "stitch",
-        normalized.len(),
-        normalized.len().max(1),
-    );
 
     let heights = superframes
         .iter()
@@ -683,9 +882,9 @@ fn build_stitched_tape_and_cuts(
         parts = min_required;
     }
 
-    let _ = send_stitch_progress(progress_tx, "cuts", 0, superframes.len().max(1));
-    let candidate_analyses = analyze_superframe_candidates(&superframes);
-    let (positions, cost_map) = build_candidates(&superframes, &candidate_analyses);
+    send_stitch_progress(progress_tx, "cuts", 0, superframes.len().max(1));
+    let candidate_analyses = analyze_superframe_candidates(superframes);
+    let (positions, cost_map) = build_candidates(superframes, &candidate_analyses);
     let mut cuts = greedy_cut_positions(
         &positions,
         &cost_map,
@@ -717,7 +916,7 @@ fn build_stitched_tape_and_cuts(
     }
 
     cuts = refine_cuts_to_uniform_bands(
-        &superframes,
+        superframes,
         &fixed,
         options.target_height,
         options.band_rows,
@@ -725,39 +924,46 @@ fn build_stitched_tape_and_cuts(
         options.search_radius,
         options.prefer_up_first,
     );
-    let _ = send_stitch_progress(
+    send_stitch_progress(
         progress_tx,
         "cuts",
         superframes.len(),
         superframes.len().max(1),
     );
 
-    let _ = send_stitch_progress(progress_tx, "compose", 0, superframes.len().max(1));
-    let tape = compose_superframes(&superframes, progress_tx)?;
+    send_stitch_progress(progress_tx, "compose", 0, superframes.len().max(1));
+    let tape = compose_superframes(superframes, progress_tx)?;
     Ok((tape, cuts))
 }
 
+/// Builds the tape: the same-width `superframes` (one per source page) stacked top to bottom
+/// by [`concat_vertical`], so its height is the sum of theirs and every row is a source row.
+///
+/// # Errors
+/// Fails for no frames or zero total height, and when the frames differ in width or their summed
+/// height does not fit `u32`.
 fn compose_superframes(
     superframes: &[RgbaImage],
     progress_tx: &Sender<StitchWorkerEvent>,
 ) -> anyhow::Result<RgbaImage> {
-    let width = superframes.first().map(RgbaImage::width).unwrap_or(0);
     let total_height = superframes
         .iter()
-        .map(|image| image.height() as usize)
-        .sum::<usize>();
-    if width == 0 || total_height == 0 {
+        .map(|image| u64::from(image.height()))
+        .sum::<u64>();
+    if superframes.first().is_none_or(|first| first.width() == 0) || total_height == 0 {
         anyhow::bail!("cannot compose empty superframes");
     }
 
-    let mut tape = RgbaImage::new(width, total_height as u32);
-    let mut offset = 0i64;
-    for (index, frame) in superframes.iter().enumerate() {
-        let _ = send_stitch_progress(progress_tx, "compose", index, superframes.len().max(1));
-        overlay(&mut tape, frame, 0, offset);
-        offset += i64::from(frame.height());
-    }
-    let _ = send_stitch_progress(
+    let frames = superframes.iter().collect::<Vec<_>>();
+    let tape = concat_vertical(&frames, |index| {
+        send_stitch_progress(progress_tx, "compose", index, superframes.len().max(1));
+    })
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot compose superframes: width mismatch or summed height {total_height} over u32"
+        )
+    })?;
+    send_stitch_progress(
         progress_tx,
         "compose",
         superframes.len(),
@@ -766,17 +972,57 @@ fn compose_superframes(
     Ok(tape)
 }
 
+/// The one stitching primitive: concatenates `frames` top to bottom with no gap, overlap, trim or
+/// blend, so the output height is the sum of the frame heights and every output row is a
+/// bit-exact copy of one input row (alpha included). `on_frame(index)` is called before each
+/// frame is copied (progress).
+///
+/// Returns `None` for no frames, frames of different widths, or a summed height or buffer size
+/// that does not fit `u32` / `usize`.
+fn concat_vertical(frames: &[&RgbaImage], mut on_frame: impl FnMut(usize)) -> Option<RgbaImage> {
+    let width = frames.first()?.width();
+    if frames.iter().any(|frame| frame.width() != width) {
+        return None;
+    }
+    let height = frames
+        .iter()
+        .try_fold(0u32, |sum, frame| sum.checked_add(frame.height()))?;
+    let byte_len = frames
+        .iter()
+        .try_fold(0usize, |sum, frame| sum.checked_add(frame.as_raw().len()))?;
+    let mut raw = Vec::with_capacity(byte_len);
+    for (index, frame) in frames.iter().enumerate() {
+        on_frame(index);
+        raw.extend_from_slice(frame.as_raw());
+    }
+    RgbaImage::from_raw(width, height, raw)
+}
+
+/// Stacks `bottom` directly below `top` ([`concat_vertical`] of the two).
+///
+/// Returns `None` when the widths differ or the summed height does not fit `u32`.
+fn stack_vertical(top: &RgbaImage, bottom: &RgbaImage) -> Option<RgbaImage> {
+    concat_vertical(&[top, bottom], |_| {})
+}
+
+/// Reports worker progress to the window. A failed send is deliberately ignored: it only means
+/// the receiver is gone (the window dropped this run, or the batch entry passes a receiver it
+/// never reads), so nobody is waiting for progress and the run's result is discarded the same
+/// way (`spawn_stitch_worker` logs that one).
 fn send_stitch_progress(
     progress_tx: &Sender<StitchWorkerEvent>,
     stage: &'static str,
     current: usize,
     total: usize,
-) -> Result<(), mpsc::SendError<StitchWorkerEvent>> {
-    progress_tx.send(StitchWorkerEvent::Progress {
-        stage,
-        current,
-        total,
-    })
+) {
+    // Ignored on purpose, see the doc comment: a progress event for a dropped receiver.
+    progress_tx
+        .send(StitchWorkerEvent::Progress {
+            stage,
+            current,
+            total,
+        })
+        .ok();
 }
 
 fn split_tape_by_cuts(tape: &RgbaImage, cuts: &[usize]) -> anyhow::Result<Vec<RgbaImage>> {
@@ -813,20 +1059,6 @@ fn split_tape_by_cuts(tape: &RgbaImage, cuts: &[usize]) -> anyhow::Result<Vec<Rg
     Ok(segments)
 }
 
-/// The width every image is normalized to by [`unify_widths`]: the most frequent width (ties
-/// to the larger), 1 for no images.
-fn unified_width(images: &[RgbaImage]) -> u32 {
-    let mut width_counts = HashMap::<u32, usize>::new();
-    for image in images {
-        *width_counts.entry(image.width()).or_default() += 1;
-    }
-    width_counts
-        .into_iter()
-        .max_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)))
-        .map(|(width, _)| width)
-        .unwrap_or(1)
-}
-
 /// Refuses a stitched page of `width` x `height` that the page-size owner
 /// (`ms_page_ops::page_decode::check_page_size`) would not accept, so every produced page reopens.
 ///
@@ -850,22 +1082,236 @@ fn check_stitch_page_size(width: u32, height: u32) -> Result<(), StitchError> {
     })
 }
 
-fn unify_widths(images: &[RgbaImage]) -> (Vec<RgbaImage>, u32) {
-    let target_width = unified_width(images);
+/// Upper bound on the off-width pages a width-mismatch error message lists by name; the rest are
+/// counted (the log lists all of them).
+const WIDTH_MISMATCH_LISTED_PAGES: usize = 10;
 
-    let normalized = images
-        .par_iter()
+/// A run of consecutive input pages of one width, the unit every stitch mode processes.
+struct WidthSegment {
+    names: Vec<String>,
+    images: Vec<RgbaImage>,
+}
+
+impl WidthSegment {
+    /// The common width of the segment's pages (0 for an empty segment, which
+    /// [`resolve_widths`] never produces).
+    fn width(&self) -> u32 {
+        self.images.first().map_or(0, RgbaImage::width)
+    }
+}
+
+/// The most frequent of `widths`, ties to the larger width; `None` for no widths.
+fn most_common_width(widths: &[u32]) -> Option<u32> {
+    let mut width_counts = HashMap::<u32, usize>::new();
+    for &width in widths {
+        *width_counts.entry(width).or_default() += 1;
+    }
+    width_counts
+        .into_iter()
+        .max_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)))
+        .map(|(width, _)| width)
+}
+
+/// The index ranges of the runs of consecutive equal `widths`, in order, covering every index:
+/// `A A X A A` -> `[0..2, 2..3, 3..5]`. Empty for no widths.
+fn width_runs(widths: &[u32]) -> Vec<Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    for index in 1..=widths.len() {
+        if index == widths.len() || widths[index] != widths[start] {
+            if index > start {
+                runs.push(start..index);
+            }
+            start = index;
+        }
+    }
+    runs
+}
+
+/// Shares a requested chapter part count among the width segments (see [`distribute_parts`]):
+/// `None` (decide from `Hmax`) stays `None` for every segment, one segment keeps `parts` as is.
+fn segment_parts(parts: Option<usize>, segments: &[WidthSegment]) -> Vec<Option<usize>> {
+    match parts {
+        Some(parts) if segments.len() > 1 => {
+            let heights = segments
+                .iter()
+                .map(|segment| segment.images.iter().map(|image| u64::from(image.height())).sum::<u64>())
+                .collect::<Vec<_>>();
+            distribute_parts(parts, &heights).into_iter().map(Some).collect()
+        }
+        _ => vec![parts; segments.len()],
+    }
+}
+
+/// Distributes `parts` among segments in proportion to `heights` (pixels), at least 1 each, so
+/// the shares sum to `max(parts, heights.len())`. Every segment first gets 1; the rest is shared
+/// by height with the largest-remainder method (exact integer arithmetic; equal remainders go to
+/// the earlier segment), so the result is deterministic. All-zero heights share the rest from
+/// the first segment on.
+fn distribute_parts(parts: usize, heights: &[u64]) -> Vec<usize> {
+    let count = heights.len();
+    let mut shares = vec![1usize; count];
+    let rest = parts.saturating_sub(count);
+    if count == 0 || rest == 0 {
+        return shares;
+    }
+    let total_height = heights.iter().map(|&height| u128::from(height)).sum::<u128>();
+    if total_height == 0 {
+        for index in 0..rest {
+            shares[index % count] += 1;
+        }
+        return shares;
+    }
+    // `usize` always fits `u128`, and every quota is at most `rest`, so it fits back into `usize`.
+    let rest_wide = u128::try_from(rest).unwrap_or(u128::MAX);
+    let mut remainders = Vec::with_capacity(count);
+    let mut assigned = 0usize;
+    for (index, &height) in heights.iter().enumerate() {
+        let numerator = rest_wide.saturating_mul(u128::from(height));
+        let quota = usize::try_from(numerator / total_height).unwrap_or(rest);
+        shares[index] += quota;
+        assigned += quota;
+        remainders.push((numerator % total_height, index));
+    }
+    // Largest remainder first; equal remainders by segment order.
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    for &(_, index) in remainders.iter().take(rest.saturating_sub(assigned)) {
+        shares[index] += 1;
+    }
+    shares
+}
+
+/// Detects pages of different widths: `None` when all `widths` are equal (or there are none),
+/// otherwise the [`WidthMismatch`] listing every page not of the most common width, named from
+/// `names` (same order; a missing name falls back to the generated segment name).
+fn detect_width_mismatch(names: &[String], widths: &[u32]) -> Option<WidthMismatch> {
+    let majority_width = most_common_width(widths)?;
+    let off_width = widths
+        .iter()
+        .enumerate()
+        .filter(|(_, width)| **width != majority_width)
+        .map(|(index, &width)| OffWidthPage {
+            index,
+            name: names.get(index).cloned().unwrap_or_else(|| format_stitch_segment_name(index)),
+            width,
+        })
+        .collect::<Vec<_>>();
+    if off_width.is_empty() {
+        return None;
+    }
+    Some(WidthMismatch {
+        page_count: widths.len(),
+        majority_width,
+        widest: widths.iter().copied().max().unwrap_or(majority_width),
+        narrowest: widths.iter().copied().min().unwrap_or(majority_width),
+        segment_count: width_runs(widths).len(),
+        off_width,
+    })
+}
+
+/// Resamples every image whose width is not `target_width` to that width, keeping the aspect
+/// ratio (height rounded, at least 1 px); nothing is cropped. Images already that wide are moved
+/// through untouched. CPU-bound (rayon); call it on a worker.
+fn scale_to_width(images: Vec<RgbaImage>, target_width: u32) -> Vec<RgbaImage> {
+    images
+        .into_par_iter()
         .map(|image| {
             if image.width() == target_width {
-                image.clone()
+                image
             } else {
                 let scale = target_width as f32 / image.width().max(1) as f32;
                 let new_height = ((image.height() as f32) * scale).round().max(1.0) as u32;
-                resize(image, target_width, new_height, resize_filter(scale))
+                resize(&image, target_width, new_height, resize_filter(scale))
             }
         })
-        .collect::<Vec<_>>();
-    (normalized, target_width)
+        .collect()
+}
+
+/// The one owner of the width decision of every stitch entry: turns the input pages into the
+/// same-width segments the modes process. Pages of one width give one segment unchanged; for
+/// different widths `policy` decides: [`WidthMismatchPolicy::Refuse`] reports the mismatch,
+/// [`WidthMismatchPolicy::Scale`] gives one segment resampled to the target width,
+/// [`WidthMismatchPolicy::Split`] gives one segment per run of consecutive equal widths.
+///
+/// # Errors
+/// [`StitchFault::WidthMismatch`] under `Refuse` when the widths differ (logged).
+fn resolve_widths(
+    names: Vec<String>,
+    images: Vec<RgbaImage>,
+    policy: WidthMismatchPolicy,
+) -> Result<Vec<WidthSegment>, StitchFault> {
+    let widths = images.iter().map(RgbaImage::width).collect::<Vec<_>>();
+    let Some(mismatch) = detect_width_mismatch(&names, &widths) else {
+        return Ok(vec![WidthSegment { names, images }]);
+    };
+    match policy {
+        WidthMismatchPolicy::Refuse => {
+            ms_log::runtime_log::log_info(format!(
+                "[new-project] stitch stopped on a width mismatch: {}",
+                width_mismatch_log(&mismatch)
+            ));
+            Err(StitchFault::WidthMismatch(mismatch))
+        }
+        WidthMismatchPolicy::Scale(target) => {
+            let width = mismatch.target_width(target);
+            ms_log::runtime_log::log_info(format!(
+                "[new-project] stitch scales {} pages to {width} px ({target:?})",
+                mismatch.page_count
+            ));
+            Ok(vec![WidthSegment { names, images: scale_to_width(images, width) }])
+        }
+        WidthMismatchPolicy::Split => {
+            let runs = width_runs(&widths);
+            ms_log::runtime_log::log_info(format!(
+                "[new-project] stitch splits {} pages into {} same-width segments",
+                mismatch.page_count,
+                runs.len()
+            ));
+            let mut pages = names.into_iter().zip(images);
+            Ok(runs
+                .into_iter()
+                .map(|run| {
+                    let (names, images) = pages.by_ref().take(run.len()).unzip();
+                    WidthSegment { names, images }
+                })
+                .collect())
+        }
+    }
+}
+
+/// Technical one-line description of `mismatch` for logs: majority width and every off-width
+/// page as `#index name (width)`.
+fn width_mismatch_log(mismatch: &WidthMismatch) -> String {
+    let pages = mismatch
+        .off_width
+        .iter()
+        .map(|page| format!("#{} {} ({} px)", page.index, page.name, page.width))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} of {} pages are not {} px wide: {pages}",
+        mismatch.off_width.len(),
+        mismatch.page_count,
+        mismatch.majority_width
+    )
+}
+
+/// Localized inline list of the off-width pages of `mismatch` for an error message: at most
+/// [`WIDTH_MISMATCH_LISTED_PAGES`] by name and width, the rest counted.
+#[must_use]
+pub fn width_mismatch_page_list(mismatch: &WidthMismatch) -> String {
+    let mut pages = mismatch
+        .off_width
+        .iter()
+        .take(WIDTH_MISMATCH_LISTED_PAGES)
+        .map(|page| tf!("launcher.new_project.stitch.width_mismatch_page_inline", name = page.name, width = page.width))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hidden = mismatch.off_width.len().saturating_sub(WIDTH_MISMATCH_LISTED_PAGES);
+    if hidden > 0 {
+        pages.push_str(&tf!("launcher.new_project.stitch.width_mismatch_more_pages", count = hidden));
+    }
+    pages
 }
 
 struct LoadedReferenceImage {
@@ -887,7 +1333,7 @@ fn load_reference_images(
     let total = paths.len().max(1);
     let mut images = Vec::with_capacity(paths.len());
     for (index, path) in paths.iter().enumerate() {
-        let _ = send_stitch_progress(progress_tx, "decode", index, total);
+        send_stitch_progress(progress_tx, "decode", index, total);
         // The page decoder (page limits): a reference above them is skipped like an undecodable one.
         match ms_page_ops::page_decode::open_page_image(path) {
             Ok(image) => images.push(LoadedReferenceImage {
@@ -906,7 +1352,7 @@ fn load_reference_images(
             }
         }
     }
-    let _ = send_stitch_progress(progress_tx, "decode", images.len().max(paths.len()), total);
+    send_stitch_progress(progress_tx, "decode", images.len().max(paths.len()), total);
     Ok(images)
 }
 
@@ -1018,53 +1464,6 @@ fn resize_filter(scale: f32) -> FilterType {
     }
 }
 
-fn stitch_sequence(images: &[RgbaImage]) -> Vec<RgbaImage> {
-    let mut stitched = Vec::new();
-    let mut index = 0usize;
-    while index < images.len() {
-        let mut current = images[index].clone();
-        index += 1;
-        while index < images.len() {
-            let next = &images[index];
-            let current_gray = prepare_match_gray(&current);
-            let next_gray = prepare_match_gray(next);
-            let Some(alignment) = find_vertical_alignment(&current_gray, &next_gray) else {
-                break;
-            };
-
-            let band_a = crop_gray(&current_gray, alignment.y_a, alignment.overlap_h);
-            let band_b = crop_gray(&next_gray, 0, alignment.overlap_h);
-            let color_mad = mad_gray(&band_a, &band_b);
-
-            current = if color_mad <= 7.0 {
-                blend_vertical(&current, next, alignment.y_a, alignment.overlap_h)
-            } else {
-                stack_without_blend(&current, next, alignment.y_a)
-            };
-            index += 1;
-        }
-        stitched.push(current);
-    }
-    stitched
-}
-
-fn stitch_two_pages_without_width_normalization(a: &RgbaImage, b: &RgbaImage) -> RgbaImage {
-    let a_gray = prepare_match_gray(a);
-    let b_gray = prepare_match_gray(b);
-    let Some(alignment) = find_vertical_alignment(&a_gray, &b_gray) else {
-        return stack_without_blend(a, b, a.height());
-    };
-
-    let band_a = crop_gray(&a_gray, alignment.y_a, alignment.overlap_h);
-    let band_b = crop_gray(&b_gray, 0, alignment.overlap_h);
-    let color_mad = mad_gray(&band_a, &band_b);
-    if color_mad <= 7.0 {
-        blend_vertical(a, b, alignment.y_a, alignment.overlap_h)
-    } else {
-        stack_without_blend(a, b, alignment.y_a)
-    }
-}
-
 fn bottom_is_heterogeneous_cut_area(image: &RgbaImage, band_rows: usize, tolerance: u8) -> bool {
     let height = image.height() as usize;
     if height == 0 {
@@ -1075,12 +1474,6 @@ fn bottom_is_heterogeneous_cut_area(image: &RgbaImage, band_rows: usize, toleran
     !(start..start + band_rows).all(|row| row_is_uniform(image, row, tolerance))
 }
 
-#[derive(Clone, Copy)]
-struct AlignmentMatch {
-    y_a: u32,
-    overlap_h: u32,
-}
-
 struct SuperframeCandidateAnalysis {
     rows: Vec<usize>,
     costs: Vec<f32>,
@@ -1089,83 +1482,6 @@ struct SuperframeCandidateAnalysis {
 struct UniformBandAnalysis {
     offsets: Vec<usize>,
     row_prefix_sums: Vec<Vec<usize>>,
-}
-
-fn find_vertical_alignment(a_gray: &GrayImage, b_gray: &GrayImage) -> Option<AlignmentMatch> {
-    let ha = a_gray.height();
-    let hb = b_gray.height();
-    let wa = a_gray.width();
-    if wa == 0 || wa != b_gray.width() {
-        return None;
-    }
-
-    let min_h = ha.min(hb);
-    let omax = ((min_h as f32) * 0.18).round() as u32;
-    let tpl_h = ((min_h as f32) * 0.12).round().clamp(64.0, 260.0) as u32;
-    if tpl_h == 0 || tpl_h >= hb || tpl_h > ha {
-        return None;
-    }
-
-    let template = crop_gray(b_gray, 0, tpl_h);
-    if template_gradient_energy(&template) < 2.0 {
-        return None;
-    }
-
-    let search_h = ha.min(tpl_h + omax);
-    if search_h <= tpl_h {
-        return None;
-    }
-    let y0 = ha - search_h;
-    let mut scores = Vec::new();
-    for offset in 0..=(search_h - tpl_h) {
-        let score = ncc_region(a_gray, y0 + offset, &template, 0, tpl_h);
-        scores.push(score);
-    }
-    let (best_idx, best_score) = scores.iter().copied().enumerate().max_by(|left, right| {
-        left.1
-            .partial_cmp(&right.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    })?;
-    let second = second_best_value(&scores, best_idx, 12);
-    let peak_ratio = best_score / second.max(1e-6);
-    let y_a = y0 + best_idx as u32;
-    let overlap_h = ha.saturating_sub(y_a);
-
-    let overlap_limit = (((ha as f32) * 0.5) + 40.0)
-        .min(((hb as f32) * 0.5) + 40.0)
-        .min((tpl_h + omax) as f32) as u32;
-    if best_score < 0.72 || peak_ratio < 1.08 || overlap_h < 16 || overlap_h > overlap_limit {
-        return None;
-    }
-
-    let band_a = crop_gray(a_gray, ha.saturating_sub(overlap_h), overlap_h);
-    let search_h_b = hb.min(overlap_h + omax);
-    let mut reverse_scores = Vec::new();
-    for offset in 0..=(search_h_b.saturating_sub(overlap_h)) {
-        reverse_scores.push(ncc_region(b_gray, offset, &band_a, 0, overlap_h));
-    }
-    let (reverse_idx, reverse_best) =
-        reverse_scores
-            .iter()
-            .copied()
-            .enumerate()
-            .max_by(|left, right| {
-                left.1
-                    .partial_cmp(&right.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })?;
-    if reverse_idx > 6 || reverse_best < 0.70 {
-        return None;
-    }
-
-    let band_b = crop_gray(b_gray, 0, overlap_h);
-    let mad = mad_gray(&band_a, &band_b);
-    let ssim = ssim_gray(&band_a, &band_b);
-    if mad > 6.5 || ssim < 0.60 {
-        return None;
-    }
-
-    Some(AlignmentMatch { y_a, overlap_h })
 }
 
 fn analyze_superframe_candidates(superframes: &[RgbaImage]) -> Vec<SuperframeCandidateAnalysis> {
@@ -1475,17 +1791,6 @@ fn rgba_to_gray(image: &RgbaImage) -> GrayImage {
         .unwrap_or_else(|| GrayImage::new(image.width(), image.height()))
 }
 
-fn crop_gray(image: &GrayImage, y: u32, height: u32) -> GrayImage {
-    image::imageops::crop_imm(
-        image,
-        0,
-        y.min(image.height()),
-        image.width(),
-        height.min(image.height().saturating_sub(y)),
-    )
-    .to_image()
-}
-
 fn template_gradient_energy(gray: &GrayImage) -> f32 {
     if gray.width() < 2 || gray.height() < 2 {
         return 0.0;
@@ -1561,134 +1866,6 @@ fn ncc_region(a: &GrayImage, ay: u32, b: &GrayImage, by: u32, height: u32) -> f3
     }
 }
 
-fn second_best_value(scores: &[f32], best_index: usize, window: usize) -> f32 {
-    scores
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| index.abs_diff(best_index) > window)
-        .map(|(_, value)| *value)
-        .fold(-1.0f32, f32::max)
-}
-
-fn mad_gray(a: &GrayImage, b: &GrayImage) -> f32 {
-    let width = a.width().min(b.width()) as usize;
-    let height = a.height().min(b.height()) as usize;
-    if width == 0 || height == 0 {
-        return 255.0;
-    }
-    let a_stride = a.width() as usize;
-    let b_stride = b.width() as usize;
-    let a_raw = a.as_raw();
-    let b_raw = b.as_raw();
-    let mut diffs = Vec::with_capacity(width * height);
-    for y in 0..height {
-        let a_row = &a_raw[y * a_stride..y * a_stride + width];
-        let b_row = &b_raw[y * b_stride..y * b_stride + width];
-        for x in 0..width {
-            let left = a_row[x] as i16;
-            let right = b_row[x] as i16;
-            diffs.push((left - right).unsigned_abs() as u8);
-        }
-    }
-    diffs.sort_unstable();
-    diffs.get(diffs.len() / 2).copied().unwrap_or(255) as f32
-}
-
-fn ssim_gray(a: &GrayImage, b: &GrayImage) -> f32 {
-    let width = a.width().min(b.width()) as usize;
-    let height = a.height().min(b.height()) as usize;
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    let a_stride = a.width() as usize;
-    let b_stride = b.width() as usize;
-    let a_raw = a.as_raw();
-    let b_raw = b.as_raw();
-    let mut sum_a = 0.0f32;
-    let mut sum_b = 0.0f32;
-    let mut count = 0usize;
-    for y in 0..height {
-        let a_row = &a_raw[y * a_stride..y * a_stride + width];
-        let b_row = &b_raw[y * b_stride..y * b_stride + width];
-        for x in 0..width {
-            sum_a += a_row[x] as f32;
-            sum_b += b_row[x] as f32;
-            count += 1;
-        }
-    }
-    let mean_a = sum_a / count.max(1) as f32;
-    let mean_b = sum_b / count.max(1) as f32;
-    let mut var_a = 0.0f32;
-    let mut var_b = 0.0f32;
-    let mut cov = 0.0f32;
-    for y in 0..height {
-        let a_row = &a_raw[y * a_stride..y * a_stride + width];
-        let b_row = &b_raw[y * b_stride..y * b_stride + width];
-        for x in 0..width {
-            let va = a_row[x] as f32 - mean_a;
-            let vb = b_row[x] as f32 - mean_b;
-            var_a += va * va;
-            var_b += vb * vb;
-            cov += va * vb;
-        }
-    }
-    let denom = (count.saturating_sub(1)).max(1) as f32;
-    var_a /= denom;
-    var_b /= denom;
-    cov /= denom;
-    let c1 = 6.5025f32;
-    let c2 = 58.5225f32;
-    let numerator = (2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2);
-    let denominator = (mean_a * mean_a + mean_b * mean_b + c1) * (var_a + var_b + c2);
-    if denominator <= 1e-6 {
-        0.0
-    } else {
-        numerator / denominator
-    }
-}
-
-fn blend_vertical(a: &RgbaImage, b: &RgbaImage, y_a: u32, overlap_h: u32) -> RgbaImage {
-    let out_h = a.height().max(y_a + b.height());
-    let mut out = RgbaImage::from_pixel(a.width(), out_h, Rgba([0, 0, 0, 0]));
-    overlay(&mut out, a, 0, 0);
-    if overlap_h > 0 {
-        for row in 0..overlap_h {
-            let weight = row as f32 / overlap_h.max(1) as f32;
-            for x in 0..a.width() {
-                let left = a.get_pixel(x, y_a + row).0;
-                let right = b.get_pixel(x, row).0;
-                let blended = [
-                    ((left[0] as f32) * (1.0 - weight) + (right[0] as f32) * weight)
-                        .round()
-                        .clamp(0.0, 255.0) as u8,
-                    ((left[1] as f32) * (1.0 - weight) + (right[1] as f32) * weight)
-                        .round()
-                        .clamp(0.0, 255.0) as u8,
-                    ((left[2] as f32) * (1.0 - weight) + (right[2] as f32) * weight)
-                        .round()
-                        .clamp(0.0, 255.0) as u8,
-                    255,
-                ];
-                out.put_pixel(x, y_a + row, Rgba(blended));
-            }
-        }
-    }
-    if b.height() > overlap_h {
-        let tail = image::imageops::crop_imm(b, 0, overlap_h, b.width(), b.height() - overlap_h)
-            .to_image();
-        overlay(&mut out, &tail, 0, i64::from(y_a + overlap_h));
-    }
-    out
-}
-
-fn stack_without_blend(a: &RgbaImage, b: &RgbaImage, y_a: u32) -> RgbaImage {
-    let out_h = a.height().max(y_a + b.height());
-    let mut out = RgbaImage::from_pixel(a.width(), out_h, Rgba([0, 0, 0, 0]));
-    overlay(&mut out, a, 0, 0);
-    overlay(&mut out, b, 0, i64::from(y_a));
-    out
-}
-
 fn cumulative_offsets(images: &[RgbaImage]) -> Vec<usize> {
     let mut offsets = Vec::with_capacity(images.len() + 1);
     offsets.push(0);
@@ -1755,26 +1932,35 @@ fn stitch_error(user_message: impl Into<String>, log_message: impl Into<String>)
 }
 
 /// Synchronous stitch/split entry point for use by the batch executor (already off GUI thread).
-/// Returns the resulting `RgbaImage`s or an error string.
+/// Returns the resulting `RgbaImage`s.
+///
+/// # Errors
+/// [`StitchSyncError::WidthMismatch`] when the pages differ in width under
+/// [`WidthMismatchPolicy::Refuse`] (there is no dialog here: the message names the pages);
+/// [`StitchSyncError::Failed`] for every other failure.
 pub fn run_stitch_split_sync(
     images: Vec<StitchInputImage>,
     options: StitchOptions,
-) -> Result<Vec<RgbaImage>, String> {
+) -> Result<Vec<RgbaImage>, StitchSyncError> {
     let (dummy_tx, _rx) = mpsc::channel::<StitchWorkerEvent>();
-    stitch_split(images, options, &dummy_tx)
-        .map(|success| {
-            success
-                .pages
-                .into_iter()
-                .map(|page| (*page.full_image()).clone())
-                .collect()
-        })
-        .map_err(|err| err.log_message)
+    match stitch_split(images, options, &dummy_tx) {
+        Ok(success) => Ok(success
+            .pages
+            .into_iter()
+            .map(|page| (*page.full_image()).clone())
+            .collect()),
+        Err(StitchFault::WidthMismatch(mismatch)) => {
+            let log_message = width_mismatch_log(&mismatch);
+            Err(StitchSyncError::WidthMismatch { mismatch, log_message })
+        }
+        Err(StitchFault::Failed(err)) => Err(StitchSyncError::Failed { log_message: err.log_message }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
 
     fn solid_image(width: u32, height: u32, value: u8) -> RgbaImage {
         RgbaImage::from_pixel(width, height, Rgba([value, value, value, 255]))
@@ -1801,7 +1987,337 @@ mod tests {
             search_radius: 5500,
             prefer_up_first: true,
             mode: StitchSplitMode::HeterogeneousBottoms,
+            width_policy: WidthMismatchPolicy::Refuse,
         }
+    }
+
+    /// Deterministic noisy RGBA content (alpha included), so any blended, shifted or dropped row
+    /// shows up in a bit-exact comparison.
+    fn textured_image(width: u32, height: u32, seed: u32) -> RgbaImage {
+        let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+        RgbaImage::from_fn(width, height, |_, _| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [r, g, b, a] = state.to_le_bytes();
+            Rgba([r, g, b, a.max(1)])
+        })
+    }
+
+    /// A strip that abuts its neighbours: flat white top and bottom bands with a black vertical
+    /// border column on both sides (the column continues across the seam, as in real webtoon
+    /// strips), textured content in between.
+    fn bordered_strip(width: u32, height: u32, seed: u32) -> RgbaImage {
+        let content = textured_image(width, height, seed);
+        RgbaImage::from_fn(width, height, |x, y| {
+            if x < 3 || x + 3 >= width {
+                Rgba([0, 0, 0, 255])
+            } else if y < 80 || y + 80 >= height {
+                Rgba([255, 255, 255, 255])
+            } else {
+                *content.get_pixel(x, y)
+            }
+        })
+    }
+
+    fn stitch_options(mode: StitchSplitMode, target_height: usize) -> StitchOptions {
+        StitchOptions { parts: None, target_height, band_rows: 4, tolerance: 15, search_radius: 50, prefer_up_first: true, mode, width_policy: WidthMismatchPolicy::Refuse }
+    }
+
+    fn with_policy(mut options: StitchOptions, width_policy: WidthMismatchPolicy) -> StitchOptions {
+        options.width_policy = width_policy;
+        options
+    }
+
+    fn named(images: Vec<RgbaImage>) -> Vec<StitchInputImage> {
+        images
+            .into_iter()
+            .enumerate()
+            .map(|(index, image)| StitchInputImage { name: format_stitch_segment_name(index), image })
+            .collect()
+    }
+
+    fn run_ok(images: Vec<RgbaImage>, options: StitchOptions) -> Vec<RgbaImage> {
+        match run_stitch_split_sync(named(images), options) {
+            Ok(result) => result,
+            Err(err) => panic!("stitching should succeed: {err:?}"),
+        }
+    }
+
+    /// The expected plain stack of same-width `images`: their raw rows one after another.
+    fn expected_stack(images: &[RgbaImage]) -> RgbaImage {
+        let width = images[0].width();
+        let height = images.iter().map(RgbaImage::height).sum();
+        let raw = images.iter().flat_map(|image| image.as_raw().iter().copied()).collect();
+        let Some(stack) = RgbaImage::from_raw(width, height, raw) else { panic!("test stack buffer length") };
+        stack
+    }
+
+    /// "Stitch ribbon" on strips that only abut (flat white seam bands crossed by a vertical
+    /// border, the shape the removed overlap detector mistook for an overlap) yields one tape of
+    /// exactly the summed height whose rows are the input rows, bit-exact: no blended row, no cut.
+    #[test]
+    fn stitch_only_stacks_abutting_strips_exactly() {
+        let strips = vec![bordered_strip(200, 900, 1), bordered_strip(200, 700, 2), bordered_strip(200, 1100, 3)];
+        let result = run_ok(strips.clone(), stitch_options(StitchSplitMode::StitchOnly, 19_000));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].dimensions(), (200, 2700));
+        assert!(result[0] == expected_stack(&strips), "tape rows must be the source rows");
+    }
+
+    /// Pages wider than the old 256-px match width stack in full-resolution coordinates: the
+    /// tape height is the plain sum and the content is unchanged.
+    #[test]
+    fn stitch_only_stacks_wide_pages_exactly() {
+        let pages = vec![bordered_strip(760, 1100, 4), bordered_strip(760, 1100, 5), textured_image(760, 600, 6)];
+        let result = run_ok(pages.clone(), stitch_options(StitchSplitMode::StitchOnly, 19_000));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].dimensions(), (760, 2800));
+        assert!(result[0] == expected_stack(&pages), "tape rows must be the source rows");
+    }
+
+    /// A pair whose second page starts with the first page's last N rows is NOT trimmed: stitching
+    /// is a plain stack, so the duplicated rows appear twice and the height is the plain sum.
+    #[test]
+    fn stitch_only_keeps_genuinely_duplicated_rows() {
+        let first = textured_image(300, 500, 7);
+        let tail = textured_image(300, 400, 8);
+        let duplicated_rows = 60;
+        let second = RgbaImage::from_fn(300, 460, |x, y| {
+            if y < duplicated_rows { *first.get_pixel(x, 500 - duplicated_rows + y) } else { *tail.get_pixel(x, y - duplicated_rows) }
+        });
+        let pages = vec![first, second];
+        let result = run_ok(pages.clone(), stitch_options(StitchSplitMode::StitchOnly, 19_000));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].height(), 960);
+        assert!(result[0] == expected_stack(&pages));
+    }
+
+    /// The mismatch lists every page off the most common width, in order, with its name and
+    /// width, plus the majority / widest / narrowest widths and the split segment count.
+    #[test]
+    fn width_mismatch_lists_off_width_pages_and_majority() {
+        let names = ["a", "b", "c", "d", "e"].map(str::to_string);
+        let Some(mismatch) = detect_width_mismatch(&names, &[800, 800, 690, 800, 900]) else { panic!("widths differ") };
+        assert_eq!(mismatch.page_count, 5);
+        assert_eq!(mismatch.majority_width, 800);
+        assert_eq!((mismatch.widest, mismatch.narrowest), (900, 690));
+        assert_eq!(mismatch.segment_count, 4);
+        assert_eq!(
+            mismatch.off_width,
+            vec![
+                OffWidthPage { index: 2, name: "c".to_string(), width: 690 },
+                OffWidthPage { index: 4, name: "e".to_string(), width: 900 },
+            ]
+        );
+        assert_eq!(mismatch.target_width(WidthTarget::MostCommon), 800);
+        assert_eq!(mismatch.target_width(WidthTarget::Widest), 900);
+        assert_eq!(mismatch.target_width(WidthTarget::Narrowest), 690);
+    }
+
+    /// One width (or no pages) is no mismatch; the most common width ties to the larger width.
+    #[test]
+    fn equal_widths_are_no_mismatch_and_ties_go_to_the_larger_width() {
+        assert!(detect_width_mismatch(&[], &[]).is_none());
+        assert!(detect_width_mismatch(&["a".to_string(), "b".to_string()], &[640, 640]).is_none());
+        assert_eq!(most_common_width(&[200, 400, 400, 200]), Some(400));
+        assert_eq!(most_common_width(&[]), None);
+    }
+
+    /// The split runs cut at every width change: `A A X A A` -> `[AA] [X] [AA]`,
+    /// `A A X X A` -> `[AA] [XX] [A]`.
+    #[test]
+    fn width_runs_cut_at_every_width_change() {
+        assert_eq!(width_runs(&[8, 8, 5, 8, 8]), vec![0..2, 2..3, 3..5]);
+        assert_eq!(width_runs(&[8, 8, 5, 5, 8]), vec![0..2, 2..4, 4..5]);
+        assert_eq!(width_runs(&[8, 8]), vec![0..2]);
+        assert!(width_runs(&[]).is_empty());
+    }
+
+    /// Under `Refuse` every stitch mode stops on different widths with the typed mismatch and
+    /// produces nothing; pages are never rescaled silently.
+    #[test]
+    fn refuse_stops_every_mode_with_the_typed_mismatch() {
+        let pages = vec![textured_image(400, 300, 9), textured_image(400, 200, 10), textured_image(200, 100, 11)];
+        for mode in [StitchSplitMode::StitchOnly, StitchSplitMode::ManualCutPreview, StitchSplitMode::AutoCut, StitchSplitMode::HeterogeneousBottoms] {
+            let (tx, _rx) = mpsc::channel();
+            let Err(StitchFault::WidthMismatch(mismatch)) = stitch_split(named(pages.clone()), stitch_options(mode, 19_000), &tx) else {
+                panic!("{mode:?}: different widths must be refused")
+            };
+            assert_eq!(mismatch.majority_width, 400, "{mode:?}");
+            assert_eq!(mismatch.off_width, vec![OffWidthPage { index: 2, name: format_stitch_segment_name(2), width: 200 }], "{mode:?}");
+        }
+    }
+
+    /// The batch entry (no dialog) returns the typed mismatch; its page list names the
+    /// off-width pages, at most `WIDTH_MISMATCH_LISTED_PAGES` of them by name.
+    #[test]
+    fn sync_refuse_reports_the_mismatch_naming_the_pages() {
+        let pages = vec![solid_image(400, 30, 255), solid_image(300, 30, 255), solid_image(400, 30, 255)];
+        let Err(StitchSyncError::WidthMismatch { mismatch, log_message }) = run_stitch_split_sync(named(pages), stitch_options(StitchSplitMode::AutoCut, 19_000)) else {
+            panic!("different widths must fail under Refuse")
+        };
+        let name = format_stitch_segment_name(1);
+        assert_eq!(mismatch.off_width, vec![OffWidthPage { index: 1, name: name.clone(), width: 300 }]);
+        assert_eq!(width_mismatch_page_list(&mismatch), tf!("launcher.new_project.stitch.width_mismatch_page_inline", name = name, width = 300));
+        assert!(log_message.contains(&name) && log_message.contains("300"), "{log_message}");
+
+        let many = WidthMismatch {
+            off_width: (0..13).map(|index| OffWidthPage { index, name: format!("p{index}"), width: 1 }).collect(),
+            ..mismatch
+        };
+        // Catalog-independent: the expected text is built from the same keys.
+        let mut expected = (0..10)
+            .map(|index| tf!("launcher.new_project.stitch.width_mismatch_page_inline", name = format!("p{index}"), width = 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        expected.push_str(&tf!("launcher.new_project.stitch.width_mismatch_more_pages", count = 3));
+        assert_eq!(width_mismatch_page_list(&many), expected);
+    }
+
+    /// The chapter part count is shared by segment height with at least one part each, summing
+    /// to `max(parts, segments)`, deterministically (largest remainder, ties to the earlier one).
+    #[test]
+    fn parts_are_distributed_by_segment_height() {
+        assert_eq!(distribute_parts(5, &[4000, 2000, 4000]), vec![2, 1, 2]);
+        // A short lone segment stays one page; the rest goes to the long ones.
+        assert_eq!(distribute_parts(10, &[9000, 500, 9000]), vec![5, 1, 4]);
+        // Fewer parts than segments: one each.
+        assert_eq!(distribute_parts(2, &[100, 100, 100]), vec![1, 1, 1]);
+        assert_eq!(distribute_parts(7, &[0, 0]), vec![4, 3]);
+        assert!(distribute_parts(3, &[]).is_empty());
+        for (parts, heights) in [(9, vec![1u64, 2, 3, 4]), (100, vec![7, 13, 1, 999]), (4, vec![5, 5, 5, 5])] {
+            let shares = distribute_parts(parts, &heights);
+            assert_eq!(shares.iter().sum::<usize>(), parts.max(heights.len()), "{heights:?}");
+            assert!(shares.iter().all(|&share| share >= 1));
+        }
+        let segments = |heights: &[u32]| heights.iter().map(|&height| WidthSegment { names: vec![String::new()], images: vec![solid_image(2, height, 0)] }).collect::<Vec<_>>();
+        assert_eq!(segment_parts(None, &segments(&[10, 20])), vec![None, None]);
+        assert_eq!(segment_parts(Some(6), &segments(&[30])), vec![Some(6)]);
+        assert_eq!(segment_parts(Some(5), &segments(&[40, 20, 40])), vec![Some(2), Some(1), Some(2)]);
+    }
+
+    /// `Split` with a chapter part count: `[AA] [X] [AA]` with 5 parts gives 5 pages, not 5 per
+    /// segment; the lone short X stays one page.
+    #[test]
+    fn split_auto_cut_shares_the_part_count_across_segments() {
+        let a = |seed| bordered_strip(120, 1000, seed);
+        let pages = vec![a(71), a(72), bordered_strip(90, 500, 73), a(74), a(75)];
+        let mut options = with_policy(stitch_options(StitchSplitMode::AutoCut, 19_000), WidthMismatchPolicy::Split);
+        options.parts = Some(5);
+        let result = run_ok(pages, options);
+        assert_eq!(result.len(), 5);
+        assert_eq!(result.iter().filter(|part| part.width() == 90).count(), 1);
+    }
+
+    /// `Scale` resamples every page proportionally to the chosen width (aspect kept, nothing
+    /// cropped) and then stitches as usual; a page already at the width is untouched.
+    #[test]
+    fn scale_resamples_proportionally_to_each_target() {
+        let pages = vec![textured_image(300, 300, 21), textured_image(600, 100, 22), textured_image(300, 150, 23)];
+        for (target, width, heights) in [
+            (WidthTarget::MostCommon, 300, [300, 50, 150]),
+            (WidthTarget::Widest, 600, [600, 100, 300]),
+            (WidthTarget::Narrowest, 300, [300, 50, 150]),
+        ] {
+            let scaled = scale_to_width(pages.clone(), width);
+            assert_eq!(scaled.iter().map(RgbaImage::dimensions).collect::<Vec<_>>(), heights.map(|height| (width, height)).to_vec(), "{target:?}");
+            for (page, scaled_page) in pages.iter().zip(&scaled) {
+                if page.width() == width {
+                    assert!(page == scaled_page, "{target:?}: a page at the target width passes untouched");
+                }
+            }
+            let result = run_ok(pages.clone(), with_policy(stitch_options(StitchSplitMode::StitchOnly, 19_000), WidthMismatchPolicy::Scale(target)));
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].dimensions(), (width, heights.iter().sum()), "{target:?}");
+            assert!(result[0] == expected_stack(&scaled), "{target:?}: tape is the stack of the scaled pages");
+        }
+    }
+
+    /// `Split` + stitch only gives one tape per run of same-width pages, each the exact stack of
+    /// its run: `A A X A A` -> `[AA] [X] [AA]`, `A A X X A` -> `[AA] [XX] [A]`.
+    #[test]
+    fn split_stitches_each_width_run_into_its_own_tape() {
+        let a = |seed| textured_image(200, 100, seed);
+        let x = |seed| textured_image(150, 80, seed);
+        let options = with_policy(stitch_options(StitchSplitMode::StitchOnly, 19_000), WidthMismatchPolicy::Split);
+
+        let pages = vec![a(31), a(32), x(33), a(34), a(35)];
+        let result = run_ok(pages.clone(), options);
+        assert_eq!(result.len(), 3);
+        assert!(result[0] == expected_stack(&pages[0..2]));
+        assert!(result[1] == pages[2]);
+        assert!(result[2] == expected_stack(&pages[3..5]));
+
+        let pages = vec![a(41), a(42), x(43), x(44), a(45)];
+        let result = run_ok(pages.clone(), options);
+        assert_eq!(result.len(), 3);
+        assert!(result[0] == expected_stack(&pages[0..2]));
+        assert!(result[1] == expected_stack(&pages[2..4]));
+        assert!(result[2] == pages[4]);
+    }
+
+    /// `Split` + auto cut cuts each segment on its own and concatenates the parts in order: the
+    /// parts of each width re-stack to exactly that segment's pages.
+    #[test]
+    fn split_auto_cut_processes_segments_independently() {
+        let pages = vec![bordered_strip(120, 900, 51), bordered_strip(120, 900, 52), bordered_strip(90, 900, 53), bordered_strip(90, 900, 54)];
+        let result = run_ok(pages.clone(), with_policy(stitch_options(StitchSplitMode::AutoCut, 1000), WidthMismatchPolicy::Split));
+        let first = result.iter().take_while(|part| part.width() == 120).cloned().collect::<Vec<_>>();
+        let second = result[first.len()..].to_vec();
+        assert!(second.iter().all(|part| part.width() == 90), "segments stay in input order");
+        assert!(expected_stack(&first) == expected_stack(&pages[0..2]));
+        assert!(expected_stack(&second) == expected_stack(&pages[2..4]));
+    }
+
+    /// `Split` + manual-cut preview gives one tape per segment and puts each guide on its own
+    /// segment's tape; the uneven-bottoms merge never merges across a width change.
+    #[test]
+    fn split_preview_and_uneven_merge_stay_inside_their_segment() {
+        let pages = vec![bordered_strip(120, 900, 61), bordered_strip(120, 900, 62), bordered_strip(90, 900, 63), bordered_strip(90, 900, 64)];
+        let (tx, _rx) = mpsc::channel();
+        let options = with_policy(stitch_options(StitchSplitMode::ManualCutPreview, 1000), WidthMismatchPolicy::Split);
+        let Ok(success) = stitch_split(named(pages), options, &tx) else { panic!("split preview succeeds") };
+        assert_eq!(success.pages.len(), 2);
+        assert!(success.cut_guides.iter().any(|guide| guide.page_index == 0));
+        assert!(success.cut_guides.iter().any(|guide| guide.page_index == 1));
+        assert!(success.cut_guides.iter().all(|guide| guide.page_index < 2));
+
+        // Every page ends in a heterogeneous band, so within a width the merge never stops.
+        let uneven = vec![image_with_heterogeneous_bottom(8, 12, 4), image_with_heterogeneous_bottom(8, 12, 4), image_with_heterogeneous_bottom(6, 12, 4)];
+        let result = run_ok(uneven, with_policy(heterogeneous_options(), WidthMismatchPolicy::Split));
+        assert_eq!(result.iter().map(RgbaImage::dimensions).collect::<Vec<_>>(), vec![(8, 24), (6, 12)]);
+    }
+
+    /// Automatic slicing cuts the plain tape: the parts together are the stacked pages, row for
+    /// row (nothing lost or blended at the page seams).
+    #[test]
+    fn auto_cut_slices_the_plain_tape() {
+        let pages = vec![bordered_strip(120, 900, 12), bordered_strip(120, 900, 13), bordered_strip(120, 900, 14)];
+        let result = run_ok(pages.clone(), stitch_options(StitchSplitMode::AutoCut, 1000));
+        assert!(result.len() >= 3, "a 2700-px tape with Hmax 1000 needs at least three parts");
+        assert!(expected_stack(&result) == expected_stack(&pages), "parts must re-stack to the plain tape");
+    }
+
+    /// The uneven-bottoms merge stacks the run exactly: summed height, bit-exact rows (alpha too).
+    #[test]
+    fn heterogeneous_merge_stacks_exactly() {
+        let first = textured_image(300, 500, 15);
+        // Textured with a flat white bottom band: the run ends after this page.
+        let texture = textured_image(300, 400, 16);
+        let second = RgbaImage::from_fn(300, 400, |x, y| if y >= 380 { Rgba([255, 255, 255, 255]) } else { *texture.get_pixel(x, y) });
+        let third = solid_image(300, 50, 255);
+        let result = run_ok(vec![first.clone(), second.clone(), third.clone()], heterogeneous_options());
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].dimensions(), (300, 900));
+        assert!(result[0] == expected_stack(&[first, second]));
+        assert!(result[1] == third);
+    }
+
+    #[test]
+    fn concat_vertical_rejects_width_mismatch_and_empty_input() {
+        assert!(concat_vertical(&[], |_| {}).is_none());
+        assert!(stack_vertical(&solid_image(4, 2, 0), &solid_image(5, 2, 0)).is_none());
+        let Some(stacked) = stack_vertical(&solid_image(4, 2, 0), &solid_image(4, 3, 9)) else { panic!("same width stacks") };
+        assert_eq!(stacked.dimensions(), (4, 5));
     }
 
     /// A ribbon whose width times `Hmax` exceeds the page area limit is refused before any
@@ -1817,10 +2333,10 @@ mod tests {
         );
         for mode in [StitchSplitMode::AutoCut, StitchSplitMode::HeterogeneousBottoms] {
             let (tx, _rx) = mpsc::channel();
-            let options = StitchOptions { parts: None, target_height: 10_001, band_rows: 4, tolerance: 15, search_radius: 10, prefer_up_first: true, mode };
+            let options = StitchOptions { parts: None, target_height: 10_001, band_rows: 4, tolerance: 15, search_radius: 10, prefer_up_first: true, mode, width_policy: WidthMismatchPolicy::Refuse };
             let images = vec![StitchInputImage { name: "001.png".to_string(), image: solid_image(20_000, 4, 255) }];
             // 20000 x 10001 = 200.02 M pixels, over `MAX_PAGE_PIXELS`; each side is inside the limit.
-            let Err(err) = stitch_split(images, options, &tx) else { panic!("{mode:?}: area over the page limit") };
+            let Err(StitchFault::Failed(err)) = stitch_split(images, options, &tx) else { panic!("{mode:?}: area over the page limit") };
             assert_eq!(err.user_message, expected, "{mode:?}");
         }
         assert!(check_stitch_page_size(20_000, 10_000).is_ok());
@@ -1854,7 +2370,7 @@ mod tests {
 
         let result = match run_stitch_split_sync(images, heterogeneous_options()) {
             Ok(result) => result,
-            Err(err) => panic!("heterogeneous stitching should succeed: {err}"),
+            Err(err) => panic!("heterogeneous stitching should succeed: {err:?}"),
         };
 
         assert_eq!(result.len(), 2);

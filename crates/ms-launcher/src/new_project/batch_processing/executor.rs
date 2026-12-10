@@ -44,7 +44,9 @@ Waifu2x calls the bundled waifu2x shared library via runtime FFI.
 use super::graph::{EdgeKind, GraphModel};
 use super::types::{DataValue, NodeParams};
 use ms_backend_ipc as backend_ipc;
-use crate::new_project::stitching::{StitchInputImage, StitchOptions, StitchSplitMode};
+use crate::new_project::stitching::{
+    StitchInputImage, StitchOptions, StitchSplitMode, StitchSyncError, width_mismatch_page_list,
+};
 use crate::new_project::waifu2x::{Waifu2xInputImage, Waifu2xOptions};
 use image::{ImageFormat, RgbaImage};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -630,6 +632,7 @@ impl BatchExecutor {
                 search_radius,
                 prefer_up_first,
                 auto_cut,
+                width_mismatch,
             } => {
                 let source_images = self.coerce_image_list(inputs.get("Картинки"))?;
                 let options = StitchOptions {
@@ -644,6 +647,7 @@ impl BatchExecutor {
                     } else {
                         StitchSplitMode::ManualCutPreview
                     },
+                    width_policy: *width_mismatch,
                 };
                 let result_images = self.run_interruptible(move || {
                     Self::run_stitch_split_blocking(source_images, options)
@@ -975,14 +979,22 @@ impl BatchExecutor {
             .collect();
 
         // Run synchronously in the executor thread (already off the GUI thread).
-        crate::new_project::stitching::run_stitch_split_sync(input, options).map_err(
-            |err| {
-                ExecError::new(
-                    t!("launcher.batch.exec.stitch_cut_error"),
-                    format!("stitch_split: {err}"),
-                )
-            },
-        )
+        crate::new_project::stitching::run_stitch_split_sync(input, options).map_err(|err| match err {
+            // The node's "stop" policy: the user sees which pages differ in width.
+            StitchSyncError::WidthMismatch { mismatch, log_message } => ExecError::new(
+                tf!(
+                    "launcher.batch.exec.width_mismatch_error",
+                    width = mismatch.majority_width,
+                    pages = width_mismatch_page_list(&mismatch),
+                    setting = t!("launcher.batch.field_width_mismatch")
+                ),
+                format!("stitch_split: {log_message}"),
+            ),
+            StitchSyncError::Failed { log_message } => ExecError::new(
+                t!("launcher.batch.exec.stitch_cut_error"),
+                format!("stitch_split: {log_message}"),
+            ),
+        })
     }
 
     // ── Waifu2x ───────────────────────────────────────────────────────────────

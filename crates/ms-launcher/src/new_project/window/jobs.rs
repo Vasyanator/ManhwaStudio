@@ -9,7 +9,8 @@ test-chapter site check and the progress stage/operation titles.
 Key items:
 - `open_folder_dialog` / `open_file_dialog`, `start_quick_download`, `start_test_chapter_download`,
   `start_waifu2x`, `start_reline`, `start_image_processing`.
-- `poll_*` for every controller (called from `NewProjectWindowState::poll`).
+- `poll_*` for every controller (called from `NewProjectWindowState::poll`); `poll_stitch` turns
+  a refused width mismatch into the open width-mismatch question (`width_mismatch.rs`).
 - `show_reline_code_confirm`, `reline_code_modal`: the question before a Reline model that can run
   code.
 - `handle_window_closed`, `cancel_quick_download_slot`.
@@ -607,6 +608,20 @@ impl NewProjectWindowState {
                     self.import_status = t!("launcher.new_project.stitch_cut_failed_error").to_string();
                     self.last_error = Some(user_message);
                 }
+                StitchEvent::WidthMismatch(mismatch) => {
+                    // Nothing was produced: the ribbon is unchanged until the user picks a policy.
+                    self.active_progress = None;
+                    self.last_error = None;
+                    self.import_status = t!("launcher.new_project.stitch.width_mismatch_status").to_string();
+                    if let Some(run) = self.last_stitch_run.clone() {
+                        self.width_mismatch_prompt = Some(PendingWidthMismatch { run, mismatch });
+                    } else {
+                        // Unreachable today (every start records its run); never leave a status
+                        // that promises a question which is not shown.
+                        ms_log::runtime_log::log_warn("[new-project] stitch width mismatch without a recorded run; nothing to re-run");
+                        self.import_status = t!("launcher.new_project.stitch_cut_failed_error").to_string();
+                    }
+                }
                 StitchEvent::WorkerDisconnected => {
                     ms_log::runtime_log::log_error(
                         "[new-project] stitch worker disconnected unexpectedly",
@@ -881,6 +896,8 @@ impl NewProjectWindowState {
         self.overwrite_confirm = None;
         // The worker behind it stops when `self.reline` is replaced below: nobody answers it now.
         self.reline_code_confirm = None;
+        // The question belongs to this opening of the window; a reopened window starts clean.
+        self.width_mismatch_prompt = None;
         self.cut_like_folder_dialog = None;
         self.save_folder_dialog = None;
         // A quick download — and the test-chapter check that would start one — must not outlive

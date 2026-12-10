@@ -9,6 +9,9 @@ stitch-split entry points that act on the ribbon.
 Key items:
 - `show_viewer_panel` -> `show_ribbon`, `apply_ribbon_resize`, `apply_ribbon_action`.
 - Manual cut: `add_manual_cut_guide`, `apply_manual_cut_guides`, `draw_manual_cut_guides`.
+- Stitch entries: `start_stitch_split_with`, `start_cut_like_reference_with` (record the run for a
+  width-mismatch re-run, close an open width question, keep the manual-cut guides until a run
+  completes); `start_stitch_split` / `start_cut_like_reference` start them under `Refuse`.
 - Geometry: `ribbon_scale_base_px`, `ribbon_page_display_size`, `ribbon_page_left_inset`,
   `clamp_ribbon_width_fraction`.
 
@@ -599,8 +602,15 @@ impl NewProjectWindowState {
         self.last_error = None;
     }
 
+    /// Starts a stitch run in `mode` that stops and asks the user when the pages differ in width.
     pub(super) fn start_stitch_split(&mut self, mode: StitchSplitMode) {
-        let Some(options) = self.parse_stitch_options(mode) else {
+        self.start_stitch_split_with(mode, WidthMismatchPolicy::Refuse);
+    }
+
+    /// Starts a stitch run in `mode` with `width_policy` and remembers it for a re-run after a
+    /// width mismatch. Every stitch entry of the window goes through here.
+    pub(super) fn start_stitch_split_with(&mut self, mode: StitchSplitMode, width_policy: WidthMismatchPolicy) {
+        let Some(options) = self.parse_stitch_options(mode, width_policy) else {
             return;
         };
         let images = self.current_stitch_images();
@@ -609,7 +619,10 @@ impl NewProjectWindowState {
             self.import_status = t!("launcher.new_project.stitch_no_images_error").to_string();
             return;
         }
-        self.manual_cut_guides.clear();
+        // The manual-cut guides stay until a run produces output (`poll_stitch` replaces them on
+        // completion): a refused, cancelled or failed run leaves the ribbon and its guides as
+        // they were. A new run supersedes an open width-mismatch question.
+        self.width_mismatch_prompt = None;
         self.last_error = None;
         self.active_progress = Some(OperationProgress {
             operation: "stitch",
@@ -618,6 +631,7 @@ impl NewProjectWindowState {
             total: 1,
         });
         self.import_status = stitch_mode_start_status(mode).to_string();
+        self.last_stitch_run = Some(StitchRun::Split(mode));
         self.stitch
             .begin(StitchRequest::StitchSplit { images, options });
     }
@@ -743,7 +757,15 @@ impl NewProjectWindowState {
         self.last_error = Some(err.user_message());
     }
 
+    /// Starts a cut like the reference folder that stops and asks the user when the pages differ
+    /// in width.
     pub(super) fn start_cut_like_reference(&mut self, reference_dir: PathBuf, status_message: &str) {
+        self.start_cut_like_reference_with(reference_dir, status_message, ReferenceWidthPolicy::Refuse);
+    }
+
+    /// Starts a cut like the reference folder with `width_policy` (never split) and remembers it
+    /// for a re-run after a width mismatch.
+    pub(super) fn start_cut_like_reference_with(&mut self, reference_dir: PathBuf, status_message: &str, width_policy: ReferenceWidthPolicy) {
         let images = self.current_stitch_images();
         if images.is_empty() {
             self.last_error = Some(t!("launcher.new_project.open_or_download_chapter_error").to_string());
@@ -751,7 +773,9 @@ impl NewProjectWindowState {
             return;
         }
 
-        self.manual_cut_guides.clear();
+        // Guides stay until a run produces output; a new run supersedes an open question (see
+        // `start_stitch_split_with`).
+        self.width_mismatch_prompt = None;
         self.last_error = None;
         self.active_progress = Some(OperationProgress {
             operation: "stitch",
@@ -764,9 +788,14 @@ impl NewProjectWindowState {
             "[new-project] starting reference-based cut using '{}'",
             reference_dir.display(),
         ));
+        self.last_stitch_run = Some(StitchRun::CutLikeReference {
+            reference_dir: reference_dir.clone(),
+            status_message: status_message.to_string(),
+        });
         self.stitch.begin(StitchRequest::CutLikeReference {
             images,
             reference_dir,
+            width_policy,
         });
     }
 

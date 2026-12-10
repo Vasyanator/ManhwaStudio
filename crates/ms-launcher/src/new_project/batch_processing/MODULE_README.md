@@ -169,6 +169,11 @@ startup `ready` event, and talk JSON-RPC over stdio for the duration of the run.
   error messages (`graph.rs`) are localized message values; both go through `t!`/`tf!`.
 - Connections must be validated through `GraphModel::add_edge`; direction, exec/data kind, data
   type, and single-input fan-in rules must not be bypassed.
+- The stitch node's `width_mismatch` parameter (`WidthMismatchPolicy`, owned by `stitching.rs`)
+  is persisted as one of the ids `stop`, `scale_most_common`, `scale_widest`, `scale_narrowest`,
+  `split` (`graph.rs` `width_mismatch_to_json` / `_from_json`): persistence keys, never renamed or
+  translated. A graph without it (saved before it existed) or with an unknown id loads as `stop`,
+  which fails the run with an error naming the off-width pages instead of rescaling them.
 - `NodeParams` is the typed source of truth for node behavior. Do not infer a node's capabilities
   from display labels or filenames.
 - Large image lists use shared ownership (`Arc`) to avoid hidden full-image clones during execution.

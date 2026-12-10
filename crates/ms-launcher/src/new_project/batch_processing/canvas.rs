@@ -74,6 +74,7 @@ accents, the data-edge neutral); each one documents why. Socket colours belong t
 use super::graph::{EdgeKind, GraphModel};
 use super::node_defs::NodeDefs;
 use super::types::{BrowserKind, NodeParams};
+use crate::new_project::stitching::{WidthMismatchPolicy, WidthTarget};
 use egui::layers::ShapeIdx;
 use egui::{
     Color32, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Style, TextStyle, Ui, UiBuilder,
@@ -1235,8 +1236,18 @@ fn show_inline_param_editor_ui(
             search_radius,
             prefer_up_first,
             auto_cut,
+            width_mismatch,
         } => {
             ui.checkbox(auto_cut, t!("launcher.batch.section_autocut"));
+            ui.label(t!("launcher.batch.field_width_mismatch"));
+            WheelComboBox::from_id_salt(("bpn_width_mismatch", node_id))
+                .width(text_width)
+                .selected_text(width_mismatch_label(*width_mismatch))
+                .show_ui(ui, |ui| {
+                    for candidate in WIDTH_MISMATCH_CHOICES {
+                        ui.selectable_value(width_mismatch, candidate, width_mismatch_label(candidate));
+                    }
+                });
             inline_spin_box_with_range(
                 ui,
                 t!("launcher.batch.field_target_height"),
@@ -1350,6 +1361,26 @@ fn show_inline_param_editor_ui(
         NodeParams::QuickDownloader | NodeParams::ScrollPage | NodeParams::End => {}
     }
     path_pick_request
+}
+
+/// The width-mismatch choices the stitch node offers, in menu order.
+const WIDTH_MISMATCH_CHOICES: [WidthMismatchPolicy; 5] = [
+    WidthMismatchPolicy::Refuse,
+    WidthMismatchPolicy::Scale(WidthTarget::MostCommon),
+    WidthMismatchPolicy::Scale(WidthTarget::Widest),
+    WidthMismatchPolicy::Scale(WidthTarget::Narrowest),
+    WidthMismatchPolicy::Split,
+];
+
+/// Localized menu label of a stitch-node width-mismatch choice.
+fn width_mismatch_label(policy: WidthMismatchPolicy) -> &'static str {
+    match policy {
+        WidthMismatchPolicy::Refuse => t!("launcher.batch.width_mismatch_stop"),
+        WidthMismatchPolicy::Scale(WidthTarget::MostCommon) => t!("launcher.batch.width_mismatch_scale_common"),
+        WidthMismatchPolicy::Scale(WidthTarget::Widest) => t!("launcher.batch.width_mismatch_scale_widest"),
+        WidthMismatchPolicy::Scale(WidthTarget::Narrowest) => t!("launcher.batch.width_mismatch_scale_narrowest"),
+        WidthMismatchPolicy::Split => t!("launcher.batch.width_mismatch_split"),
+    }
 }
 
 /// Labelled single-line text field of `width` points.

@@ -54,7 +54,8 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
   backend selection, pattern link collection, cancellable auto link candidate grouping/review,
   responsive candidate-card layout, direct fetch, canvas snapshot, canvas intercept workflows, and
   Cloak-only deep capture that returns byte-classified candidates through the same auto-review path.
-- `stitching.rs`: vertical stitch/split heuristics, heterogeneous-bottom adjacent-page merge,
+- `stitching.rs`: the width-mismatch decision of every stitch entry (`resolve_widths`), vertical
+  stitch (plain stack) and split heuristics, heterogeneous-bottom adjacent-page merge,
   cut-like-reference, manual cut apply, progress events, and synchronous helpers reused by batch
   execution.
 - `waifu2x.rs`: the runtime over `ms_sysprobe::ai_models::waifu2x` (which owns the pinned package,
@@ -101,9 +102,32 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
   `ms_project::page_too_large_message`), and the stitch `Hmax` is clamped to
   `MAX_PAGE_SIDE_PX`; `stitching.rs` `check_stitch_page_size` (the owner's `check_page_size`,
   message `launcher.new_project.stitch.page_too_large_error`) refuses, in every stitch mode, a
-  unified width x `Hmax` that is not a valid page, and in the heterogeneous-bottoms mode also each
-  merged page, so every produced page reopens. Downloads (quick, advanced),
+  segment width x `Hmax` that is not a valid page (after scaling, per split segment), and in the
+  heterogeneous-bottoms mode also each
+  merged page. The stitch-only and manual-cut-preview tapes (one page per segment, height = the
+  sum of its pages) are NOT bounded and may exceed the limit in the ribbon; the gate is the save:
+  `project_io.rs` `check_project_page_sizes` refuses a save into a project (`src` / `alt_vers`)
+  holding any page the page-size owner rejects, before writing anything, naming the pages; a
+  save into a picked folder (plain image export) is not gated. So every page saved into a project
+  reopens. Downloads (quick, advanced),
   source files and archives (`open_source.rs`) decode through the same page decoder.
+- Page widths are never changed silently. Every stitch path (stitch ribbon, automatic and manual
+  cuts, cut like reference, heterogeneous-bottoms merge, batch stitch/split) passes its pages
+  through ONE decision, `stitching.rs` `resolve_widths`, driven by the request's
+  `WidthMismatchPolicy`: equal widths go through unchanged; different widths under `Refuse` stop
+  the run with a typed `WidthMismatch` (off-width pages = those not of the most common width, ties
+  to the larger) — the window asks the user (`window/width_mismatch.rs`) and re-runs the same
+  entry with the chosen policy, the batch node fails with an error naming the pages; `Scale`
+  resamples every page proportionally (never crops) to the most common / widest / narrowest
+  width; `Split` cuts the sequence at every width change and each mode processes every
+  same-width segment on its own, outputs concatenated in page order; a requested part count is
+  for the whole chapter, shared among the segments by height (at least one each,
+  `distribute_parts`). Cut like a reference takes `ReferenceWidthPolicy` (refuse or scale, no
+  split: one reference height sequence cannot be restarted per segment), so its question offers
+  no split. No mode re-implements this choice.
+- Stitching never detects overlaps, trims or blends: within a segment the pages are stacked edge
+  to edge through the one primitive `concat_vertical`, so a tape is exactly the sum of the page
+  heights and every tape row is a source row. Cuts and the reference alignment work on that tape.
 - Ribbon pages retain original pixels and crop metadata so crop/restore operations are
   non-destructive.
 - Ribbon and crop-editor previews are tiled ONLY through `ribbon.rs` (`paint_ribbon_tiles`, backed
@@ -166,7 +190,9 @@ runs inside the app-global AI backend and is driven over framed IPC (`backend_ip
 - To change save/export behavior or project catalog scanning, edit `project_io.rs`.
 - To change ribbon page state, tiling, adjacent page merge, crop metadata, or original-page restoration, edit
   `ribbon.rs`.
-- To change stitch/split, heterogeneous-bottom merge, or cut behavior, edit `stitching.rs`.
+- To change stitch/split, heterogeneous-bottom merge, cut behavior or what happens to pages of
+  different widths, edit `stitching.rs` (`resolve_widths`); the question to the user is
+  `window/width_mismatch.rs`, the batch node's choice `batch_processing/` (`graph.rs` ids).
 - To change waifu2x library loading, cancellation, processing or how a delete releases the library
   (`LIVE_RUNTIMES`, `release_for_delete`), edit `waifu2x.rs`; the pin, probe,
   install and delete are `ms-sysprobe`'s `ai_models/waifu2x.rs`.
