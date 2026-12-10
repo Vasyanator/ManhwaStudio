@@ -50,10 +50,9 @@ images. They perform bounds clipping and return early on invalid binary-mask dim
   coverage. Consumers are the cleaning tab's brushes and stamp (through `base::`) and BOTH patch
   hosts — the cleaning tab's and the PS editor's.
 - `png_wire.rs`: `encode_rgba_png` (unmultiplied RGBA8 from an `egui::ColorImage`) and
-  `encode_mask_png_l8`, the ONE encoder pair of the region/mask PNGs sent to the AI backend, plus
-  `decode_png_luma8` for the mask PNGs it returns, with the typed, text-free `PngWireError` /
-  `PngDecodeError`. Consumers: the cleaning tab's Flux-Fill, AI-editor engines and watermark
-  sources (through its localized `tools/region_png.rs`).
+  `encode_mask_png_l8`, the ONE encoder pair of the region/mask PNGs sent to the AI backend,
+  with the typed, text-free `PngWireError`. Consumers: the cleaning tab's Flux-Fill and AI-editor
+  engines (through its localized `tools/region_png.rs`).
 - `patch/`: the host-neutral core of the «Заплатка» (patch) tool, driven by a host through the
   `PatchHost` trait. Own `MODULE_README.md`.
 

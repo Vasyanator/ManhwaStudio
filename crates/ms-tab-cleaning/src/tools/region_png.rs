@@ -2,17 +2,15 @@
 File: crates/ms-tab-cleaning/src/tools/region_png.rs
 
 Purpose:
-The cleaning tab's localized face of `ms_tools::png_wire`, the one codec of the region and
-mask PNGs exchanged with the AI backend. Every cleaning call site (Flux-Fill, the AI-editor
-engines AOT, LaMa, SDXL, FLUX.2 klein, and the watermark sources) encodes and decodes through these
-functions; none owns a PNG codec of its own.
+The cleaning tab's localized face of `ms_tools::png_wire`, the one encoder of the region and
+mask PNGs sent to the AI backend. Every cleaning call site (Flux-Fill, the AI-editor engines
+AOT, LaMa, SDXL, FLUX.2 klein) encodes through these functions; none owns a PNG codec of its
+own.
 
 Key functions:
 - `encode_color_image_png_rgba()`: region `ColorImage` -> unmultiplied RGBA8 PNG.
 - `encode_mask_png_luma()`: mask `ColorImage` -> L8 PNG of `alpha > 0 -> 255`.
 - `encode_mask_png_l8()`: `width * height` mask bytes -> L8 PNG, bytes as given.
-- `decode_mask_png()`: response mask PNG -> `([w, h], 0/255 alpha)`, normalized and guarded by
-  `ms_text_detect::mask::binary_alpha_from_gray`.
 
 Notes:
 Only the error mapping lives here: `PngWireError` carries no text, and these adapters turn it
@@ -21,7 +19,6 @@ runtime-log line), so the user-visible strings are unchanged by the move to one 
 */
 
 use eframe::egui;
-use ms_text_detect::mask::{self, MaskError};
 use ms_tools::png_wire::{self, PngWireError};
 
 /// Encodes the region image as an unmultiplied RGBA8 PNG for the backend wire.
@@ -69,31 +66,6 @@ pub(crate) fn encode_mask_png_l8(mask: &[u8], width: usize, height: usize) -> Re
             PngWireError::Encode(detail) => tf!("cleaning.png.encode_mask_error", err = detail),
         }
     })
-}
-
-/// Decodes a mask PNG returned by the backend into `([w, h], alpha)` in the mask's own
-/// resolution, every nonzero gray level normalized to 255. An empty blob or a zero-area image
-/// is the empty mask `([0, 0], [])`.
-///
-/// # Errors
-/// A localized message when the bytes are not a decodable image
-/// (`cleaning.png.decode_mask_error`) or the mask exceeds `ms_text_detect::mask::MAX_MASK_PIXELS`
-/// (`cleaning.png.mask_too_large_error`); both are also logged.
-pub(crate) fn decode_mask_png(blob: &[u8]) -> Result<([u32; 2], Vec<u8>), String> {
-    if blob.is_empty() {
-        return Ok(([0, 0], Vec::new()));
-    }
-    let gray = png_wire::decode_png_luma8(blob).map_err(|err| {
-        ms_log::runtime_log::log_warn(format!("[cleaning] backend wire mask PNG decode failed: {err} ({} bytes)", blob.len()));
-        tf!("cleaning.png.decode_mask_error", err = err)
-    })?;
-    match mask::binary_alpha_from_gray(gray) {
-        Ok(mask) => Ok((mask.size, mask.alpha)),
-        Err(MaskError::TooLarge { width, height }) => {
-            ms_log::runtime_log::log_warn(format!("[cleaning] backend wire mask {width}x{height} rejected: over the detector mask pixel limit"));
-            Err(tf!("cleaning.png.mask_too_large_error", w = width, h = height))
-        }
-    }
 }
 
 /// Records the technical failure (which payload, typed reason) before it becomes UI text.
@@ -146,33 +118,5 @@ mod tests {
         let err = encode_color_image_png_rgba(&image).expect_err("pixel count mismatch");
         let detail = PngWireError::SizeMismatch { width: 3, height: 2, len: 5 };
         assert_eq!(err, tf!("cleaning.png.encode_image_error", err = detail));
-    }
-
-    /// Builds an 8-bit gray PNG of `width x height` filled with `value`.
-    fn gray_png(width: u32, height: u32, value: u8) -> Vec<u8> {
-        let mut png = Vec::new();
-        image::GrayImage::from_pixel(width, height, image::Luma([value]))
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .expect("encode test PNG");
-        png
-    }
-
-    #[test]
-    fn decoded_mask_is_normalized_and_empty_blob_is_empty_mask() {
-        assert_eq!(decode_mask_png(&[]), Ok(([0, 0], Vec::new())));
-        assert_eq!(decode_mask_png(&gray_png(2, 1, 42)), Ok(([2, 1], vec![255, 255])));
-        assert_eq!(decode_mask_png(&gray_png(1, 1, 0)), Ok(([1, 1], vec![0])));
-        let levels = png_wire::encode_mask_png_l8(&[0, 1, 127, 255], 2, 2).expect("owner encode");
-        assert_eq!(decode_mask_png(&levels), Ok(([2, 2], vec![0, 255, 255, 255])));
-    }
-
-    #[test]
-    fn decode_errors_keep_their_localized_keys() {
-        let err = decode_mask_png(b"not a png at all").expect_err("non-PNG blob");
-        let detail = png_wire::decode_png_luma8(b"not a png at all").expect_err("non-PNG blob");
-        assert_eq!(err, tf!("cleaning.png.decode_mask_error", err = detail));
-        // One row over the page area limit (`ms_raster::page_limits::MAX_PAGE_PIXELS`, 200 M).
-        let oversize = gray_png(20_001, 10_000, 0);
-        assert_eq!(decode_mask_png(&oversize), Err(tf!("cleaning.png.mask_too_large_error", w = 20_001, h = 10_000)));
     }
 }

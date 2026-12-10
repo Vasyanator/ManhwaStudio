@@ -1,0 +1,1018 @@
+/*
+File: crates/ms-tab-cleaning/src/tools/watermark_templates/mod.rs
+
+Purpose:
+The «Водяные знаки» cleaning tool: the user's library of watermark templates
+(`ms_watermark::TemplateStore` under `ms_config::watermark_templates_dir()`), shown in the
+«Библиотека знаков» dock panel while the tool is active, and the template session that builds
+a new template from 2-4 copies picked on the canvas or extends a stored one from this chapter.
+
+Main responsibilities:
+- `WatermarkTemplatesTool`: the `CleaningTool` — asks for the library panel while active,
+  lists the store on activation, diverts the canvas selection while picking, feeds finished
+  drags to the pick intake, runs the session's commands (build, extend, save, discard) and polls
+  every worker in `draw_overlay_ui`, paints the session's marks on the pages, turns failures
+  into user text plus a log line.
+
+Submodules:
+- `store_jobs`: the one-slot store job runner (list, rename, delete, create, save).
+- `previews`: template preview textures named by content.
+- `panel`: the template list (rename, delete, «Дополнить из этой главы»).
+- `session`: the session state machine and its pure rules (chapter key, «Построить» rule).
+- `pick_intake`: the pick worker (decode, map, validate, classify, thumbnail).
+- `build_job`: the build / extension worker (picks, search, growth, previews).
+- `result_view`: the session section of the panel and every session text.
+- `marks`: the canvas marks.
+
+Notes:
+- The store root is resolved lazily at the first `draw_overlay_ui`; tests build the tool with
+  `with_store_root` (a temp dir), and a test process without one (the crate's test-process
+  latch, `user_data_suppressed_by_tests`) gets a path under the system temp dir, so no test
+  ever reads or sweeps the user's `data_dir()`.
+- The library is app-wide (not per chapter), so it is listed in every session kind; building
+  and extending need `SessionCapabilities::watermark_templates` (an image set has no lasting
+  chapter identity) and are disabled with the reason otherwise.
+- The canvas selection is diverted (`RegionEditToolBase::set_selection_diverted`) exactly while
+  the tool is active, the session capability holds and the session is picking below
+  `PICKS_MAX`; the flag is re-synced every frame (base contract). The tool publishes the region
+  base's contexts only then, so no drag ever reaches the base's region loader.
+- No removal, no clean-overlay or canvas writes, no `CleanOverlaysModel` access: the tool only
+  builds and manages templates. Nothing is stored before «Сохранить».
+*/
+
+mod build_job;
+mod marks;
+mod panel;
+mod pick_intake;
+mod previews;
+mod result_view;
+mod session;
+mod store_jobs;
+
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui;
+use ms_canvas::CanvasView;
+use ms_input::{ContextId, InputFrame};
+use ms_log::runtime_log;
+use ms_models::SessionCapabilities;
+use ms_project::ProjectData;
+use ms_watermark::StoreError;
+use ms_watermark::constants::PICKS_MAX;
+
+use super::base::{CleaningTool, DivertedSelection, RegionEditToolBase, StrokePoint};
+use super::region_edit_v2::engine_settings_file::user_data_suppressed_by_tests;
+use crate::input::CleaningLabels;
+use build_job::{BuildJob, JobEnd, JobInput, JobLost, JobOutput, PageSpec, Phase, PickSpec};
+use marks::PageMark;
+use panel::PanelState;
+use pick_intake::{IntakeAnswer, IntakeRequest, PickIntake};
+use previews::PreviewTextures;
+use session::{Picking, PickSlot, ResultPreviews, ResultState, Running, SaveTarget, Session, SessionCommand, chapter_key};
+use store_jobs::{LOG_TAG, StoreJobKind, StoreJobOutcome, StoreJobRunner, StoreJobStartError, StoreRequest};
+
+/// Repaint interval while a worker runs, so its answer is applied without waiting for input.
+const BUSY_REPAINT: Duration = Duration::from_millis(100);
+
+/// Window id of the region base (it never opens a window: the tool only diverts selections).
+const REGION_BASE_ID: &str = "cleaning.tools.watermark_templates.region";
+
+/// The chapter facts a session command needs, snapshotted from `ProjectData` on the GUI thread.
+pub(super) struct ChapterView {
+    /// `session::chapter_key`.
+    key: String,
+    /// Every page of the chapter, in order.
+    pages: Vec<PageSpec>,
+}
+
+impl ChapterView {
+    /// The snapshot of `project`.
+    fn of(project: &ProjectData) -> Self {
+        Self { key: chapter_key(project), pages: project.pages.iter().map(|page| PageSpec { page_idx: page.idx, path: page.path.clone() }).collect() }
+    }
+
+    /// The file of page `page_idx`.
+    fn page_path(&self, page_idx: usize) -> Option<&PathBuf> {
+        self.pages.iter().find(|page| page.page_idx == page_idx).map(|page| &page.path)
+    }
+}
+
+/// The «Водяные знаки» tool. See the file header.
+pub struct WatermarkTemplatesTool {
+    /// Store root set by tests; `None` resolves the real root at the first job.
+    store_root_override: Option<PathBuf>,
+    /// The job runner, created at the first `draw_overlay_ui`.
+    jobs: Option<StoreJobRunner>,
+    /// Whether the tool is the active one (the panel is wanted exactly then).
+    active: bool,
+    /// A listing is owed (activation): started once the runner is idle.
+    list_wanted: bool,
+    panel: PanelState,
+    previews: PreviewTextures,
+    /// The selection drag (rubber band, size checks) and its diversion to this tool.
+    region: RegionEditToolBase,
+    /// Whether this session may build and extend templates (pushed every frame; `false` until
+    /// the first push).
+    templates_allowed: bool,
+    /// Whether the selection is diverted now (mirrors the base flag; set by `sync_diversion`).
+    diverting: bool,
+    session: Session,
+    /// Epoch of the current pick session; intake answers of another epoch are dropped.
+    session_epoch: u64,
+    /// The chapter key of the current pick session (thumbnail texture names).
+    session_chapter: String,
+    /// The pick intake worker, started at the first drag.
+    intake: Option<PickIntake>,
+}
+
+impl Default for WatermarkTemplatesTool {
+    fn default() -> Self {
+        Self {
+            store_root_override: None,
+            jobs: None,
+            active: false,
+            list_wanted: false,
+            panel: PanelState::default(),
+            previews: PreviewTextures::default(),
+            region: RegionEditToolBase::new(REGION_BASE_ID, None),
+            templates_allowed: false,
+            diverting: false,
+            session: Session::Idle,
+            session_epoch: 0,
+            session_chapter: String::new(),
+            intake: None,
+        }
+    }
+}
+
+impl WatermarkTemplatesTool {
+    /// A tool over the store at `root` instead of the user's data directory.
+    #[cfg(test)]
+    fn with_store_root(root: PathBuf) -> Self {
+        Self { store_root_override: Some(root), ..Self::default() }
+    }
+
+    /// The store root: the test override, else the program's template directory. In a test
+    /// process (`user_data_suppressed_by_tests`: this crate's tests or any crate's that armed
+    /// the latch) without an override it is a path under the system temp dir that no test
+    /// creates, so it lists empty and the list's sweep never touches the user's `data_dir()`.
+    fn store_root(&self) -> PathBuf {
+        if let Some(root) = &self.store_root_override {
+            return root.clone();
+        }
+        if user_data_suppressed_by_tests() { std::env::temp_dir().join("ms-wm-templates-test-unset-root") } else { ms_config::watermark_templates_dir() }
+    }
+
+    /// Whether a store job is in flight.
+    fn busy(&self) -> bool {
+        self.jobs.as_ref().is_some_and(StoreJobRunner::is_busy)
+    }
+
+    /// Why building and extending are unavailable in this session (`None` = available).
+    fn build_unavailable(&self) -> Option<&'static str> {
+        (!self.templates_allowed).then(|| t!("cleaning.tools.watermark_templates.image_set_tooltip"))
+    }
+
+    /// Re-derives the diversion from its reasons and keeps the base flag in step (turning it
+    /// off drops an unclaimed rect, which then belongs to no reason).
+    fn sync_diversion(&mut self) {
+        self.diverting = self.active && self.templates_allowed && self.session.wants_diversion();
+        self.region.set_selection_diverted(self.diverting);
+    }
+
+    /// Leaving the tool: no diversion, no drag, no transient panel state. The session (picks, a
+    /// running job, a result) survives a tool switch.
+    fn on_deactivate(&mut self) {
+        self.active = false;
+        self.panel.reset_transient();
+        self.region.cancel_selection();
+        self.sync_diversion();
+    }
+
+    /// Starts the panel's pending request, else an owed listing, when the runner is idle.
+    fn start_next_job(&mut self) {
+        if self.jobs.is_none() {
+            self.jobs = Some(StoreJobRunner::new(self.store_root()));
+        }
+        let Some(jobs) = self.jobs.as_mut() else { return };
+        if jobs.is_busy() {
+            return;
+        }
+        let request = match self.panel.pending.take() {
+            Some(request) => request,
+            None if self.list_wanted => StoreRequest::List,
+            None => return,
+        };
+        let kind = request_kind(&request);
+        match jobs.start(request) {
+            // Every job ends with a fresh listing, so a mutation also pays the owed list; an
+            // owed list whose job did not start stays owed and is retried next frame.
+            Ok(()) => self.list_wanted = false,
+            Err(StoreJobStartError::Busy) => {
+                // Checked just above on the same thread; nothing else starts jobs.
+                runtime_log::log_warn(format!("{LOG_TAG} a store job was refused as busy right after an idle check"));
+            }
+            Err(err @ StoreJobStartError::Spawn(_)) => {
+                let text = tf!("cleaning.tools.watermark_templates.job_start_error", error = err);
+                if !self.fail_save(kind, text.clone()) {
+                    self.panel.error = Some(text);
+                }
+            }
+        }
+    }
+
+    /// Ends a save in flight with `text` when `kind` is a save; returns whether it was one.
+    fn fail_save(&mut self, kind: StoreJobKind, text: String) -> bool {
+        match kind {
+            StoreJobKind::Create | StoreJobKind::Save => {
+                if let Session::Result(result) = &mut self.session {
+                    result.saving = false;
+                    result.save_error = Some(text);
+                }
+                true
+            }
+            StoreJobKind::List | StoreJobKind::Rename | StoreJobKind::Delete => false,
+        }
+    }
+
+    /// Applies a finished job's answer: rows, textures, the error line, and a save's outcome
+    /// on the session.
+    fn apply_outcome(&mut self, ctx: &egui::Context, outcome: StoreJobOutcome) {
+        let StoreJobOutcome { kind, mutation_error, listing } = outcome;
+        let mutation_text = mutation_error.as_ref().map(|err| mutation_error_text(kind, err));
+        let mutation_text = match (kind, mutation_text) {
+            (StoreJobKind::Create | StoreJobKind::Save, Some(text)) => {
+                self.fail_save(kind, text);
+                None
+            }
+            (StoreJobKind::Create | StoreJobKind::Save, None) => {
+                // Committed: the session is over, the listing below shows the template.
+                if matches!(self.session, Session::Result(_)) {
+                    self.session = Session::Idle;
+                }
+                None
+            }
+            (StoreJobKind::List | StoreJobKind::Rename | StoreJobKind::Delete, text) => text,
+        };
+        match listing {
+            Ok(rows) => {
+                self.panel.rows = self.previews.rebuild(ctx, rows);
+                self.panel.listed = true;
+                self.panel.error = mutation_text;
+            }
+            Err(err) => {
+                let list_text = tf!("cleaning.tools.watermark_templates.list_error", path = self.store_root().display(), error = err);
+                self.panel.error = Some(match mutation_text {
+                    Some(text) => format!("{text}\n{list_text}"),
+                    None => list_text,
+                });
+            }
+        }
+        // A rename or delete arm that names a template no longer listed is dropped.
+        let still_listed = |id: &ms_watermark::TemplateId| {
+            self.panel.rows.iter().any(|row| match row {
+                panel::PanelRow::Template { summary, .. } => &summary.id == id,
+                panel::PanelRow::Broken { id: row_id, .. } => row_id.as_ref() == Some(id),
+            })
+        };
+        let drop_rename = self.panel.rename.as_ref().is_some_and(|edit| !still_listed(&edit.id));
+        let drop_arm = self.panel.armed_delete.as_ref().is_some_and(|id| !still_listed(id));
+        if drop_rename {
+            self.panel.rename = None;
+        }
+        if drop_arm {
+            self.panel.armed_delete = None;
+        }
+    }
+
+    /// Polls the store runner and applies its answer.
+    fn poll_store(&mut self, ctx: &egui::Context) {
+        let Some(answer) = self.jobs.as_mut().and_then(StoreJobRunner::poll) else { return };
+        match answer {
+            Ok(outcome) => self.apply_outcome(ctx, outcome),
+            Err(lost) => {
+                runtime_log::log_error(format!("{LOG_TAG} {:?} job lost; the list may be stale", lost.kind));
+                let text = t!("cleaning.tools.watermark_templates.job_lost_error").to_owned();
+                if !self.fail_save(lost.kind, text.clone()) {
+                    self.panel.error = Some(text);
+                }
+            }
+        }
+    }
+
+    /// Applies every intake answer that arrived.
+    fn poll_intake(&mut self, ctx: &egui::Context) {
+        loop {
+            let Some(answer) = self.intake.as_ref().and_then(PickIntake::poll) else { return };
+            match answer {
+                Ok(answer) => self.apply_intake(ctx, answer),
+                Err(_lost) => {
+                    // The worker died (logged by its join); drop it and every pick in flight.
+                    self.intake = None;
+                    if let Session::Picking(picking) = &mut self.session {
+                        picking.pending_intakes = 0;
+                        picking.notice = Some(t!("cleaning.tools.watermark_templates.job_lost_error").to_owned());
+                    }
+                    runtime_log::log_error(format!("{LOG_TAG} pick intake worker lost; its picks in flight are dropped"));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One intake answer: a pick slot (thumbnail uploaded) or the refusal as the notice.
+    fn apply_intake(&mut self, ctx: &egui::Context, answer: IntakeAnswer) {
+        let current = matches!(self.session, Session::Picking(_)) && answer.epoch == self.session_epoch;
+        if !current {
+            runtime_log::log_info(format!("{LOG_TAG} pick on page {} answered for an ended pick session; dropped", answer.page_idx));
+            return;
+        }
+        let Session::Picking(picking) = &mut self.session else { return };
+        picking.pending_intakes = picking.pending_intakes.saturating_sub(1);
+        match answer.result {
+            Ok(pick) if picking.picks.len() < PICKS_MAX => {
+                let rect = pick.rect;
+                let name = format!("wm_pick_thumb:{}:{}:{}:{}:{}:{}", self.session_chapter, pick.page_idx, rect.x, rect.y, rect.w, rect.h);
+                let thumb = ctx.load_texture(name, pick.thumb, egui::TextureOptions::LINEAR);
+                picking.picks.push(PickSlot { page_idx: pick.page_idx, rect, page_size: pick.page_size, class: pick.class, thumb: Some(thumb) });
+                picking.notice = None;
+            }
+            Ok(pick) => {
+                // `accepts_more` counted this intake, so a full list here means a pick was
+                // added another way; the drag is dropped, not squeezed in.
+                runtime_log::log_warn(format!("{LOG_TAG} pick on page {} dropped: the session already holds {PICKS_MAX} picks", pick.page_idx));
+            }
+            Err(err) => picking.notice = Some(result_view::intake_error_text(&err)),
+        }
+    }
+
+    /// Sends a finished diverted drag to the intake worker.
+    fn submit_selection(&mut self, selection: DivertedSelection, project: &ProjectData) {
+        let Session::Picking(picking) = &mut self.session else {
+            runtime_log::log_info(format!("{LOG_TAG} diverted selection on page {} dropped: no pick session", selection.page_idx));
+            return;
+        };
+        if !picking.accepts_more() {
+            runtime_log::log_info(format!("{LOG_TAG} diverted selection on page {} dropped: {PICKS_MAX} picks already", selection.page_idx));
+            return;
+        }
+        let Some(page) = project.pages.iter().find(|page| page.idx == selection.page_idx) else {
+            picking.notice = Some(tf!("cleaning.tools.watermark_templates.pick_page_missing_error", page = selection.page_idx + 1));
+            return;
+        };
+        let intake = match self.intake.take() {
+            Some(intake) => intake,
+            None => match PickIntake::start() {
+                Ok(intake) => intake,
+                Err(err) => {
+                    runtime_log::log_error(format!("{LOG_TAG} cannot start the pick intake worker: {err}"));
+                    picking.notice = Some(tf!("cleaning.tools.watermark_templates.job_start_error", error = err));
+                    return;
+                }
+            },
+        };
+        match intake.submit(IntakeRequest { epoch: self.session_epoch, path: page.path.clone(), selection }) {
+            Ok(()) => {
+                picking.pending_intakes += 1;
+                self.intake = Some(intake);
+            }
+            Err(_lost) => {
+                runtime_log::log_error(format!("{LOG_TAG} pick intake worker gone; selection on page {} dropped", selection.page_idx));
+                picking.notice = Some(t!("cleaning.tools.watermark_templates.job_lost_error").to_owned());
+            }
+        }
+    }
+
+    /// Polls the running job: progress, and its end.
+    fn poll_run(&mut self, ctx: &egui::Context) {
+        let end = match &mut self.session {
+            Session::Running(running) => {
+                let poll = running.job.poll();
+                if let Some(phase) = poll.phase {
+                    running.phase = phase;
+                }
+                poll.end
+            }
+            Session::Idle | Session::Picking(_) | Session::Result(_) | Session::Failed { .. } => None,
+        };
+        if let Some(end) = end
+            && let Session::Running(running) = std::mem::take(&mut self.session)
+        {
+            self.finish_run(ctx, *running, end);
+        }
+    }
+
+    /// The session after a job ended.
+    fn finish_run(&mut self, ctx: &egui::Context, running: Running, end: Result<JobEnd, JobLost>) {
+        let Running { target, resume, job, .. } = running;
+        drop(job);
+        self.session = match end {
+            Ok(JobEnd::Done(output)) => Session::Result(Box::new(result_state(ctx, target, *output))),
+            Ok(JobEnd::Cancelled) => resume.map_or(Session::Idle, Session::Picking),
+            Ok(JobEnd::Failed(failure)) => Session::Failed { error: result_view::failure_text(&failure), resume },
+            Err(JobLost) => Session::Failed { error: t!("cleaning.tools.watermark_templates.job_lost_error").to_owned(), resume },
+        };
+    }
+
+    /// Runs one panel command. `chapter` snapshots the project when the command needs it.
+    fn handle_command(&mut self, command: SessionCommand, chapter: impl FnOnce() -> ChapterView) {
+        match command {
+            SessionCommand::NewTemplate => {
+                if self.session.is_idle() && self.templates_allowed {
+                    self.session_epoch += 1;
+                    self.session_chapter = chapter().key;
+                    self.session = Session::Picking(Picking::default());
+                }
+            }
+            SessionCommand::Extend(target) => {
+                if self.session.is_idle() && self.templates_allowed {
+                    let chapter = chapter();
+                    let input = JobInput::Extend { chapter: chapter.key, store_root: self.store_root(), id: target.id.clone(), pages: chapter.pages };
+                    self.start_run(SaveTarget::Existing(target), input, None);
+                }
+            }
+            SessionCommand::RemovePick(index) => {
+                if let Session::Picking(picking) = &mut self.session
+                    && index < picking.picks.len()
+                {
+                    picking.picks.remove(index);
+                    picking.notice = None;
+                }
+            }
+            SessionCommand::Build => self.start_build(chapter),
+            SessionCommand::CancelRun => {
+                if let Session::Running(running) = &self.session {
+                    running.job.cancel();
+                }
+            }
+            SessionCommand::BackToPicks => {
+                if let Session::Failed { resume, .. } = &mut self.session
+                    && let Some(picking) = resume.take()
+                {
+                    self.session = Session::Picking(picking);
+                }
+            }
+            SessionCommand::Save => self.request_save(),
+            SessionCommand::Discard => match &self.session {
+                Session::Result(result) if result.saving => {}
+                Session::Running(_) => {}
+                Session::Idle | Session::Picking(_) | Session::Result(_) | Session::Failed { .. } => {
+                    // A new epoch drops the answers of intakes still in flight.
+                    self.session_epoch += 1;
+                    self.session = Session::Idle;
+                }
+            },
+        }
+    }
+
+    /// «Построить»: snapshots the picks and the chapter and starts the build.
+    fn start_build(&mut self, chapter: impl FnOnce() -> ChapterView) {
+        let Session::Picking(picking) = &mut self.session else { return };
+        if picking.build_block().is_some() {
+            return;
+        }
+        let chapter = chapter();
+        let mut picks = Vec::with_capacity(picking.picks.len());
+        for pick in &picking.picks {
+            let Some(path) = chapter.page_path(pick.page_idx) else {
+                picking.notice = Some(tf!("cleaning.tools.watermark_templates.pick_page_missing_error", page = pick.page_idx + 1));
+                return;
+            };
+            picks.push(PickSpec { page_idx: pick.page_idx, path: path.clone(), rect: pick.rect, page_size: pick.page_size });
+        }
+        let Session::Picking(picking) = std::mem::take(&mut self.session) else { return };
+        self.start_run(SaveTarget::New, JobInput::Build { chapter: chapter.key, picks, pages: chapter.pages }, Some(picking));
+    }
+
+    /// Starts a job; a refused thread is a failure that keeps the picks.
+    fn start_run(&mut self, target: SaveTarget, input: JobInput, resume: Option<Picking>) {
+        self.session = match BuildJob::start(input) {
+            Ok(job) => Session::Running(Box::new(Running { target, phase: Phase::Starting, job, resume })),
+            Err(err) => {
+                runtime_log::log_error(format!("{LOG_TAG} cannot start the template build worker: {err}"));
+                Session::Failed { error: tf!("cleaning.tools.watermark_templates.job_start_error", error = err), resume }
+            }
+        };
+    }
+
+    /// «Сохранить»: queues the create or save of the result (one store slot).
+    fn request_save(&mut self) {
+        let store_busy = self.busy() || self.panel.pending.is_some();
+        let Session::Result(result) = &mut self.session else { return };
+        if result_view::save_block(&result.target, &result.name, &result.report, store_busy || result.saving).is_some() {
+            return;
+        }
+        // A shared handle: the worker reads the same library, nothing is copied here.
+        let library = Arc::clone(&result.library);
+        self.panel.pending = Some(match &result.target {
+            SaveTarget::New => StoreRequest::Create { name: result.name.trim().to_owned(), library },
+            SaveTarget::Existing(target) => StoreRequest::Save { id: target.id.clone(), expected_revision: target.revision, library },
+        });
+        result.saving = true;
+        result.save_error = None;
+    }
+
+    /// Whether any worker of the tool is in flight.
+    fn any_work(&self) -> bool {
+        let intakes = matches!(&self.session, Session::Picking(picking) if picking.pending_intakes > 0);
+        self.busy() || intakes || matches!(self.session, Session::Running(_))
+    }
+}
+
+/// The kind of a request (for a start failure).
+fn request_kind(request: &StoreRequest) -> StoreJobKind {
+    match request {
+        StoreRequest::List => StoreJobKind::List,
+        StoreRequest::Rename { .. } => StoreJobKind::Rename,
+        StoreRequest::Delete { .. } => StoreJobKind::Delete,
+        StoreRequest::Create { .. } => StoreJobKind::Create,
+        StoreRequest::Save { .. } => StoreJobKind::Save,
+    }
+}
+
+/// The result state of a finished job: previews uploaded (named by content), the extension's
+/// save target bound to the revision it was LOADED at.
+fn result_state(ctx: &egui::Context, target: SaveTarget, output: JobOutput) -> ResultState {
+    let JobOutput { library, loaded_revision, report, previews, marks } = output;
+    let target = match (target, loaded_revision) {
+        (SaveTarget::Existing(mut target), Some(revision)) => {
+            target.revision = revision;
+            SaveTarget::Existing(target)
+        }
+        (target, _) => target,
+    };
+    let upload = |kind: &str, image: egui::ColorImage| {
+        (image.size[0] > 0 && image.size[1] > 0).then(|| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            image.size.hash(&mut hasher);
+            image.pixels.hash(&mut hasher);
+            ctx.load_texture(format!("wm_result_preview:{kind}:{:016x}", hasher.finish()), image, egui::TextureOptions::LINEAR)
+        })
+    };
+    let previews = ResultPreviews { mark: upload("mark", previews.mark), alpha: upload("alpha", previews.alpha) };
+    ResultState { target, library, report, previews, marks, name: String::new(), saving: false, save_error: None }
+}
+
+/// The user text of a failed store mutation: what failed and what to check.
+fn mutation_error_text(kind: StoreJobKind, err: &StoreError) -> String {
+    if matches!(kind, StoreJobKind::Create | StoreJobKind::Save) {
+        return save_error_text(err);
+    }
+    match err {
+        StoreError::InvalidName => t!("cleaning.tools.watermark_templates.invalid_name_error").to_owned(),
+        StoreError::RevisionConflict { .. } => t!("cleaning.tools.watermark_templates.conflict_error").to_owned(),
+        StoreError::NotFound { .. } => t!("cleaning.tools.watermark_templates.not_found_error").to_owned(),
+        StoreError::Io { .. }
+        | StoreError::Write { .. }
+        | StoreError::Corrupt { .. }
+        | StoreError::UnsupportedFormat { .. }
+        | StoreError::Png { .. }
+        | StoreError::MissingRefWindow { .. }
+        | StoreError::Library(_)
+        | StoreError::Template(_) => match kind {
+            StoreJobKind::Delete => tf!("cleaning.tools.watermark_templates.delete_error", error = err),
+            StoreJobKind::Rename | StoreJobKind::List | StoreJobKind::Create | StoreJobKind::Save => tf!("cleaning.tools.watermark_templates.rename_error", error = err),
+        },
+    }
+}
+
+/// The user text of a failed save of a result.
+fn save_error_text(err: &StoreError) -> String {
+    match err {
+        StoreError::InvalidName => t!("cleaning.tools.watermark_templates.invalid_name_error").to_owned(),
+        StoreError::RevisionConflict { .. } => tf!("cleaning.tools.watermark_templates.save_conflict_retry_error", discard_button = t!("cleaning.tools.watermark_templates.discard_button"), button = t!("cleaning.tools.watermark_templates.extend_button")),
+        StoreError::NotFound { .. } => t!("cleaning.tools.watermark_templates.save_not_found_error").to_owned(),
+        // A library loaded from the store saved through `create` is a caller bug (the tool
+        // saves an extension with `save_library`); the store refused it and logged nothing,
+        // so the job's warn line carries the details.
+        StoreError::Io { .. }
+        | StoreError::Write { .. }
+        | StoreError::Corrupt { .. }
+        | StoreError::UnsupportedFormat { .. }
+        | StoreError::Png { .. }
+        | StoreError::MissingRefWindow { .. }
+        | StoreError::Library(_)
+        | StoreError::Template(_) => tf!("cleaning.tools.watermark_templates.save_error", error = err),
+    }
+}
+
+impl CleaningTool for WatermarkTemplatesTool {
+    fn title(&self) -> &'static str {
+        t!("cleaning.tools.watermark_templates.title")
+    }
+
+    fn activate(&mut self, _canvas: &mut CanvasView) {
+        self.active = true;
+        self.list_wanted = true;
+        self.sync_diversion();
+    }
+
+    fn deactivate(&mut self, _canvas: &mut CanvasView) {
+        self.on_deactivate();
+    }
+
+    fn draw_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(tf!("cleaning.tools.watermark_templates.library_hint_label", panel = t!("cleaning.tab.watermark_library_tab")));
+        if self.diverting {
+            self.region.draw_ui_hint(ui);
+        }
+    }
+
+    /// The region base's contexts while picking (the drag selects), none otherwise: the tool
+    /// then takes no canvas gesture.
+    fn input_contexts(&self) -> Vec<ContextId> {
+        if self.diverting { self.region.input_contexts() } else { Vec::new() }
+    }
+
+    /// Idle, the tool only lists templates; it selects on the canvas only during a pick session.
+    #[cfg(test)]
+    fn takes_canvas_gesture_when_idle(&self) -> bool {
+        false
+    }
+
+    /// Esc drops only the drag in flight (and an unclaimed rect); «Отменить» ends the session.
+    fn apply_input(&mut self, input: &InputFrame) -> bool {
+        if self.diverting && RegionEditToolBase::cancel_fired(input) {
+            self.region.cancel_selection();
+            return true;
+        }
+        false
+    }
+
+    fn set_input_labels(&mut self, labels: &Arc<CleaningLabels>) {
+        self.region.set_input_labels(labels);
+    }
+
+    fn stroke_begin(&mut self, canvas: &mut CanvasView, point: StrokePoint) {
+        if self.diverting {
+            self.region.begin_selection(canvas, point);
+        }
+    }
+
+    fn stroke_update(&mut self, canvas: &mut CanvasView, _from: StrokePoint, to: StrokePoint) {
+        self.region.update_selection(canvas, to);
+    }
+
+    fn stroke_end(&mut self, canvas: &mut CanvasView) {
+        self.region.end_selection(canvas);
+    }
+
+    /// A cancelled selection claim (a second finger, focus loss) drops only the drag in flight.
+    fn stroke_cancel(&mut self, _canvas: &mut CanvasView) {
+        self.region.abort_selection_drag();
+    }
+
+    fn draw_page_marks(&mut self, ui: &mut egui::Ui, page_idx: usize, image_rect: egui::Rect) {
+        let marks: Cow<'_, [PageMark]> = self.session.marks();
+        marks::paint_page_marks(ui.painter(), &marks, page_idx, image_rect);
+    }
+
+    fn set_session_capabilities(&mut self, caps: SessionCapabilities) {
+        self.templates_allowed = caps.watermark_templates;
+        self.sync_diversion();
+    }
+
+    fn wants_library_panel(&self) -> bool {
+        self.active
+    }
+
+    fn draw_library_panel(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        let build_unavailable = self.build_unavailable();
+        let hint = self.region.selection_hint();
+        result_view::draw_session(
+            ui,
+            &mut self.session,
+            result_view::SessionView { build_unavailable, store_busy: busy || self.panel.pending.is_some(), selection_hint: &hint, command: &mut self.panel.session_command },
+        );
+        ui.separator();
+        let extend_unavailable = build_unavailable.or_else(|| (!self.session.is_idle()).then(|| t!("cleaning.tools.watermark_templates.session_busy_tooltip")));
+        panel::draw_panel(ui, &mut self.panel, busy, extend_unavailable, self.session.extension_target());
+    }
+
+    fn draw_overlay_ui(&mut self, ctx: &egui::Context, _canvas: &mut CanvasView, project: &ProjectData, _input: &InputFrame) {
+        self.poll_store(ctx);
+        self.poll_intake(ctx);
+        self.poll_run(ctx);
+        // Taken before the diversion is re-synced: turning it off would drop the rect.
+        if let Some(selection) = self.region.take_diverted_selection() {
+            self.submit_selection(selection, project);
+        }
+        if let Some(reason) = self.region.take_selection_refusal()
+            && let Session::Picking(picking) = &mut self.session
+        {
+            picking.notice = Some(reason);
+        }
+        if let Some(command) = self.panel.session_command.take() {
+            self.handle_command(command, || ChapterView::of(project));
+        }
+        self.sync_diversion();
+        self.start_next_job();
+        if self.any_work() {
+            ctx.request_repaint_after(BUSY_REPAINT);
+        }
+    }
+
+    fn draw_cursor(&mut self, ui: &mut egui::Ui, canvas: &CanvasView, pointer_scene_pos: Option<egui::Pos2>) {
+        if self.diverting {
+            self.region.draw_cursor_tinted(ui, canvas, pointer_scene_pos, ms_theme::canvas::SELECTION);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    use ms_canvas::OverlayRectPx;
+    use ms_watermark::{PickBackground, PxRect, TemplateStore};
+    use build_job::BuildReport;
+    use session::ExtendTarget;
+    use store_jobs::tests::{ScratchRoot, test_library};
+
+    /// Drives the tool's store and session loop (as `draw_overlay_ui` does, without a canvas
+    /// or a project) until no worker runs.
+    fn run_until_idle(tool: &mut WatermarkTemplatesTool, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        tool.start_next_job();
+        while tool.any_work() {
+            assert!(Instant::now() < deadline, "the tool's work did not finish in time");
+            std::thread::sleep(Duration::from_millis(5));
+            tool.poll_store(ctx);
+            tool.poll_intake(ctx);
+            tool.poll_run(ctx);
+            tool.start_next_job();
+        }
+    }
+
+    fn slot(class: PickBackground) -> PickSlot {
+        PickSlot { page_idx: 0, rect: PxRect { x: 0, y: 0, w: 60, h: 60 }, page_size: [100, 100], class, thumb: None }
+    }
+
+    fn no_chapter() -> ChapterView {
+        ChapterView { key: "title/chapter".to_owned(), pages: Vec::new() }
+    }
+
+    #[test]
+    fn activation_lists_and_a_panel_delete_runs_and_relists() {
+        let root = ScratchRoot::new("tool");
+        let created = TemplateStore::new(root.0.clone()).create("mark", &test_library()).expect("stored");
+        let ctx = egui::Context::default();
+        let mut tool = WatermarkTemplatesTool::with_store_root(root.0.clone());
+        assert!(!tool.wants_library_panel());
+        tool.active = true;
+        tool.list_wanted = true;
+        assert!(tool.wants_library_panel());
+
+        run_until_idle(&mut tool, &ctx);
+        assert!(tool.panel.listed);
+        assert_eq!(tool.panel.rows.len(), 1);
+        assert!(matches!(&tool.panel.rows[0], panel::PanelRow::Template { texture: Some(_), .. }), "the preview is uploaded");
+        assert!(tool.panel.error.is_none());
+
+        tool.panel.armed_delete = Some(created.id.clone());
+        tool.panel.pending = Some(StoreRequest::Delete { id: created.id.clone() });
+        run_until_idle(&mut tool, &ctx);
+        assert!(tool.panel.rows.is_empty());
+        assert!(tool.panel.armed_delete.is_none(), "an arm on a vanished template is dropped");
+        assert!(tool.panel.error.is_none());
+    }
+
+    #[test]
+    fn a_rejected_rename_is_shown_and_the_list_kept() {
+        let _guard = ms_config::locale_store::GLOBAL_LOCALE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = ScratchRoot::new("tool-rename");
+        let created = TemplateStore::new(root.0.clone()).create("mark", &test_library()).expect("stored");
+        let ctx = egui::Context::default();
+        let mut tool = WatermarkTemplatesTool::with_store_root(root.0.clone());
+        tool.panel.pending = Some(StoreRequest::Rename { id: created.id.clone(), expected_revision: created.revision + 5, name: "other".to_owned() });
+        run_until_idle(&mut tool, &ctx);
+        assert_eq!(tool.panel.error.as_deref(), Some(t!("cleaning.tools.watermark_templates.conflict_error")));
+        assert_eq!(tool.panel.rows.len(), 1, "the listing still arrives");
+    }
+
+    #[test]
+    fn a_test_build_never_resolves_the_user_data_dir() {
+        let tool = WatermarkTemplatesTool::default();
+        assert!(tool.store_root().starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn the_selection_is_diverted_only_while_picking_below_the_maximum() {
+        let mut tool = WatermarkTemplatesTool { active: true, templates_allowed: true, ..WatermarkTemplatesTool::default() };
+        tool.sync_diversion();
+        assert!(!tool.diverting, "idle: no diversion");
+        assert!(tool.input_contexts().is_empty(), "idle: no canvas gesture");
+
+        tool.handle_command(SessionCommand::NewTemplate, no_chapter);
+        tool.sync_diversion();
+        assert!(tool.diverting);
+        assert!(tool.input_contexts().contains(&crate::input::REGION_ARMED), "a plain drag picks");
+        let owners = [crate::input::TOOL_BRUSH, crate::input::TOOL_PATCH, crate::input::REGION_SELECT, crate::input::REGION_FRAME, crate::input::EDITOR_WINDOW];
+        assert_eq!(tool.input_contexts().iter().filter(|context| owners.contains(context)).count(), 1, "exactly one canvas owner while picking");
+        assert!(!tool.takes_canvas_gesture_when_idle());
+
+        // A drag parked while diverting is the tool's (base seam, as a finished drag does it).
+        tool.region.park_diverted_selection(0, OverlayRectPx { x: 0, y: 0, w: 60, h: 60 }, [100, 100]);
+        assert!(tool.region.take_diverted_selection().is_some());
+
+        if let Session::Picking(picking) = &mut tool.session {
+            picking.picks = (0..PICKS_MAX).map(|i| slot(if i == 0 { PickBackground::Dark } else { PickBackground::Light })).collect();
+        }
+        tool.sync_diversion();
+        assert!(!tool.diverting, "the maximum is reached");
+        assert!(tool.input_contexts().is_empty());
+
+        tool.handle_command(SessionCommand::RemovePick(0), no_chapter);
+        tool.sync_diversion();
+        assert!(tool.diverting, "below the maximum again");
+        tool.region.park_diverted_selection(0, OverlayRectPx { x: 0, y: 0, w: 60, h: 60 }, [100, 100]);
+        tool.on_deactivate();
+        assert!(!tool.diverting, "no diversion after deactivate");
+        assert!(tool.region.take_diverted_selection().is_none(), "an unclaimed rect is dropped");
+        assert!(matches!(tool.session, Session::Picking(_)), "the picks survive a tool switch");
+
+        tool.active = true;
+        tool.templates_allowed = false;
+        tool.sync_diversion();
+        assert!(!tool.diverting, "never without the session capability");
+    }
+
+    #[test]
+    fn an_image_set_session_cannot_start_a_template() {
+        let mut tool = WatermarkTemplatesTool { active: true, ..WatermarkTemplatesTool::default() };
+        tool.set_session_capabilities(SessionCapabilities::IMAGE_SET);
+        assert!(tool.build_unavailable().is_some());
+        tool.handle_command(SessionCommand::NewTemplate, no_chapter);
+        assert!(tool.session.is_idle());
+        tool.set_session_capabilities(SessionCapabilities::PROJECT);
+        assert!(tool.build_unavailable().is_none());
+    }
+
+    #[test]
+    fn discard_drops_intakes_in_flight() {
+        let mut tool = WatermarkTemplatesTool { templates_allowed: true, ..WatermarkTemplatesTool::default() };
+        tool.handle_command(SessionCommand::NewTemplate, no_chapter);
+        let old_epoch = tool.session_epoch;
+        tool.handle_command(SessionCommand::Discard, no_chapter);
+        assert!(tool.session.is_idle());
+        assert_ne!(tool.session_epoch, old_epoch, "answers of the old session no longer match");
+    }
+
+    /// A light pick answer of `epoch`.
+    fn intake_answer(epoch: u64) -> IntakeAnswer {
+        let pick = pick_intake::IntakePick {
+            page_idx: 0,
+            rect: PxRect { x: 0, y: 0, w: 60, h: 60 },
+            page_size: [100, 100],
+            class: PickBackground::Light,
+            thumb: egui::ColorImage::filled([2, 2], egui::Color32::WHITE),
+        };
+        IntakeAnswer { epoch, page_idx: 0, result: Ok(pick) }
+    }
+
+    #[test]
+    fn an_intake_answer_of_a_discarded_session_is_ignored() {
+        let ctx = egui::Context::default();
+        let mut tool = WatermarkTemplatesTool { templates_allowed: true, ..WatermarkTemplatesTool::default() };
+        tool.handle_command(SessionCommand::NewTemplate, no_chapter);
+        let old_epoch = tool.session_epoch;
+        tool.handle_command(SessionCommand::Discard, no_chapter);
+        tool.handle_command(SessionCommand::NewTemplate, no_chapter);
+        if let Session::Picking(picking) = &mut tool.session {
+            picking.pending_intakes = 1;
+        }
+        tool.apply_intake(&ctx, intake_answer(old_epoch));
+        let Session::Picking(picking) = &tool.session else { panic!("still picking") };
+        assert!(picking.picks.is_empty(), "the old session's pick is dropped");
+        assert_eq!(picking.pending_intakes, 1, "the new session's intake count is untouched");
+        tool.apply_intake(&ctx, intake_answer(tool.session_epoch));
+        let Session::Picking(picking) = &tool.session else { panic!("still picking") };
+        assert_eq!(picking.picks.len(), 1);
+        assert_eq!(picking.pending_intakes, 0);
+    }
+
+    #[test]
+    fn a_lost_intake_worker_drops_the_picks_in_flight_with_a_notice() {
+        let ctx = egui::Context::default();
+        let mut tool = WatermarkTemplatesTool { templates_allowed: true, ..WatermarkTemplatesTool::default() };
+        tool.handle_command(SessionCommand::NewTemplate, no_chapter);
+        if let Session::Picking(picking) = &mut tool.session {
+            picking.pending_intakes = 2;
+        }
+        tool.intake = Some(PickIntake::dead());
+        tool.poll_intake(&ctx);
+        assert!(tool.intake.is_none());
+        let Session::Picking(picking) = &tool.session else { panic!("still picking") };
+        assert_eq!(picking.pending_intakes, 0);
+        assert!(picking.notice.is_some());
+    }
+
+    #[test]
+    fn a_lost_build_worker_fails_and_keeps_the_picks() {
+        let ctx = egui::Context::default();
+        let mut tool = WatermarkTemplatesTool::default();
+        let picking = Picking { picks: vec![slot(PickBackground::Light), slot(PickBackground::Dark)], ..Picking::default() };
+        tool.session = Session::Running(Box::new(Running { target: SaveTarget::New, phase: Phase::Starting, job: BuildJob::lost(), resume: Some(picking) }));
+        tool.poll_run(&ctx);
+        let Session::Failed { resume: Some(picking), .. } = &tool.session else { panic!("a lost job is a failure with the picks kept") };
+        assert_eq!(picking.picks.len(), 2);
+        tool.handle_command(SessionCommand::BackToPicks, no_chapter);
+        assert!(matches!(tool.session, Session::Picking(_)));
+    }
+
+    #[test]
+    fn a_lost_save_job_keeps_the_result_with_an_error() {
+        let root = ScratchRoot::new("tool-lost-save");
+        let ctx = egui::Context::default();
+        let mut tool = WatermarkTemplatesTool::with_store_root(root.0.clone());
+        let id = ms_watermark::TemplateId::parse("0123456789abcdef0123456789abcdef").expect("a valid id");
+        tool.session = extension_result(id, 1);
+        if let Session::Result(result) = &mut tool.session {
+            result.saving = true;
+        }
+        tool.jobs = Some(StoreJobRunner::with_lost_job(root.0.clone(), StoreJobKind::Save));
+        tool.poll_store(&ctx);
+        let Session::Result(result) = &tool.session else { panic!("the result is kept") };
+        assert!(!result.saving);
+        assert!(result.save_error.is_some());
+        assert!(tool.panel.error.is_none(), "a save failure belongs to the result view");
+    }
+
+    /// A result of an extension of `id` at `revision`, holding `library` with one new copy.
+    fn extension_result(id: ms_watermark::TemplateId, revision: u64) -> Session {
+        Session::Result(Box::new(ResultState {
+            target: SaveTarget::Existing(ExtendTarget { id, revision, name: "mark".to_owned() }),
+            library: Arc::new(test_library()),
+            report: BuildReport { merged: 1, ..BuildReport::default() },
+            previews: ResultPreviews::default(),
+            marks: Vec::new(),
+            name: String::new(),
+            saving: false,
+            save_error: None,
+        }))
+    }
+
+    #[test]
+    fn an_extension_save_after_a_change_elsewhere_is_a_conflict_and_keeps_the_result() {
+        let _guard = ms_config::locale_store::GLOBAL_LOCALE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = ScratchRoot::new("tool-extend-conflict");
+        let store = TemplateStore::new(root.0.clone());
+        let created = store.create("mark", &test_library()).expect("stored");
+        // Changed elsewhere after the extension loaded it.
+        let renamed = store.rename(&created.id, created.revision, "renamed").expect("renamed");
+        let ctx = egui::Context::default();
+        let mut tool = WatermarkTemplatesTool::with_store_root(root.0.clone());
+        tool.session = extension_result(created.id.clone(), created.revision);
+        tool.handle_command(SessionCommand::Save, no_chapter);
+        assert!(matches!(&tool.session, Session::Result(result) if result.saving));
+        run_until_idle(&mut tool, &ctx);
+        let Session::Result(result) = &tool.session else { panic!("a refused save keeps the result") };
+        assert!(!result.saving);
+        let expected = tf!("cleaning.tools.watermark_templates.save_conflict_retry_error", discard_button = t!("cleaning.tools.watermark_templates.discard_button"), button = t!("cleaning.tools.watermark_templates.extend_button"));
+        assert_eq!(result.save_error.as_deref(), Some(expected.as_str()));
+        assert!(tool.panel.error.is_none(), "the save failure is shown in the result, not the list");
+
+        // At the current revision the save commits and the session ends.
+        tool.session = extension_result(created.id.clone(), renamed.revision);
+        tool.handle_command(SessionCommand::Save, no_chapter);
+        run_until_idle(&mut tool, &ctx);
+        assert!(tool.session.is_idle());
+        assert_eq!(store.load(&created.id).expect("loads").summary.revision, renamed.revision + 1);
+    }
+
+    #[test]
+    fn a_build_from_picks_ends_in_an_unsaved_result_that_saves_as_new() {
+        let root = ScratchRoot::new("tool-build-store");
+        let chapter = build_job::tests::chapter("tool-build-pages");
+        let ctx = egui::Context::default();
+        let mut tool = WatermarkTemplatesTool::with_store_root(root.0.clone());
+        tool.templates_allowed = true;
+        let view = || ChapterView { key: "title/chapter".to_owned(), pages: chapter.pages.clone() };
+        tool.handle_command(SessionCommand::NewTemplate, view);
+        if let Session::Picking(picking) = &mut tool.session {
+            let classes = [PickBackground::Light, PickBackground::Light, PickBackground::Dark];
+            picking.picks = chapter.picks.iter().zip(classes).map(|(spec, class)| PickSlot { page_idx: spec.page_idx, rect: spec.rect, page_size: spec.page_size, class, thumb: None }).collect();
+        }
+        tool.handle_command(SessionCommand::Build, view);
+        assert!(matches!(tool.session, Session::Running(_)));
+        run_until_idle(&mut tool, &ctx);
+        let Session::Result(result) = &mut tool.session else { panic!("the build ends in a result") };
+        assert_eq!(result.report.accepted(), 2);
+        assert!(result.previews.mark.is_some());
+        assert!(!root.0.exists(), "nothing is written before «Сохранить»");
+        result.name = " built ".to_owned();
+        tool.handle_command(SessionCommand::Save, view);
+        run_until_idle(&mut tool, &ctx);
+        assert!(tool.session.is_idle());
+        let listed = TemplateStore::new(root.0.clone()).list().expect("lists");
+        let [ms_watermark::ListEntry::Ok(summary)] = listed.as_slice() else { panic!("one stored template") };
+        assert_eq!(summary.name, "built");
+        assert_eq!(summary.copies, 5);
+    }
+}

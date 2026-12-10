@@ -3,7 +3,7 @@ File: crates/ms-tab-cleaning/src/tools/tiled_layer.rs
 
 Purpose:
 The cleaning tools' GPU side of an image that may be larger than one texture: a region editor's
-selection image, its tinted masks, a stamp scratch, a watermark preview, a frame layer of
+selection image, its tinted masks, a stamp scratch, a frame layer of
 `region_edit_v2`. A selection or a visible page part can be page-tall (15000-40000 px on
 webtoons), and egui_glow asserts that every texture side is at most `max_texture_side`, so none of
 them is ever uploaded as one texture: they go through the one owner `ms_widgets::tiled_image`.

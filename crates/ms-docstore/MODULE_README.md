@@ -137,8 +137,7 @@ in a `.db` file's `meta.doc_kind`:
 
 ## Known debt
 Private copies of the atomic-write recipe still exist outside `ms-atomic-file` (e.g.
-`ms-page-ops/src/fs_exec.rs::atomic_write`, `ms-tab-cleaning/src/tools/
-watermark_library.rs::write_atomic_bytes`, `ms-config/src/locale_store.rs::write_atomic`);
+`ms-page-ops/src/fs_exec.rs::atomic_write`, `ms-config/src/locale_store.rs::write_atomic`);
 they migrate to `ms_atomic_file::write_atomic_with`, whose options cover their differing
 semantics (parent creation, unix mode, unique temp).
 

@@ -4268,10 +4268,10 @@ dependencies = [
  "ms-studio-tab",
  "ms-sysprobe",
  "ms-tab-translation",
- "ms-text-detect",
  "ms-theme",
  "ms-thread",
  "ms-tools",
+ "ms-watermark",
  "ms-widgets",
  "rayon",
  "serde",
@@ -4279,7 +4279,6 @@ dependencies = [
  "texture-synthesis",
  "thiserror 2.0.21",
  "web-time",
- "zip",
 ]
 
 [[package]]
@@ -4542,6 +4541,22 @@ dependencies = [
  "ms-widgets",
  "rayon",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ms-watermark"
+version = "0.1.0"
+dependencies = [
+ "image 0.25.10",
+ "ms-atomic-file",
+ "ms-raster",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

@@ -12,15 +12,14 @@ widgets, `ms-local-ai` (AI backend health) and `ms-tab-translation` (it drives t
 detector and the MT service through that crate), and below only `studio.rs`, which calls
 `CleaningTabState::draw`. It must never name `studio` or `launcher`.
 It does NOT depend on `ms-tab-typing` and must not start to. Atomic file writes (the
-watermark library, the engines' settings files) go through the level-0 owner `ms-atomic-file`.
+engines' settings files) go through the level-0 owner `ms-atomic-file`.
 
 Modules:
 - `tab`: tab state, `CanvasHooks` implementation and the dock arrangement.
 - `tools`: the whole cleaning tool set (mask brush, patch, region edit v2, the AI editor
-  engines (AOT among them), watermark removal, Flux-Fill inpainting, mask generation).
+  engines (AOT among them), Flux-Fill inpainting, mask generation).
 - `autoclean`: the batch "clean the whole chapter" driver.
 - `clean_status`: the «Клин» tab's clean-folder status area (worker scan + dismissible warnings).
-- `watermark_chapter`: the GUI-free chapter-level watermark decomposition engine.
 - `studio_tab`: `impl ms_studio_tab::StudioTab` (input declarations and contexts, dock builder,
   GPU eviction, source-page window, committed-tree rescan, the teardown flush of the tools'
   settings writers) — the studio root's order-free per-tab hooks.
@@ -47,19 +46,6 @@ mod studio_tab;
 mod tab;
 mod text_mask_storage;
 mod tools;
-// GUI-free chapter-level watermark decomposition engine (`I = c + s*B`, solved from several
-// occurrences), consumed by the «По главе (точное вычитание)» mode of
-// `tools/watermark_removal/`. Split into stage files under `watermark_chapter/`.
-//
-// `allow(dead_code)`: the tool uses the flat-sample path, so the engine's estimated-background
-// REFINEMENT surface (`refit_with_refined_backgrounds`, `provisional_background`,
-// `SampleBackground::Estimated` and the constants and error variants that belong to it) plus a
-// handful of accessors currently have no product caller. They are a finished, deliberately kept
-// capability — a chapter with no flat-ring occurrence at all needs them — and every one of them is
-// exercised by this module's own tests, which `dead_code` does not count. Removing them would be
-// removing measured functionality, not dead weight.
-#[allow(dead_code)]
-mod watermark_chapter;
 
 pub use tab::{CleaningDrawParams, CleaningTabState};
 /// The «Клининг» dock arrangement builder, handed to the app-owned dock state by

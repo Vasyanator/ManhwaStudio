@@ -77,8 +77,8 @@ mod page_crop;
 pub mod ocr_model_download;
 pub mod panels;
 mod tab;
-// `pub` rather than crate-private: the `cleaning` tab's mask-generation and
-// watermark-removal tools drive the detector through it.
+// `pub` rather than crate-private: the `cleaning` tab's mask generation and its
+// stored-mask reader drive the detector through it.
 pub mod text_detector;
 
 /// The «Перевод» program tab (its canvas plus its state) the studio root holds and draws; its

@@ -37,6 +37,7 @@ Main items:
 - `fibo2_edit_dir` / `fibo2_edit_settings_path`, `qwen_image21_dir` /
   `qwen_image21_settings_path`: the Fibo 2.0 Edit Turbo and Qwen Image 2.1 Turbo package roots
   (mirroring the model catalog's dirs) and those engines' settings files.
+- `watermark_templates_dir`: root of the watermark template store (`ms_watermark::TemplateStore`).
 - `edit_weight_format` (module): `EditDitFormat` / `EditEncoderFormat`, the ONE list of those two
   models' weight formats.
 - `sdcpp_choice` (module): the Stable-Diffusion.cpp runtime choice (`General.sdcpp_build` /
@@ -839,18 +840,9 @@ pub fn flux_fill_inpaint_settings_path() -> PathBuf {
     data_dir().join("flux_fill_inpaint_settings.json")
 }
 
-/// Dedicated settings file for the «Удаление водяных знаков» cleaning tool
-/// (model, mode, tiling and mask parameters), kept out of `user_config.json`
-/// for the same reason as the SDXL and FLUX ones: its background saves must not
-/// race the canvas-settings saver.
-#[must_use]
-pub fn watermark_removal_settings_path() -> PathBuf {
-    data_dir().join("watermark_removal_settings.json")
-}
-
 /// Dedicated settings file of one «FLUX.2 klein» region-edit engine, kept out of
-/// `user_config.json` for the same reason as the SDXL, FLUX.1-Fill and watermark
-/// ones: its background saves must not race the canvas-settings saver.
+/// `user_config.json` for the same reason as the SDXL and FLUX.1-Fill ones: its
+/// background saves must not race the canvas-settings saver.
 ///
 /// ONE FILE PER VARIANT: the two checkpoints have different model paths, different
 /// memory behaviour and their own prompt, so a shared file would make selecting the
@@ -863,8 +855,8 @@ pub fn flux2_klein_settings_path(variant: Flux2Variant) -> PathBuf {
 
 /// Dedicated settings file of the «FLUX.3 klein» region-edit engine (its model source, weight
 /// format, prompt, generation and memory parameters), kept out of `user_config.json` for the
-/// same reason as the FLUX.2 klein, SDXL and watermark ones: its background saves must not
-/// race the canvas-settings saver.
+/// same reason as the FLUX.2 klein and SDXL ones: its background saves must not race the
+/// canvas-settings saver.
 #[must_use]
 pub fn flux3_klein_settings_path() -> PathBuf {
     data_dir().join("flux3_klein_settings.json")
@@ -886,8 +878,8 @@ pub fn qwen_image21_settings_path() -> PathBuf {
 
 /// Dedicated settings file of the «Lama» region-edit engine (the selected model and
 /// the parameters of both backend methods), kept out of `user_config.json` for the
-/// same reason as the SDXL, FLUX.1-Fill and watermark ones: its background saves must
-/// not race the canvas-settings saver.
+/// same reason as the SDXL and FLUX.1-Fill ones: its background saves must not race
+/// the canvas-settings saver.
 ///
 /// ONE file for all catalog entries, unlike `flux2_klein_settings_path`: the selected
 /// model IS one of the persisted fields here, so a per-model file could not record
@@ -946,21 +938,13 @@ pub fn ai_api_edit_postprocess_settings_path() -> PathBuf {
     data_dir().join("ai_api_edit_postprocess_settings.json")
 }
 
-/// Root of the reusable watermark LIBRARY: one self-contained directory per entry
-/// (metadata JSON, the `c`/`s` planes, the correlation template and the calibration
-/// crops that produced it).
-///
-/// The library belongs to the installation, not to a project: an entry measured on
-/// one chapter is what makes the next chapter of the same publisher instant, and an
-/// entry directory is meant to be copyable and shareable as a folder.
-///
-/// An entry's own directory is this root joined with its id. The id is persisted
-/// literal identity and must be validated as a single safe path segment first
-/// (`watermark_library::is_valid_entry_id`), or a hand-edited one could escape the
-/// root.
+/// Root of the watermark TEMPLATE store: owned and laid out by `ms_watermark::TemplateStore`
+/// (the «Водяные знаки» cleaning tool), which alone reads and writes inside it. It belongs to
+/// the installation, not to a project. The old `watermark_library/` directory of the removed
+/// watermark tool is neither read nor deleted.
 #[must_use]
-pub fn watermark_library_dir() -> PathBuf {
-    data_dir().join("watermark_library")
+pub fn watermark_templates_dir() -> PathBuf {
+    data_dir().join("watermark_templates")
 }
 
 /// The program root (bundled resources, the Python environment and backend). The same directory

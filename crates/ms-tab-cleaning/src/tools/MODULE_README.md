@@ -25,17 +25,20 @@ Four shapes of tool, from the bases up:
   window and insert the accepted result. **Mask-inpaint tools** (`RegionMaskInpaintToolBase`) add
   editable binary masks, an optional sample mask, «Сгенерировать маску» and worker-thread run
   closures. A tool with no painted mask builds on `RegionEditToolBase` ALONE and then owns the run
-  channel, undo, result preview and Escape itself (`watermark_removal/`).
+  channel, undo, result preview and Escape itself.
 - **On-canvas region tools** use `region_edit_v2/` instead of a window: a FRAME that lives on the
   canvas for the whole session, driven from `draw_overlay_ui`, plus the generic host
   `RegionEditHost` (compact part in «Выбранный инструмент», main part in its own dock panel) over
   an engine catalog behind `AiEngine`. A consumer is a `HostSpec` plus a catalog: the local-model
   `ai_editor/` and the cloud `ai_api_editor/`.
 - **On-canvas gesture tools** built directly on `CleaningTool` (`patch/`).
+- **Library tools** built directly on `CleaningTool` that own the «Библиотека знаков» dock panel
+  (`watermark_templates/`: the watermark template store and the template session — picks taken
+  through the base's selection diversion, build / extension and store calls on workers).
 
-Mask generation is HOST-NEUTRAL and lives in `mask_generation.rs`: the four sources (the text
-detectors ComicTextDetector, PaddleOCR, Surya through the translation module's typed helpers, and
-the streamed watermark detector), their availability rule, the detection worker and the two
+Mask generation is HOST-NEUTRAL and lives in `mask_generation.rs`: the three sources (the text
+detectors ComicTextDetector, PaddleOCR, Surya through the translation module's typed helpers),
+their availability rule, the detection worker and the two
 shared controls. Both hosts read it and neither may fork it: `RegionMaskInpaintToolBase` writes
 the answer into its editor mask, `region_edit_v2/host.rs` into the selected layer of its frame.
 
@@ -60,10 +63,10 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
   side, unlimited budget, untinted paint, `cleaning: the` log names), `TintedMaskLayer` (a mask as
   tinted tiles built per tile) and the ONE mask tint rule (`tinted_mask_pixel`).
 - `mask_generation.rs`: the host-neutral core of «Сгенерировать маску» (sources, availability,
-  worker, watermark model catalog and downloads, shared controls).
+  worker, shared controls).
 - `backend_call.rs`: the one owner of the plain backend call shared by tools and engines.
-- `region_png.rs`: the cleaning face of `ms_tools::png_wire`; the only PNG codec of backend payloads
-  in this crate.
+- `region_png.rs`: the cleaning face of `ms_tools::png_wire`; the only PNG encoder of backend
+  payloads in this crate.
 - `zamazka.rs`: the primary paint / erase / eyedropper / rectangle tool for direct overlay edits.
 - `stamp.rs`: the stamp tool — from `project/alt_vers/<name>` or the current page with a
   Photoshop-like source point; dense current-page commit.
@@ -71,15 +74,6 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
 - `texture_synthesis.rs`: local inpaint through the `texture-synthesis` crate, optional sample mask.
 - `flux_fill.rs`: the FLUX.1-Fill-dev tool (`inpaint.flux_fill` streaming, `.unload`), modes
   object removal (default) and inpaint.
-- `watermark_removal/`: the «Удаление водяных знаков» tool — `MaskOnly`, `Clean` (experimental)
-  and the chapter mode «По главе (точное вычитание)»; own `MODULE_README.md`.
-- `watermark_library.rs`: the on-disk library of measured watermarks (one directory per entry,
-  atomic staged writes, export / import). Pure I/O and serde.
-- `watermark_entry.rs`: the bridge between the engine (`../watermark_chapter/`) and the library:
-  stored <-> engine mapping, reference-crop intake, joint footprint and trim, auto-match ranking,
-  card material. GUI-free.
-- `watermark_library_window.rs`: the body of the «Библиотека знаков» dock tab (card list and one
-  entry screen), every job on a worker.
 - `patch/`: this tab's host of the «Заплатка» tool (the core is `ms_tools::patch`); own
   `MODULE_README.md`.
 - `region_edit_v2/`: the on-canvas region-editing framework and the generic host; own
@@ -88,13 +82,17 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
   `engines/`; a model is an engine of this tool, never a `CleaningTool`. Own `MODULE_README.md`.
 - `ai_api_editor/`: the «ИИ редактирование (API)» tool — `AI_API_EDITOR_SPEC` with ONE cloud
   engine over `ms_ai_api::image_edit`; needs neither backend nor Torch. Own `MODULE_README.md`.
+- `watermark_templates/`: the «Водяные знаки» tool — the watermark template library
+  (`ms_watermark::TemplateStore` under `ms_config::watermark_templates_dir()`) in the «Библиотека
+  знаков» panel: list with previews, rename, delete; a session that builds a template from 2-4
+  canvas picks or extends one from this chapter, shows the unsaved result with canvas marks and
+  saves it on request. No removal. Own `MODULE_README.md`.
 
 ## Contracts and invariants
-- Source pages decoded by the tools (`stamp.rs`, `zamazka.rs`, the watermark chapter run
-  `watermark_removal/chapter_state.rs`) go through `ms_page_ops::page_decode` (page limits); an
+- Source pages decoded by the tools (`stamp.rs`, `zamazka.rs`) go through `ms_page_ops::page_decode` (page limits); an
   oversized page is logged and, where the tool has an error path, refused with
-  `ms_project::page_too_large_message`. Region-sized inputs (watermark reference crops, backend
-  answers) stay on `image`'s defaults.
+  `ms_project::page_too_large_message`. Region-sized inputs (backend answers) stay on `image`'s
+  defaults.
 - Tools mutate clean overlays only through `CanvasView` APIs (`replace_overlay_region*`,
   `commit_overlay_page_to_model`), never `CleanOverlaysModel` storage directly.
 - Region, mask and output sizes must match before processing or applying. Empty images or masks
@@ -117,12 +115,12 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
 - `CleaningTool` extension hooks (`set_panel_rects`, the `wants_main_panel` / `draw_main_panel`
   and `wants_library_panel` / `draw_library_panel` pairs) run their bodies inside
   `CanvasView::draw` and may mutate only the tool; each `wants_*` is re-asked every frame (`base.rs`).
+  `watermark_templates/` answers `wants_library_panel` while active. Its pick session is the one
+  user of the selection diversion of `RegionEditToolBase` (`set_selection_diverted`,
+  `take_diverted_selection`, `take_selection_refusal`) and of `CleaningTool::draw_page_marks`.
 - Session capabilities, tool side: `CleaningTool::set_session_capabilities`
   (`ms_models::SessionCapabilities`, defaulted no-op) is pushed every frame BEFORE `canvas.draw`.
-  Two tools react, both off in a single-image session: without `series_watermark_library` the
-  watermark tool never runs or offers «По главе» and hides the library panel
-  (`effective_watermark_mode`, `start_chapter_request` refuses; the chapter mode would key the
-  GLOBAL library by the scratch root); without `alt_versions` the stamp tool forces `CurrentImage`
+  The stamp tool reacts: without `alt_versions` (a single-image session) it forces `CurrentImage`
   and hides its mode row (`stamp_mode_for_session`). A persisted mode is rewritten only by a real
   pick.
 - An on-canvas tool never publishes `cleaning.editor_window` (it also switches off the
@@ -146,8 +144,7 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
   at least one pixel because the kernel never writes its border); polygon / lasso rasterization
   (`ms_tools::fill_polygon_spans`, shared with the PS editor; a tool that also tests "inside the
   selection" must use the same even-odd rule or the answers disagree at the edges).
-- **No selection- or page-sized single texture.** A selection, a visible page part, a mark preview
-  or an SDXL latent preview can exceed the backend's `max_texture_side` (egui_glow asserts it), so
+- **No selection- or page-sized single texture.** A selection, a visible page part or an SDXL latent preview can exceed the backend's `max_texture_side` (egui_glow asserts it), so
   each is a `tiled_layer::TiledLayer` / `TintedMaskLayer` (tile side `EDIT_TILE_SIDE`, capped by
   the backend), uploaded with an unlimited budget; an edit marks only its tiles dirty
   (`mark_dirty` + sync) or patches resident tiles (`patch`). A tiling error follows the owner's
@@ -156,11 +153,7 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
   box a brush segment can touch (dirty marking, the Zamazka patch) is the `ms_tools` owner
   (`LineSegmentPx::footprint` / `brush_segment_footprint`), never a local copy. Direct `load_texture`
   stays only where the size is proven small: the stamp cursor (brush patch, radius at most the
-  `MaskBrush` maximum) and the watermark library window (`thumbnail`, at most 128 px).
-- Watermark tool, library and intake contracts: `watermark_removal/MODULE_README.md` and the
-  headers of `watermark_library.rs`, `watermark_entry.rs`, `watermark_library_window.rs`. Honest
-  reporting is a contract (`dev-docs/watermark_chapter_decomposition_plan.md`, corrections), and a
-  stored FOOTPRINT is the mark's own extent plus a safety border (`../MODULE_README.md`).
+  `MaskBrush` maximum).
 
 ## Editing map
 - A new cleaning tool: implement `CleaningTool`, then the four registration steps above.
@@ -177,8 +170,8 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
   track the tool's own reason every frame.
 - Mask editor controls, sample-mask handling, worker-run lifecycle: `RegionMaskInpaintToolBase`
   in `base.rs`.
-- Mask generation (a source, its parameters or availability rule, the watermark model catalog,
-  the streaming progress, the detection call, the source picker): `mask_generation.rs`; edit a host
+- Mask generation (a source, its parameters or availability rule, the detection call, the source
+  picker): `mask_generation.rs`; edit a host
   only for where the answer is written (`base.rs` or `region_edit_v2/host.rs`) or for a block
   reason of that host's own.
 - Direct paint: `zamazka.rs`; alt-version or current-page stamping: `stamp.rs`.
@@ -190,8 +183,10 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
 - How request PNGs are encoded: `ms_tools::png_wire` (bytes) or `region_png.rs` (error texts).
   The two-image blob, the plain call / unload, the strict result decode or the wording of a failed
   call: `backend_call.rs`.
-- The watermark tool, its chapter mode, the library, its screen and the reference intake:
-  `watermark_removal/MODULE_README.md` (editing map); the maths behind them `../watermark_chapter/`.
+- The watermark template list, rename, delete, previews, store jobs, the pick session, the
+  build / extension jobs, the result view and the canvas marks: `watermark_templates/` (read its
+  `MODULE_README.md`); template maths, pick rules, search, previews and the on-disk format:
+  `ms-watermark`.
 - The on-canvas region frame: `region_edit_v2/` (read its `MODULE_README.md` first); what a
   hosted tool DOES with it: `region_edit_v2/host.rs` / `host_panels.rs`; where its main panel sits:
   `cleaning_default_dock_layout` in `../tab.rs`. Which engines the «ИИ-редактор области» offers:

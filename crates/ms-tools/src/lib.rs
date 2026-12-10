@@ -23,10 +23,9 @@ FILE HEADER (crates/ms-tools/src/lib.rs)
     solve; a second implementation anywhere is a defect.
   - `overlay_pixel_for_final_color`: solves the DENSE overlay pixel that reproduces a desired
     final colour over a known, opaque backdrop at an alpha of at least the given coverage.
-  - `png_wire`: the ONE codec of the region/mask PNGs exchanged over the AI backend wire
-    (`encode_rgba_png`, unmultiplied RGBA8; `encode_mask_png_l8`; `decode_png_luma8` for
-    returned masks) with the typed, text-free `PngWireError` / `PngDecodeError`. Callers map the
-    errors onto their own localized messages.
+  - `png_wire`: the ONE encoder of the region/mask PNGs sent over the AI backend wire
+    (`encode_rgba_png`, unmultiplied RGBA8; `encode_mask_png_l8`) with the typed, text-free
+    `PngWireError`. Callers map the errors onto their own localized messages.
   - `patch`: the host-neutral core of the «Заплатка» (patch) tool — selection, gesture, ROI
     geometry, the membrane solve and the outline painting, driven by a host through `PatchHost`.
     The core stops at `(page, rect, rgb, coverage)`; storage is the host's decision.

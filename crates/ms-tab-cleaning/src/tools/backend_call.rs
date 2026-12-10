@@ -27,15 +27,13 @@ Error texts are existing `cleaning.inpaint.*` keys and the shared offline messag
 never words a call failure of its own. The mapping keeps the backend's message verbatim, maps an
 aborted request to `cleaning.inpaint.request_aborted_error` and an unreachable backend to the
 shared offline message; it is re-exported as `map_call_error` by
-`ai_editor/engines/shared/stream_progress.rs` and as `map_watermark_call_error` by
-`mask_generation.rs`. `unload_backend_call` reads the `unloaded` flag (missing = `false`);
+`ai_editor/engines/shared/stream_progress.rs`. `unload_backend_call` reads the `unloaded` flag (missing = `false`);
 `decode_region_answer_png` refuses an empty, corrupt or other-size PNG and never rescales.
 
 Transport shapes of the cleaning tools (all through `ms_backend_ipc::shared_client()`): a method
 that answers once uses `call` (this file: the `mask_inpaint` engines' runs, the two
 `inpaint.lama_*` methods, every query / unload); a method that streams progress or preview frames
-uses `call_streaming` with a progress callback (`inpaint.sdxl`, `inpaint.flux_fill`, the
-`watermark.*` runs, the streaming detector of mask generation); a method that must also be
+uses `call_streaming` with a progress callback (`inpaint.sdxl`, `inpaint.flux_fill`); a method that must also be
 STOPPABLE backend-side uses `begin_call` + `wait_streaming` (the large-model engines through the
 shared `stream_call`: FLUX.2 klein and the reference-edit models; `call_streaming` never exposes
 the request id `Client::cancel` needs). Streaming callers use only this file's mapping.

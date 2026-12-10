@@ -50,7 +50,7 @@ pub use ms_tab_ps_editor as ps_editor;
 pub use ms_tab_page_manager as page_manager;
 // The «Клининг» tab is the standalone `ms-tab-cleaning` crate — the largest tab
 // of the project and the whole of it (tab state, the complete tool set with every AI
-// editor engine, the autoclean driver and the chapter watermark engine). The re-export
+// editor engine and the autoclean driver). The re-export
 // gives root-package code the `crate::tabs::cleaning::…` path. It sits above typing and
 // translation in the library stack.
 pub use ms_tab_cleaning as cleaning;

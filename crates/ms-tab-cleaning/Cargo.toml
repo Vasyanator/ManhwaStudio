@@ -5,9 +5,8 @@ edition = "2024"
 
 # The «Клининг» (cleaning) tab extracted whole from `src/tabs/cleaning/`: the tab state and
 # its canvas hooks, the complete tool set (mask brush, patch, region edit v2, the AI editor
-# engines Flux.2 / AOT / LaMa / SDXL, the cloud API editor, Flux-Fill inpainting, mask generation, watermark
-# removal and its library), the batch autoclean driver and the GUI-free chapter-level
-# watermark decomposition engine.
+# engines Flux.2 / AOT / LaMa / SDXL, the cloud API editor, Flux-Fill inpainting, mask generation)
+# and the batch autoclean driver.
 #
 # Re-exported by the binary from `src/tabs/mod.rs` as `crate::tabs::cleaning`, so every
 # existing `crate::tabs::cleaning::…` call site keeps its path.
@@ -30,8 +29,8 @@ edition = "2024"
 test-support = []
 
 [dependencies]
-# Framed IPC with the Python AI backend: every inpainting / mask / watermark request goes
-# through `shared_client()`.
+# Framed IPC with the Python AI backend: every inpainting / mask request goes through
+# `shared_client()`.
 ms-backend-ipc = { path = "../ms-backend-ipc" }
 # The canvas the tab draws pages and clean overlays into; it implements `CanvasHooks`.
 ms-canvas = { path = "../ms-canvas" }
@@ -67,6 +66,10 @@ ms-ai-api = { path = "../ms-ai-api" }
 ms-model-store = { path = "../ms-model-store" }
 # Every background worker this tab spawns goes through the project thread wrapper.
 ms-thread = { path = "../ms-thread" }
+# The watermark template engine and store behind «Водяные знаки» (`tools/watermark_templates/`):
+# the template library on disk, its summaries and previews. A GUI-free level-1 leaf (over
+# `ms-atomic-file` and `ms-raster`), so the edge adds no layering constraint.
+ms-watermark = { path = "../ms-watermark" }
 # The reusable mask brush, polygon rasterizer, the shared red-black SOR kernel, the dense
 # overlay-pixel solve, the backend-wire PNG encoders (`png_wire`) and the host-neutral patch
 # core this tab implements `PatchHost` against.
@@ -78,9 +81,6 @@ ms-raster = { path = "../ms-raster" }
 # re-derivation the region-edit host runs on a worker, the «Постобработка» section body). It
 # sits on the `ms-studio-tab` line, below this crate.
 ms-region-postprocess = { path = "../ms-region-postprocess" }
-# The detector mask contract (`mask::binary_alpha_from_gray`: 0/255 normalization and the
-# `MAX_MASK_PIXELS` guard) applied to the L8 mask PNGs the backend returns. A level-1 leaf.
-ms-text-detect = { path = "../ms-text-detect" }
 # Every reusable widget the panels put on screen, the dockable-panel subsystem and
 # `input_util`.
 ms-widgets = { path = "../ms-widgets" }
@@ -97,7 +97,7 @@ ms-theme = { path = "../ms-theme" }
 # The whole tab draws.
 egui.workspace = true
 eframe.workspace = true
-# Timestamps in the watermark library's persisted metadata.
+# Local-time display of the prompt library's saved timestamps.
 chrono.workspace = true
 # Page, mask and preview rasters.
 image.workspace = true
@@ -112,15 +112,12 @@ texture-synthesis.workspace = true
 thiserror.workspace = true
 # Monotonic time that also works in a web build (progress and debounce timers).
 web-time.workspace = true
-# The watermark library's on-disk bundle format.
-zip.workspace = true
-# Non-blocking file dialogs behind the FLUX.2 model paths, the prompt-cache import/export and
-# the watermark library's import/export controls. Compiled on every target: a platform
-# without a dialog answers with a typed error.
+# Non-blocking file dialogs behind the FLUX.2 model paths and the prompt-cache import/export,
+# and `shell_open` for the licence links. Compiled on every target: a platform without a
+# dialog answers with a typed error.
 ms-platform = { path = "../ms-platform" }
-# The one atomic-write owner: the watermark library's files and every hosted engine's settings
-# file are replaced through it (`write_atomic_with`), and the library's directory publishes
-# fsync with its `sync_directory`. A level-0 leaf (std + thiserror).
+# The one atomic-write owner: every hosted engine's settings file is replaced through it
+# (`write_atomic_with`). A level-0 leaf (std + thiserror).
 ms-atomic-file = { path = "../ms-atomic-file" }
 
 # The Stable-Diffusion.cpp runtime of the FLUX klein region editors (`tools/ai_editor/engines/

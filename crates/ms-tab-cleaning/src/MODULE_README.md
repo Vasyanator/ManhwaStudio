@@ -13,8 +13,7 @@ This directory is the crate root of `ms-tab-cleaning`, re-exported by the binary
 dilation), `ms-ai-api` (the cloud image-edit layer of «ИИ редактирование (API)») and
 `ms-tab-translation` (the text detector and the MT service), `ms-local-ai` (backend health), and below only `studio.rs`, which calls
 `CleaningTabState::draw`. It must never name `studio` or `launcher`. There is NO dependency on
-`ms-tab-typing`. Atomic file writes (the watermark library, the hosted engines' settings
-files) go through the level-0 owner `ms-atomic-file`, never a private temp + rename copy.
+`ms-tab-typing`. Atomic file writes (the hosted engines' settings files) go through the level-0 owner `ms-atomic-file`, never a private temp + rename copy.
 
 ## Architecture
 `CleaningTabState` owns a dedicated `CanvasView`, the active `CleaningTool`, cleaning UI state,
@@ -34,8 +33,8 @@ cache with memory snapshots and eviction; the underlying mask data stays in `Tex
 disk. Every image this crate shows that may exceed one GPU texture is tiled by the one owner,
 `ms_widgets::tiled_image` (tile side capped at the backend's `max_texture_side`): the text-mask
 overlay (`tab.rs`) and the brush tools' scratch-stroke preview (`tools/base.rs`) each hold a
-`TiledImage`, and every other tool image (region-editor image and masks, stamp scratch, watermark
-previews, SDXL latent preview, `region_edit_v2` frame layers) goes through
+`TiledImage`, and every other tool image (region-editor image and masks, stamp scratch, SDXL latent
+preview, `region_edit_v2` frame layers) goes through
 `tools/tiled_layer.rs` over it; no private tile loop.
 
 Quick text cleanup builds per-page jobs from source pages plus text masks, runs page processing in
@@ -57,8 +56,9 @@ quick-clean parameters, its two run buttons and its progress), «Редакто�
 (`cleaning.area_editor`: `CleaningTool::draw_main_panel`, the MAIN interface of a tool that edits a
 region on the canvas — for «ИИ-редактор области» that is the SELECTED engine's own parameter panel
 plus the run/apply/cancel row and the frame's status line) and «Библиотека знаков»
-(`cleaning.watermark_library`: `CleaningTool::draw_library_panel`, a SECOND tool-owned panel — for
-the watermark tool that is the management screen of its on-disk library). Its default arrangement
+(`cleaning.watermark_library`: `CleaningTool::draw_library_panel`, a SECOND tool-owned panel,
+asked for by «Водяные знаки» (`tools/watermark_templates/`) while it is active; the id is a
+persisted layout key). Its default arrangement
 is `cleaning_default_dock_layout` — seven panels,
 handed to the dock both through `StudioTab::default_dock_layout` (restored by the studio's `restore_panel_dock`) and by `ensure_default_layout`. A tab body cannot mutate the tab: the
 dock runs inside `CanvasView::draw`, so a body only raises a flag on `CleaningDockOut` and
@@ -120,24 +120,6 @@ the tab's tool button (`AiButton`, badge from `cleaning_tool_marker`), its width
   `CleaningTabState::request_orphan_clean_rescan`, which the studio reaches through
   `StudioTab::on_committed_tree_changed` after a successful «Сохранить проект». Message selection is the pure, unit-tested
   `select_clean_status_messages`. Dismissals are session-only and never persisted.
-- `watermark_chapter/`: GUI-free chapter-level watermark decomposition engine (its own
-  `MODULE_README.md` maps the stages onto files) — the exact,
-  AI-free counterpart of the neural watermark path. A semi-transparent mark composites as
-  `I = c + s*B` (`c = alpha*W`, `s = 1 - alpha`), constant across every occurrence of one mark, so
-  observing it over different backgrounds determines `c`/`s` and removal is the division
-  `B = (I - c)/s`. Stages, all per `WatermarkKind` (a chapter may carry several distinct marks,
-  and two of them may share their artwork pixel for pixel): `validate_calibration_sample` (ring
-  flatness -> calibration target vs template-only) -> `estimate_model` (least squares over
-  separated flat samples; Theil-Sen against per-pixel background estimates; otherwise the graded
-  deposit-exact fit) -> `discover_anchors` (the anchor SET, coarse pyramid scan then full-res
-  refinement) -> `find_occurrences` / `scan_page` / `scan_chapter` (anchor-band NCC, then the
-  per-pixel-background gain test) -> `remove_occurrence` / `remove_occurrences_on_page`.
-  `refit_with_refined_backgrounds` is the estimated-background refinement loop, with a fixed,
-  named iteration count. `trimmed_footprint_from_model` / `trimmed_footprint_from_template`
-  MEASURE where the mark actually ends inside a footprint (see the footprint contract below). Design and the measurements it rests on:
-  `dev-docs/watermark_chapter_decomposition_plan.md`. Consumed by the «По главе (точное
-  вычитание)» mode of `tools/watermark_removal/`; `lib.rs` keeps an `allow(dead_code)` for the
-  refinement surface the tool deliberately does not use (see the comment there).
 - `tools/`: cleaning tool trait — including the five additive, defaulted methods a tool that owns
   more than «Выбранный инструмент» uses (`set_panel_rects`, fed from `panel_rects` after
   `canvas.draw`; and two visibility/body PAIRS — `wants_main_panel` / `draw_main_panel` for
@@ -148,9 +130,10 @@ the tab's tool button (`AiButton`, badge from `cleaning_tool_marker`), its width
   consumers `tools/ai_editor/` (a `HostSpec` plus the local AI engine catalog, FLUX.2 klein first)
   and `tools/ai_api_editor/` (one cloud engine over `ms_ai_api::image_edit`), local fill tools, stamp tool, the on-canvas patch tool
   (`tools/patch/`, gradient-domain seamless cloning), the AI-backed
-  inpaint tool FLUX.1 Fill (`tools/flux_fill.rs`; AOT is an `ai_editor` engine), and the watermark tool that hosts the chapter-decomposition UI plus its on-disk
-  watermark library, the library management panel and the reference-crop intake that builds an
-  entry from the mark supplied on two known uniform backgrounds. See `tools/MODULE_README.md`.
+  inpaint tool FLUX.1 Fill (`tools/flux_fill.rs`; AOT is an `ai_editor` engine) and the watermark
+  template tool «Водяные знаки» (`tools/watermark_templates/`, over `ms-watermark`: library, pick
+  session, build / extension, canvas marks; no removal). See
+  `tools/MODULE_README.md`.
 - `studio_tab.rs`: `impl ms_studio_tab::StudioTab for CleaningTabState` — the studio root's
   order-free per-tab hooks: the input declarations (`input::declarations`) and contexts (the
   canvas's plus the active tool's), the dock builder, GPU eviction (canvas clean overlay, then
@@ -184,89 +167,6 @@ the tab's tool button (`AiButton`, badge from `cleaning_tool_marker`), its width
   shared state.
 - Shared model locks must be short-lived and released before image processing or file I/O.
 - Text-mask overlays are display state only until quick-clean applies explicit overlay patches.
-- Watermark decomposition never emits a model it cannot justify, and `ModelConditioning` is a
-  GRADED verdict rather than a binary one. With all calibration samples on one exactly known
-  background level the deposit `D = B - I` is still measured exactly, so a model IS produced and
-  removal at that level is exact; only the alpha scale is an assumption, and the verdict carries
-  the levels, their spread and an `AlphaUncertainty` (percent plus the LSB cost, including on dark
-  backgrounds) together with the sample that would collapse it. `estimate_model` refuses — no
-  model, and `WatermarkKind::refit` drops any previous one — only when not even the deposit was
-  measured. That invariant has exactly ONE named exception, and it is a downgrade rather than a
-  loophole: a background level the USER asserts (`SampleBackground::Manual`, for an occurrence
-  whose ring the engine refused to call flat) feeds the fit exactly like a measured one, and the
-  model pays for it in typed provenance — `AlphaSource::ManualBackgrounds`, its uncertainty
-  floored at the no-information figure, and the count in `ModelProvenance::manual_backgrounds`.
-  Nothing built on such a model may say the imprint was measured. The automatic flatness test is
-  NOT weakened by it: an assertion is only ever consulted where the measurement refused, and it
-  is stated, never derived. Identity stays measurement-only — `MarkSignature::from_flat_sample`
-  ignores an asserted level, because one wrong claim must not be able to redirect auto-match
-  onto the wrong entry — and `refit_with_refined_backgrounds` leaves an asserted level alone for
-  the same reason it leaves a measured one alone: overwriting it would replace the user's
-  instruction with a guess.
-  The ring a level is measured from is CLIPPED to the page, and a truncated ring is a valid
-  measurement rather than a refusal: `validate_calibration_sample` admits a sample on a PIXEL
-  COUNT (`SampleParams::min_ring_pixels`), never on a per-side margin, so a mark stamped flush
-  against the image border — which is where real marks sit — is measured from the sides that
-  exist. Three things hold it honest. The flatness thresholds are NOT relaxed to pay for it: a
-  ring with real structure is still `TemplateOnly` whatever its coverage, which is what keeps a
-  one-sided ring from averaging one end of a gradient into a level the mark never sat on.
-  The coverage travels with the measurement (`RingCoverage` on the verdict and on
-  `SampleBackground::Flat`) and is counted out of a fit in `ModelProvenance::partial_rings`, so
-  no report can call such a measurement complete. And NO numeric penalty is attached to it: the
-  alpha uncertainty is calibrated on `FIT_NOISE_LSB`, documented as a per-occurrence
-  rasterization bias that does not average down with sample count, and nothing in `dev-docs/`
-  measures how a ring's pixel count moves it — inventing a figure would be exactly the
-  fabricated number the plan's "honest reporting" section forbids. A partial ring is therefore
-  REPORTED, not priced. It is also categorically NOT the `Manual` case: the level was measured.
-  Its `c`/`s` are per pixel PER CHANNEL: per channel is mandatory for `c`, while alpha
-  measured channel-neutral on both chapters and the graded fit deliberately ties the channels
-  together. Removal is licensed only for occurrences the gain test verified: a correlation-only
-  accept is refused, because subtracting a mark that is not there injects an inverse mark. The
-  gain test's background estimate is a box blur of the provisional removal WEIGHTED BY `s`: an
-  unweighted blur folds the injected inverse mark back into the estimate, so a false candidate
-  would pass exactly when it must fail. Removal stays `f32` end to end and is clamped and rounded
-  exactly once, at the write to the output byte.
-- A mark's FOOTPRINT is the rectangle the mark actually deposits in plus
-  `FOOTPRINT_TRIM_SAFETY_PX` of background — never the loose box a detector handed over. Outside
-  the deposit the model is `c = 0`, `s = 1`: fully transparent, no information and no removable
-  signal, yet every such pixel is stored twice in the planes AND demanded of every future
-  reference crop, which is how a 319x236 footprint around a 127x34 mark made a 224x170 drag
-  unusable and made the mark read as flush against an 800 px page's right edge.
-  `trimmed_footprint_from_model` and `trimmed_footprint_from_template` measure the real extent:
-  from `c`/`s` where the entry has a model, otherwise from the template against the mean of its
-  own `RING_WIDTH_PX` inner frame. `mark_extent_from_template` is that same template measurement
-  WITHOUT the safety border, and the two must not drift apart: the raw box is what says a crop
-  CUT the mark (it reaches the crop's own border), while the grown one reaches that border for a
-  mark merely near it and says nothing. Both err LARGE by construction — the thresholds sit at the
-  8-bit quantization floor (`1/255` of alpha, one LSB of deviation), so a template whose padding
-  is page content rather than flat background yields no trim at all instead of a cut mark. A
-  footprint with NO mark in it is `WatermarkError::FlatTemplate`, never a zero-sized rect.
-  The safety border is wider than `RING_WIDTH_PX`, which is what makes a second trim a no-op
-  rather than a slow erosion, and wider than `MAX_SUBPIXEL_SHIFT`. It is also the slack a
-  reference intake registers within: the extent and the gradient alignment are two independent
-  measurements of where one mark is, and on the measured reference pair they disagree by 3 px
-  because the mark is a glyph with a soft glow — the glyph is what deviates against white, the
-  glow is what deviates against black, so the 1-LSB extent measures a different part of the same
-  mark on each background, and the GRADIENT is the one that is right. Whoever MOVES a footprint owes
-  the anchors: an anchor is the page COLUMN of the footprint's left edge, so a trim shifts every
-  anchor by exactly the horizontal offset and by nothing else (the anchor set is columns only),
-  and an occurrence then lands at the same absolute page pixels as before the trim. There is
-  exactly ONE rule about who may derive a footprint, and it is about EVIDENCE, not about which
-  screen a crop came from: material with no stored geometry behind it takes the footprint its own
-  marks measure, material with stored geometry keeps it — and may re-derive it only through the
-  measured trim above, which owes the anchors. A rectangle a user dragged, or a detector boxed, is
-  a CEILING on that measurement and never its shape. `tools/watermark_entry.rs` is where both ends
-  of that rule live.
-- Watermark KIND identity is `MarkSignature` (deposit chroma plus opacity gain), never the
-  template's shape: a colour mark and its greyscale twin can be pixel-identical in shape and
-  still need different `c`/`s`. A catalog must resolve a new sample with `find_matching_kind`,
-  and the same rule governs matching an open chapter against the on-disk library — with the
-  footprint required to agree on top of it, because `c`/`s` are per pixel.
-- A mark's anchor is a SET of columns discovered from the data (`discover_anchors` ->
-  `MarkTemplate::set_anchors`), not the one column the picked sample sat at, and anything that
-  keys or persists a model must include `MarkTemplate::anchor_key`. The accept rule additionally
-  requires the occurrence to sit within `ANCHOR_TOLERANCE_PX` of an anchor and to reach
-  `FALSE_ACCEPT_GAIN_FLOOR`; no `DetectionParams` value can widen past either.
 - The «Клин» status area's message 1 mirrors the overlay LOADER: the current page's
   `PageCleanEntry` resolved in the loader's scope (`clean_status::LOADER_SCOPE`,
   `StagedOverCommitted`) is a `SizeMismatch`; it never restates the binding rule itself, and the
@@ -319,9 +219,8 @@ the tab's tool button (`AiButton`, badge from `cleaning_tool_marker`), its width
   mid-canvas-frame. Those are raised as flags on `CleaningDockOut` and run by `apply_dock_out`
   after the canvas draw returns, in the order the surfaces they came from ran them. The worker/job
   code itself never moves into a body. The same rule applies one level down, INSIDE a tool: the
-  «Библиотека знаков» body may mutate the library panel's own state, but anything reaching the
-  chapter catalog, the canvas or a worker leaves as a `LibraryPanelRequest` that the tool's
-  `draw_overlay_ui` runs later in the same frame.
+  «Библиотека знаков» body may mutate the tool's own state, but anything reaching the canvas or a
+  worker leaves as a request the tool's `draw_overlay_ui` runs later in the same frame.
 - Anything a tab body READS is polled BEFORE `canvas.draw`, not after it: `CleaningHooks` snapshots
   the active tool index when it is built, so `ensure_active_tool_available` runs at the top of
   `CleaningTabState::draw`. Polling after the draw showed the previous frame's answer for one
@@ -341,8 +240,8 @@ the tab's tool button (`AiButton`, badge from `cleaning_tool_marker`), its width
   the next open. Its only affordance is the «Быстрый клин найденного текста» button in «Клин»,
   which is drawn `selected` while the tab is open: the `egui::Window` it replaced had a title-bar
   ✕, and a dock tab has no close affordance by design (a tab is only ever MOVED). The same rule
-  governs «Библиотека знаков», whose one source of truth lives in the TOOL: its two «Библиотека
-  знаков…» buttons toggle it and are drawn `selected` while it is open.
+  governs «Библиотека знаков», whose one source of truth lives in the TOOL
+  (`CleaningTool::wants_library_panel`).
 - Single-image session (a hidden scratch chapter): the crate never asks the project for its
   session kind; the root pushes `ms_models::SessionCapabilities` once
   (`CleaningTabState::set_session_capabilities`). Without `clean_scan` the tab skips the
@@ -420,25 +319,15 @@ tab draws; `CleaningDrawParams::{input, input_registry}` carry the frame and the
   worker/job coordination, mask resize, and detector-box source->page scaling
   (`scale_blocks_source_to_page`) in `tab.rs`. The engine core must stay GUI-free; only the
   `autoclean_page` boundary and `paint_patch_from_mask` may touch egui.
-- To change watermark decomposition — sample validation, the `c`/`s` fit, the conditioning
-  verdict and its alpha uncertainty, mark identity, anchor discovery, detection thresholds or the
-  removal/residual maths — edit `watermark_chapter/` (stage -> file map in its
-  `MODULE_README.md`). Its named constants carry their own
-  rationale; change one only against the measurements in
-  `dev-docs/watermark_chapter_decomposition_plan.md`, and note that the two chapters measured
-  there disagree on several of them, so a constant is source-evidence, not a universal. The engine
-  must stay GUI-free: the mark catalog, the region editor, the jobs, `CanvasView` patches, i18n
-  and the watermark library belong to `tools/watermark_removal/`,
-  `tools/watermark_library.rs`, `tools/watermark_entry.rs` and
-  `tools/watermark_library_window.rs`. In particular, whether a set of samples separates the
-  model is answered by `estimate_model`'s own verdict; no caller may re-derive it from a copied
-  threshold.
 - To change what the «Клин» status area reports, when it rescans, or how a message looks, edit
   `clean_status.rs`; the classification of a clean file itself belongs to `ms_models::clean_assign`.
 - To change a binding default, add an action or a context, edit `input.rs` (ids are persisted
   user bindings and must never be renamed); how a claimed canvas drag reaches the tool is
   `canvas_input.rs`; GPU eviction or any other studio-root hook is `studio_tab.rs`.
 - To change brush, stamp, inpaint, or fill behavior, edit the relevant file under `tools/`.
+- To change the watermark template session (picks, build / extension, result, save, the marks it
+  paints on pages), edit `tools/watermark_templates/` (its `MODULE_README.md` maps the files); the
+  per-page paint hook it uses is `draw_active_tool_page_marks` in `tab.rs`.
 - To change text-mask loading or tiled mask drawing, start in `tab.rs` (the stored-file reader is
   `text_mask_storage.rs`) and check `TextMaskModel` contracts in `crates/ms-models/src/`.
 - Tile size, upload and paint rules of the text-mask overlay, the scratch preview and every tool

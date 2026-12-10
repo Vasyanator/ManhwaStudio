@@ -23,8 +23,7 @@ A dialog opened with `ms_platform::file_dialog::pick_blocking` blocks until the 
 it, and reading or writing a graph is filesystem work; neither may run on the GUI thread
 (`CLAUDE.md` §5). Both therefore live in
 `spawn_graph_save` / `spawn_graph_load` / `spawn_node_path_pick`, which return a
-`Receiver<FileTaskEvent>` that `poll_file_task` drains once per frame — the same
-dialog-off-thread shape used by the cleaning tab's watermark library window. At most one such
+`Receiver<FileTaskEvent>` that `poll_file_task` drains once per frame. At most one such
 task exists at a time (`file_task_rx`), so a second click while a dialog is open is dropped
 rather than stacking two dialogs.
 

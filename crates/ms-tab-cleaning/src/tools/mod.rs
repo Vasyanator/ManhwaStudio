@@ -6,7 +6,7 @@ FILE HEADER (tabs/cleaning/tools/mod.rs)
   - Конкретные инструменты вкладки cleaning:
     `ZamazkaTool`, `StampTool`, `PatchTool`, `GradientFillTool`,
     `TextureSynthesisInpaintTool`,
-    `FluxFillInpaintTool`, `WatermarkRemovalTool`, `ai_editor_tool()` (a
+    `FluxFillInpaintTool`, `ai_editor_tool()` (a
     `region_edit_v2::host::RegionEditHost` over the «ИИ-редактор области» spec) and
     `ai_api_editor_tool()` (the same host over the «ИИ редактирование (API)» spec).
     `PatchTool` in `patch/` is only this tab's HOST for the «Заплатка» tool: the tool itself —
@@ -15,24 +15,17 @@ FILE HEADER (tabs/cleaning/tools/mod.rs)
     region loads, the store into the clean overlay). See `patch/MODULE_README.md`.
 - Внутренние модули без экспорта:
   - `mask_generation` — the host-neutral core of «Сгенерировать маску»: the backend source
-    catalog, its availability rules, the detection worker and the watermark plumbing. Shared
-    by `base.rs` (the detached mask-inpaint editors), `region_edit_v2::host` (the hosted
-    tools' mask stack) and `watermark_removal`.
+    catalog, its availability rules and the detection worker. Shared by `base.rs` (the
+    detached mask-inpaint editors) and `region_edit_v2::host` (the hosted tools' mask stack).
   - `tiled_layer` — the GPU side of every image a tool shows that may exceed one texture
     (`TiledLayer`, `TintedMaskLayer` over `ms_widgets::tiled_image`) and the one mask tint
-    rule; used by `base.rs`, `stamp.rs`, `watermark_removal`, `ai_editor` (SDXL preview) and
+    rule; used by `base.rs`, `stamp.rs`, `ai_editor` (SDXL preview) and
     `region_edit_v2::layers`.
   - `region_png` — the localized face of `ms_tools::png_wire`: the one encoder of the region
     and mask PNGs the Flux-Fill tool and the AI-editor engines send to the backend.
   - `backend_call` — the one owner of the plain backend call: the `image ++ mask` request
     blob, the blocking call and unload, the strict decode of a region answer PNG and the
     `CallError` -> message mapping (also used by the streaming callers).
-  - `watermark_library` — библиотека измеренных знаков на диске; используется
-    режимом «По главе» из `watermark_removal/`.
-  - `watermark_entry` — мост между движком разложения и библиотекой: приём
-    эталонных кадров, отображение вердиктов и подбор записей по подписи знака.
-  - `watermark_library_window` — окно управления библиотекой, открываемое из
-    инструмента.
   - `region_edit_v2` — the on-canvas region-editing framework (`RegionFrame`, its mask
     layers and its geometry) and the generic host tool over it (`RegionEditHost`, `HostSpec`,
     the `AiEngine` trait). See its own `MODULE_README.md`.
@@ -42,6 +35,9 @@ FILE HEADER (tabs/cleaning/tools/mod.rs)
     `ai_editor::engines::sdxl` reads for the 4-channel prefill picker.
   - `ai_api_editor` — the «ИИ редактирование (API)» `HostSpec` and its single cloud engine
     over `ms_ai_api::image_edit` (hosted image-edit models; no backend, no Torch).
+  - `watermark_templates` — the «Водяные знаки» tool (`WatermarkTemplatesTool`, exported): the
+    watermark template library over `ms_watermark::TemplateStore`, shown in the «Библиотека
+    знаков» dock panel.
 */
 mod base;
 
@@ -74,15 +70,6 @@ pub use stamp::StampTool;
 mod patch;
 pub use patch::PatchTool;
 
-mod watermark_library;
-
-mod watermark_entry;
-
-mod watermark_library_window;
-
-mod watermark_removal;
-pub use watermark_removal::WatermarkRemovalTool;
-
 mod region_edit_v2;
 
 mod ai_editor;
@@ -90,5 +77,8 @@ pub(crate) use ai_editor::tool as ai_editor_tool;
 
 mod ai_api_editor;
 pub(crate) use ai_api_editor::tool as ai_api_editor_tool;
+
+mod watermark_templates;
+pub use watermark_templates::WatermarkTemplatesTool;
 #[cfg(any(test, feature = "test-support"))]
 pub use region_edit_v2::engine_settings_file::suppress_settings_files_for_tests as suppress_settings_persistence_for_tests;

@@ -43,6 +43,8 @@ FILE HEADER (tabs/cleaning/tab.rs)
     (правки оверлея, запуск фоновых job-ов, смена инструмента), они не делают сами — идут внутри
     `canvas.draw` — а выставляют флаги `CleaningDockOut`, которые `apply_dock_out` применяет уже
     после `canvas.draw` в том же порядке, в каком это делали снесённые плавающие поверхности.
+  - `draw_canvas_overlay_on_page` (in `CleaningHooks`): forwards each drawn page to the active
+    tool's `CleaningTool::draw_page_marks` (`draw_active_tool_page_marks`); no other tool paints there.
   - `active_cursor_occluder`: вычисляет scene-область активного курсора кисти для скрытия on_top/aside пузырей.
   - `start_text_mask_load_job_if_needed/poll_text_mask_load_job`: фоновые загрузка и применение масок.
   - `poll_background_jobs`: the `StudioTab::poll_background` body — the text-mask load and quick
@@ -72,7 +74,7 @@ use super::text_mask_storage::read_stored_text_mask;
 use super::tools::{
     ai_api_editor_tool, ai_editor_tool, CleaningCursorOccluder, CleaningTool,
     FluxFillInpaintTool, GradientFillTool, PatchTool, StampTool,
-    StrokePoint, TextureSynthesisInpaintTool, WatermarkRemovalTool,
+    StrokePoint, TextureSynthesisInpaintTool, WatermarkTemplatesTool,
     ZamazkaTool,
 };
 use ms_models::page_view::{PageImageInfo, PageTexture};
@@ -128,9 +130,9 @@ const CLEANING_QUICK_CLEAN_TAB: TabId = TabId::new("cleaning.quick_clean");
 /// for it through `CleaningTool::wants_main_panel`.
 const CLEANING_AREA_EDITOR_TAB: TabId = TabId::new("cleaning.area_editor");
 /// «Библиотека знаков» — the second tool-owned panel
-/// (`CleaningTool::draw_library_panel`): the watermark library's management screen.
-/// Shown only while the active tool asks for it through
-/// `CleaningTool::wants_library_panel`.
+/// (`CleaningTool::draw_library_panel`). Shown only while the active tool asks for it
+/// through `CleaningTool::wants_library_panel` (the «Водяные знаки» tool, while active). The
+/// id is a persisted layout key (users' saved layouts keep the slot).
 const CLEANING_WATERMARK_LIBRARY_TAB: TabId = TabId::new("cleaning.watermark_library");
 
 /// Runtime marker painted on the badge of every Torch-backed tool button. A
@@ -187,8 +189,8 @@ const CLEANING_QUICK_CLEAN_TAB_MIN_HEIGHT_PX: f32 = 120.0;
 const CLEANING_QUICK_CLEAN_TAB_INITIAL_HEIGHT_PX: f32 = 230.0;
 
 /// Smallest outer size, in points, the dock may shrink the «Выбранный инструмент»
-/// panel to. The per-tool UIs differ wildly (the watermark tool's is by far the
-/// largest) and the body scrolls, so the floor is a usable strip, not a fit.
+/// panel to. The per-tool UIs differ wildly and the body scrolls, so the floor is a
+/// usable strip, not a fit.
 const CLEANING_ACTIVE_TOOL_TAB_MIN_SIZE_PX: Vec2 = Vec2::new(240.0, 140.0);
 /// Outer size, in points, the «Выбранный инструмент» panel starts at: the tool
 /// window's own width, and enough height for the larger tool UIs to show their
@@ -262,8 +264,8 @@ const CLEANING_PANEL_CHROME_WIDTH_PX: f32 = 16.0;
 
 const BRUSH_TOOL_INDICES: [usize; 3] = [0, 1, 2];
 const MASK_REMOVAL_TOOL_INDICES: [usize; 2] = [3, 4];
-// Инструменты редактирования области (FLUX.1 Fill, удаление водяных знаков,
-// ИИ-редактор области, ИИ редактирование (API)) — отдельной строкой. FLUX.2 klein, AOT, Lama и SDXL Inpaint
+// Инструменты редактирования области (FLUX.1 Fill, ИИ-редактор области,
+// ИИ редактирование (API), Водяные знаки) — отдельной строкой. FLUX.2 klein, AOT, Lama и SDXL Inpaint
 // больше не являются самостоятельными инструментами: это движки ИИ-редактора области
 // (`tools/ai_editor/engines/`). Индекс, отсутствующий в этих массивах,
 // зарегистрирован, но не рисуется ни в одной группе панели инструментов.
@@ -853,9 +855,9 @@ impl Default for CleaningTabState {
             Box::<GradientFillTool>::default(),
             Box::<TextureSynthesisInpaintTool>::default(),
             Box::<FluxFillInpaintTool>::default(),
-            Box::<WatermarkRemovalTool>::default(),
             Box::new(ai_editor_tool()),
             Box::new(ai_api_editor_tool()),
+            Box::<WatermarkTemplatesTool>::default(),
         ];
         let mut state = Self {
             canvas,
@@ -959,10 +961,11 @@ impl CleaningTabState {
         self.tools.get(self.active_tool_idx).map(|tool| tool.input_contexts()).unwrap_or_default()
     }
 
-    /// Every registered tool's contexts in its current state, in registration order.
+    /// Every registered tool's contexts in its current state, in registration order, with its
+    /// `CleaningTool::takes_canvas_gesture_when_idle` answer.
     #[cfg(test)]
-    pub(crate) fn tool_input_contexts_for_tests(&self) -> Vec<Vec<ContextId>> {
-        self.tools.iter().map(|tool| tool.input_contexts()).collect()
+    pub(crate) fn tool_input_contexts_for_tests(&self) -> Vec<(bool, Vec<ContextId>)> {
+        self.tools.iter().map(|tool| (tool.takes_canvas_gesture_when_idle(), tool.input_contexts())).collect()
     }
 
     pub fn cleaning_mask_gpu_memory_snapshot(
@@ -1908,7 +1911,8 @@ fn draw_tools_tab_body(ui: &mut egui::Ui, cx: &mut CleaningDockCx<'_>) {
         &MASK_REMOVAL_TOOL_INDICES,
         &mut activate_tool_idx,
     );
-    // The area-edit tools (FLUX.1 Fill, watermark removal, the AI area editor)
+    // The area-edit tools (FLUX.1 Fill, the AI area editor, the cloud AI editor, the
+    // watermark templates)
     // deliberately carry no category label of their own — they read as a continuation
     // of the list.
     draw_tool_button_rows(ui, cx.tools, &AREA_EDIT_TOOL_INDICES, &mut activate_tool_idx);
@@ -2160,6 +2164,14 @@ struct CleaningHooks<'a> {
     dock_panel_rects: Vec<Rect>,
 }
 
+/// Lets the ACTIVE tool, and only it, paint its marks on one drawn page (the body of
+/// `CleaningHooks::draw_canvas_overlay_on_page`). An out-of-range index paints nothing.
+fn draw_active_tool_page_marks(tools: &mut [Box<dyn CleaningTool>], active_tool_idx: usize, ui: &mut egui::Ui, page_idx: usize, image_rect: Rect) {
+    if let Some(tool) = tools.get_mut(active_tool_idx) {
+        tool.draw_page_marks(ui, page_idx, image_rect);
+    }
+}
+
 impl CleaningHooks<'_> {
     fn draw_text_mask_overlay_on_page_if_enabled(
         &mut self,
@@ -2391,6 +2403,18 @@ impl CanvasHooks for CleaningHooks<'_> {
             image_rect,
             pixel_inspection_nearest,
         );
+    }
+
+    /// Forwards the per-page paint pass to the active tool's `CleaningTool::draw_page_marks`.
+    fn draw_canvas_overlay_on_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        _ctx: &egui::Context,
+        page_idx: usize,
+        image_rect: Rect,
+        _zoom: f32,
+    ) {
+        draw_active_tool_page_marks(self.tools, self.active_tool_idx, ui, page_idx, image_rect);
     }
 
     fn should_hide_on_top_bubble(
@@ -2867,15 +2891,58 @@ mod tests {
         CLEANING_AREA_EDITOR_TAB, CLEANING_CLEAN_TAB, CLEANING_PANEL_CHROME_WIDTH_PX,
         CLEANING_QUICK_CLEAN_TAB, CLEANING_TOOLS_TAB, CLEANING_WATERMARK_LIBRARY_TAB,
         CleaningTabState, MASK_REMOVAL_TOOL_INDICES, cleaning_default_dock_layout,
-        cleaning_row_width, cleaning_tab_outer_width, cursor_anchor_pos, drawn_tool_indices,
-        scale_blocks_source_to_page, scale_edge_to_i32,
+        cleaning_row_width, cleaning_tab_outer_width, cursor_anchor_pos, draw_active_tool_page_marks,
+        drawn_tool_indices, scale_blocks_source_to_page, scale_edge_to_i32,
     };
+    use crate::tools::CleaningTool;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::input::StrokeModes;
     use crate::tools::StrokePoint;
     use ms_canvas::CANVAS_RIBBON_TAB;
     use ms_widgets::panel_dock::{DockEdge, PanelAnchor, PanelId};
     use egui::{Pos2, Rect, Vec2};
     use std::collections::BTreeSet;
+
+    /// A tool stub that counts its `draw_page_marks` calls and remembers the last page.
+    struct MarkCountingTool {
+        calls: Arc<AtomicUsize>,
+        last_page: Arc<AtomicUsize>,
+    }
+
+    impl CleaningTool for MarkCountingTool {
+        fn title(&self) -> &'static str {
+            "mark-counting stub"
+        }
+
+        fn draw_page_marks(&mut self, _ui: &mut egui::Ui, page_idx: usize, _image_rect: Rect) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.last_page.store(page_idx, Ordering::Relaxed);
+        }
+    }
+
+    /// The per-page paint hook reaches the ACTIVE tool and no other; an index past the tool
+    /// list paints nothing.
+    #[test]
+    fn the_page_marks_hook_reaches_only_the_active_tool() {
+        let counters: Vec<(Arc<AtomicUsize>, Arc<AtomicUsize>)> = (0..3).map(|_| (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(usize::MAX)))).collect();
+        let mut tools: Vec<Box<dyn CleaningTool>> = counters
+            .iter()
+            .map(|(calls, last_page)| Box::new(MarkCountingTool { calls: Arc::clone(calls), last_page: Arc::clone(last_page) }) as Box<dyn CleaningTool>)
+            .collect();
+        let ctx = egui::Context::default();
+        let image_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 200.0));
+        // No painter applies this frame's font-atlas upload here.
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw_active_tool_page_marks(&mut tools, 1, ui, 4, image_rect);
+            draw_active_tool_page_marks(&mut tools, 1, ui, 5, image_rect);
+            draw_active_tool_page_marks(&mut tools, 7, ui, 6, image_rect);
+        })
+        .drop_without_applying_deltas();
+        let calls: Vec<usize> = counters.iter().map(|(calls, _)| calls.load(Ordering::Relaxed)).collect();
+        assert_eq!(calls, vec![0, 2, 0]);
+        assert_eq!(counters[1].1.load(Ordering::Relaxed), 5, "the active tool saw the last drawn page");
+    }
 
     /// A finger long-press drag gives egui no pointer (the router claims the touch), so the
     /// region tools' rubber band is drawn only when the finger point anchors the cursor; it

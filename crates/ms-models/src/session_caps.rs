@@ -9,7 +9,8 @@ with a named consumer; the session kind is mapped onto them in exactly one place
 
 Key structures:
 - `SessionCapabilities` (`Copy`): seven booleans, all `true` in a project chapter, all `false`
-  in an image set (whose scratch chapter has no title, no series folder and is deleted on exit).
+  in an image set (whose scratch chapter has no title, no lasting chapter identity and is
+  deleted on exit).
 
 Key items:
 - `SessionCapabilities::PROJECT` / `IMAGE_SET`: the two values a session can have.
@@ -36,9 +37,10 @@ pub struct SessionCapabilities {
     /// The cleaning tab's clean-folder scan (orphan and foreign-size cleans, whose messages
     /// point at the page manager) runs.
     pub clean_scan: bool,
-    /// The watermark tool's chapter mode and its library, keyed by the series folder, are
-    /// offered (`ms-tab-cleaning` watermark removal).
-    pub series_watermark_library: bool,
+    /// Watermark templates may be BUILT or EXTENDED from this chapter: stored references are
+    /// keyed by a lasting chapter identity, which the image-set scratch chapter does not have
+    /// (`ms-tab-cleaning` «Водяные знаки»).
+    pub watermark_templates: bool,
     /// Alternative page versions (`alt_vers` folders) exist: the stamp tool's alt-version mode.
     pub alt_versions: bool,
     /// The typing tab's project export (format row, re-pagination block, export button).
@@ -54,7 +56,7 @@ impl SessionCapabilities {
         title_documents: true,
         chapter_storage: true,
         clean_scan: true,
-        series_watermark_library: true,
+        watermark_templates: true,
         alt_versions: true,
         project_export: true,
         project_settings: true,
@@ -66,7 +68,7 @@ impl SessionCapabilities {
         title_documents: false,
         chapter_storage: false,
         clean_scan: false,
-        series_watermark_library: false,
+        watermark_templates: false,
         alt_versions: false,
         project_export: false,
         project_settings: false,
@@ -89,9 +91,9 @@ mod tests {
     #[test]
     fn the_default_is_the_project_session_and_an_image_set_offers_nothing() {
         assert_eq!(SessionCapabilities::default(), SessionCapabilities::PROJECT);
-        let SessionCapabilities { title_documents, chapter_storage, clean_scan, series_watermark_library, alt_versions, project_export, project_settings } = SessionCapabilities::PROJECT;
-        assert!(title_documents && chapter_storage && clean_scan && series_watermark_library && alt_versions && project_export && project_settings);
-        let SessionCapabilities { title_documents, chapter_storage, clean_scan, series_watermark_library, alt_versions, project_export, project_settings } = SessionCapabilities::IMAGE_SET;
-        assert!(!(title_documents || chapter_storage || clean_scan || series_watermark_library || alt_versions || project_export || project_settings));
+        let SessionCapabilities { title_documents, chapter_storage, clean_scan, watermark_templates, alt_versions, project_export, project_settings } = SessionCapabilities::PROJECT;
+        assert!(title_documents && chapter_storage && clean_scan && watermark_templates && alt_versions && project_export && project_settings);
+        let SessionCapabilities { title_documents, chapter_storage, clean_scan, watermark_templates, alt_versions, project_export, project_settings } = SessionCapabilities::IMAGE_SET;
+        assert!(!(title_documents || chapter_storage || clean_scan || watermark_templates || alt_versions || project_export || project_settings));
     }
 }

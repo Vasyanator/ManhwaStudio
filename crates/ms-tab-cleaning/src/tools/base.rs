@@ -7,6 +7,7 @@ FILE HEADER (cleaning/tools/base.rs)
     (`apply_input`), gestures from the tab's stroke driver (`stroke_*`, `on_page_press`), the
     tool's own surfaces' gestures from the `InputFrame` of `draw_overlay_ui`, hint texts
     (`set_input_labels`). No raw key / modifier / wheel read anywhere in this subtree.
+    Per-page canvas marks of the active tool: `draw_page_marks` (paint only, inside the canvas draw).
   - `StrokePoint`: page, screen position and the sampled `StrokeModes` of one stroke point.
   - `BrushToolBase`: переиспользуемая логика кисти (радиус через единственного владельца
     `ms_tools::MaskBrush` и общие `brush.*`, hardness, subpixel coverage/strict pixel режим —
@@ -32,8 +33,8 @@ FILE HEADER (cleaning/tools/base.rs)
     обработку» and closing the editor drop it, which detaches the worker: its answer is discarded
     on arrival (the run itself is not interruptible). No run on this base downloads a model; an
     AI tool that needs one is an `ai_editor` engine (`engines/run_job.rs` owns that cancel).
-    The «Сгенерировать маску» button, its source catalog, its worker and the whole watermark
-    plumbing live in the shared `mask_generation` module, NOT here: this base owns only the
+    The «Сгенерировать маску» button, its source catalog and its worker live in the shared
+    `mask_generation` module, NOT here: this base owns only the
     `MaskGenerationState` it hands that module and the mask layer the answer is written into.
     The region-editing host (`region_edit_v2/host.rs`) drives the same module, so a change to a source, to a
     requirement rule or to the detection call belongs there and reaches both hosts at once.
@@ -45,11 +46,10 @@ FILE HEADER (cleaning/tools/base.rs)
     поток сначала проверяет общий page-кеш в `CleanOverlaysModel`, затем (при miss) декодирует страницу
     и сохраняет её в модель; дополнительно держит локальный кеш последней декодированной страницы.
 - Ключевые функции:
-  - `draw_overlay_ui` у `RegionEditToolBase` рендерит окно редактора, показывает промежуточное окно загрузки
-    сразу после выделения и применяет патч; после перехода `loading -> editor` окно
-    один раз доцентрируется под новый размер (без повторного центрирования на zoom).
-  - `draw_overlay_ui_custom` у `RegionEditToolBase` даёт инструментам полный контроль над содержимым
-    окна редактора (включая собственный footer-контроллер кнопок).
+  - `draw_overlay_ui_custom` у `RegionEditToolBase` рендерит окно редактора, показывает промежуточное
+    окно загрузки сразу после выделения и применяет патч; после перехода `loading -> editor` окно
+    один раз доцентрируется под новый размер (без повторного центрирования на zoom). Содержимое окна
+    (включая собственный footer-контроллер кнопок) целиком рисует инструмент.
   - `RegionOverlayFrame` (English): the one per-frame bundle (ctx, canvas, project, input, window
     title) every `draw_overlay_ui*` entry point of both bases takes; a window body returns a
     `RegionEditorWindowOutcome` (close / apply). The mask editor body gets its split-off fields
@@ -69,7 +69,9 @@ FILE HEADER (cleaning/tools/base.rs)
     DIVERSION. While a tool has diversion armed, a finished drag is parked for that tool
     (`route_finished_selection`) instead of becoming a pending load: no loader job, no loading
     window, no editor, no `load_error`. The size limits and the rubber band are untouched and the
-    parked rect is the loader's own `source_rect`, so nothing is lost; the one thing diversion DOES
+    parked `DivertedSelection` carries the loader's own `source_rect` (LAYOUT px) together with
+    the layout `source_size` it is expressed against, so nothing is lost (a decoded page of
+    another size is reached through `layout_rect_to_decoded_rect`); the one thing diversion DOES
     change about the drag is that a plain drag starts it too, not only the selection-mode drag
     (`REGION_ARMED` in `input_contexts`, `draw_ui_hint`). Turning
     diversion off — and `cancel_selection` — DROP an unclaimed rect, so a tool must keep the flag
@@ -93,6 +95,7 @@ FILE HEADER (cleaning/tools/base.rs)
 - Shared `pub(super)` free functions (English, per CLAUDE.md §3). The whole `tools` subtree reuses
   them and a copy of any of them in a tool is a defect:
   - coordinates: `capture_overlay_chunk`, `extract_overlay_chunk`, `overlay_rect_to_scene_rect`,
+    `layout_rect_to_decoded_rect` (the one layout -> decoded-page rect ratio),
     `scene_pointer_to_image_px`, `scene_pos_to_source_xy`, and the fractional point pair
     `scene_pos_to_overlay_pos` / `overlay_pos_to_scene_pos`, which are exact inverses of each other;
   - colour: `overlay_pixel_for_final_color`, which solves the DENSE clean-overlay pixel reproducing
@@ -156,7 +159,6 @@ use ms_models::clean_overlays_model::CleanOverlaysModel;
 use ms_project::ProjectData;
 use super::mask_generation::{
     self, MaskGenerationJob, MaskGenerationParams, MaskGenerationPoll, MaskGenerationState,
-    WatermarkProgress,
 };
 use crate::input::{self, CleaningLabels, StrokeModes};
 use ms_input::{ActionId, ContextId, HitPhase, InputFrame, ViewId, ViewSurface, view};
@@ -293,6 +295,25 @@ pub trait CleaningTool: Send {
     /// belong to. Called every frame after `draw_overlay_ui` and before the cursor, wherever the
     /// pointer is: a suppressed page shows nothing but this preview. Default: nothing.
     fn draw_stroke_preview(&mut self, _ui: &mut egui::Ui, _canvas: &CanvasView) {}
+
+    /// Paints the tool's own marks (boxes, outlines) on one drawn page. Runs inside
+    /// `CanvasView::draw`, once per drawn page, after the page's mask pass
+    /// (`CanvasHooks::draw_canvas_overlay_on_page`); `image_rect` is the page's on-screen rect.
+    /// Reached only for the ACTIVE tool. It may only paint and mutate the tool's own paint
+    /// caches: the canvas is mid-draw, so it must not touch the canvas or any shared model.
+    /// Default: nothing.
+    fn draw_page_marks(&mut self, _ui: &mut egui::Ui, _page_idx: usize, _image_rect: egui::Rect) {}
+
+    /// Whether the tool owns a canvas gesture in its IDLE state, i.e. publishes exactly one
+    /// canvas-owner context (`crate::input` exclusive group) from `input_contexts`. `false`
+    /// only for a tool that takes no canvas gesture until the user starts something in its
+    /// panel (the «Водяные знаки» library: it selects only during a pick session). Static per
+    /// tool; read only by the registration test that guards the owner group, hence test-only.
+    /// Default `true`.
+    #[cfg(test)]
+    fn takes_canvas_gesture_when_idle(&self) -> bool {
+        true
+    }
 
     /// The tool's veto on a stroke whose gesture already matched (a state the binding cannot
     /// express: no stamp source yet, an eyedropper owning the click). Asked once, at the stroke's
@@ -968,6 +989,24 @@ struct PendingRegionSelection {
     overlay_chunk: Option<egui::ColorImage>,
 }
 
+/// A finished selection parked for the owning tool by an armed diversion
+/// ([`RegionEditToolBase::set_selection_diverted`]).
+///
+/// `source_rect` is in LAYOUT page pixels of a `source_size` page (the canvas layout size of
+/// that page at the time of the drag), the same space `RegionLoadRequest::source_rect` uses. A
+/// decoded page may have a different size: map the rect with `layout_rect_to_decoded_rect`,
+/// never by re-deriving the layout size.
+// No `PartialEq`: `OverlayRectPx` (ms-canvas) does not implement it.
+#[derive(Debug, Clone, Copy)]
+pub struct DivertedSelection {
+    /// Index of the page the drag was made on.
+    pub page_idx: usize,
+    /// The selected rect, in layout page pixels.
+    pub source_rect: OverlayRectPx,
+    /// `[width, height]` of the page in layout pixels the rect is expressed against.
+    pub source_size: [usize; 2],
+}
+
 /// One "decode the page and cut this region out of it" job for the region loader thread.
 ///
 /// `pub(super)` so the whole `tools` subtree can drive the SAME loader instead of copying the
@@ -1080,14 +1119,14 @@ pub struct RegionEditToolBase {
     /// editor. See [`RegionEditToolBase::set_selection_diverted`]. Default `false`, so a tool
     /// that never diverts behaves exactly as it did before this existed.
     selection_diverted: bool,
-    /// The `(page_idx, source_rect)` a diverted selection produced, waiting to be taken by the
-    /// tool. Only ever `Some` while `selection_diverted` is set.
-    diverted_selection: Option<(usize, OverlayRectPx)>,
+    /// The selection a diversion produced, waiting to be taken by the tool. Only ever `Some`
+    /// while `selection_diverted` is set.
+    diverted_selection: Option<DivertedSelection>,
     /// One-shot, already-localized reason the LAST finished drag produced no selection.
     ///
     /// `load_error` already shows such a reason in the tool's own dock body, but a tool that
-    /// diverts selections draws the user's attention somewhere else entirely (the watermark
-    /// library panel), and a refusal the user cannot see is a refusal that never happened.
+    /// diverts selections draws the user's attention somewhere else entirely (e.g. a second
+    /// dock panel), and a refusal the user cannot see is a refusal that never happened.
     /// [`RegionEditToolBase::take_selection_refusal`] drains it so the owning tool can repeat
     /// it where the user is actually looking.
     selection_refusal: Option<String>,
@@ -1248,20 +1287,20 @@ impl RegionEditToolBase {
     /// completing one statement before `deactivate` drops the reservation) is therefore driven
     /// through here. Compiled out of the product build.
     #[cfg(test)]
-    pub(super) fn park_diverted_selection(&mut self, page_idx: usize, source_rect: OverlayRectPx) {
+    pub(super) fn park_diverted_selection(&mut self, page_idx: usize, source_rect: OverlayRectPx, source_size: [usize; 2]) {
         assert!(
             self.selection_diverted,
             "parking a rect models a DIVERTED drag; arm the diversion first"
         );
-        self.route_finished_selection(page_idx, source_rect);
+        self.route_finished_selection(page_idx, source_rect, source_size);
     }
 
-    /// Takes the `(page_idx, source_rect)` a diverted selection produced, if there is one.
+    /// Takes the selection a diversion produced, if there is one.
     ///
-    /// `source_rect` is in SOURCE page pixels, the same space `RegionLoadRequest::source_rect`
-    /// uses. Answering once is the contract: the caller owns the rect afterwards.
+    /// Its rect is in LAYOUT page pixels of its `source_size` (see [`DivertedSelection`]).
+    /// Answering once is the contract: the caller owns the selection afterwards.
     #[must_use]
-    pub fn take_diverted_selection(&mut self) -> Option<(usize, OverlayRectPx)> {
+    pub fn take_diverted_selection(&mut self) -> Option<DivertedSelection> {
         self.diverted_selection.take()
     }
 
@@ -1352,7 +1391,7 @@ impl RegionEditToolBase {
             self.refuse_selection(reason);
             return;
         };
-        if self.route_finished_selection(page_idx, selection.source_rect) {
+        if self.route_finished_selection(page_idx, selection.source_rect, selection.source_size) {
             return;
         }
         selection.overlay_chunk = capture_overlay_chunk(canvas, page_idx, selection.scene_rect);
@@ -1371,8 +1410,9 @@ impl RegionEditToolBase {
     /// neither outcome here ever reaches the loader.
     ///
     /// Size limits come first, so a diverted selection obeys exactly the same size contract as
-    /// one destined for the editor.
-    fn route_finished_selection(&mut self, page_idx: usize, source_rect: OverlayRectPx) -> bool {
+    /// one destined for the editor. `source_size` is the layout page size `source_rect` is
+    /// expressed against; only a diverted selection keeps it.
+    fn route_finished_selection(&mut self, page_idx: usize, source_rect: OverlayRectPx, source_size: [usize; 2]) -> bool {
         // Size limits are checked here, on release, so the drag itself stays visible
         // and an over- or undersized selection is REFUSED WITH A REASON instead of
         // silently producing no rectangle.
@@ -1382,7 +1422,7 @@ impl RegionEditToolBase {
             return true;
         }
         if self.selection_diverted {
-            self.diverted_selection = Some((page_idx, source_rect));
+            self.diverted_selection = Some(DivertedSelection { page_idx, source_rect, source_size });
             self.pending_selection = None;
             self.load_error = None;
             return true;
@@ -1544,39 +1584,6 @@ impl RegionEditToolBase {
             .default_open(default_open)
             .open(open)
             .show(ui, add_contents)
-    }
-
-    /// General region-editor frame for a tool that owns its window body but wants
-    /// the shared footer: `draw_editor` fills the body, then the status line and
-    /// the Отмена/Применить row are appended. Apply inserts `editor.image` back
-    /// into the page overlay through `CanvasView::replace_overlay_region_px`.
-    pub fn draw_overlay_ui<OnOpen, DrawEditor>(
-        &mut self,
-        frame: RegionOverlayFrame<'_>,
-        on_open: OnOpen,
-        mut draw_editor: DrawEditor,
-    ) where
-        OnOpen: FnMut(&mut RegionEditorSession),
-        DrawEditor: FnMut(&mut egui::Ui, &mut RegionEditorSession),
-    {
-        self.draw_overlay_ui_custom(frame, on_open, |ui, editor| {
-            draw_editor(ui, editor);
-            if let Some(status) = editor.status.as_ref() {
-                ui.separator();
-                ui.small(status);
-            }
-            ui.separator();
-            let mut outcome = RegionEditorWindowOutcome::default();
-            ui.horizontal(|ui| {
-                if ui.button(t!("cleaning.common.cancel_button")).clicked() {
-                    outcome.request_close = true;
-                }
-                if ui.button(t!("cleaning.common.apply_button")).clicked() {
-                    outcome.apply_clicked = true;
-                }
-            });
-            outcome
-        });
     }
 
     /// The window pass: starts / polls the region load, shows the loading window or the editor
@@ -2298,9 +2305,6 @@ impl RegionMaskInpaintToolBase {
         let mut processing = Self::poll_processing_result(editor, editor_state);
         let mut generating_mask = Self::poll_mask_generation_result(editor, editor_state);
 
-        mask_generation.refresh_watermark_catalog(ui.ctx());
-        let watermark_progress = Arc::clone(&mask_generation.watermark_progress);
-
         // Scroll the editor body (brush controls, params, preview, status) so a
         // long parameter list never pushes the action buttons off-screen. The
         // buttons below stay fixed. Mouse-drag scrolling is disabled so dragging
@@ -2417,12 +2421,7 @@ impl RegionMaskInpaintToolBase {
                 .on_disabled_hover_text(generate_hint)
                 .clicked()
             {
-                Self::run_mask_generation(
-                    editor,
-                    editor_state,
-                    mask_generation.params,
-                    Arc::clone(&watermark_progress),
-                );
+                Self::run_mask_generation(editor, editor_state, mask_generation.params);
             }
             if ui
                 .add_enabled(can_run, egui::Button::new(t!("cleaning.mask_editor.process_button")))
@@ -2647,13 +2646,11 @@ impl RegionMaskInpaintToolBase {
     }
 
     /// Starts mask generation for the selected source on a worker thread. The GUI
-    /// only polls `mask_generation_rx`; `watermark_progress` is written by the
-    /// worker while the streaming watermark call runs.
+    /// only polls `mask_generation_rx`.
     fn run_mask_generation(
         editor: &mut RegionEditorSession,
         editor_state: &mut RegionInpaintEditorState,
         params: MaskGenerationParams,
-        watermark_progress: Arc<Mutex<WatermarkProgress>>,
     ) {
         if editor_state.processing_rx.is_some() || editor_state.mask_generation_rx.is_some() {
             editor.status = Some(t!("cleaning.mask_editor.background_op_running_status").to_string());
@@ -2663,7 +2660,6 @@ impl RegionMaskInpaintToolBase {
         editor_state.mask_generation_rx = Some(mask_generation::spawn_mask_generation(
             editor.image.clone(),
             params,
-            watermark_progress,
         ));
         editor.status = Some(t!("cleaning.mask_editor.generating_mask_status").to_string());
     }
@@ -2975,33 +2971,19 @@ fn build_composited_region_image(
         return Err(tf!("cleaning.region.page_empty_size_error", page_path = page_path.display()));
     }
 
-    let x0f = source_rect.x as f32 / source_w as f32;
-    let y0f = source_rect.y as f32 / source_h as f32;
-    let x1f = (source_rect.x + source_rect.w) as f32 / source_w as f32;
-    let y1f = (source_rect.y + source_rect.h) as f32 / source_h as f32;
-    let mut x0 = (x0f * base_w as f32).round() as isize;
-    let mut y0 = (y0f * base_h as f32).round() as isize;
-    let mut x1 = (x1f * base_w as f32).round() as isize;
-    let mut y1 = (y1f * base_h as f32).round() as isize;
-    x0 = x0.clamp(0, base_w as isize);
-    y0 = y0.clamp(0, base_h as isize);
-    x1 = x1.clamp(0, base_w as isize);
-    y1 = y1.clamp(0, base_h as isize);
-    if x1 <= x0 {
-        x1 = (x0 + 1).min(base_w as isize);
-    }
-    if y1 <= y0 {
-        y1 = (y0 + 1).min(base_h as isize);
-    }
-    let out_w = (x1 - x0).max(1) as usize;
-    let out_h = (y1 - y0).max(1) as usize;
+    // Both sizes were checked non-zero above, so the ratio always answers; the error is kept
+    // so a future change to its contract cannot turn into a panic here.
+    let Some(crop) = layout_rect_to_decoded_rect(source_rect, source_size, [base_w, base_h]) else {
+        return Err(t!("cleaning.region.invalid_selection_size_error").to_string());
+    };
+    let (x0, y0, out_w, out_h) = (crop.x, crop.y, crop.w, crop.h);
     let mut out_rgba = vec![0u8; out_w.saturating_mul(out_h).saturating_mul(4)];
     let src = base.as_raw();
     let src_stride = base_w.saturating_mul(4);
-    let crop_x = (x0 as usize).saturating_mul(4);
+    let crop_x = x0.saturating_mul(4);
     let row_copy_len = out_w.saturating_mul(4);
     for y in 0..out_h {
-        let sy = y0 as usize + y;
+        let sy = y0 + y;
         let src_row = sy.saturating_mul(src_stride);
         let src_start = src_row.saturating_add(crop_x);
         let src_end = src_start.saturating_add(row_copy_len);
@@ -3022,6 +3004,54 @@ fn build_composited_region_image(
         composite_source_over(&mut base_chunk, &overlay_chunk);
     }
     Ok(base_chunk)
+}
+
+/// Maps a rect in LAYOUT page pixels (the space of a selection's `source_rect`, see
+/// `build_selection`) onto the DECODED page, whose size may differ from the layout size.
+///
+/// The one owner of this ratio: every tool that cuts a canvas selection out of a decoded page
+/// goes through here. Each edge is scaled by `decoded / layout` and rounded half away from
+/// zero, then clamped to the decoded image. The answer is never empty: an edge pair that
+/// rounds onto one column / row keeps one pixel. In the degenerate case where the START
+/// rounds onto the far edge (`x == decoded_w` or `y == decoded_h`), that one pixel lies
+/// OUTSIDE the image, so a caller that indexes pixels must bounds-check (the region loader's
+/// copy skips such a row).
+///
+/// Returns `None` when any of the two sizes or the rect itself has a zero side.
+pub(super) fn layout_rect_to_decoded_rect(rect: OverlayRectPx, layout_size: [usize; 2], decoded_size: [usize; 2]) -> Option<OverlayRectPx> {
+    let [layout_w, layout_h] = layout_size;
+    let [decoded_w, decoded_h] = decoded_size;
+    if layout_w == 0 || layout_h == 0 || decoded_w == 0 || decoded_h == 0 || rect.w == 0 || rect.h == 0 {
+        return None;
+    }
+    // `as f32` / `as isize`: page sides are capped by `ms_raster::page_limits` (65 535 px), so
+    // every value here is exact in f32 and in range for isize; the f32 maths is the recorded
+    // behaviour of the region loader (pinned by the characterization tests) and stays as is.
+    let x0f = rect.x as f32 / layout_w as f32;
+    let y0f = rect.y as f32 / layout_h as f32;
+    let x1f = (rect.x + rect.w) as f32 / layout_w as f32;
+    let y1f = (rect.y + rect.h) as f32 / layout_h as f32;
+    let mut x0 = (x0f * decoded_w as f32).round() as isize;
+    let mut y0 = (y0f * decoded_h as f32).round() as isize;
+    let mut x1 = (x1f * decoded_w as f32).round() as isize;
+    let mut y1 = (y1f * decoded_h as f32).round() as isize;
+    x0 = x0.clamp(0, decoded_w as isize);
+    y0 = y0.clamp(0, decoded_h as isize);
+    x1 = x1.clamp(0, decoded_w as isize);
+    y1 = y1.clamp(0, decoded_h as isize);
+    if x1 <= x0 {
+        x1 = (x0 + 1).min(decoded_w as isize);
+    }
+    if y1 <= y0 {
+        y1 = (y0 + 1).min(decoded_h as isize);
+    }
+    // Clamped to `0..=decoded` above, so the starts are non-negative; the sides are at least 1.
+    Some(OverlayRectPx {
+        x: x0.unsigned_abs(),
+        y: y0.unsigned_abs(),
+        w: (x1 - x0).max(1).unsigned_abs(),
+        h: (y1 - y0).max(1).unsigned_abs(),
+    })
 }
 
 fn resize_color_image_nearest(src: &egui::ColorImage, target_size: [usize; 2]) -> egui::ColorImage {
@@ -3640,7 +3670,7 @@ mod tests {
     #[test]
     fn an_undiverted_selection_still_goes_to_the_region_editor() {
         let mut base = RegionEditToolBase::new("test.undiverted", None);
-        assert!(!base.route_finished_selection(2, rect(4, 5, 16, 16)));
+        assert!(!base.route_finished_selection(2, rect(4, 5, 16, 16), [200, 300]));
         assert!(base.take_diverted_selection().is_none());
         assert!(base.load_error.is_none());
     }
@@ -3652,17 +3682,19 @@ mod tests {
     fn a_diverted_selection_produces_no_load_and_no_editor() {
         let mut base = RegionEditToolBase::new("test.diverted", None);
         base.set_selection_diverted(true);
-        assert!(base.route_finished_selection(7, rect(10, 20, 30, 40)));
+        assert!(base.route_finished_selection(7, rect(10, 20, 30, 40), [200, 300]));
         assert!(base.pending_selection.is_none());
         assert!(base.pending_job_id.is_none());
         assert!(base.load_error.is_none());
         assert!(!base.has_open_editor());
         // `OverlayRectPx` carries no `PartialEq`, so the fields are compared one by one.
-        let (page_idx, taken) = base
+        let taken = base
             .take_diverted_selection()
             .expect("the diverted rect must be waiting for the tool");
-        assert_eq!(page_idx, 7);
-        assert_eq!((taken.x, taken.y, taken.w, taken.h), (10, 20, 30, 40));
+        assert_eq!(taken.page_idx, 7);
+        let r = taken.source_rect;
+        assert_eq!((r.x, r.y, r.w, r.h), (10, 20, 30, 40));
+        assert_eq!(taken.source_size, [200, 300], "the layout size the rect is expressed against travels with it");
         // Answered exactly once: the caller owns the rect afterwards.
         assert!(base.take_diverted_selection().is_none());
     }
@@ -3674,7 +3706,7 @@ mod tests {
         let mut base = RegionEditToolBase::new("test.limits", None);
         base.max_selection_area_px2 = 64;
         base.set_selection_diverted(true);
-        assert!(base.route_finished_selection(0, rect(0, 0, 100, 100)));
+        assert!(base.route_finished_selection(0, rect(0, 0, 100, 100), [200, 300]));
         assert!(base.take_diverted_selection().is_none());
         assert!(base.load_error.is_some());
     }
@@ -3686,14 +3718,95 @@ mod tests {
     fn an_unclaimed_diverted_rect_dies_with_its_reason() {
         let mut base = RegionEditToolBase::new("test.drop", None);
         base.set_selection_diverted(true);
-        assert!(base.route_finished_selection(1, rect(1, 1, 8, 8)));
+        assert!(base.route_finished_selection(1, rect(1, 1, 8, 8), [200, 300]));
         base.set_selection_diverted(false);
         assert!(base.take_diverted_selection().is_none());
 
         base.set_selection_diverted(true);
-        assert!(base.route_finished_selection(1, rect(1, 1, 8, 8)));
+        assert!(base.route_finished_selection(1, rect(1, 1, 8, 8), [200, 300]));
         base.cancel_selection();
         assert!(base.take_diverted_selection().is_none());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Layout -> decoded crop ratio: characterization of the rect `build_composited_region_image`
+    // cuts from the decoded page, pinned before the ratio moved into
+    // `layout_rect_to_decoded_rect` and kept unchanged.
+    // -----------------------------------------------------------------------------------------
+
+    /// A decoded page whose every pixel names its own position: `(x, y, 7, 255)`.
+    fn position_coded_page(width: u32, height: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([u8::try_from(x).expect("test page < 256 px"), u8::try_from(y).expect("test page < 256 px"), 7, 255])
+        })
+    }
+
+    /// Asserts that compositing `layout_rect` (in a `layout_size` page) over a position-coded
+    /// `decoded_size` page cuts exactly `expected` from it.
+    fn assert_composited_crop(layout_size: [usize; 2], decoded_size: [u32; 2], layout_rect: OverlayRectPx, expected: OverlayRectPx) {
+        let page = position_coded_page(decoded_size[0], decoded_size[1]);
+        let out = build_composited_region_image(&page, Path::new("/home/u/page.png"), layout_rect, layout_size, None)
+            .expect("a valid selection composites");
+        assert_eq!(out.size, [expected.w, expected.h], "crop size for {layout_rect:?} in {layout_size:?} over {decoded_size:?}");
+        for row in 0..expected.h {
+            for col in 0..expected.w {
+                let want = Color32::from_rgba_unmultiplied(
+                    u8::try_from(expected.x + col).expect("test page < 256 px"),
+                    u8::try_from(expected.y + row).expect("test page < 256 px"),
+                    7,
+                    255,
+                );
+                assert_eq!(out.pixels[row * expected.w + col], want, "pixel ({col}, {row})");
+            }
+        }
+    }
+
+    /// Same layout and decoded size: the crop is the layout rect itself.
+    #[test]
+    fn the_crop_of_a_same_size_page_is_the_layout_rect() {
+        assert_composited_crop([10, 8], [10, 8], rect(2, 3, 4, 2), rect(2, 3, 4, 2));
+    }
+
+    /// A decoded page half the layout size: each edge is scaled and rounded half away from zero
+    /// (3/20*10 = 1.5 -> 2, 5/16*8 = 2.5 -> 3, 11/16*8 = 5.5 -> 6).
+    #[test]
+    fn the_crop_of_a_half_size_page_rounds_each_edge() {
+        assert_composited_crop([20, 16], [10, 8], rect(3, 5, 7, 6), rect(2, 3, 3, 3));
+    }
+
+    /// Odd sizes in both directions (7x5 layout over an 11x9 page).
+    #[test]
+    fn the_crop_of_odd_sizes_rounds_each_edge() {
+        assert_composited_crop([7, 5], [11, 9], rect(1, 1, 3, 2), rect(2, 2, 4, 3));
+    }
+
+    /// Both edges rounding onto one decoded column / row still give a one-pixel crop.
+    #[test]
+    fn a_crop_that_rounds_to_nothing_keeps_one_pixel() {
+        assert_composited_crop([100, 100], [10, 10], rect(51, 51, 2, 2), rect(5, 5, 1, 1));
+    }
+
+    /// The degenerate far edge: a start that rounds onto the decoded width / height yields a
+    /// one-pixel rect AT that edge (outside the image), and the row copy then copies nothing.
+    #[test]
+    fn a_crop_starting_on_the_far_edge_is_one_transparent_pixel() {
+        let page = position_coded_page(1, 1);
+        let out = build_composited_region_image(&page, Path::new("/home/u/page.png"), rect(999, 999, 1, 1), [1000, 1000], None)
+            .expect("a valid selection composites");
+        assert_eq!(out.size, [1, 1]);
+        assert_eq!(out.pixels[0], Color32::TRANSPARENT);
+    }
+
+    /// The extracted ratio answers the same rects directly, and refuses every zero side.
+    #[test]
+    fn the_layout_to_decoded_ratio_maps_and_refuses_zero_sides() {
+        let mapped = layout_rect_to_decoded_rect(rect(3, 5, 7, 6), [20, 16], [10, 8]).expect("valid sizes map");
+        assert_eq!((mapped.x, mapped.y, mapped.w, mapped.h), (2, 3, 3, 3));
+        let edge = layout_rect_to_decoded_rect(rect(999, 999, 1, 1), [1000, 1000], [1, 1]).expect("valid sizes map");
+        assert_eq!((edge.x, edge.y, edge.w, edge.h), (1, 1, 1, 1), "the documented far-edge case");
+        assert!(layout_rect_to_decoded_rect(rect(0, 0, 0, 4), [10, 10], [10, 10]).is_none());
+        assert!(layout_rect_to_decoded_rect(rect(0, 0, 4, 4), [0, 10], [10, 10]).is_none());
+        assert!(layout_rect_to_decoded_rect(rect(0, 0, 4, 4), [10, 10], [10, 0]).is_none());
     }
 
     /// One stroke point, as the cleaning tab's stroke driver delivers it.
@@ -3794,7 +3907,7 @@ mod tests {
         let mut base = RegionEditToolBase::new("test.limit-refusal", None);
         base.max_selection_area_px2 = 64;
         base.set_selection_diverted(true);
-        assert!(base.route_finished_selection(0, rect(0, 0, 100, 100)));
+        assert!(base.route_finished_selection(0, rect(0, 0, 100, 100), [200, 300]));
         let refusal = base
             .take_selection_refusal()
             .expect("a refused size must be drainable by the owning tool");

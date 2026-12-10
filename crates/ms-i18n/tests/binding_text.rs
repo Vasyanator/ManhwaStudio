@@ -42,8 +42,6 @@ const MIGRATED_NAMESPACES: &[&str] = &[
 const WHITELIST: &[(&str, &str)] = &[
     // "Alt version" = the alternative raw scan of a page (stamp source), not the Alt key.
     ("cleaning.tools.stamp.mode_alt_version", "alt = alternative version"),
-    // "(W)" is the watermark model's imprint colour symbol W shown under its preview.
-    ("cleaning.tools.watermark.chapter.preview_imprint_label", "W = imprint colour symbol"),
     // "Shift X / Y" = the formula path's offset along an axis.
     ("typing.advanced.formula_offset_x_label", "shift = offset"),
     ("typing.advanced.formula_offset_y_label", "shift = offset"),

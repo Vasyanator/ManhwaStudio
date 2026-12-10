@@ -2,26 +2,22 @@
 File: crates/ms-tools/src/png_wire.rs
 
 Purpose:
-The one PNG codec for raster payloads exchanged with the AI backend over the wire: the encoder
-pair for requests (region image + mask) and the mask decoder for responses. The cleaning tool
-Flux-Fill, the AI-editor engines AOT, LaMa, SDXL and FLUX.2 klein and the watermark region
-source / mask generation all go through here.
+The one PNG encoder for raster payloads sent to the AI backend over the wire: the encoder pair
+for requests (region image + mask). The cleaning tool Flux-Fill and the AI-editor engines AOT,
+LaMa, SDXL and FLUX.2 klein all go through here.
 
 Key structures:
 - `PngWireError`: typed, GUI-free encode failure; callers map it onto their own localized text.
-- `PngDecodeError`: typed, GUI-free decode failure.
 
 Key functions:
 - `encode_rgba_png()`: `egui::ColorImage` -> RGBA8 PNG of the UNMULTIPLIED sRGB bytes.
 - `encode_mask_png_l8()`: `width * height` gray bytes -> L8 PNG, bytes written as given.
-- `decode_png_luma8()`: any decodable PNG (8- or 16-bit, gray or colour) -> 8-bit gray image.
 
 Notes:
 The output bytes are part of a cross-process contract (the backend decodes them), and every
 caller sends exactly these bytes, so the encoder settings (the `image` crate's default PNG
 compression and filter) must not change here without re-pinning the characterization hashes in
-this file's tests and in the callers. The decoder only decodes: turning gray levels into a
-binary mask, and the mask pixel limit, belong to the caller (`ms_text_detect::mask`).
+this file's tests and in the callers.
 */
 
 use eframe::egui;
@@ -53,12 +49,6 @@ pub enum PngWireError {
     Encode(String),
 }
 
-/// Why a wire PNG could not be decoded. Carries no user-facing text; the payload is the
-/// decoder's technical message.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("PNG decoding failed: {0}")]
-pub struct PngDecodeError(pub String);
-
 /// Encodes `image` as an RGBA8 PNG of its UNMULTIPLIED sRGB bytes
 /// (`Color32::to_srgba_unmultiplied` per pixel), row-major as stored.
 ///
@@ -87,17 +77,6 @@ pub fn encode_mask_png_l8(mask: &[u8], width: usize, height: usize) -> Result<Ve
     let (width_u32, height_u32) = png_dimensions(width, height)?;
     check_pixel_count(width, height, mask.len())?;
     write_png(mask, width_u32, height_u32, ColorType::L8)
-}
-
-/// Decodes a PNG (or any format the `image` crate recognizes) from a response blob and
-/// converts it to 8-bit gray with the `image` crate's `to_luma8` (16-bit levels are reduced to
-/// 8 bits, colour is converted to luma). The gray levels are returned as decoded; a caller that
-/// needs a binary mask normalizes them itself.
-///
-/// # Errors
-/// `PngDecodeError` when the bytes are not a decodable image (an empty blob included).
-pub fn decode_png_luma8(blob: &[u8]) -> Result<image::GrayImage, PngDecodeError> {
-    image::load_from_memory(blob).map(|decoded| decoded.to_luma8()).map_err(|err| PngDecodeError(err.to_string()))
 }
 
 /// Converts both sides to the PNG's `u32` dimension fields, width first.
@@ -219,34 +198,5 @@ mod tests {
         assert_eq!(encode_rgba_png(&image), Err(PngWireError::WidthTooLarge(huge)));
         image.size = [0, huge];
         assert_eq!(encode_rgba_png(&image), Err(PngWireError::HeightTooLarge(huge)));
-    }
-
-    #[test]
-    fn decode_round_trips_the_l8_mask_encoder() {
-        let mask = mask_test_bytes();
-        let png = encode_mask_png_l8(&mask, 7, 5).expect("encode mask");
-        let gray = decode_png_luma8(&png).expect("decode mask");
-        assert_eq!(gray.dimensions(), (7, 5));
-        assert_eq!(gray.into_raw(), mask);
-    }
-
-    #[test]
-    fn decode_keeps_gray_levels_and_reduces_16_bit() {
-        let levels = image::GrayImage::from_fn(4, 2, |x, y| image::Luma([[0u8, 1, 127, 254, 255, 0, 2, 0][usize::try_from(y * 4 + x).unwrap_or(0)]]));
-        let mut png = Vec::new();
-        levels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).expect("encode test PNG");
-        assert_eq!(decode_png_luma8(&png).expect("levels").into_raw(), vec![0, 1, 127, 254, 255, 0, 2, 0]);
-
-        let wide = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_fn(3, 1, |x, _| image::Luma([[0u16, 1, 300][usize::try_from(x).unwrap_or(0)]]));
-        let mut png16 = Vec::new();
-        wide.write_to(&mut std::io::Cursor::new(&mut png16), image::ImageFormat::Png).expect("encode 16-bit test PNG");
-        // `to_luma8` keeps the high byte: 1 decays to 0, 300 becomes 1.
-        assert_eq!(decode_png_luma8(&png16).expect("16-bit").into_raw(), vec![0, 0, 1]);
-    }
-
-    #[test]
-    fn decode_rejects_non_images() {
-        assert!(decode_png_luma8(b"not a png at all").is_err());
-        assert!(decode_png_luma8(&[]).is_err());
     }
 }

@@ -1,0 +1,39 @@
+[package]
+name = "ms-watermark"
+version = "0.1.0"
+edition = "2024"
+
+# Watermark templates: the one owner of what a watermark template is (a fixed frame, background
+# groups with exact f64 regression sums, the accepted reference copies), how the mark colour
+# `m` and opacity `a` follow from it (per-pixel least squares over every accepted copy), its
+# previews, its on-disk store (`<root>/<id>/`, format 1), and how one is built: picks, the
+# uniform-background search of a page and library growth. GUI-free, no i18n, no logging, no
+# threads of its own (the search uses rayon's global pool): errors are typed and carry their context for the caller to log and
+# localize. Layer: level 1 (depends only on the level-0 `ms-atomic-file` and `ms-raster`).
+# Consumer: `ms-tab-cleaning` («Водяные знаки»).
+
+[dependencies]
+# Reference windows and previews are written as PNG; windows travel as `RgbImage`.
+image.workspace = true
+# Atomic replacement of every stored file, the staging-folder rename and directory fsync.
+ms-atomic-file = { path = "../ms-atomic-file" }
+# The integer box downscale of the previews (its one owner).
+ms-raster = { path = "../ms-raster" }
+# Data parallelism of the CPU-bound search (prefilter rows, direct fits) and crop alignment;
+# the global pool only, the crate starts no thread of its own.
+rayon.workspace = true
+# The on-disk `template.json` document.
+serde.workspace = true
+# `float_roundtrip`: background means are reused for grouping after a reload, so every f64 must
+# read back bit-exact (the default parser may be 1 ULP off).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# Integrity checksum of the binary regression sums file.
+sha2.workspace = true
+# Typed `LibraryError` / `TemplateError` / `StoreError`.
+thiserror.workspace = true
+# Template ids (v4, simple form) and the staging / trash folder names.
+uuid.workspace = true
+
+[dev-dependencies]
+# Every store test works inside its own temp directory.
+tempfile.workspace = true

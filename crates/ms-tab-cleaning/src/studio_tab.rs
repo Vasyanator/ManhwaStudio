@@ -140,14 +140,18 @@ mod tests {
     }
 
     /// Every registered tool publishes exactly one owner state of the canvas (the exclusive
-    /// group of `crate::input::declarations`) in its idle state.
+    /// group of `crate::input::declarations`) in its idle state, except a tool that declares it
+    /// takes no canvas gesture while idle (`CleaningTool::takes_canvas_gesture_when_idle`, the
+    /// «Водяные знаки» library), which publishes none; two would break the group's exclusivity.
     #[test]
-    fn every_tool_publishes_one_canvas_owner_context() {
+    fn every_tool_publishes_one_canvas_owner_context_unless_idle_gestureless() {
         let owners = [crate::input::TOOL_BRUSH, crate::input::TOOL_PATCH, crate::input::REGION_SELECT, crate::input::REGION_FRAME, crate::input::EDITOR_WINDOW];
         let tab = CleaningTabState::default();
-        for (idx, contexts) in tab.tool_input_contexts_for_tests().into_iter().enumerate() {
+        let tools = tab.tool_input_contexts_for_tests();
+        assert_eq!(tools.iter().filter(|(takes_gesture, _)| !takes_gesture).count(), 1, "only «Водяные знаки» is gestureless while idle");
+        for (idx, (takes_gesture, contexts)) in tools.into_iter().enumerate() {
             let published = contexts.iter().filter(|context| owners.contains(context)).count();
-            assert_eq!(published, 1, "tool {idx}: {contexts:?}");
+            assert_eq!(published, usize::from(takes_gesture), "tool {idx}: {contexts:?}");
         }
     }
 

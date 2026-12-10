@@ -330,8 +330,6 @@ impl RegionEditHost {
     /// «Заполнить обведённое» needs neither, so it fills the selected layer at once
     /// ([`Self::fill_enclosed_in_frame`]), like the undo and erase buttons of the mask actions.
     pub(super) fn draw_mask_generation(&mut self, ui: &mut egui::Ui) {
-        self.mask_generation.refresh_watermark_catalog(ui.ctx());
-
         let torch_available = self.torch_available;
         let section_id = ui.make_persistent_id(self.spec.mask_generation_section_salt);
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), section_id, false)

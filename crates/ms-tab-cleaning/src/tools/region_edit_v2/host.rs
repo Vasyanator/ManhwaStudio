@@ -529,7 +529,7 @@ pub struct RegionEditHost {
     /// `Some` between «Обработать» and the moment the region reaches the engine. Clearing it
     /// abandons the job: the answer is then dropped on its job id.
     pub(super) pending_load: Option<PendingLoad>,
-    /// Mask-generation parameters and the watermark catalog state, shared with the classic
+    /// Mask-generation parameters, shared with the classic
     /// mask-inpaint editors through `crate::tools::mask_generation` — the sources, their
     /// requirement rules and the detection call have exactly one implementation.
     pub(super) mask_generation: MaskGenerationState,
@@ -1441,11 +1441,7 @@ impl RegionEditHost {
         let params = self.mask_generation.params;
         // Through the stored spawner, never `mask_generation::spawn_mask_generation` by name:
         // the indirection is this host's only test seam for the detection (see the field).
-        self.mask_generation_rx = Some((self.spawn_detection)(
-            region,
-            params,
-            Arc::clone(&self.mask_generation.watermark_progress),
-        ));
+        self.mask_generation_rx = Some((self.spawn_detection)(region, params));
         self.report_info(t!("cleaning.mask_editor.generating_mask_status").to_string());
     }
 
@@ -1453,7 +1449,7 @@ impl RegionEditHost {
     ///
     /// Runs every frame, panel visible or not — the same rule the engine poll follows: a panel
     /// the user closed mid-detection must not strand the job. A running detector repaints, so
-    /// the streaming watermark progress bar advances without any input.
+    /// its model-download progress advances without any input.
     fn poll_mask_generation(&mut self, ctx: &egui::Context) {
         match mask_generation::poll_mask_generation(&mut self.mask_generation_rx) {
             MaskGenerationPoll::Idle => {}
@@ -1472,7 +1468,7 @@ impl RegionEditHost {
     /// the whole generated mask is one undo step and erases exactly like a brush stroke — the
     /// host never touches a layer's pixels itself. Which layer receives it is the user's
     /// choice in the layer picker, and what the mask MEANS there is the engine's business: the
-    /// detector only marks the text or the watermark it found.
+    /// detector only marks the text it found.
     ///
     /// A mask whose size is not exactly the frame rectangle is REFUSED rather than rescaled,
     /// for the same reason a result is (D7): the stack and the region share one stride.
@@ -2291,7 +2287,7 @@ mod tests {
     use super::super::engine::{EngineSection, MaskLayerSpec, ParametersCtx};
     use super::super::frame::PaintTarget;
     use super::super::geometry::SizeViolation;
-    use crate::tools::mask_generation::{MaskGenerationMessage, MaskGenerationParams, WatermarkProgress};
+    use crate::tools::mask_generation::{MaskGenerationMessage, MaskGenerationParams};
     use egui::Color32;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -2357,12 +2353,11 @@ mod tests {
     ///
     /// It answers a full mask of exactly the size of the region it was handed, so a test can
     /// prove that the region reached the spawner rather than only that some receiver was
-    /// stored. `params` and `progress` are named by the [`MaskGenerationSpawner`] signature and
-    /// have no stub behaviour to drive.
+    /// stored. `params` is named by the [`MaskGenerationSpawner`] signature and has no stub
+    /// behaviour to drive.
     fn stub_detection_spawner(
         image: egui::ColorImage,
         _params: MaskGenerationParams,
-        _progress: Arc<Mutex<WatermarkProgress>>,
     ) -> MaskGenerationJob {
         let (tx, rx) = std::sync::mpsc::channel();
         let alpha = vec![255u8; image.size[0] * image.size[1]];

@@ -555,7 +555,7 @@ mod tests {
         assert!(mode.is_image_set());
         let caps = mode.capabilities();
         assert_eq!(caps, SessionCapabilities::IMAGE_SET);
-        assert!(!caps.title_documents && !caps.chapter_storage && !caps.clean_scan && !caps.series_watermark_library && !caps.alt_versions && !caps.project_export && !caps.project_settings, "an image set offers no chapter- or title-level feature");
+        assert!(!caps.title_documents && !caps.chapter_storage && !caps.clean_scan && !caps.watermark_templates && !caps.alt_versions && !caps.project_export && !caps.project_settings, "an image set offers no chapter- or title-level feature");
         let hidden = [AppTab::PageManager, AppTab::Characters, AppTab::Terms, AppTab::Notes];
         for tab in AppTab::ALL {
             assert_eq!(mode.tab_visible(tab), !hidden.contains(&tab), "{tab:?} in an image set");

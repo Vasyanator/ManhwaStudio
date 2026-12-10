@@ -87,7 +87,7 @@ candidate.
   need its current value (the studio's page-cache loader) ask the model, never a canvas copy.
 - `text_mask_model.rs`: shared text detector masks keyed by page index.
 - `session_caps.rs`: `SessionCapabilities`, the `Copy` set of features the open studio session
-  offers (title documents, lasting chapter storage, clean scan, series watermark library, alt
+  offers (title documents, lasting chapter storage, clean scan, watermark templates, alt
   versions, project export, project settings), each field with a named tab consumer.
   Two values, `PROJECT` and `IMAGE_SET`; the root maps its session kind onto them in one place
   (`SessionMode::capabilities`) and pushes the value once per `StudioApp` through one

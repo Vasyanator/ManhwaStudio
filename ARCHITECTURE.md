@@ -52,7 +52,7 @@ root package (src/: lib.rs + thin main.rs, startup/, shell/, studio.rs, tabs/set
   <- ms-page-ops / ms-sysprobe / ms-onnx-runtime / ms-sdcpp / ms-window-geometry / ms-os-integration / ms-input / ms-telemetry
   <- ms-config / ms-text-render / ms-native-package
   <- ms-backend-ipc / ms-docstore / ms-download / ms-fonts / ms-memory / ms-onnx / ms-platform / ms-browser-bridge
-  <- ms-log / ms-text-detect
+  <- ms-log / ms-text-detect / ms-watermark
   <- ms-actions / ms-atomic-file / ms-browser-ext / ms-custom-fonts / ms-gifs / ms-i18n / ms-raster / ms-storage / ms-text-util / ms-theme / ms-thread
 ```
 
@@ -91,6 +91,10 @@ shared wiki view). The studio never references
   with the CTD, Paddle and Surya postprocess, and the polygons-with-holes -> 0/255 mask raster
   `polygon_mask` used for cloud detector answers); the model forward pass is supplied by the
   caller through `ProbMapRunner`. No logging, wasm-buildable.
+- `ms-watermark` — GUI-free watermark templates: picks -> initial frame, per-page search for
+  copies on uniform backgrounds, background-colour groups of exact regression sums, the template
+  (premultiplied colour + opacity), previews, and the on-disk template store (caller-given root,
+  `ms_config::watermark_templates_dir`). No logging, no threads of its own.
 - `ms-custom-fonts` — GUI-free custom fonts: the kind-tagged recipe (hybrid = weighted blend of
   2-4 real fonts by one of five blend algorithms, optionally split shape / spacing / kerning
   weights; combined planned), its SHA-256 key and the compiler that turns a recipe plus
@@ -434,8 +438,9 @@ change) through `ms_studio_tab::StudioTab`; drawing and every ordered sequence s
 - **Cleaning** — `ms-tab-cleaning`: clean overlays, brush / region tools, two region-edit tools
   on ONE generic host (`tools/region_edit_v2`: `RegionEditHost` + `HostSpec`, engines behind
   `AiEngine`) — the local AI region editor (`tools/ai_editor`) and the cloud «ИИ редактирование
-  (API)» (`tools/ai_api_editor`, no Torch, over `ms_ai_api::image_edit`) — and the watermark
-  engine. The local engines are FLUX.2 klein, LaMa, SDXL, `engines/mask_inpaint` (one
+  (API)» (`tools/ai_api_editor`, no Torch, over `ms_ai_api::image_edit`) — and the «Водяные
+  знаки» template tool (`tools/watermark_templates`, engine and store `ms-watermark`; builds and
+  extends templates, removes nothing). The local engines are FLUX.2 klein, LaMa, SDXL, `engines/mask_inpaint` (one
   `MaskInpaintDescriptor` per model) and `engines/reference_edit` (one `EngineDescriptor` per
   model); a capability a descriptor lacks is neither drawn, polled nor sent. Writes only through
   `CleanOverlaysModel`; post-processing ownership, the per-tool post settings and the engine
@@ -674,6 +679,7 @@ logged error); the GUI thread only polls and applies results.
 | Custom font compile (one job per recipe key, memory LRU, disk cache, prune) and the editor's latest-wins subset preview | `ms-tab-typing/src/custom_fonts/` + `hybrid_editor/`, compiler `ms-custom-fonts` |
 | PS editor page decode, raster effects | `ms-tab-ps-editor` |
 | Cleaning region loader, inpaint runs, quick text clean | `ms-tab-cleaning` |
+| Watermark template build / extend (pick intake, per-page scan, growth, save) | `ms-tab-cleaning/src/tools/watermark_templates/` + `ms-watermark` |
 | Region-edit post-process re-derivation (latest-wins, one retargeted worker on the shown variant) | `ms-tab-cleaning/src/tools/region_edit_v2/postprocess.rs` + `ms-region-postprocess` |
 | Cloud image-edit run (submit, poll, download, exact-size finish) | `ms-tab-cleaning/src/tools/ai_api_editor` + `ms_ai_api::image_edit` |
 | Characters / Notes / Wiki background work | `ms-tabs-simple` |
@@ -708,7 +714,8 @@ logged error); the GUI thread only polls and applies results.
   capability decisions (`ms_platform::PlatformFeature`), file dialogs
   (`ms_platform::file_dialog`), system clipboard reads (`ms_platform::clipboard`), input
   bindings, their labels and conflicts (`ms-input`), finger gestures on canvases
-  (`ms_input::touch`), custom-font synthesis and compiled-face naming (`ms-custom-fonts`) and the
+  (`ms_input::touch`), custom-font synthesis and compiled-face naming (`ms-custom-fonts`), watermark template
+  estimation and the template store (`ms-watermark`), and the
   custom-font identity namespace (`ms_tab_typing` `custom_fonts::identity`), the browser-bridge
   wire protocol (`ms_browser_bridge::protocol` + `browser-extension/src/core/protocol.ts`), the
   app's bridge config and the extension unpack (`ms_browser_bridge::app`; one serialized
