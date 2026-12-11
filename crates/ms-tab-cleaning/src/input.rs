@@ -11,8 +11,9 @@ Key items:
 - `declarations()`: the tab's `Declarations` (registered once by the studio through
   `StudioTab::input_declarations`).
 - the `ContextId` constants (`TOOL_BRUSH`, `TOOL_ZAMAZKA`, `TOOL_STAMP`, `TOOL_PATCH`,
-  `REGION_SELECT`, `REGION_ARMED`, `REGION_FRAME`, `EDITOR_WINDOW`) and the one exclusive group of
-  the tool contexts plus the zamazka / stamp pair.
+  `REGION_SELECT`, `REGION_ARMED`, `REGION_FRAME`, `EDITOR_WINDOW`, the «Водяные знаки» removal
+  states `WM_REMOVAL`, `WM_UNDO_READY`, `WM_REDO_READY`), the one exclusive group of the canvas
+  owners (`CANVAS_OWNER_CONTEXTS`) plus the zamazka / stamp pair and the frame / removal-undo pair.
 - the `ActionId` / `TargetId` constants (persistence keys: never rename an action id).
 - `STROKE_ACTIONS` / `PRESS_ACTIONS`: the canvas-wide claims `canvas_input.rs` drives.
 - `CleaningLabels`: the binding texts of the hints, rebuilt only when the registry revision or the
@@ -30,6 +31,12 @@ Notes:
   `Window(Some(Cleaning))`. The frame's stroke undo (`FRAME_UNDO_STROKE`) therefore shadows the
   tab's Ctrl+Z while the frame is up, and the `rect_mode` Ctrl shadows only the Ctrl alternative of
   `view.zoom_modifier` for canvas drags (Z+drag keeps zooming in every tool).
+- The removal layers' local undo / redo (`WM_REMOVAL_UNDO` / `_REDO`, sub scope) shadow the clean
+  history's chords ONLY while their contexts are published (the local history can undo / redo):
+  while the «Водяные знаки» tool is active no other clean writer runs, so local steps first, then
+  the clean history, is chronological. They share Ctrl+Z with the frame's stroke undo on the same
+  level; the region frame and the watermark tool are never active together, declared by the
+  exclusive pair `[REGION_FRAME, WM_UNDO_READY]`.
 */
 
 use std::sync::Arc;
@@ -62,6 +69,19 @@ pub const REGION_ARMED: ContextId = ContextId("cleaning.region.armed");
 pub const REGION_FRAME: ContextId = ContextId("cleaning.region_frame");
 /// Context: a legacy region-editor window is open.
 pub const EDITOR_WINDOW: ContextId = ContextId("cleaning.editor_window");
+/// Context: the «Водяные знаки» tool has removal layers and selects them on a click (not
+/// brushing, not picking).
+pub const WM_REMOVAL: ContextId = ContextId("cleaning.watermark.removal");
+/// Context: the removal layers' local history can undo (published only then).
+pub const WM_UNDO_READY: ContextId = ContextId("cleaning.watermark.removal_undo");
+/// Context: the removal layers' local history can redo (published only then).
+pub const WM_REDO_READY: ContextId = ContextId("cleaning.watermark.removal_redo");
+
+/// The canvas owners: one tool is active at a time, and of its states only one owns the canvas
+/// (brush painting, the patch, a region selection, the frame, an open editor window, the
+/// watermark removal select state). One exclusive group of `declarations`; a tool publishes at
+/// most one of them.
+pub const CANVAS_OWNER_CONTEXTS: [ContextId; 6] = [TOOL_BRUSH, TOOL_PATCH, REGION_SELECT, REGION_FRAME, EDITOR_WINDOW, WM_REMOVAL];
 
 /// Command: undo the last committed clean-overlay edit.
 pub const CLEAN_UNDO: ActionId = ActionId("cleaning.clean.undo");
@@ -114,6 +134,13 @@ pub const FRAME_UNDO_STROKE: ActionId = ActionId("cleaning.frame.undo_stroke");
 pub const EDITOR_PAINT: ActionId = ActionId("cleaning.editor.paint");
 /// Gesture: erase the mask in a legacy region-editor window.
 pub const EDITOR_ERASE: ActionId = ActionId("cleaning.editor.erase");
+/// Gesture (`Click`, acted on at the press): select the removed watermark under the pointer, or
+/// clear the selection on empty page («Водяные знаки»).
+pub const WM_SELECT_COPY: ActionId = ActionId("cleaning.watermark.select_copy");
+/// Command: undo the last brush stroke / parameter redo of the removal layers.
+pub const WM_REMOVAL_UNDO: ActionId = ActionId("cleaning.watermark.removal_undo");
+/// Command: redo the last undone removal-layer step.
+pub const WM_REMOVAL_REDO: ActionId = ActionId("cleaning.watermark.removal_redo");
 
 /// Target: the frame body (paint / erase / marks rectangle).
 pub const TARGET_FRAME_BODY: TargetId = TargetId("cleaning.frame.body");
@@ -128,13 +155,14 @@ pub const TARGET_EDITOR_IMAGE: TargetId = TargetId("cleaning.editor.image");
 /// `end`).
 pub const STROKE_ACTIONS: [ActionId; 4] = [STROKE, PATCH_DRAG, REGION_SELECT_RECT, REGION_SELECT_RECT_ARMED];
 /// The canvas-wide claims acted on once, at their press (`CleaningTool::on_page_press`).
-pub const PRESS_ACTIONS: [ActionId; 2] = [PICK_COLOR, STAMP_SET_ANCHOR];
+pub const PRESS_ACTIONS: [ActionId; 3] = [PICK_COLOR, STAMP_SET_ANCHOR, WM_SELECT_COPY];
 
 const SECTION_CLEAN: &str = "cleaning.input.section_clean";
 const SECTION_BRUSH: &str = "cleaning.input.section_brush";
 const SECTION_REGION: &str = "cleaning.input.section_region";
 const SECTION_PATCH: &str = "cleaning.input.section_patch";
 const SECTION_AREA_EDITOR: &str = "cleaning.input.section_area_editor";
+const SECTION_WATERMARK: &str = "cleaning.input.section_watermark";
 
 const SUB: Scope = Scope::Sub(Some(AppTab::Cleaning));
 
@@ -352,15 +380,30 @@ pub fn declarations() -> Declarations {
             TARGET_EDITOR_IMAGE,
             Vec::new(),
         ),
+        // The «Водяные знаки» removal layers: click-select, and the local history (published only
+        // while it can step, so it shadows the clean history exactly then).
+        gesture(meta(WM_SELECT_COPY, "cleaning.input.wm_select_copy_title", SECTION_WATERMARK, SUB, tool(WM_REMOVAL), vec![click(Left)]), view::SURFACE, Vec::new()),
+        command(meta(WM_REMOVAL_UNDO, "cleaning.input.wm_removal_undo_title", SECTION_WATERMARK, SUB, vec![Condition::Context(WM_UNDO_READY)], vec![Binding::command(command_key(egui::Key::Z))])),
+        command(meta(
+            WM_REMOVAL_REDO,
+            "cleaning.input.wm_removal_redo_title",
+            SECTION_WATERMARK,
+            SUB,
+            vec![Condition::Context(WM_REDO_READY)],
+            vec![
+                Binding::command(Chord::new([modifier(ModifierKey::Command), modifier(ModifierKey::Shift), key(egui::Key::Z)])),
+                Binding::command(command_key(egui::Key::Y)),
+            ],
+        )),
     ];
     let targets = [(TARGET_FRAME_HANDLE, 90), (TARGET_FRAME_GRIP, 70), (TARGET_FRAME_BODY, 60), (TARGET_EDITOR_IMAGE, 50)]
         .into_iter()
         .map(|(id, priority)| TargetSpec { id, priority, canvas_wide: false })
         .collect();
-    // One tool is active at a time, and of its states only one owns the canvas: brush painting,
-    // the patch, a region selection, the frame or an open editor window. Zamazka and the stamp are
-    // the two brush tools.
-    let exclusive_contexts = vec![vec![TOOL_BRUSH, TOOL_PATCH, REGION_SELECT, REGION_FRAME, EDITOR_WINDOW], vec![TOOL_ZAMAZKA, TOOL_STAMP]];
+    // The canvas owners (`CANVAS_OWNER_CONTEXTS`); Zamazka and the stamp are the two brush tools;
+    // the region frame (a region-frame host tool) and the removal undo (the watermark tool) are
+    // never active together, so their two Ctrl+Z never compete.
+    let exclusive_contexts = vec![CANVAS_OWNER_CONTEXTS.to_vec(), vec![TOOL_ZAMAZKA, TOOL_STAMP], vec![REGION_FRAME, WM_UNDO_READY]];
     Declarations { actions, targets, fixed: Vec::new(), exclusive_contexts }
 }
 
@@ -415,6 +458,10 @@ pub struct CleaningLabels {
     pub frame_marks_rect: String,
     pub editor_paint: String,
     pub editor_erase: String,
+    /// `cleaning.watermark.select_copy`: how a removed watermark is selected.
+    pub wm_select_copy: String,
+    /// `cleaning.watermark.removal_undo`: the removal layers' local undo.
+    pub wm_removal_undo: String,
 }
 
 impl CleaningLabels {
@@ -442,6 +489,8 @@ impl CleaningLabels {
             frame_marks_rect: registry.label(FRAME_MARKS_RECT),
             editor_paint: registry.label(EDITOR_PAINT),
             editor_erase: registry.label(EDITOR_ERASE),
+            wm_select_copy: registry.label(WM_SELECT_COPY),
+            wm_removal_undo: registry.label(WM_REMOVAL_UNDO),
         }
     }
 }
@@ -594,6 +643,9 @@ mod tests {
             (FRAME_UNDO_STROKE, ActionKind::Command, sub, format!("{ctrl}+Z")),
             (EDITOR_PAINT, ActionKind::Gesture, window, "LMB drag".to_owned()),
             (EDITOR_ERASE, ActionKind::Gesture, window, "Shift+LMB drag / RMB drag".to_owned()),
+            (WM_SELECT_COPY, ActionKind::Gesture, sub, "LMB click".to_owned()),
+            (WM_REMOVAL_UNDO, ActionKind::Command, sub, format!("{ctrl}+Z")),
+            (WM_REMOVAL_REDO, ActionKind::Command, sub, format!("{ctrl}+Shift+Z / {ctrl}+Y")),
         ];
         let declared: Vec<ActionId> = declarations().actions.iter().map(|action| action.meta().id).collect();
         assert_eq!(declared, expected.iter().map(|(id, ..)| *id).collect::<Vec<_>>(), "declaration order");
@@ -614,6 +666,26 @@ mod tests {
         let shadowed_by = |inner: ActionId| registry.shadows_for(inner).iter().map(|shadow| (shadow.inner, shadow.outer)).collect::<Vec<_>>();
         assert!(shadowed_by(FRAME_UNDO_STROKE).contains(&(FRAME_UNDO_STROKE, CLEAN_UNDO)), "the frame's Ctrl+Z shadows the clean undo");
         assert!(shadowed_by(STROKE).iter().any(|(_, outer)| *outer == view::ZOOM_DRAG), "Ctrl+drag (rect) shadows the Ctrl zoom drag");
+        assert!(shadowed_by(WM_REMOVAL_UNDO).contains(&(WM_REMOVAL_UNDO, CLEAN_UNDO)), "the removal undo shadows the clean undo while it can step");
+        let redo_pairs: Vec<(usize, usize)> = registry.shadows_for(WM_REMOVAL_REDO).iter().filter(|shadow| shadow.outer == CLEAN_REDO).map(|shadow| (shadow.inner_alt, shadow.outer_alt)).collect();
+        assert_eq!(redo_pairs, [(0, 0), (1, 1)], "both redo chords shadow the clean redo's");
+        assert!(
+            !registry.shadows_for(WM_REMOVAL_UNDO).iter().any(|shadow| shadow.outer == FRAME_UNDO_STROKE || shadow.inner == FRAME_UNDO_STROKE),
+            "the frame's and the removal's Ctrl+Z are exclusive, neither shadows the other"
+        );
+    }
+
+    /// The removal select state takes a plain left click on the page (and no drag); the brush
+    /// state of the same tool paints with the brush stroke.
+    #[test]
+    fn the_removal_states_take_a_click_or_the_brush_stroke() {
+        let registry = registry();
+        let lmb = Button::Mouse(MouseButton::Left);
+        assert_eq!(surface_gesture(&registry, &held(std::slice::from_ref(&lmb)), MouseButton::Left, GestureKind::Click, &[WM_REMOVAL]), Some(WM_SELECT_COPY));
+        assert_eq!(surface_drag(&registry, &held(std::slice::from_ref(&lmb)), MouseButton::Left, &[WM_REMOVAL]), None, "no drag selects");
+        let brush = [TOOL_BRUSH, ms_tools::mask_brush::BRUSH_ACTIVE];
+        assert_eq!(surface_drag(&registry, &held(std::slice::from_ref(&lmb)), MouseButton::Left, &brush), Some(STROKE));
+        assert_eq!(surface_gesture(&registry, &held(&[lmb]), MouseButton::Left, GestureKind::Click, &brush), None, "the brush state selects nothing");
     }
 
     /// Canvas-wide claims: every stroke is a `Drag`, every press action a `Click`, on

@@ -5,8 +5,8 @@ Shared runtime model for clean overlays and action-side page cache.
 Main items:
 - `OverlayDelta`: changed page indexes / visibility since a consumer's known revision; read
   non-destructively (`delta_since`), so any number of canvas subscribers each get every change.
-- `CleanOverlayDiffOp`: one committed overlay edit as a reversible tiled+zstd `RasterDiff`
-  (a `ms_actions::ReversibleAction` over `CleanOverlaysModel`).
+- `CleanOverlayDiffOp`: one committed overlay edit of one page as reversible tiled+zstd
+  `RasterDiff`s, one per written rect (a `ms_actions::ReversibleAction` over `CleanOverlaysModel`).
 - `CleanOverlaysModel`: shared storage for per-page clean overlays and cached source pages.
 
 Core behavior:
@@ -28,7 +28,9 @@ Core behavior:
 - Keeps undo/redo history for cleaning commits via `ms_actions::ActionHistory<CleanOverlayDiffOp>`:
   each edit is stored as a tiled, zstd-compressed, reversible straight-RGBA delta (`RasterDiff`),
   bounded by a 128-step count cap AND a per-memory-profile COMPRESSED byte budget; the redo branch
-  is discarded after a new head commit. A region write may carry a caller STAMP
+  is discarded after a new head commit. `replace_regions` writes several rects of one page as ONE
+  entry (one undo step, one revision bump, one autosave action; later rects win on overlap).
+  A region write may carry a caller STAMP
   (`replace_region_stamped`; the PS editor stamps its writes with the layer history clock) that
   `peek_undo_stamp` / `peek_redo_stamp` read back, so a caller can tell its own entries from other
   writers' and order them against another history.
@@ -78,7 +80,9 @@ use ms_memory::{
 
 /// Threshold below which LRU eviction of page cache entries is triggered (2 GiB).
 const PAGE_CACHE_EVICT_FREE_RAM_THRESHOLD: u64 = 2 * 1024 * 1024 * 1024;
-const OVERLAY_HISTORY_LIMIT: usize = 128;
+/// Most undo steps the clean-overlay history keeps (the byte budget may keep fewer); older
+/// entries are dropped first. Public so a batch writer can tell the user how far back Ctrl+Z reaches.
+pub const OVERLAY_HISTORY_LIMIT: usize = 128;
 /// Tile edge (pixels) used to partition overlay `RasterDiff`s. Matches the 1024px
 /// tiling already used elsewhere for dirty-tracking; a local const because the
 /// existing constants are GPU-upload tile sizes not exported for reuse here.
@@ -203,8 +207,12 @@ impl From<RasterDiffError> for CleanOverlayDiffError {
     }
 }
 
-/// One committed clean-overlay edit, stored as a reversible tiled+zstd delta.
+/// One committed clean-overlay edit of one page, stored as reversible tiled+zstd deltas.
 ///
+/// `diffs` holds one non-empty delta per written rectangle, in WRITE order: a single-rect or
+/// full-page edit has one, a grouped write ([`CleanOverlaysModel::replace_regions`]) one per rect.
+/// Each delta was captured against the pixels left by the previous one, so `Forward` (redo) applies
+/// them in order and `Reverse` (undo) in reverse order, which restores overlapping rects exactly.
 /// The payload lives behind an `Arc` so `inverse()` (used on every undo) and the
 /// redo path share it instead of deep-cloning the compressed tiles. `dir` selects
 /// how [`RasterDiff::apply`] runs: `Forward` re-applies the edit (redo — adds the
@@ -215,7 +223,7 @@ impl From<RasterDiffError> for CleanOverlayDiffError {
 #[derive(Debug, Clone)]
 pub(crate) struct CleanOverlayDiffOp {
     page_idx: usize,
-    diff: Arc<RasterDiff>,
+    diffs: Arc<[RasterDiff]>,
     dir: ApplyDirection,
     label: String,
     /// The writer's ordering stamp (`replace_region_stamped`), `None` for an unstamped edit. Kept by
@@ -228,13 +236,13 @@ impl ReversibleAction for CleanOverlayDiffOp {
     type Err = CleanOverlayDiffError;
 
     fn apply(&mut self, ctx: &mut Self::Ctx) -> Result<(), Self::Err> {
-        ctx.apply_raster_diff(self.page_idx, &self.diff, self.dir)
+        ctx.apply_raster_diffs(self.page_idx, &self.diffs, self.dir)
     }
 
     fn inverse(&self) -> Self {
         Self {
             page_idx: self.page_idx,
-            diff: Arc::clone(&self.diff),
+            diffs: Arc::clone(&self.diffs),
             dir: match self.dir {
                 ApplyDirection::Forward => ApplyDirection::Reverse,
                 ApplyDirection::Reverse => ApplyDirection::Forward,
@@ -249,9 +257,9 @@ impl ReversibleAction for CleanOverlayDiffOp {
     }
 
     fn weight(&self) -> usize {
-        // Drives the history byte budget: the retained cost of this op is its
-        // compressed tile payload (the `Arc`/String overhead is negligible).
-        self.diff.compressed_len()
+        // Drives the history byte budget: the retained cost of this op is the
+        // compressed tile payload of all its deltas (the `Arc`/String overhead is negligible).
+        self.diffs.iter().map(RasterDiff::compressed_len).sum()
     }
 }
 
@@ -867,8 +875,8 @@ impl CleanOverlaysModel {
         self.history.peek_redo().and_then(|op| op.stamp)
     }
 
-    /// The shared body of [`Self::replace_region`] / [`Self::replace_region_stamped`]; `stamp` is
-    /// the recorded entry's stamp.
+    /// The shared body of [`Self::replace_region`] / [`Self::replace_region_stamped`]: the grouped
+    /// write with one rect; `stamp` is the recorded entry's stamp.
     fn replace_region_with_stamp(
         &mut self,
         idx: usize,
@@ -877,51 +885,105 @@ impl CleanOverlaysModel {
         chunk: &ColorImage,
         stamp: Option<u64>,
     ) -> bool {
-        let RegionPx { x, y, w, h } = region;
-        if w == 0 || h == 0 || chunk.size[0] == 0 || chunk.size[1] == 0 {
-            return false;
+        self.replace_regions_with_stamp(idx, size, &[(region, chunk)], stamp) > 0
+    }
+
+    /// Writes several `(region, chunk)` pairs into page `idx` as ONE committed edit: one undo step
+    /// restores every rect, one redo re-applies them all, the revision moves once and the autosave
+    /// gate counts one action.
+    ///
+    /// Per rect the semantics are exactly [`Self::replace_region`]'s: `size` is normalized to the
+    /// page's remembered size and the overlay materialized (transparent) if absent; each region is
+    /// clipped to that size and its chunk scaled into the clipped rect. A pair that
+    /// `replace_region` would refuse (empty region or chunk, rect fully outside the page) is
+    /// skipped; the others are still written. Rects are written in slice order, so where two
+    /// overlap the LATER one wins. Returns how many rects were written; `0` means nothing changed
+    /// and no history entry exists (empty slice, unknown page, every pair refused). The history
+    /// entry's byte weight is the compressed size of every rect's delta.
+    pub fn replace_regions(
+        &mut self,
+        idx: usize,
+        size: [usize; 2],
+        regions: &[(RegionPx, &ColorImage)],
+    ) -> usize {
+        self.replace_regions_with_stamp(idx, size, regions, None)
+    }
+
+    /// The shared body of the region writes; `stamp` is the recorded entry's stamp. See
+    /// [`Self::replace_regions`] for the contract.
+    fn replace_regions_with_stamp(
+        &mut self,
+        idx: usize,
+        size: [usize; 2],
+        regions: &[(RegionPx, &ColorImage)],
+        stamp: Option<u64>,
+    ) -> usize {
+        let is_writable = |(region, chunk): &&(RegionPx, &ColorImage)| region.w > 0 && region.h > 0 && chunk.size[0] > 0 && chunk.size[1] > 0;
+        if !regions.iter().any(|pair| is_writable(&pair)) {
+            return 0;
         }
         let Some(target_size) = self.normalized_overlay_size(idx, size) else {
-            return false;
+            return 0;
         };
         self.ensure_overlay_storage(idx, target_size);
-        let x0 = x.min(target_size[0]);
-        let y0 = y.min(target_size[1]);
-        let x1 = x.saturating_add(w).min(target_size[0]);
-        let y1 = y.saturating_add(h).min(target_size[1]);
-        if x0 >= x1 || y0 >= y1 {
-            return false;
+        let mut diffs = Vec::new();
+        let mut written = 0usize;
+        for (region, chunk) in regions.iter().filter(is_writable) {
+            let RegionPx { x, y, w, h } = *region;
+            let x0 = x.min(target_size[0]);
+            let y0 = y.min(target_size[1]);
+            let x1 = x.saturating_add(w).min(target_size[0]);
+            let y1 = y.saturating_add(h).min(target_size[1]);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let target_w = x1.saturating_sub(x0);
+            let target_h = y1.saturating_sub(y0);
+            // Capture the region's straight-RGBA pixels BEFORE mutating, so the
+            // recorded diff can be reversed from live pixels (no second snapshot).
+            let before_region = self.copy_region_rgba(idx, x0, y0, target_w, target_h);
+            let Some(overlay) = self.overlays.get_mut(idx).and_then(|item| item.as_mut()) else {
+                break;
+            };
+            blit_scaled_chunk_color_image(overlay, x0, y0, target_w, target_h, chunk);
+            let Some(cache) = self
+                .overlay_rgba_cache
+                .get_mut(idx)
+                .and_then(|item| item.as_mut())
+            else {
+                break;
+            };
+            let rgba = Arc::make_mut(cache);
+            blit_scaled_chunk_rgba(rgba, x0, y0, target_w, target_h, chunk);
+            written += 1;
+            // Capture "after" from the same region; the delta of this rect is taken against the
+            // pixels the previous rects left, which keeps reverse-order undo exact on overlaps.
+            let after_region = self.copy_region_rgba(idx, x0, y0, target_w, target_h);
+            if let Some(diff) = build_region_diff(
+                idx,
+                RegionPx { x: x0, y: y0, w: target_w, h: target_h },
+                target_size,
+                &before_region,
+                &after_region,
+            ) {
+                diffs.push(diff);
+            }
         }
-        let target_w = x1.saturating_sub(x0);
-        let target_h = y1.saturating_sub(y0);
-        // Capture the region's straight-RGBA pixels BEFORE mutating, so the
-        // recorded diff can be reversed from live pixels (no second snapshot).
-        let before_region = self.copy_region_rgba(idx, x0, y0, target_w, target_h);
-        let Some(overlay) = self.overlays.get_mut(idx).and_then(|item| item.as_mut()) else {
-            return false;
-        };
-        blit_scaled_chunk_color_image(overlay, x0, y0, target_w, target_h, chunk);
-        let Some(cache) = self
-            .overlay_rgba_cache
-            .get_mut(idx)
-            .and_then(|item| item.as_mut())
-        else {
-            return false;
-        };
-        let rgba = Arc::make_mut(cache);
-        blit_scaled_chunk_rgba(rgba, x0, y0, target_w, target_h, chunk);
-        // Capture "after" from the same region and record the reversible delta.
-        let after_region = self.copy_region_rgba(idx, x0, y0, target_w, target_h);
-        self.record_region_diff(
-            idx,
-            RegionPx { x: x0, y: y0, w: target_w, h: target_h },
-            target_size,
-            &before_region,
-            &after_region,
-            stamp,
-        );
+        if written == 0 {
+            return 0;
+        }
+        // A write that changed no pixel records nothing, so `can_undo` stays false for a no-op.
+        if !diffs.is_empty() {
+            self.history.record(CleanOverlayDiffOp {
+                page_idx: idx,
+                diffs: Arc::from(diffs),
+                dir: ApplyDirection::Forward,
+                label: overlay_edit_label(),
+                stamp,
+            });
+        }
         self.mark_dirty(idx);
-        true
+        written
     }
 
     pub fn replace_from_rgba(&mut self, idx: usize, mut image: RgbaImage) {
@@ -1410,26 +1472,29 @@ impl CleanOverlaysModel {
         }
     }
 
-    /// Apply a reversible overlay delta to page `page_idx` in `dir`, updating BOTH
-    /// synchronized representations in lockstep. This REPLACES the old
-    /// `apply_history_entry` and is the only mutation path used by undo/redo.
+    /// Apply the reversible overlay deltas of one history entry to page `page_idx` in `dir`,
+    /// updating BOTH synchronized representations in lockstep. This is the only mutation path
+    /// used by undo/redo. `Forward` applies `diffs` in slice order, `Reverse` in reverse order
+    /// (each delta was captured after the previous one, see [`CleanOverlayDiffOp`]).
     ///
-    /// The straight-RGBA cache is the primary buffer the `RasterDiff` mutates; the
+    /// The straight-RGBA cache is the primary buffer the `RasterDiff`s mutate; the
     /// `ColorImage` is then re-derived over the changed rects via
     /// `Color32::from_rgba_unmultiplied`, keeping the pair byte-consistent under
     /// the module's straight-vs-premultiplied convention
     /// (`to_srgba_unmultiplied(ColorImage) == rgba`). Marks the page dirty and
-    /// bumps the revision, exactly as a forward edit does.
+    /// bumps the revision ONCE per entry, exactly as a forward edit does.
     ///
     /// # Errors
     /// - [`CleanOverlayDiffError::PageUnavailable`] if the page is out of range,
     ///   has zero size, or has no materialized cache.
-    /// - [`CleanOverlayDiffError::Raster`] if the delta cannot be applied (image
-    ///   size mismatch / corrupt payload).
-    fn apply_raster_diff(
+    /// - [`CleanOverlayDiffError::Raster`] if a delta cannot be applied (image
+    ///   size mismatch / corrupt payload). The deltas applied before the failing one
+    ///   stay applied, are mirrored into the `ColorImage` and mark the page dirty, so the
+    ///   two representations never disagree.
+    fn apply_raster_diffs(
         &mut self,
         page_idx: usize,
-        diff: &RasterDiff,
+        diffs: &[RasterDiff],
         dir: ApplyDirection,
     ) -> Result<(), CleanOverlayDiffError> {
         let Some(size) = self.sizes.get(page_idx).copied() else {
@@ -1444,9 +1509,9 @@ impl CleanOverlaysModel {
             return Err(CleanOverlayDiffError::PageUnavailable { page_idx });
         };
 
-        // 1) Apply the delta to the straight-RGBA cache (primary buffer). A page
+        // 1) Apply the deltas to the straight-RGBA cache (primary buffer). A page
         //    resized since the edit surfaces as a `RasterDiff` size error here.
-        let dirty = {
+        let (dirty, failure) = {
             let Some(cache) = self
                 .overlay_rgba_cache
                 .get_mut(page_idx)
@@ -1455,8 +1520,26 @@ impl CleanOverlaysModel {
                 return Err(CleanOverlayDiffError::PageUnavailable { page_idx });
             };
             let rgba = Arc::make_mut(cache);
-            diff.apply(rgba.as_mut(), image_size, dir)?
+            let mut dirty = Vec::new();
+            let mut failure = None;
+            let ordered: Box<dyn Iterator<Item = &RasterDiff>> = match dir {
+                ApplyDirection::Forward => Box::new(diffs.iter()),
+                ApplyDirection::Reverse => Box::new(diffs.iter().rev()),
+            };
+            for diff in ordered {
+                match diff.apply(rgba.as_mut(), image_size, dir) {
+                    Ok(rects) => dirty.extend(rects),
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                }
+            }
+            (dirty, failure)
         };
+        if dirty.is_empty() {
+            return failure.map_or(Ok(()), |err| Err(err.into()));
+        }
 
         // 2) Mirror the changed pixels into the ColorImage. `overlay_rgba_cache`
         //    (read) and `overlays` (write) are DIFFERENT fields, so these disjoint
@@ -1478,7 +1561,7 @@ impl CleanOverlaysModel {
         sync_color_image_from_rgba(overlay, rgba.as_ref(), &dirty);
 
         self.mark_dirty(page_idx);
-        Ok(())
+        failure.map_or(Ok(()), |err| Err(err.into()))
     }
 
     /// Copy a region's straight-RGBA pixels out of the page cache, row-major over
@@ -1515,50 +1598,6 @@ impl CleanOverlaysModel {
         out
     }
 
-    /// Build and record a region overlay delta from region-local `before`/`after`
-    /// straight-RGBA buffers. Skips recording when nothing changed (no-op edit) so
-    /// `can_undo` stays false, matching the previous behavior.
-    /// `region` is the recorded rect in page pixels; `stamp` the writer's ordering stamp, if any.
-    fn record_region_diff(
-        &mut self,
-        idx: usize,
-        region: RegionPx,
-        image_size: [usize; 2],
-        before: &[u8],
-        after: &[u8],
-        stamp: Option<u64>,
-    ) {
-        let region_origin = [region.x, region.y];
-        let region_size = [region.w, region.h];
-        let (Some(origin), Some(region), Some(dims)) = (
-            usize_pair_to_u32(region_origin),
-            usize_pair_to_u32(region_size),
-            usize_pair_to_u32(image_size),
-        ) else {
-            return;
-        };
-        match RasterDiff::from_region_pixels(
-            before,
-            after,
-            origin,
-            region,
-            dims,
-            OVERLAY_HISTORY_TILE_SIDE,
-        ) {
-            Ok(diff) if diff.is_empty() => {}
-            Ok(diff) => self.history.record(CleanOverlayDiffOp {
-                page_idx: idx,
-                diff: Arc::new(diff),
-                dir: ApplyDirection::Forward,
-                label: overlay_edit_label(),
-                stamp,
-            }),
-            Err(err) => {
-                eprintln!("Failed to build region clean overlay undo diff (page {idx}): {err}");
-            }
-        }
-    }
-
     /// Build and record a full-page overlay delta between the current page cache
     /// and the incoming `after` image. Skips recording when nothing changed.
     fn record_full_image_diff(&mut self, idx: usize, after: &RgbaImage) {
@@ -1584,7 +1623,7 @@ impl CleanOverlaysModel {
             Ok(diff) if diff.is_empty() => {}
             Ok(diff) => self.history.record(CleanOverlayDiffOp {
                 page_idx: idx,
-                diff: Arc::new(diff),
+                diffs: Arc::from([diff]),
                 dir: ApplyDirection::Forward,
                 label: overlay_edit_label(),
                 stamp: None,
@@ -1592,6 +1631,33 @@ impl CleanOverlaysModel {
             Err(err) => {
                 eprintln!("Failed to build full-page clean overlay undo diff (page {idx}): {err}");
             }
+        }
+    }
+}
+
+/// Builds the region overlay delta of page `idx` from region-local `before`/`after` straight-RGBA
+/// buffers; `region` is the rect in page pixels, `image_size` the page size. `None` when nothing
+/// changed (a no-op edit records no history entry) or the delta cannot be built (logged).
+fn build_region_diff(
+    idx: usize,
+    region: RegionPx,
+    image_size: [usize; 2],
+    before: &[u8],
+    after: &[u8],
+) -> Option<RasterDiff> {
+    let (Some(origin), Some(region_dims), Some(dims)) = (
+        usize_pair_to_u32([region.x, region.y]),
+        usize_pair_to_u32([region.w, region.h]),
+        usize_pair_to_u32(image_size),
+    ) else {
+        return None;
+    };
+    match RasterDiff::from_region_pixels(before, after, origin, region_dims, dims, OVERLAY_HISTORY_TILE_SIDE) {
+        Ok(diff) if diff.is_empty() => None,
+        Ok(diff) => Some(diff),
+        Err(err) => {
+            eprintln!("Failed to build region clean overlay undo diff (page {idx}): {err}");
+            None
         }
     }
 }
@@ -2452,5 +2518,179 @@ mod tests {
         model.unlock_updates();
         assert!(model.replace_region(2, [1, 1], RegionPx { x: 0, y: 0, w: 1, h: 1 }, &opaque_pixel()));
         assert_eq!(consume(&model, &mut known), vec![0, 2]);
+    }
+
+    /// A `w`x`h` chunk whose pixel `(x, y)` is opaque with a colour derived from its position and
+    /// `seed`, so a wrongly placed or scaled blit shows up in a pixel comparison. Opaque, so the
+    /// premultiplied `ColorImage` round-trips through straight RGBA exactly.
+    fn patterned_chunk(w: usize, h: usize, seed: u8) -> ColorImage {
+        let mut image = ColorImage::filled([w, h], egui::Color32::TRANSPARENT);
+        for y in 0..h {
+            for x in 0..w {
+                let r = u8::try_from(x % 251).unwrap_or(0).wrapping_add(seed);
+                let g = u8::try_from(y % 251).unwrap_or(0).wrapping_mul(3);
+                image.pixels[y * w + x] = egui::Color32::from_rgba_unmultiplied(r, g, seed, 255);
+            }
+        }
+        image
+    }
+
+    fn rgba_bytes(model: &CleanOverlaysModel, idx: usize) -> Vec<u8> {
+        match model.overlay_rgba(idx) {
+            Some(image) => image.as_raw().clone(),
+            None => panic!("overlay rgba cache of page {idx} is missing"),
+        }
+    }
+
+    fn color_pixels(model: &CleanOverlaysModel, idx: usize) -> Vec<egui::Color32> {
+        match model.get(idx) {
+            Some(image) => image.pixels.clone(),
+            None => panic!("overlay color image of page {idx} is missing"),
+        }
+    }
+
+    #[test]
+    fn grouped_write_is_one_undo_step_for_every_rect() {
+        let mut model = single_page_model();
+        let a = patterned_chunk(3, 2, 10);
+        let b = patterned_chunk(2, 3, 90);
+        let regions = [
+            (RegionPx { x: 0, y: 0, w: 3, h: 2 }, &a),
+            (RegionPx { x: 5, y: 4, w: 2, h: 3 }, &b),
+        ];
+        assert_eq!(model.replace_regions(0, [8, 8], &regions), 2);
+        assert_eq!(model.history.undo_len(), 1, "one grouped write is one history entry");
+        let after_rgba = rgba_bytes(&model, 0);
+        let after_color = color_pixels(&model, 0);
+
+        assert!(model.undo_overlay_history());
+        assert!(rgba_bytes(&model, 0).iter().all(|&byte| byte == 0), "one undo restores every rect");
+        assert!(color_pixels(&model, 0).iter().all(|px| *px == egui::Color32::TRANSPARENT));
+        assert!(!model.can_undo_overlay_history());
+
+        assert!(model.redo_overlay_history());
+        assert_eq!(rgba_bytes(&model, 0), after_rgba, "one redo re-applies every rect");
+        assert_eq!(color_pixels(&model, 0), after_color);
+    }
+
+    #[test]
+    fn grouped_write_matches_sequential_single_writes_including_overlap() {
+        let a = patterned_chunk(4, 4, 1);
+        let b = patterned_chunk(4, 4, 120);
+        let c = patterned_chunk(2, 2, 200);
+        // `b` overlaps `a` (later wins), `c` is scaled into a 3x3 rect and clipped at the edge.
+        let regions = [
+            (RegionPx { x: 1, y: 1, w: 4, h: 4 }, &a),
+            (RegionPx { x: 3, y: 3, w: 4, h: 4 }, &b),
+            (RegionPx { x: 8, y: 0, w: 3, h: 3 }, &c),
+        ];
+        let mut grouped = single_page_model();
+        let mut sequential = single_page_model();
+        // Pre-existing pixels, so undo must restore content rather than transparency.
+        let base = patterned_chunk(10, 10, 33);
+        for model in [&mut grouped, &mut sequential] {
+            assert!(model.replace_region(0, [10, 10], RegionPx { x: 0, y: 0, w: 10, h: 10 }, &base));
+        }
+        let base_rgba = rgba_bytes(&grouped, 0);
+        let base_color = color_pixels(&grouped, 0);
+
+        assert_eq!(grouped.replace_regions(0, [10, 10], &regions), 3);
+        for (region, chunk) in regions {
+            assert!(sequential.replace_region(0, [10, 10], region, chunk));
+        }
+        assert_eq!(rgba_bytes(&grouped, 0), rgba_bytes(&sequential, 0));
+        assert_eq!(color_pixels(&grouped, 0), color_pixels(&sequential, 0));
+
+        // Undo of the grouped entry restores the overlapped area exactly (reverse-order deltas).
+        assert!(grouped.undo_overlay_history());
+        assert_eq!(rgba_bytes(&grouped, 0), base_rgba);
+        assert_eq!(color_pixels(&grouped, 0), base_color);
+    }
+
+    #[test]
+    fn grouped_write_bumps_revision_and_dirties_once() {
+        let mut model = multi_page_model(2);
+        let known = model.revision();
+        let chunk = opaque_pixel();
+        let regions = [
+            (RegionPx { x: 0, y: 0, w: 1, h: 1 }, &chunk),
+            (RegionPx { x: 2, y: 2, w: 1, h: 1 }, &chunk),
+            (RegionPx { x: 3, y: 0, w: 1, h: 1 }, &chunk),
+        ];
+        assert_eq!(model.replace_regions(1, [4, 4], &regions), 3);
+        assert_eq!(model.revision(), known + 1, "the revision moves once per grouped write");
+        assert_eq!(model.delta_since(known).map(|delta| delta.changed), Some(vec![1]));
+        assert!(model.has_unsaved_overlay_changes());
+
+        let before_undo = model.revision();
+        assert!(model.undo_overlay_history());
+        assert_eq!(model.revision(), before_undo + 1, "the revision moves once per grouped undo");
+    }
+
+    #[test]
+    fn grouped_write_clips_and_skips_unwritable_rects() {
+        let mut model = single_page_model();
+        let chunk = opaque_pixel();
+        let empty = ColorImage::filled([0, 0], egui::Color32::TRANSPARENT);
+        let regions = [
+            (RegionPx { x: 10, y: 10, w: 2, h: 2 }, &chunk),
+            (RegionPx { x: 0, y: 0, w: 0, h: 3 }, &chunk),
+            (RegionPx { x: 0, y: 0, w: 1, h: 1 }, &empty),
+            (RegionPx { x: 3, y: 3, w: 5, h: 5 }, &chunk),
+        ];
+        assert_eq!(model.replace_regions(0, [4, 4], &regions), 1, "only the partly inside rect is written");
+        let rgba = rgba_bytes(&model, 0);
+        // The clipped rect covers exactly pixel (3, 3) of the 4x4 page.
+        for (pixel_idx, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            let expected_opaque = pixel_idx == 3 * 4 + 3;
+            assert_eq!(px[3] == 255, expected_opaque, "pixel {pixel_idx}");
+        }
+
+        let outside_only = [(RegionPx { x: 10, y: 10, w: 2, h: 2 }, &chunk)];
+        let revision = model.revision();
+        assert_eq!(model.replace_regions(0, [4, 4], &outside_only), 0);
+        assert_eq!(model.revision(), revision, "a fully refused write changes nothing");
+        assert_eq!(model.history.undo_len(), 1);
+    }
+
+    #[test]
+    fn grouped_write_of_no_rects_is_a_no_op() {
+        let mut model = single_page_model();
+        let revision = model.revision();
+        assert_eq!(model.replace_regions(0, [4, 4], &[]), 0);
+        assert_eq!(model.revision(), revision);
+        assert!(!model.can_undo_overlay_history());
+        assert!(model.get(0).is_none(), "an empty write materializes nothing");
+        assert!(!model.has_unsaved_overlay_changes());
+        let chunk = opaque_pixel();
+        assert_eq!(model.replace_regions(5, [4, 4], &[(RegionPx { x: 0, y: 0, w: 1, h: 1 }, &chunk)]), 0, "unknown page");
+    }
+
+    #[test]
+    fn grouped_write_weight_covers_every_rect() {
+        let a = patterned_chunk(16, 16, 7);
+        let b = patterned_chunk(16, 16, 77);
+        let first = [(RegionPx { x: 0, y: 0, w: 16, h: 16 }, &a)];
+        let second = [(RegionPx { x: 32, y: 32, w: 16, h: 16 }, &b)];
+        let mut only_first = single_page_model();
+        assert_eq!(only_first.replace_regions(0, [64, 64], &first), 1);
+        let mut only_second = single_page_model();
+        assert_eq!(only_second.replace_regions(0, [64, 64], &second), 1);
+        let mut both = single_page_model();
+        assert_eq!(both.replace_regions(0, [64, 64], &[first[0], second[0]]), 2);
+        assert_eq!(both.history.undo_weight(), only_first.history.undo_weight() + only_second.history.undo_weight());
+    }
+
+    #[test]
+    fn identical_grouped_write_is_not_recorded_but_written() {
+        let mut model = single_page_model();
+        assert!(model.ensure_overlay(0, [2, 2]));
+        let transparent = ColorImage::filled([1, 1], egui::Color32::TRANSPARENT);
+        let regions = [
+            (RegionPx { x: 0, y: 0, w: 1, h: 1 }, &transparent),
+            (RegionPx { x: 1, y: 1, w: 1, h: 1 }, &transparent),
+        ];
+        assert_eq!(model.replace_regions(0, [2, 2], &regions), 2);
+        assert!(!model.can_undo_overlay_history());
     }
 }

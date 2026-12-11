@@ -3769,4 +3769,6 @@ mod tests;
 #[cfg(test)]
 mod composite_characterization_tests;
 #[cfg(test)]
+mod clean_snapshot_characterization_tests;
+#[cfg(test)]
 mod raster_tiles_tests;

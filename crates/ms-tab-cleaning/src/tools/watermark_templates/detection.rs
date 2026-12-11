@@ -11,8 +11,9 @@ Key structures:
 - `DetectionState`: `Idle` / `Running` / `Failed`.
 - `DetectCommand`: what a detection button asks the tool to do next frame.
 - `RunView`: one stored run as a list row shows it (a per-frame snapshot, no lock held).
-- `FoundMarks`: the stored copies as page marks and confidence labels (per page) and scrollbar
-  marks, rebuilt only when the store's revision moves, outside the lock.
+- `FoundMarks`: the stored copies without a removal layer as page marks and confidence labels
+  (per page) and scrollbar marks, rebuilt only when either store's revision moves, outside the
+  lock.
 
 Key functions:
 - `run_views()`: the snapshot of the stored runs.
@@ -27,7 +28,7 @@ Notes:
   run loaded (the template was extended or renamed since); it is never dropped automatically.
 */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui;
 use ms_watermark::{DetectSetupError, TemplateId};
@@ -36,6 +37,7 @@ use super::detect_job::{DetectFailure, DetectJob, DetectPhase};
 use super::marks::{ConfidenceLabel, MarkKind, PageMark};
 use super::super::base::ToolScrollMark;
 use crate::watermark_detections::{self as detections, CopyPlacement, DetectSkipReason, DetectSkippedPage, SharedWatermarkDetections, TemplateDetections};
+use crate::watermark_removals::CopyKey;
 
 /// A run in flight.
 pub(super) struct DetectRun {
@@ -97,6 +99,8 @@ pub(super) struct RunView {
     pub(super) seconds: f64,
     /// One text per skipped page.
     pub(super) skipped: Vec<String>,
+    /// Searched pages whose clean overlay was not used (another size, unreadable).
+    pub(super) clean_ignored: usize,
 }
 
 /// The snapshot of the stored runs (taken under a brief lock, drawn without it).
@@ -111,6 +115,7 @@ pub(super) fn run_views(runs: &[TemplateDetections]) -> Vec<RunView> {
             pages_total: run.pages_total,
             seconds: run.elapsed.as_secs_f64(),
             skipped: run.skipped.iter().map(skip_text).collect(),
+            clean_ignored: run.clean_notes.len(),
         })
         .collect()
 }
@@ -167,9 +172,10 @@ pub(super) fn draw_status(ui: &mut egui::Ui, state: &DetectionState, command: &m
 }
 
 /// A template's result lines: counts and time, «устарело» when `current_revision` (the listed
-/// template's; `None` = no longer listed) differs from the run's, the skipped pages, and
-/// «Очистить результаты».
-pub(super) fn draw_run_summary(ui: &mut egui::Ui, run: &RunView, current_revision: Option<u64>, command: &mut Option<DetectCommand>) {
+/// template's; `None` = no longer listed) differs from the run's, one line for the pages whose
+/// clean was not used, the skipped pages, and «Очистить результаты» (disabled with `clear_block`
+/// as its reason when set: the template has unapplied removal layers).
+pub(super) fn draw_run_summary(ui: &mut egui::Ui, run: &RunView, current_revision: Option<u64>, clear_block: Option<&str>, command: &mut Option<DetectCommand>) {
     let (text, partial) = summary_text(run);
     if partial {
         ui.colored_label(ms_theme::status::WARNING, text);
@@ -179,10 +185,18 @@ pub(super) fn draw_run_summary(ui: &mut egui::Ui, run: &RunView, current_revisio
     if current_revision.is_some_and(|revision| revision != run.revision) {
         ui.colored_label(ms_theme::status::WARNING, tf!("cleaning.tools.watermark_templates.detect_outdated_label", button = t!("cleaning.tools.watermark_templates.detect_button")));
     }
+    if run.clean_ignored > 0 {
+        ui.colored_label(ms_theme::status::WARNING, tp!("cleaning.tools.watermark_templates.detect_clean_ignored_label", run.clean_ignored));
+    }
     for skipped in &run.skipped {
         ui.colored_label(ms_theme::status::WARNING, skipped.as_str());
     }
-    if ui.small_button(t!("cleaning.tools.watermark_templates.detect_clear_button")).clicked() {
+    let clear = ui.add_enabled(clear_block.is_none(), egui::Button::new(t!("cleaning.tools.watermark_templates.detect_clear_button")).small());
+    let clear = match clear_block {
+        Some(reason) => clear.on_disabled_hover_text(reason),
+        None => clear,
+    };
+    if clear.clicked() {
         *command = Some(DetectCommand::Clear(run.id.clone()));
     }
 }
@@ -235,6 +249,18 @@ fn confidence_text(percent: u8) -> String {
     tf!("cleaning.tools.watermark_templates.detect_confidence_label", percent = percent)
 }
 
+/// Where every stored copy WITHOUT a removal layer (`removed`) sits, run by run.
+fn placements_without_layers(runs: &[TemplateDetections], removed: &HashSet<CopyKey>) -> Vec<CopyPlacement> {
+    runs.iter()
+        .flat_map(|run| {
+            run.copies
+                .iter()
+                .filter(|copy| removed.is_empty() || !removed.contains(&CopyKey { template_id: run.template_id.clone(), run_serial: run.run_serial, copy_id: copy.copy_id }))
+                .map(|copy| copy.placement(run.frame))
+        })
+        .collect()
+}
+
 /// One scrollbar mark per placement, at its window's vertical centre.
 pub(super) fn found_scroll_marks(placements: &[CopyPlacement]) -> Vec<ToolScrollMark> {
     placements
@@ -243,14 +269,20 @@ pub(super) fn found_scroll_marks(placements: &[CopyPlacement]) -> Vec<ToolScroll
         .collect()
 }
 
-/// The stored copies as ready marks: marks and confidence labels per page for
-/// `draw_page_marks`, one list for the scrollbar. Rebuilt by `refresh` only when the store's
-/// revision moved (the label texts also when the UI locale changed); painting reads it without
-/// touching the store's lock and without formatting anything.
+/// The stored copies WITHOUT a removal layer as ready marks (one owner of "which copies show as
+/// found": a removed copy shows as its layer instead): marks and confidence labels per page for
+/// `draw_page_marks`, one list for the scrollbar, and the counts the removal panel shows. Rebuilt
+/// by `refresh` only when the detection store's or the removal store's revision moved (the label
+/// texts also when the UI locale changed); painting reads it without touching a lock and without
+/// formatting anything.
 #[derive(Default)]
 pub(super) struct FoundMarks {
-    /// The store revision the marks were built at (`None` = never built).
-    revision: Option<u64>,
+    /// The detection and removal store revisions the marks were built at (`None` = never built).
+    revision: Option<(u64, Option<u64>)>,
+    /// Found copies without a layer.
+    copies: usize,
+    /// Stored detection runs.
+    runs: usize,
     by_page: HashMap<usize, Vec<PageMark>>,
     labels: HashMap<usize, Vec<ConfidenceLabel>>,
     /// The locale the label texts were formatted in (`None` = never formatted).
@@ -259,20 +291,23 @@ pub(super) struct FoundMarks {
 }
 
 impl FoundMarks {
-    /// Rebuilds the marks when the store changed since the last build; returns whether it did.
-    /// The lock is held for the revision read and, after a change, one `placements` copy; the
-    /// marks are built after it is released. Without a store change, the label texts are
-    /// re-formatted when the UI locale differs from the one they were formatted in (not
-    /// reported: a locale switch repaints the UI by itself).
-    pub(super) fn refresh(&mut self, shared: &SharedWatermarkDetections) -> bool {
+    /// Rebuilds the marks when the detection store changed since the last build, or the removal
+    /// store did (`removed` = the copies with a layer, at removal revision `removed_revision`);
+    /// returns whether it did. The lock is held for the revision read and, after a change, one
+    /// copy of the placements of the copies without a layer; the marks are built after it is
+    /// released. Without a change, the label texts are re-formatted when the UI locale differs
+    /// from the one they were formatted in (not reported: a locale switch repaints the UI).
+    pub(super) fn refresh(&mut self, shared: &SharedWatermarkDetections, removed: &HashSet<CopyKey>, removed_revision: Option<u64>) -> bool {
         let locale = ms_i18n::active_locale();
         let placements = {
             let store = detections::lock(shared);
-            if self.revision == Some(store.revision()) {
+            let revision = (store.revision(), removed_revision);
+            if self.revision == Some(revision) {
                 None
             } else {
-                self.revision = Some(store.revision());
-                Some(store.placements())
+                self.revision = Some(revision);
+                self.runs = store.runs().len();
+                Some(placements_without_layers(store.runs(), removed))
             }
         };
         let Some(placements) = placements else {
@@ -296,7 +331,18 @@ impl FoundMarks {
         }
         self.labels_locale = Some(locale);
         self.scroll = found_scroll_marks(&placements);
+        self.copies = placements.len();
         true
+    }
+
+    /// Found copies without a removal layer.
+    pub(super) fn copies(&self) -> usize {
+        self.copies
+    }
+
+    /// Stored detection runs (an empty run counts: its template was searched).
+    pub(super) fn runs(&self) -> usize {
+        self.runs
     }
 
     /// The marks of page `page_idx`.
@@ -330,7 +376,7 @@ mod tests {
         let shared = WatermarkDetections::shared();
         detections::lock(&shared).replace(run_of(ID_A, vec![copy_at(0, [100, 100], 10, 90), copy_at(1, [100, 100], 5, 5)]));
         let mut marks = FoundMarks::default();
-        assert!(marks.refresh(&shared));
+        assert!(marks.refresh(&shared, &HashSet::new(), None));
         assert_eq!(marks.page(0), &[PageMark { page_idx: 0, rect: PxRect { x: 10, y: 90, w: 40, h: 10 }, page_size: [100, 100], kind: MarkKind::Found }]);
         assert_eq!(marks.page(1).len(), 1);
         assert!(marks.page(2).is_empty());
@@ -346,7 +392,7 @@ mod tests {
         weak.detection.agree = 0.874;
         detections::lock(&shared).replace(run_of(ID_A, vec![weak, copy_at(2, [100, 100], 0, 0), copy_at(3, [100, 100], 0, 100)]));
         let mut marks = FoundMarks::default();
-        assert!(marks.refresh(&shared));
+        assert!(marks.refresh(&shared, &HashSet::new(), None));
         let label = ConfidenceLabel { rect: PxRect { x: 10, y: 90, w: 40, h: 10 }, page_size: [100, 100], percent: 87, text: "Confidence 87%".to_owned() };
         assert_eq!(marks.labels(0), &[label], "the label sits under the box clipped to its page");
         assert_eq!(marks.labels(2).iter().map(|label| label.percent).collect::<Vec<_>>(), [100]);
@@ -360,7 +406,7 @@ mod tests {
         detections::lock(&shared).replace(run_of(ID_A, vec![copy_at(0, [100, 200], 0, 90)]));
         detections::lock(&shared).replace(run_of(ID_B, vec![copy_at(3, [100, 100], 0, 0)]));
         let mut marks = FoundMarks::default();
-        marks.refresh(&shared);
+        marks.refresh(&shared, &HashSet::new(), None);
         let scroll = marks.scroll();
         assert_eq!(scroll.len(), 2);
         assert_eq!(scroll[0].page_idx, 0);
@@ -374,14 +420,30 @@ mod tests {
     fn the_marks_are_rebuilt_only_after_a_store_change() {
         let shared = WatermarkDetections::shared();
         let mut marks = FoundMarks::default();
-        assert!(marks.refresh(&shared), "the first refresh builds");
-        assert!(!marks.refresh(&shared), "nothing changed");
+        assert!(marks.refresh(&shared, &HashSet::new(), None), "the first refresh builds");
+        assert!(!marks.refresh(&shared, &HashSet::new(), None), "nothing changed");
         detections::lock(&shared).replace(run_of(ID_A, vec![copy_at(0, [100, 100], 0, 0)]));
-        assert!(marks.refresh(&shared));
+        assert!(marks.refresh(&shared, &HashSet::new(), None));
         assert_eq!(marks.scroll().len(), 1);
         detections::lock(&shared).remove(&TemplateId::parse(ID_A).expect("a valid id"));
-        assert!(marks.refresh(&shared));
+        assert!(marks.refresh(&shared, &HashSet::new(), None));
         assert!(marks.scroll().is_empty() && marks.page(0).is_empty());
+    }
+
+    #[test]
+    fn a_removed_copy_is_no_longer_marked_as_found() {
+        let shared = WatermarkDetections::shared();
+        detections::lock(&shared).replace(run_of(ID_A, vec![copy_at(0, [100, 100], 0, 0), copy_at(0, [100, 100], 50, 50)]));
+        let serial = detections::lock(&shared).runs()[0].run_serial;
+        let mut marks = FoundMarks::default();
+        assert!(marks.refresh(&shared, &HashSet::new(), Some(0)));
+        assert_eq!((marks.copies(), marks.runs()), (2, 1));
+        let removed: HashSet<CopyKey> = [CopyKey { template_id: TemplateId::parse(ID_A).expect("a valid id"), run_serial: serial, copy_id: 1 }].into();
+        assert!(!marks.refresh(&shared, &removed, Some(0)), "same revisions: no rebuild");
+        assert!(marks.refresh(&shared, &removed, Some(1)), "a removal store change rebuilds");
+        assert_eq!(marks.copies(), 1);
+        assert_eq!(marks.page(0).len(), 1);
+        assert_eq!(marks.scroll().len(), 1);
     }
 
     fn view(copies: usize, pages_total: usize, skipped: usize) -> RunView {
@@ -394,6 +456,7 @@ mod tests {
             pages_total,
             seconds: 1.0,
             skipped: vec!["skipped".to_owned(); skipped],
+            clean_ignored: 0,
         }
     }
 

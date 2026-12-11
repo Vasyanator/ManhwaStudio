@@ -4,7 +4,9 @@ File: crates/ms-tab-cleaning/src/tools/watermark_templates/detect_job.rs
 Purpose:
 The «Найти в главе» job of the «Водяные знаки» tool: on one worker (`job_worker`), load a
 stored template, prepare its detection form and search every page of the chapter in order for
-copies on ANY background, dropping the copies a page seam found twice. Nothing is written: the
+copies on ANY background — each page AS THE CANVAS SHOWS IT (its clean over the source,
+`page_source`), so a copy already cleaned is not found — dropping the copies a page seam found
+twice. Nothing is written: the
 run goes back to the GUI, which stores it in the tab's `WatermarkDetections`.
 
 Key structures:
@@ -17,9 +19,13 @@ Key functions:
 - `run_detect()`: the worker body (synchronous; the tests drive it directly too).
 
 Notes:
-- Memory: at most TWO decoded pages at a time — the page being searched and the next one,
-  which is the search's context below the page seam and becomes the searched page of the next
-  step (each page is decoded once).
+- Memory: at most TWO composited pages held across steps — the page being searched and the
+  next one, which is the search's context below the page seam and becomes the searched page of
+  the next step (each page is loaded once; the composite is built in the source's buffer, and
+  the clean `Arc` is released right after).
+- A page whose clean cannot be used (another size, unreadable) is searched on its source and
+  listed in the run's `clean_notes`.
+- Copies get `copy_id` = their index in the run, in the order they are recorded.
 - Seam duplicates: a copy crossing a page seam can be found from both pages; the engine's
   `drop_seam_duplicates` keeps the earlier page's copy. It is fed the page above's RAW list (as
   `detect_page` returned it, before that page's own deduplication); the deduplicated list is
@@ -32,28 +38,29 @@ Notes:
 */
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use image::RgbImage;
 use ms_log::runtime_log;
-use ms_page_ops::page_decode::open_page_image;
 use ms_watermark::{DetectError, DetectSetupError, DetectTemplate, Detection, StoreError, TemplateError, TemplateId, TemplateStore, detect_page, drop_seam_duplicates};
 
-use super::build_job::{PageSpec, ratio};
+use super::build_job::ratio;
 use super::job_worker::JobWorker;
+use super::page_source::{ChapterPages, PageSource, load_page};
 use super::store_jobs::LOG_TAG;
-use crate::watermark_detections::{DetectSkipReason, DetectSkippedPage, DetectedCopy, TemplateDetections};
+use crate::watermark_detections::{CleanNote, DetectCleanNote, DetectSkipReason, DetectSkippedPage, DetectedCopy, TemplateDetections};
 
 /// What a run works from (snapshotted on the GUI thread).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct DetectInput {
     /// `session::chapter_key` of the open chapter.
     pub(super) chapter: String,
     pub(super) store_root: PathBuf,
     pub(super) id: TemplateId,
-    /// Every page of the chapter, in order.
-    pub(super) pages: Vec<PageSpec>,
+    /// Every page of the chapter, in order, with the canvas's clean model.
+    pub(super) pages: ChapterPages,
 }
 
 /// Progress of a run.
@@ -142,15 +149,16 @@ pub(super) fn run_detect(input: DetectInput, cancel: &AtomicBool, progress: &mut
     progress(DetectPhase::Starting);
     let started = Instant::now();
     let DetectInput { chapter, store_root, id, pages } = input;
-    runtime_log::log_info(format!("{LOG_TAG} detection of {id} started: chapter {chapter}, {} page(s) (root {})", pages.len(), store_root.display()));
+    runtime_log::log_info(format!("{LOG_TAG} detection of {id} started: chapter {chapter}, {} page(s) (root {})", pages.pages.len(), store_root.display()));
     match detect_chapter(&chapter, &store_root, &id, &pages, cancel, progress) {
         Ok(Some(mut run)) => {
             run.elapsed = started.elapsed();
             runtime_log::log_info(format!(
-                "{LOG_TAG} detection of {id} finished: {} copy(ies) on {} page(s), {} page(s) skipped, {:.1} s",
+                "{LOG_TAG} detection of {id} finished: {} copy(ies) on {} page(s), {} page(s) skipped, clean not used on {} page(s), {:.1} s",
                 run.copies.len(),
                 run.pages_with_copies(),
                 run.skipped.len(),
+                run.clean_notes.len(),
                 run.elapsed.as_secs_f64()
             ));
             DetectEnd::Done(Box::new(run))
@@ -167,30 +175,33 @@ pub(super) fn run_detect(input: DetectInput, cancel: &AtomicBool, progress: &mut
 }
 
 /// Loads and prepares the template, then searches every page. `Ok(None)` = cancelled.
-fn detect_chapter(chapter: &str, store_root: &std::path::Path, id: &TemplateId, pages: &[PageSpec], cancel: &AtomicBool, progress: &mut dyn FnMut(DetectPhase)) -> Result<Option<TemplateDetections>, DetectFailure> {
+fn detect_chapter(chapter: &str, store_root: &std::path::Path, id: &TemplateId, chapter_pages: &ChapterPages, cancel: &AtomicBool, progress: &mut dyn FnMut(DetectPhase)) -> Result<Option<TemplateDetections>, DetectFailure> {
     progress(DetectPhase::Loading);
+    let pages = chapter_pages.pages.as_slice();
     let stored = TemplateStore::new(store_root.to_path_buf()).load(id)?;
-    let template = stored.library.template()?;
+    let template = Arc::new(stored.library.template()?);
     drop(stored.library);
     let detect = DetectTemplate::new(&template)?;
-    drop(template);
     let frame = detect.frame();
     let mut run = TemplateDetections {
         template_id: id.clone(),
         template_name: stored.summary.name,
         template_revision: stored.summary.revision,
+        template,
+        run_serial: 0,
         frame,
         cell_grid: detect.cell_grid().to_vec(),
         chapter: chapter.to_owned(),
         pages_total: pages.len(),
         copies: Vec::new(),
         skipped: Vec::new(),
+        clean_notes: Vec::new(),
         elapsed: std::time::Duration::ZERO,
     };
     progress(DetectPhase::Scan { done: 0, total: pages.len() });
     // The next page, decoded one step ahead: the current page's context below its seam, then
     // the current page of the next step.
-    let mut lookahead: Option<Result<RgbImage, String>> = None;
+    let mut lookahead: Option<Result<(RgbImage, Option<CleanNote>), String>> = None;
     // The previous page's detections EXACTLY as `detect_page` returned them (before its own
     // seam deduplication: the engine's contract for `drop_seam_duplicates`) and its height,
     // while it is the page directly above the current one.
@@ -199,9 +210,14 @@ fn detect_chapter(chapter: &str, store_root: &std::path::Path, id: &TemplateId, 
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let current = lookahead.take().unwrap_or_else(|| decode(spec));
+        let current = lookahead.take().unwrap_or_else(|| composite(chapter_pages, spec));
         let page = match current {
-            Ok(page) => page,
+            Ok((page, note)) => {
+                if let Some(note) = note {
+                    run.clean_notes.push(DetectCleanNote { page_idx: spec.page_idx, note });
+                }
+                page
+            }
             Err(error) => {
                 skip(&mut run, spec, DetectSkipReason::Decode(error));
                 previous = None;
@@ -209,8 +225,8 @@ fn detect_chapter(chapter: &str, store_root: &std::path::Path, id: &TemplateId, 
                 continue;
             }
         };
-        let next = pages.get(index + 1).map(decode);
-        let context = next.as_ref().and_then(|next| next.as_ref().ok());
+        let next = pages.get(index + 1).map(|next| composite(chapter_pages, next));
+        let context = next.as_ref().and_then(|next| next.as_ref().ok()).map(|(next, _)| next);
         match detect_page(&detect, &page, context, cancel) {
             Ok(found) => {
                 let raw = found.detections;
@@ -222,7 +238,16 @@ fn detect_chapter(chapter: &str, store_root: &std::path::Path, id: &TemplateId, 
                     }
                 }
                 let page_size = [page.width(), page.height()];
-                run.copies.extend(kept.into_iter().map(|detection| DetectedCopy { page_idx: spec.page_idx, page_size, detection }));
+                for detection in kept {
+                    // `copy_id` is the copy's index in the run; a run of more than `u32::MAX`
+                    // copies cannot exist (every copy is a window of page pixels under the page
+                    // limits), so running out of ids only stops recording, with a log line.
+                    let Ok(copy_id) = u32::try_from(run.copies.len()) else {
+                        runtime_log::log_error(format!("{LOG_TAG} page {}: copy ids exhausted, further copies not recorded", spec.page_idx));
+                        break;
+                    };
+                    run.copies.push(DetectedCopy { copy_id, page_idx: spec.page_idx, page_size, detection });
+                }
                 previous = Some((raw, page.height()));
             }
             Err(DetectError::Cancelled) => return Ok(None),
@@ -245,13 +270,14 @@ fn detect_chapter(chapter: &str, store_root: &std::path::Path, id: &TemplateId, 
     Ok(Some(run))
 }
 
-/// Decodes one page to RGB; the error is the decoder's message.
-fn decode(spec: &PageSpec) -> Result<RgbImage, String> {
-    open_page_image(&spec.path).map(image::DynamicImage::into_rgb8).map_err(|err| err.to_string())
+/// Loads one page as the canvas shows it (`page_source::load_page`) and keeps only its composite
+/// and clean note; the error is the source decoder's message.
+fn composite(pages: &ChapterPages, spec: &PageSource) -> Result<(RgbImage, Option<CleanNote>), String> {
+    load_page(pages, spec).map(super::page_source::SeenPage::into_composite)
 }
 
 /// Records a skipped page.
-fn skip(run: &mut TemplateDetections, spec: &PageSpec, reason: DetectSkipReason) {
+fn skip(run: &mut TemplateDetections, spec: &PageSource, reason: DetectSkipReason) {
     runtime_log::log_warn(format!("{LOG_TAG} detection: page {} skipped ({}): {reason:?}", spec.page_idx, spec.path.display()));
     run.skipped.push(DetectSkippedPage { page_idx: spec.page_idx, reason });
 }
@@ -263,8 +289,11 @@ mod tests {
 
     use ms_watermark::{CopyWindow, Frame, Library, LibraryConstants, PageKey, PxRect, RefKind};
 
+    use ms_models::clean_overlays_model::CleanOverlaysModel;
+
     use super::super::build_job::tests::chapter;
-    use super::super::build_job::{JobEnd, JobInput, run_job};
+    use super::super::build_job::{JobEnd, JobInput, PageSpec, run_job};
+    use super::super::page_source::tests::clean_paths_in;
     use super::super::store_jobs::tests::ScratchRoot;
 
     /// The synthetic chapter's template, built from its picks and stored under a scratch root.
@@ -278,7 +307,23 @@ mod tests {
         (root, created.id)
     }
 
+    /// `pages` as page sources whose clean files (never written) sit next to each page.
+    fn sources(pages: Vec<PageSpec>) -> Vec<PageSource> {
+        pages
+            .into_iter()
+            .map(|PageSpec { page_idx, path }| {
+                let dir = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                PageSource { page_idx, clean_paths: clean_paths_in(&dir, page_idx), path }
+            })
+            .collect()
+    }
+
+    /// A run over `pages` with no clean anywhere.
     fn input(store: &ScratchRoot, id: &TemplateId, pages: Vec<PageSpec>) -> DetectInput {
+        input_with(store, id, ChapterPages::new(sources(pages), None))
+    }
+
+    fn input_with(store: &ScratchRoot, id: &TemplateId, pages: ChapterPages) -> DetectInput {
         DetectInput { chapter: "t/c".to_owned(), store_root: store.0.clone(), id: id.clone(), pages }
     }
 
@@ -407,6 +452,75 @@ mod tests {
         assert!(seam.detection.extends_below);
         assert_eq!(seam.placement(run.frame).on_page(), Some(PxRect { x: 200, y: 430, w: 60, h: 20 }), "its mark is clipped to page 0");
         assert_eq!(phases.last(), Some(&DetectPhase::Scan { done: 2, total: 2 }));
+        assert!(run.clean_notes.is_empty());
+        let ids: Vec<u32> = run.copies.iter().map(|copy| copy.copy_id).collect();
+        assert_eq!(ids, (0..6).collect::<Vec<u32>>(), "copy ids are the run indexes");
+    }
+
+    /// A page-0 clean (straight RGBA, page size) that is transparent except for an opaque white
+    /// rectangle over the window of the copy at `PAGE0[0]`.
+    fn clean_over_first_copy() -> image::RgbaImage {
+        let [x0, y0] = PAGE0[0].map(|v| u32::try_from(v).expect("a page coordinate"));
+        image::RgbaImage::from_fn(PAGE[0], PAGE[1], |x, y| {
+            let covered = (x0..x0 + SHARP.w).contains(&x) && (y0..y0 + SHARP.h).contains(&y);
+            image::Rgba(if covered { [255, 255, 255, 255] } else { [0, 0, 0, 0] })
+        })
+    }
+
+    /// The copies of the sharp chapter's page 0 other than `PAGE0[0]`, with the seam copy.
+    fn page0_without_first() -> BTreeSet<[i64; 2]> {
+        let seam_y = i64::from(PAGE[1]) - 20;
+        PAGE0.into_iter().skip(1).chain([[SEAM_X, seam_y]]).collect()
+    }
+
+    /// A model of the sharp chapter's two pages holding `overlay` for page 0.
+    fn model_with(pages: &[PageSource], overlay: image::RgbaImage) -> Arc<std::sync::Mutex<CleanOverlaysModel>> {
+        let paths: Vec<PathBuf> = pages.iter().map(|page| page.path.clone()).collect();
+        let mut model = CleanOverlaysModel::new_from_pages(&paths);
+        model.replace_from_rgba(0, overlay);
+        Arc::new(std::sync::Mutex::new(model))
+    }
+
+    #[test]
+    fn a_copy_under_an_opaque_clean_in_the_model_is_not_found() {
+        let (store, id) = stored_sharp_template("detect-clean-model");
+        let pages_root = ScratchRoot::new("detect-clean-model-pages");
+        let pages = sources(sharp_chapter(&pages_root));
+        let model = model_with(&pages, clean_over_first_copy());
+        let DetectEnd::Done(run) = run_detect(input_with(&store, &id, ChapterPages::new(pages, Some(model))), &AtomicBool::new(false), &mut |_| {}) else { panic!("the run completes") };
+        assert_eq!(found_on(&run, 0), page0_without_first(), "the cleaned copy is gone, the others stay");
+        assert_eq!(found_on(&run, 1), PAGE1.into_iter().collect::<BTreeSet<_>>());
+        assert!(run.clean_notes.is_empty());
+    }
+
+    #[test]
+    fn a_copy_under_an_opaque_staged_clean_file_is_not_found() {
+        let (store, id) = stored_sharp_template("detect-clean-file");
+        let pages_root = ScratchRoot::new("detect-clean-file-pages");
+        let pages = sources(sharp_chapter(&pages_root));
+        let staged = &pages[0].clean_paths.staged;
+        std::fs::create_dir_all(staged.parent().expect("the staged path has a parent")).expect("the staged dir is creatable");
+        clean_over_first_copy().save(staged).expect("the staged clean is writable");
+        // An empty model (no overlay of page 0 in memory): the staged file is the clean.
+        let empty = Arc::new(std::sync::Mutex::new(CleanOverlaysModel::new_from_pages(&pages.iter().map(|page| page.path.clone()).collect::<Vec<_>>())));
+        let DetectEnd::Done(run) = run_detect(input_with(&store, &id, ChapterPages::new(pages, Some(empty))), &AtomicBool::new(false), &mut |_| {}) else { panic!("the run completes") };
+        assert_eq!(found_on(&run, 0), page0_without_first());
+        assert!(run.clean_notes.is_empty());
+    }
+
+    #[test]
+    fn a_clean_of_another_size_is_ignored_and_noted() {
+        let (store, id) = stored_sharp_template("detect-clean-size");
+        let pages_root = ScratchRoot::new("detect-clean-size-pages");
+        let pages = sources(sharp_chapter(&pages_root));
+        let model = model_with(&pages, image::RgbaImage::from_pixel(PAGE[0] / 2, PAGE[1] / 2, image::Rgba([255, 255, 255, 255])));
+        let DetectEnd::Done(run) = run_detect(input_with(&store, &id, ChapterPages::new(pages, Some(model))), &AtomicBool::new(false), &mut |_| {}) else { panic!("the run completes") };
+        let seam_y = i64::from(PAGE[1]) - 20;
+        let expected0: BTreeSet<[i64; 2]> = PAGE0.into_iter().chain([[SEAM_X, seam_y]]).collect();
+        assert_eq!(found_on(&run, 0), expected0, "searched on the source");
+        assert_eq!(run.clean_notes.len(), 1);
+        assert_eq!(run.clean_notes[0].page_idx, 0);
+        assert_eq!(run.clean_notes[0].note, CleanNote::SizeMismatch { clean: [PAGE[0] / 2, PAGE[1] / 2], page: PAGE });
     }
 
     #[test]

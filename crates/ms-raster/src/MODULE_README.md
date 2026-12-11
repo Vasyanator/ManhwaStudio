@@ -5,7 +5,8 @@ Generic, GUI-free raster primitives that the project implements exactly ONCE: th
 scanline rasterizer, the square (Chebyshev) binary dilation, the enclosed-hole fill of a binary
 mask, the Otsu threshold, integer-factor
 replicate upscale / box downscale of interleaved `u8` rasters, the flattening
-of straight RGBA8 over opaque white to RGB8 and the exact Euclidean distance transform. Every crate
+of straight RGBA8 over opaque white to RGB8, the straight-RGBA8 source-over composite and the exact
+Euclidean distance transform. Every crate
 that needs one of these rules calls this owner; a second implementation anywhere is a defect.
 
 ## Architecture
@@ -31,7 +32,10 @@ caller-specific Otsu default) are thin adapters at the call site, never variants
   box-average downscale of interleaved 1..=4-channel `u8` rasters (the cloud image-edit pipeline
   in `ms-ai-api` sends `k*W x k*H` and maps the answer back with them).
 - `alpha.rs`: `rgba_over_white_to_rgb`, straight RGBA8 over opaque white appended as RGB8 (the
-  typing tab's PDF image streams; JPEG saves of alpha-less outputs).
+  typing tab's PDF image streams; JPEG saves of alpha-less outputs); `straight_over_pixel` /
+  `straight_rgba_over_rgba` / `straight_rgba_over_rgb`, straight RGBA8 source-over per pixel and in
+  place over RGBA8 / opaque RGB8 buffers (the typing export, auto-typing and mask fill source; the
+  watermark detection's page + clean composite).
 - `page_limits.rs` (public module `page_limits`): the one owner of the page size —
   `MAX_PAGE_SIDE_PX` (65535), `MAX_PAGE_PIXELS` (200 M), `check_page_size` / `PageSizeError`.
 - `distance.rs`: `squared_distance_to_mask` / `squared_distance_with_costs` + `EDT_COST_INF` / `EDT_MAX_DIMENSION`,
@@ -67,6 +71,19 @@ caller-specific Otsu default) are thin adapters at the call site, never variants
   each component as `(c*a + 255*(255-a) + 127) / 255`; that rounding is a byte-level output
   contract (PDF/JPEG bytes), pinned by an exhaustive 256x256 test against the reference formula.
   A length that is not a multiple of 4 is `NotWholePixels` and leaves `dst` unchanged.
+- **Straight source-over** (`straight_over_pixel`): `sa == 0` keeps `dst`; otherwise in `f32`
+  `out_a = sa + da(1-sa)`, `c = round((s*sa + d*da*(1-sa)) / out_a)`, `a = round(out_a*255)`,
+  clamped. The arithmetic and its operation order are a byte-level contract (typing PNG / PDF / PSD
+  bytes), pinned over every `(sa, da)` pair against verbatim copies of the pre-move typing
+  functions. The buffer forms reject a partial pixel (`NotWholePixels`) or unequal pixel counts
+  (`PixelCountMismatch`) before touching `dst`; `straight_rgba_over_rgb` is by construction the
+  RGBA path on an opaque base with the alpha dropped. Deliberately NOT on this owner (different
+  rules on premultiplied input, so a move would change pixels by rounding — only on request):
+  cleaning `tools/base.rs` `composite_source_over` (premultiplied `ColorImage` round trip, its
+  region-loader numerics pinned by characterization tests), translation `adv_rec.rs` (premultiplied
+  input, ignores the base alpha, RGB out), cleaning `stamp.rs` and the PS editor `composite.rs`
+  (premultiplied `Color32`), the launcher PSD import (`image::imageops::overlay`), and the
+  `ms-tools` `overlay_pixel.rs` test helper.
 - `squared_distance_with_costs` returns `min_p (dx*dx + dy*dy + costs[p])` per pixel; a seed
   cost is valid in `[0.0, EDT_COST_INF)`, anything else (negative, NaN, infinite, `>= INF`) is a
   non-seed, and a pixel with no reachable seed is exactly `EDT_COST_INF`.
@@ -101,7 +118,8 @@ caller-specific Otsu default) are thin adapters at the call site, never variants
 - To change the threshold rule, edit `otsu.rs`; the classic detector and the glyph mask use it.
 - To change integer scaling, edit `scale.rs`; the cloud image-edit pipeline's exact-size mapping
   depends on the bit-exact round trip, so keep that test green.
-- To change alpha flattening, edit `alpha.rs`; any rounding change alters exported PDF bytes.
+- To change alpha flattening or the straight source-over, edit `alpha.rs`; any rounding change
+  alters exported PDF bytes (flattening) or typing export / auto-typing pixels (source-over).
 - To change the distance transform, edit `distance.rs`; any arithmetic change alters rendered
   glow / dry-media pixels and the region feather, so both characterization digests must be
   re-pinned knowingly.

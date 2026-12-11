@@ -5,16 +5,19 @@ The single owner of watermark TEMPLATES: what a template library is, how a found
 offered to it, how the mark colour `m` and opacity `a` follow from it, how its previews look,
 how it is stored, and how it is BUILT: the pick rules (size, light / dark side, context), the
 initial frame from 2-4 picks, the uniform-background search of a page and library growth, and how
-a template's copies are DETECTED on any background, page by page. A copy of the mark over a background `bg` is modelled as
+a template's copies are DETECTED on any background, page by page, and how one detected copy is
+REMOVED (class, blend inversion or uniform fill of its source pixels). A copy of the mark over a background `bg` is modelled as
 `O = m + (1 − a)·bg` per pixel and channel; `m` and `a` are the least-squares fit over every
 accepted copy. The maths authority is the prototype in `dev-docs/watermark_blend_inversion/`
 (`fast/wmfast.py` `Library`, `ch41/wmgen.py` `estimate_template`).
 
 ## Architecture
 Level 1 of the workspace: depends only on `ms-atomic-file` (atomic writes, staging rename,
-directory fsync) and `ms-raster` (preview box downscale) among `ms-*` crates (third party:
+directory fsync) and `ms-raster` (preview box downscale; removal's straight-alpha over and
+square dilation) among `ms-*` crates (third party:
 `rustfft` for the detection's matched map). GUI-free, no i18n, no logging, no threads of its
-own (the CPU-bound alignment, prefilter, fits and detection use rayon's global pool):
+own (the CPU-bound alignment, prefilter, fits and detection use rayon's global pool;
+removal is single-threaded per copy):
 errors are typed and carry their context; the caller logs and localizes. Consumer:
 `ms-tab-cleaning` (the «Водяные знаки» tool), which runs every store call, build and scan on a
 worker thread and decodes ONE page at a time.
@@ -29,6 +32,9 @@ extend: Library::template -> SearchTemplate::new -> scan_page (per page) -> Foun
         -> grow (pool, flattest first) -> Library::template
 detect: Template -> DetectTemplate::new -> detect_page(page, next page) -> PageDetections
         -> drop_seam_duplicates (consecutive pages, earlier page wins)
+remove: Template + RemovalArea (working page P = clean over source, window ± REMOVAL_MARGIN)
+        -> classify -> Classification -> RemovalParams::default_for -> remove_copy
+        -> RemovalPatch { R(P), written }
 ```
 
 ## Files and submodules
@@ -57,6 +63,8 @@ detect: Template -> DetectTemplate::new -> detect_page(page, next page) -> PageD
 - `detect/`: `DetectTemplate`, `detect_page`, `Detection`, `CellVerdict`, `GridCell`,
   `PageDetections`, `DetectError`, `DetectSetupError`, `drop_seam_duplicates`; its own
   `MODULE_README.md` holds the contracts.
+- `remove/`: `classify`, `remove_copy`, `RemovalArea`, `RemovalParams`, `RemovalPatch`,
+  `Classification`, `CopyClass`, `RemovalError`; its own `MODULE_README.md` holds the contracts.
 - `test_fixture.rs` (tests only): the procedural mark over flat backgrounds.
 - `test_page.rs` (tests only): synthetic 690 px pages (white, black, coloured, textured
   patches) with a mixed-colour mark, the standard picks and build.
@@ -151,6 +159,12 @@ detect: Template -> DetectTemplate::new -> detect_page(page, next page) -> PageD
   verdict numbers and one `CellVerdict` per kept cell of `cell_grid()`, everything a later
   cleaning step needs. A page smaller than the frame is an empty result. Golden parity: the
   four prototype chapters give identical copy sets (example `detect_chapter`).
+- **Flatness has one rule** (`initial::is_flat` over `flat_stats` / `flat_stats_of`): the pick
+  warning, the search's pool verdict and the removal's uniform class all call it.
+- **Removal** (`remove/MODULE_README.md`): restores the caller's WORKING PAGE `P` (the clean
+  over the source, the composite detection searches) inside the caller-cut area, writes only the
+  mark (inversion) or the dilated mark (fill); the final pixel (`lerp(P, R(P), keep)`) is the
+  consumer's.
 
 ## Known gaps
 - **Concurrent writers across processes: last commit wins.** `save_library` / `rename` check
@@ -181,5 +195,6 @@ detect: Template -> DetectTemplate::new -> detect_page(page, next page) -> PageD
 - Search conditions or speed: `search/` (`fit.rs` closed form, `prefilter.rs` necessary
   conditions, `nms.rs`, banding in `mod.rs`); growth order: `grow.rs`.
 - Preview look: `preview.rs`.
+- Removal maths, classes, parameter ranges: `remove/mod.rs`, `constants.rs` removal section.
 - Stored document shape: `store/format.rs` (a shape change needs a new `format` number);
   folder operations, sweeps, error types: `store/mod.rs`.

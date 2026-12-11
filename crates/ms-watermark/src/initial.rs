@@ -33,6 +33,9 @@ Deviations from the prototype (documented in `MODULE_README.md`):
   `NoMarkInReference`, not a disagreement;
 - the outlier light pick is still dropped, but reported as `PickFitOutlier`; a pick whose
   window surroundings are not flat is a warning (`PickBackgroundNoisy`).
+
+Shared helpers (crate-internal, used by `search` and `remove` too): `outside_median`,
+`flat_stats` / `flat_stats_of` and `is_flat`, the one flatness rule.
 */
 
 use image::RgbImage;
@@ -303,7 +306,7 @@ pub fn build_initial(picks: &[PickInput], constants: LibraryConstants) -> Result
     for (index, window) in windows.iter().enumerate() {
         let bg = outside_median(window, &outside).ok_or(SearchSetupError::NoOutsideFrame)?;
         let (flat_std, flat_max) = flat_stats(window, &outside, bg);
-        if !(flat_std < FLAT_STD_MAX && flat_max <= FLAT_MAX) {
+        if !is_flat(flat_std, flat_max) {
             warnings.push(BuildWarning::PickBackgroundNoisy { pick: index, flat_std, flat_max });
         }
         if !kept.contains(&index) {
@@ -646,7 +649,14 @@ pub(crate) fn outside_median(window: &RgbImage, outside: &[bool]) -> Option<[f64
 /// `(std, max |·|)` of `O − bg` over the `outside` pixels, every channel value pooled
 /// (`F:flat_stats`; population standard deviation).
 pub(crate) fn flat_stats(window: &RgbImage, outside: &[bool], bg: [f64; 3]) -> (f64, f64) {
-    let deviations = || window.as_raw().as_chunks::<3>().0.iter().zip(outside).filter(|&(_, &o)| o).flat_map(move |(px, _)| (0..3).map(move |c| f64::from(px[c]) - bg[c]));
+    flat_stats_of(&window.as_raw().as_chunks::<3>().0.iter().zip(outside).filter(|&(_, &o)| o).map(|(px, _)| px), bg)
+}
+
+/// `(std, max |·|)` of `O − bg` over `pixels`, every channel value pooled, in iteration order
+/// (the one flatness statistic: [`flat_stats`] and the removal's clipped area); `(NaN, NaN)` for
+/// no pixel.
+pub(crate) fn flat_stats_of<'a>(pixels: &(impl Iterator<Item = &'a [u8; 3]> + Clone), bg: [f64; 3]) -> (f64, f64) {
+    let deviations = || pixels.clone().flat_map(move |px| (0..3).map(move |c| f64::from(px[c]) - bg[c]));
     let count = deviations().count();
     if count == 0 {
         return (f64::NAN, f64::NAN);
@@ -655,6 +665,12 @@ pub(crate) fn flat_stats(window: &RgbImage, outside: &[bool], bg: [f64; 3]) -> (
     let var = deviations().map(|d| (d - mean).powi(2)).sum::<f64>() / as_f64(count);
     let max = deviations().fold(0.0f64, |acc, d| acc.max(d.abs()));
     (var.sqrt(), max)
+}
+
+/// The one flatness predicate of the engine (`G:33`): surroundings with these [`flat_stats`] are
+/// flat (build pool, pick check, removal's uniform class). `false` for NaN statistics.
+pub(crate) fn is_flat(flat_std: f64, flat_max: f64) -> bool {
+    flat_std < FLAT_STD_MAX && flat_max <= FLAT_MAX
 }
 
 #[cfg(test)]

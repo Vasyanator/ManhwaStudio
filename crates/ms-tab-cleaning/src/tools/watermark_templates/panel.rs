@@ -6,7 +6,8 @@ The template list of the «Библиотека знаков» dock panel while 
 the session section, `result_view.rs`): previews, names, copy counts and the per-side group
 summary, inline rename, the two-click delete, «Дополнить из этой главы», «Найти в главе» and
 the template's stored detection result (with «Очистить результаты»); results of templates no
-longer listed follow the list. Damaged folders are listed with their error and can only be
+longer listed follow the list. A template with unapplied removal layers cannot be searched again
+or have its result cleared (the layers address its copies). Damaged folders are listed with their error and can only be
 deleted.
 
 Key structures:
@@ -27,6 +28,8 @@ Draw only: the panel runs inside `CanvasView::draw` and never starts a job; a bu
 tool starts in its next `draw_overlay_ui` (`CleaningTool::draw_library_panel` contract). Every
 store action is disabled while a job runs or a request is pending.
 */
+
+use std::collections::HashSet;
 
 use eframe::egui;
 use ms_watermark::{GroupSummary, PickBackground, TemplateId, TemplateSummary};
@@ -100,6 +103,26 @@ pub(super) struct DetectView<'a> {
     pub(super) running: Option<&'a TemplateId>,
     /// The stored runs.
     pub(super) runs: &'a [RunView],
+    /// Templates with unapplied removal layers: their «Найти в главе» and «Очистить результаты»
+    /// are disabled (either would orphan the layers' copies).
+    pub(super) removal_locked: &'a HashSet<TemplateId>,
+    /// Why every «Очистить результаты» is disabled now: a removal run or apply is in progress (it
+    /// works from the records). `None` = not blocked.
+    pub(super) clear_unavailable: Option<&'a str>,
+}
+
+impl DetectView<'_> {
+    /// Why «Найти в главе» of template `id` is disabled because of its removal layers (`None` =
+    /// not locked).
+    fn removal_block(&self, id: &TemplateId) -> Option<&'static str> {
+        self.removal_locked.contains(id).then(|| t!("cleaning.tools.watermark_templates.removal_locked_tooltip"))
+    }
+
+    /// Why «Очистить результаты» of template `id` is disabled: a removal in progress, or its
+    /// removal layers.
+    fn clear_block(&self, id: &TemplateId) -> Option<&str> {
+        self.clear_unavailable.or_else(|| self.removal_block(id))
+    }
 }
 
 impl PanelState {
@@ -215,7 +238,7 @@ pub(super) fn draw_panel(ui: &mut egui::Ui, state: &mut PanelState, busy: bool, 
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.push_id(("cleaning.tools.watermark_templates.orphan_run", run.id.as_str()), |ui| {
                     ui.strong(tf!("cleaning.tools.watermark_templates.detect_orphan_label", name = run.name));
-                    detection::draw_run_summary(ui, run, None, edits.detect_command);
+                    detection::draw_run_summary(ui, run, None, detect.clear_block(&run.id), edits.detect_command);
                 });
             });
         }
@@ -327,8 +350,9 @@ fn draw_template_row(ui: &mut egui::Ui, summary: &TemplateSummary, texture: Opti
                     if extend.clicked() {
                         *edits.session_command = Some(SessionCommand::Extend(ExtendTarget { id: summary.id.clone(), revision: summary.revision, name: summary.name.clone() }));
                     }
-                    let detect = ui.add_enabled(edits.detect.unavailable.is_none(), egui::Button::new(t!("cleaning.tools.watermark_templates.detect_button")));
-                    let detect = match edits.detect.unavailable {
+                    let detect_block = edits.detect.unavailable.or_else(|| edits.detect.removal_block(&summary.id));
+                    let detect = ui.add_enabled(detect_block.is_none(), egui::Button::new(t!("cleaning.tools.watermark_templates.detect_button")));
+                    let detect = match detect_block {
                         Some(reason) => detect.on_disabled_hover_text(reason),
                         None => detect.on_hover_text(t!("cleaning.tools.watermark_templates.detect_button_tooltip")),
                     };
@@ -338,7 +362,7 @@ fn draw_template_row(ui: &mut egui::Ui, summary: &TemplateSummary, texture: Opti
                 }
             }
             if let Some(run) = edits.detect.runs.iter().find(|run| run.id == summary.id) {
-                detection::draw_run_summary(ui, run, Some(summary.revision), edits.detect_command);
+                detection::draw_run_summary(ui, run, Some(summary.revision), edits.detect.clear_block(&summary.id), edits.detect_command);
             }
         });
     });

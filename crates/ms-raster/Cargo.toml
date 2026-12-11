@@ -7,7 +7,8 @@ edition = "2024"
 # polygon scanline rasterizer, the square (Chebyshev) binary dilation, the enclosed-hole fill,
 # the Otsu threshold,
 # integer-factor replicate upscale / box downscale, the RGBA-over-white
-# flattening to RGB and the exact Euclidean distance transform.
+# flattening to RGB, the straight-RGBA source-over composite and the exact Euclidean distance
+# transform.
 #
 # Layer: level 0 (foundation). std plus `thiserror` only, wasm-safe, no `ms-*` dependency, so any
 # crate — tools, cleaning, translation, the text-detection domain — can use it without pulling a

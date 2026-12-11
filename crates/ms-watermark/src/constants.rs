@@ -277,3 +277,41 @@ pub const DETECT_VERDICT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Candidates judged between two cancel checks of `detect_page`.
 pub const DETECT_CANDIDATE_BATCH: usize = 64;
+
+// ---- Removal (`remove`) ----
+
+/// Smallest accepted removal strength `k` (`m' = k·m`, `a' = min(k·a, ALPHA_MAX)`). Explore-algo
+/// §4: the zero-residual `k` of the golden copies has median 1.02-1.05 and p10-p90 0.98-1.10;
+/// 0.80-1.30 brackets it with room on both sides.
+pub const STRENGTH_MIN: f32 = 0.80;
+
+/// Largest accepted removal strength `k` (see [`STRENGTH_MIN`]).
+pub const STRENGTH_MAX: f32 = 1.30;
+
+/// Default removal strength: the template as solved (explore-algo §4).
+pub const STRENGTH_DEFAULT: f32 = 1.0;
+
+/// Largest integer offset `|dx|`, `|dy|` of a removal from the detected origin. Explore-algo §1:
+/// the best integer offset was (0, 0) on all 516 golden copies, so this is only a cosmetic
+/// safety valve.
+pub const OFFSET_MAX: u8 = 3;
+
+/// Largest dilation in pixels of the uniform fill region (`!outside_mask` grown by a square).
+/// Explore-algo §3: the 1 px ring around the mark carries JPEG ringing of up to 8-12 levels;
+/// larger values are cosmetic.
+pub const FILL_DILATE_MAX: u8 = 3;
+
+/// Default dilation of the uniform fill region (explore-algo §3: `!outside_mask` dilated 1 px
+/// leaves no residual on the golden flat copies).
+pub const FILL_DILATE_DEFAULT: u8 = 1;
+
+/// Largest per-channel difference between the composite (clean over source) and the source at
+/// which a clean pixel over the mark still counts as NOT covering it: a clean that reproduces the
+/// source (a copy of the page, mark included, seen on real chapters) hides nothing, so the mark is
+/// not cut there. Small enough that any real paint (a fill, an earlier removal, text) differs by
+/// more on a visible mark pixel; large enough for a re-encoded copy of the source.
+pub const CUT_CLEAN_TOL: u8 = 8;
+
+/// Pixels a caller adds around a copy's window when it cuts the removal area: every pixel a
+/// removal can write lies within `OFFSET_MAX + FILL_DILATE_MAX` of the window (pinned by a test).
+pub const REMOVAL_MARGIN: u32 = 6;

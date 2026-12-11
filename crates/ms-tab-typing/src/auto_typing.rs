@@ -221,7 +221,12 @@ fn build_source_from_cache_model(
         } else {
             resize_rgba_nearest(overlay_rgba.as_slice(), overlay_size, page_size)
         };
-        blend_rgba_source_over(out.as_mut_slice(), overlay_resized.as_slice());
+        // Both buffers are `page_size` RGBA8 by construction (the overlay is resized to it), so a
+        // shape error means a broken invariant: logged, and the page is analysed without its клин,
+        // as the pre-move helper silently did.
+        if let Err(err) = ms_raster::straight_rgba_over_rgba(out.as_mut_slice(), overlay_resized.as_slice()) {
+            ms_log::runtime_log::log_warn(format!("[typing::auto_typing] page {page_idx}: clean overlay not composited: {err}"));
+        }
     }
 
     Ok(AnalysisImage {
@@ -895,38 +900,3 @@ fn resize_rgba_nearest(src_rgba: &[u8], src_size: [usize; 2], dst_size: [usize; 
     out
 }
 
-fn blend_rgba_source_over(dst_rgba: &mut [u8], src_rgba: &[u8]) {
-    if dst_rgba.len() != src_rgba.len() || !dst_rgba.len().is_multiple_of(4) {
-        return;
-    }
-    for i in (0..dst_rgba.len()).step_by(4) {
-        let sr = src_rgba[i] as f32 / 255.0;
-        let sg = src_rgba[i + 1] as f32 / 255.0;
-        let sb = src_rgba[i + 2] as f32 / 255.0;
-        let sa = src_rgba[i + 3] as f32 / 255.0;
-        if sa <= f32::EPSILON {
-            continue;
-        }
-
-        let dr = dst_rgba[i] as f32 / 255.0;
-        let dg = dst_rgba[i + 1] as f32 / 255.0;
-        let db = dst_rgba[i + 2] as f32 / 255.0;
-        let da = dst_rgba[i + 3] as f32 / 255.0;
-
-        let out_a = sa + da * (1.0 - sa);
-        let (out_r, out_g, out_b) = if out_a <= f32::EPSILON {
-            (0.0, 0.0, 0.0)
-        } else {
-            (
-                (sr * sa + dr * da * (1.0 - sa)) / out_a,
-                (sg * sa + dg * da * (1.0 - sa)) / out_a,
-                (sb * sa + db * da * (1.0 - sa)) / out_a,
-            )
-        };
-
-        dst_rgba[i] = (out_r * 255.0).round().clamp(0.0, 255.0) as u8;
-        dst_rgba[i + 1] = (out_g * 255.0).round().clamp(0.0, 255.0) as u8;
-        dst_rgba[i + 2] = (out_b * 255.0).round().clamp(0.0, 255.0) as u8;
-        dst_rgba[i + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-    }
-}

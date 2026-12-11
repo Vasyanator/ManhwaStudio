@@ -38,9 +38,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use image::RgbImage;
 use rayon::prelude::*;
 
-use crate::constants::{FIT_RMS_MAX, FIT_SIG_MIN, FLAT_MAX, FLAT_STD_MAX, INTEGRAL_BAND_BYTES, MAX_SURVIVORS_PER_PAGE};
+use crate::constants::{FIT_RMS_MAX, FIT_SIG_MIN, INTEGRAL_BAND_BYTES, MAX_SURVIVORS_PER_PAGE};
 use crate::geometry::{PageKey, widen};
-use crate::initial::{flat_stats, outside_median};
+use crate::initial::{flat_stats, is_flat, outside_median};
 use crate::template::Template;
 use fit::{Fit, fit_at};
 use nms::{Candidate, suppress};
@@ -321,7 +321,7 @@ fn judge(t: &SearchTemplate, key: &PageKey, page: &RgbImage, candidates: &[(Cand
             let window = image::imageops::crop_imm(page, x, y, frame.0, frame.1).to_image();
             let (flat_std, flat_max) = flat_stats(&window, &t.outside, fit.b);
             let bg = outside_median(&window, &t.outside)?;
-            let verdict = if flat_std < FLAT_STD_MAX && flat_max <= FLAT_MAX { FoundVerdict::Pool } else { FoundVerdict::NotFlat };
+            let verdict = if is_flat(flat_std, flat_max) { FoundVerdict::Pool } else { FoundVerdict::NotFlat };
             let window = match verdict {
                 FoundVerdict::Pool => Some(window),
                 FoundVerdict::NotFlat => None,

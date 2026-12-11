@@ -67,7 +67,8 @@ candidate.
   save-merge produces; `CommittedOnly` — what a saved chapter holds alone — has no production
   consumer yet and is exercised by the resolver tests); `scan_clean_inventory` -> `CleanInventory` (`PageCleanEntry` per page,
   `UnassignedClean` for non-canonical names) scans both trees once, and `scan_orphan_cleans` is
-  its projection (`orphans_from_inventory`). Also: the `*_detached` naming convention
+  its projection (`orphans_from_inventory`). `loader_clean_file` + `page_clean_snapshot`
+  (`CleanSnapshotError`) own "a page's clean as a worker must see it" (see Contracts). Also: the `*_detached` naming convention
   (`detached_clean_name` / `allocate_detached_clean_path`: `<stem>[_<n>]_detached.png`, free in
   BOTH trees and never a page's canonical name), the page manager's immediate file operations
   (`write_new_clean_png`, `move_clean_file`, `delete_unassigned_clean`; typed `CleanFileOpError`),
@@ -132,6 +133,18 @@ it from its `[dev-dependencies]`, so no production build carries them.
   `OverlaySaveSnapshot::file_name` / `clean_overlay_file_name` and derive stems with
   `writer_clean_stem`; never restate the name or the fit rule. Only the exact canonical name binds:
   a same-stem file of another extension (`001.webp`) belongs to no page (`NoMatchingPage`).
+- **Worker clean snapshot** (`clean_assign::page_clean_snapshot`, one owner): the model's in-memory
+  straight overlay as a shared `Arc` (unsaved edits included) when it holds one, otherwise the decode
+  of the caller's file — normally `loader_clean_file`, i.e. `LOADER_CLEAN_SCOPE` + `loadable_file`
+  (staged shadows committed, a size mismatch is "no clean" with one warning). The file closure runs
+  only when the model has no overlay; a poisoned lock reads as "no overlay"; the lock is held only
+  for the `Arc` clone. Read-only toward the model: a write-back would mark the page save-dirty and
+  let the autosave overwrite the staged clean. Errors are typed (`Read` / `TooLarge` / `Decode`,
+  English diagnostics); consumers localize (the typing export: `tab/export.rs`).
+  Non-owners on purpose: the PS editor page loader (`ms-tab-ps-editor` `page_loader.rs`, a
+  mismatch is "no clean" against its own decoded size) and the cleaning region loader
+  (`ms-tab-cleaning` `tools/base.rs`, nearest-resizes a mismatched overlay chunk captured on the
+  GUI thread) apply different rules for their own views.
 - Do not hold model locks during long operations or disk I/O. Clone snapshots first.
 - To replace one bubble and remove another as one gesture (one revision step, one autosave action,
   all or nothing), use `BubblesModel::merge_into`.
@@ -239,10 +252,13 @@ it from its `[dev-dependencies]`, so no production build carries them.
 - PNG/export-facing clean overlay buffers must be straight-alpha RGBA. Convert from
   `Color32` with `to_srgba_unmultiplied()` before writing to `RgbaImage`.
 - Undo/redo for clean overlays uses `ms_actions::ActionHistory<CleanOverlayDiffOp>`: each committed
-  edit is a tiled, zstd-compressed, reversible straight-RGBA `RasterDiff`, bounded by a 128-step
+  edit of one page is one entry holding one tiled, zstd-compressed, reversible straight-RGBA
+  `RasterDiff` per written rect (a grouped `replace_regions` write: several rects, one undo step, one
+  revision bump, one autosave action, later rects win on overlap; undo applies the rects' diffs in
+  reverse order), bounded by a 128-step
   count cap AND a per-memory-profile COMPRESSED byte budget (`MemoryBudget::clean_overlay_undo_bytes`,
   pushed via `set_memory_profile`, which also stores the profile for `memory_profile()` readers: the
-  cleaning region host budgets its generation variants by it). Applying a diff (`apply_raster_diff`) mutates the straight-RGBA
+  cleaning region host budgets its generation variants by it). Applying an entry (`apply_raster_diffs`) mutates the straight-RGBA
   cache first, then re-derives the `ColorImage` over the changed rects with `from_rgba_unmultiplied`
   so both representations stay byte-consistent. Region/brush construction is bounded and runs inline;
   the full-page construction path (`apply_overlay_snapshot`: clear / quick-clean / large region apply)

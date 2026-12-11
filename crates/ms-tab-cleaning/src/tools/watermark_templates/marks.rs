@@ -19,6 +19,8 @@ Key functions:
 - `label_shown()`, `label_origin()`: whether a found copy's label is shown at the current zoom
   and where its plate goes (pure).
 - `paint_confidence_labels()`: the labels of one page, text on a dark plate.
+- `bracket_segments()`, `paint_corner_brackets()`: the black-and-white corner brackets around a
+  removed copy (removal layers, `removal/`).
 
 Notes:
 Paint only (the hook runs inside `CanvasView::draw`). Decoded px map onto the screen by the
@@ -168,6 +170,46 @@ pub(super) fn mark_screen_rect(image_rect: egui::Rect, page_size: [u32; 2], rect
     overlay_rect_to_scene_rect(image_rect, widen(page_size[0])?, widen(page_size[1])?, overlay)
 }
 
+/// Longest leg of a corner bracket, in points (a short side gets a quarter of its length).
+const BRACKET_MAX_LEG: f32 = 12.0;
+/// Width of a bracket's dark stroke, in points.
+const BRACKET_OUTER_WIDTH: f32 = 3.0;
+/// Width of a bracket's light stroke drawn over the dark one, in points.
+const BRACKET_INNER_WIDTH: f32 = 1.0;
+
+/// The leg segments of the corner brackets of `rect` (screen): two legs per corner, each
+/// `min(BRACKET_MAX_LEG, side / 4)` long, only the top corners when `top`, the bottom ones when
+/// `bottom` (a copy crossing a page seam shows each half's own corners).
+pub(super) fn bracket_segments(rect: egui::Rect, top: bool, bottom: bool) -> Vec<[egui::Pos2; 2]> {
+    let leg_x = BRACKET_MAX_LEG.min(rect.width() / 4.0);
+    let leg_y = BRACKET_MAX_LEG.min(rect.height() / 4.0);
+    let mut segments = Vec::with_capacity(8);
+    let mut corner = |at: egui::Pos2, dx: f32, dy: f32| {
+        segments.push([at, at + egui::vec2(dx * leg_x, 0.0)]);
+        segments.push([at, at + egui::vec2(0.0, dy * leg_y)]);
+    };
+    if top {
+        corner(rect.left_top(), 1.0, 1.0);
+        corner(rect.right_top(), -1.0, 1.0);
+    }
+    if bottom {
+        corner(rect.left_bottom(), 1.0, -1.0);
+        corner(rect.right_bottom(), -1.0, -1.0);
+    }
+    segments
+}
+
+/// Paints the corner brackets of `rect` (screen): a wide `CORNER_BRACKET_OUTER` stroke under a thin
+/// `CORNER_BRACKET_INNER` one, so they read on any page. No full frame (user decision).
+pub(super) fn paint_corner_brackets(painter: &egui::Painter, rect: egui::Rect, top: bool, bottom: bool) {
+    let segments = bracket_segments(rect, top, bottom);
+    for (width, colour) in [(BRACKET_OUTER_WIDTH, ms_theme::canvas::CORNER_BRACKET_OUTER), (BRACKET_INNER_WIDTH, ms_theme::canvas::CORNER_BRACKET_INNER)] {
+        for segment in &segments {
+            painter.line_segment(*segment, egui::Stroke::new(width, colour));
+        }
+    }
+}
+
 /// Strokes every mark of `marks` that lies on `page_idx`, inside the page's on-screen image
 /// rect. Pick marks are painted last so a found copy never hides a pick.
 pub(super) fn paint_page_marks(painter: &egui::Painter, marks: &[PageMark], page_idx: usize, image_rect: egui::Rect) {
@@ -233,6 +275,20 @@ mod tests {
         assert!(label_shown(at(LABEL_MIN_MARK_WIDTH, LABEL_MIN_MARK_HEIGHT)));
         assert!(!label_shown(at(LABEL_MIN_MARK_WIDTH - 1.0, 50.0)));
         assert!(!label_shown(at(200.0, LABEL_MIN_MARK_HEIGHT - 1.0)));
+    }
+
+    #[test]
+    fn brackets_take_a_quarter_of_a_short_side_and_only_the_corners_asked() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 20.0));
+        let all = bracket_segments(rect, true, true);
+        assert_eq!(all.len(), 8);
+        assert_eq!(all[0], [egui::pos2(10.0, 20.0), egui::pos2(22.0, 20.0)], "a long side: the 12 pt leg");
+        assert_eq!(all[1], [egui::pos2(10.0, 20.0), egui::pos2(10.0, 25.0)], "a 20 pt side: a quarter");
+        assert_eq!(all[7], [egui::pos2(110.0, 40.0), egui::pos2(110.0, 35.0)]);
+        let top_only = bracket_segments(rect, true, false);
+        assert_eq!(top_only.len(), 4);
+        assert!(top_only.iter().all(|segment| (segment[0].y - 20.0).abs() < f32::EPSILON));
+        assert!(bracket_segments(rect, false, false).is_empty());
     }
 
     #[test]

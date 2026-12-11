@@ -61,7 +61,10 @@ Main data flow:
 4. **Rendering**: panel changes become `TextRenderParams` and render on workers
    (`tab/render_jobs.rs` / `render_store.rs`); pixels reach the doc through `doc.set_text_render`.
 5. **Export**: workers compose page + клин + layers + meshes + masks (`resolve_flatten_input` +
-   pure `flatten_page_rgba`), shared by PNG, PSD, PDF and the image-set flatten.
+   pure `flatten_page_rgba`), shared by PNG, PSD, PDF and the image-set flatten. The клин snapshot
+   comes from `ms_models::clean_assign::page_clean_snapshot`, and every straight-RGBA source-over
+   here (export, auto-typing, mask fill source) is `ms_raster::straight_over_pixel` /
+   `straight_rgba_over_rgba`; neither rule is restated in this crate.
 
 GPU textures (mask tiles, layer display textures) are reconstructable caches; `source_rgba`,
 placement, deform meshes and mask data stay resident for editing, saving and export.

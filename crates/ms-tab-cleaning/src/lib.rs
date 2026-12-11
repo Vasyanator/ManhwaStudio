@@ -28,6 +28,8 @@ Modules:
 - `input`: the tab's `ms-input` declarations, contexts, gesture targets and hint labels.
 - `watermark_detections`: the tab's in-memory records of where stored watermark templates were
   found in the chapter (written by the «Водяные знаки» tool, readable by every cleaning tool).
+- `watermark_removals`: the tab's in-memory watermark removal layers (the «Водяные знаки» tool's
+  «Удалить знаки», shown over the pages until «Применить в клин»).
 - `canvas_input`: the stroke driver — the canvas-wide claim (mouse drag or finger long-press
   drag) -> the active tool's stroke calls.
 */
@@ -49,6 +51,7 @@ mod tab;
 mod text_mask_storage;
 mod tools;
 mod watermark_detections;
+mod watermark_removals;
 
 pub use tab::{CleaningDrawParams, CleaningTabState};
 /// The «Клининг» dock arrangement builder, handed to the app-owned dock state by

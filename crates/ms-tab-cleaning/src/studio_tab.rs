@@ -145,7 +145,7 @@ mod tests {
     /// «Водяные знаки» library), which publishes none; two would break the group's exclusivity.
     #[test]
     fn every_tool_publishes_one_canvas_owner_context_unless_idle_gestureless() {
-        let owners = [crate::input::TOOL_BRUSH, crate::input::TOOL_PATCH, crate::input::REGION_SELECT, crate::input::REGION_FRAME, crate::input::EDITOR_WINDOW];
+        let owners = crate::input::CANVAS_OWNER_CONTEXTS;
         let tab = CleaningTabState::default();
         let tools = tab.tool_input_contexts_for_tests();
         assert_eq!(tools.iter().filter(|(takes_gesture, _)| !takes_gesture).count(), 1, "only «Водяные знаки» is gestureless while idle");

@@ -8,7 +8,8 @@ edition = "2024"
 # `m` and opacity `a` follow from it (per-pixel least squares over every accepted copy), its
 # previews, its on-disk store (`<root>/<id>/`, format 1), how one is built (picks, the
 # uniform-background search of a page, library growth) and how its copies are DETECTED on any
-# background, page by page. GUI-free, no i18n, no logging, no threads of its own (search and
+# background, page by page, and how a detected copy is REMOVED (classification, blend inversion or
+# uniform fill of its source pixels). GUI-free, no i18n, no logging, no threads of its own (search and
 # detection use rayon's global pool): errors are typed and carry their context for the caller to log and
 # localize. Layer: level 1 (depends only on the level-0 `ms-atomic-file` and `ms-raster`).
 # Consumer: `ms-tab-cleaning` («Водяные знаки»).
@@ -18,7 +19,8 @@ edition = "2024"
 image.workspace = true
 # Atomic replacement of every stored file, the staging-folder rename and directory fsync.
 ms-atomic-file = { path = "../ms-atomic-file" }
-# The integer box downscale of the previews (its one owner).
+# The integer box downscale of the previews, and for removal the straight-alpha over of the
+# classification composite and the square dilation of the fill region (their one owner).
 ms-raster = { path = "../ms-raster" }
 # Data parallelism of the CPU-bound search (prefilter rows, direct fits), crop alignment and
 # detection (FFT passes, peaks, verdicts);

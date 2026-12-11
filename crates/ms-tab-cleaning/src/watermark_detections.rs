@@ -5,16 +5,20 @@ Purpose:
 The Cleaning tab's in-memory record of where stored watermark templates were FOUND in the
 open chapter: one run per template (the «Найти в главе» detection of the «Водяные знаки» tool),
 each holding every found copy with everything a later cleaning step needs (page, page size,
-window origin, the template's frame and cell grid, the per-cell verdict). Owned by the tab
+window origin, the template's frame and cell grid, the per-cell verdict, the exact template the
+run searched for). Owned by the tab
 (`CleaningTabState::default` creates it and hands it to the tools that use it); the watermark
 tool writes it, and any cleaning tool may read it.
 
 Key structures:
 - `WatermarkDetections`: the runs, keyed by template id (a new run of a template replaces its
   old one).
-- `TemplateDetections`: one run — the template's id, name and revision at run time, its frame
-  and cell grid, the chapter key, the found copies, the skipped pages and the run time.
-- `DetectedCopy`: one found copy (`ms_watermark::Detection` + its page index and decoded size).
+- `TemplateDetections`: one run — the template's id, name and revision at run time, the
+  template itself (`Arc<Template>`), its frame and cell grid, the chapter key, the run serial,
+  the found copies, the skipped pages, the pages whose clean was not used, and the run time.
+- `DetectedCopy`: one found copy (`ms_watermark::Detection` + its stable `copy_id`, page index
+  and decoded size).
+- `CleanNote` / `DetectCleanNote`: why a page's clean overlay was not used by the run.
 - `CopyPlacement`: where a copy sits (page, page size, window) and its confidence in whole
   percent — the compact snapshot a mark painter copies out under the lock and maps without it.
 - `DetectSkippedPage` / `DetectSkipReason`: a page the run could not search, and why.
@@ -25,16 +29,23 @@ Notes:
   page op (the studio rebuilds the tab) or a restart drops them, and page renumbering can never
   leave a stale record behind.
 - Coordinates are DECODED page pixels; `page_size` is the decoded size the copy was found on.
+- The run searched each page AS THE CANVAS SHOWS IT (the clean over the source), so a copy
+  already cleaned is not recorded; a page whose clean could not be used was searched on the
+  source and is listed in `clean_notes`.
+- A copy is addressed by `(template_id, run_serial, copy_id)`: `run_serial` is unique per stored
+  run (taken from the store revision by `replace`), `copy_id` is the copy's index when the run
+  was created and never changes, so a later `drop_copies` cannot hit a copy of a newer run.
 - The lock is taken only on the GUI thread and only briefly: one change, a `revision` read, or
-  one `placements` copy after a change (O(copies) plain values, never per frame); a worker never
+  one copy of the placements after a change (O(copies) plain values, never per frame); a worker never
   holds the handle, its result is applied by the GUI thread. Readers that derive something (the
   watermark tool's marks) rebuild it when `revision` moves, outside the lock.
 */
 
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ms_watermark::{Detection, Frame, GridCell, PxRect, TemplateId};
+use ms_watermark::{Detection, Frame, GridCell, PxRect, Template, TemplateId};
 
 /// The handle the tab hands to the tools that read or write the records.
 pub(crate) type SharedWatermarkDetections = Arc<Mutex<WatermarkDetections>>;
@@ -48,6 +59,9 @@ pub(crate) fn lock(shared: &SharedWatermarkDetections) -> MutexGuard<'_, Waterma
 /// One copy of a template found on a page.
 #[derive(Debug)]
 pub(crate) struct DetectedCopy {
+    /// The copy's index in its run when the run was created; stable for the run's lifetime
+    /// (dropping other copies never renumbers it).
+    pub(crate) copy_id: u32,
     /// Canvas page index (`Page::idx`).
     pub(crate) page_idx: usize,
     /// `[width, height]` of the decoded page the copy was found on.
@@ -140,14 +154,47 @@ pub(crate) struct DetectSkippedPage {
     pub(crate) reason: DetectSkipReason,
 }
 
-/// One detection run of one template over the chapter.
+/// Why a page's clean overlay was not used (the page was searched on its source alone).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CleanNote {
+    /// The clean (`[width, height]`) differs in size from the decoded page.
+    SizeMismatch { clean: [u32; 2], page: [u32; 2] },
+    /// The clean file could not be read or decoded (diagnostic text, for the log).
+    Unreadable(String),
+}
+
+impl fmt::Display for CleanNote {
+    /// Diagnostic (English) text for log lines; the UI shows only a count.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SizeMismatch { clean, page } => write!(f, "clean is {}x{}, page is {}x{}", clean[0], clean[1], page[0], page[1]),
+            Self::Unreadable(error) => write!(f, "clean unreadable: {error}"),
+        }
+    }
+}
+
+/// A searched page whose clean overlay was not used. The panel shows only their count (the
+/// reasons are logged when the page loads).
 #[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "page and reason are record data for the planned watermark-removal panel (WP-T2/T3 name the pages); remove this expect when it reads them"))]
+pub(crate) struct DetectCleanNote {
+    pub(crate) page_idx: usize,
+    pub(crate) note: CleanNote,
+}
+
+/// One detection run of one template over the chapter. `Debug` is written by hand
+/// (`ms_watermark::Template` has none); it leaves out the template, the cell grid and the
+/// chapter key.
 pub(crate) struct TemplateDetections {
     pub(crate) template_id: TemplateId,
     /// The template's name when the run loaded it.
     pub(crate) template_name: String,
     /// The template's revision when the run loaded it; a later revision makes the run outdated.
     pub(crate) template_revision: u64,
+    /// The exact template the run searched for (a later store change does not alter it).
+    pub(crate) template: Arc<Template>,
+    /// Unique per stored run: set by `WatermarkDetections::replace` (0 before).
+    pub(crate) run_serial: u64,
     /// The template's frame: every window is this size.
     pub(crate) frame: Frame,
     /// Every cell of the template's grid (row-major, frame px, `kept` marked); each copy's
@@ -162,8 +209,27 @@ pub(crate) struct TemplateDetections {
     /// Every found copy, in page order, then the engine's order within a page.
     pub(crate) copies: Vec<DetectedCopy>,
     pub(crate) skipped: Vec<DetectSkippedPage>,
+    /// Searched pages whose clean overlay was not used, in page order.
+    pub(crate) clean_notes: Vec<DetectCleanNote>,
     /// Wall time of the run.
     pub(crate) elapsed: Duration,
+}
+
+impl fmt::Debug for TemplateDetections {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TemplateDetections")
+            .field("template_id", &self.template_id)
+            .field("template_name", &self.template_name)
+            .field("template_revision", &self.template_revision)
+            .field("run_serial", &self.run_serial)
+            .field("frame", &self.frame)
+            .field("pages_total", &self.pages_total)
+            .field("copies", &self.copies)
+            .field("skipped", &self.skipped)
+            .field("clean_notes", &self.clean_notes)
+            .field("elapsed", &self.elapsed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TemplateDetections {
@@ -202,7 +268,9 @@ impl WatermarkDetections {
         self.revision
     }
 
-    /// Where every stored copy sits, run by run (a copy of plain values; see the file notes).
+    /// Where every stored copy sits, run by run (a copy of plain values). Test-only: the watermark
+    /// tool's marks skip copies with a removal layer and read the runs directly.
+    #[cfg(test)]
     pub(crate) fn placements(&self) -> Vec<CopyPlacement> {
         self.runs.iter().flat_map(|run| run.copies.iter().map(|copy| copy.placement(run.frame))).collect()
     }
@@ -212,8 +280,10 @@ impl WatermarkDetections {
         &self.runs
     }
 
-    /// Stores `run`, replacing the template's previous run in place.
-    pub(crate) fn replace(&mut self, run: TemplateDetections) {
+    /// Stores `run`, replacing the template's previous run in place, and assigns its
+    /// `run_serial` (the new revision, so serials never repeat).
+    pub(crate) fn replace(&mut self, mut run: TemplateDetections) {
+        run.run_serial = self.revision + 1;
         match self.runs.iter_mut().find(|old| old.template_id == run.template_id) {
             Some(old) => *old = run,
             None => self.runs.push(run),
@@ -231,6 +301,27 @@ impl WatermarkDetections {
         }
         removed
     }
+
+    /// Drops the copies `ids` (`DetectedCopy::copy_id`) of template `template_id`'s run
+    /// `run_serial`; a run left without copies by this call is dropped too. Returns how many
+    /// copies were dropped (0 when the run is not stored any more, e.g. replaced by a newer run).
+    /// The revision moves when anything was dropped.
+    pub(crate) fn drop_copies(&mut self, template_id: &TemplateId, run_serial: u64, ids: &[u32]) -> usize {
+        let Some(position) = self.runs.iter().position(|run| &run.template_id == template_id && run.run_serial == run_serial) else {
+            return 0;
+        };
+        let run = &mut self.runs[position];
+        let before = run.copies.len();
+        run.copies.retain(|copy| !ids.contains(&copy.copy_id));
+        let dropped = before - run.copies.len();
+        if dropped > 0 {
+            if run.copies.is_empty() {
+                self.runs.remove(position);
+            }
+            self.revision += 1;
+        }
+        dropped
+    }
 }
 
 #[cfg(test)]
@@ -240,23 +331,35 @@ pub(crate) mod tests {
     /// A copy at `(x, y)` on page `page_idx` of a `page_size` page (no cells).
     pub(crate) fn copy_at(page_idx: usize, page_size: [u32; 2], x: u32, y: u32) -> DetectedCopy {
         let detection = Detection { x, y, median: 1.0, side: 0.0, agree: 1.0, informative: 6, matched: 0.5, extends_below: false, cells: Vec::new() };
-        DetectedCopy { page_idx, page_size, detection }
+        DetectedCopy { copy_id: 0, page_idx, page_size, detection }
     }
 
-    /// A run of template `id` holding `copies` with a 40 × 20 frame.
-    pub(crate) fn run_of(id: &str, copies: Vec<DetectedCopy>) -> TemplateDetections {
+    /// A run of template `id` holding `copies` (renumbered `0..`) with a 40 × 20 frame.
+    pub(crate) fn run_of(id: &str, mut copies: Vec<DetectedCopy>) -> TemplateDetections {
+        for (copy_id, copy) in (0u32..).zip(copies.iter_mut()) {
+            copy.copy_id = copy_id;
+        }
         TemplateDetections {
             template_id: TemplateId::parse(id).expect("a valid id"),
             template_name: "mark".to_owned(),
             template_revision: 1,
+            template: Arc::new(test_template()),
+            run_serial: 0,
             frame: Frame { w: 40, h: 20 },
             cell_grid: Vec::new(),
             chapter: "t/c".to_owned(),
             pages_total: 3,
             copies,
             skipped: Vec::new(),
+            clean_notes: Vec::new(),
             elapsed: Duration::ZERO,
         }
+    }
+
+    /// A blank (fully transparent) template of the test frame, 40 × 20.
+    pub(crate) fn test_template() -> Template {
+        let values = 40 * 20 * 3;
+        Template::from_parts(Frame { w: 40, h: 20 }, vec![0.0; values], vec![0.0; values]).expect("a valid blank template")
     }
 
     const ID_A: &str = "0123456789abcdef0123456789abcdef";
@@ -312,5 +415,36 @@ pub(crate) mod tests {
         assert_eq!(store.revision(), 4, "a remove of nothing changes nothing");
         assert_eq!(store.runs().len(), 1);
         assert!(store.placements().is_empty());
+    }
+
+    #[test]
+    fn every_stored_run_gets_a_new_serial() {
+        let mut store = WatermarkDetections::default();
+        store.replace(run_of(ID_A, Vec::new()));
+        store.replace(run_of(ID_B, Vec::new()));
+        store.replace(run_of(ID_A, Vec::new()));
+        let serials: Vec<u64> = store.runs().iter().map(|run| run.run_serial).collect();
+        assert_eq!(serials, [3, 2], "the replaced run took a fresh serial");
+    }
+
+    #[test]
+    fn dropped_copies_leave_the_run_and_ids_stay_stable() {
+        let id = TemplateId::parse(ID_A).expect("a valid id");
+        let mut store = WatermarkDetections::default();
+        store.replace(run_of(ID_A, vec![copy_at(0, [100, 100], 0, 0), copy_at(0, [100, 100], 50, 0), copy_at(1, [100, 100], 0, 0)]));
+        let serial = store.runs()[0].run_serial;
+        let revision = store.revision();
+        assert_eq!(store.drop_copies(&id, serial + 1, &[0]), 0, "another run's serial drops nothing");
+        assert_eq!(store.drop_copies(&TemplateId::parse(ID_B).expect("a valid id"), serial, &[0]), 0);
+        assert_eq!(store.drop_copies(&id, serial, &[7]), 0, "an unknown copy drops nothing");
+        assert_eq!(store.revision(), revision, "nothing dropped, nothing changed");
+        assert_eq!(store.drop_copies(&id, serial, &[1]), 1);
+        assert_eq!(store.revision(), revision + 1);
+        let ids: Vec<u32> = store.runs()[0].copies.iter().map(|copy| copy.copy_id).collect();
+        assert_eq!(ids, [0, 2], "the remaining copies keep their ids");
+        assert_eq!(store.drop_copies(&id, serial, &[0, 2]), 2);
+        assert!(store.runs().is_empty(), "a run left empty is dropped");
+        assert_eq!(store.revision(), revision + 2);
+        assert_eq!(store.drop_copies(&id, serial, &[0]), 0);
     }
 }

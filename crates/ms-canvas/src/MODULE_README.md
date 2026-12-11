@@ -164,7 +164,13 @@ Declared in `lib.rs`; every method has a no-op / `false` / empty default. The ON
   `on_bubble_merge_refused`. One undo restores both. Why not upsert + delete: its file header.
 
 ## Clean overlays
-- Pixels enter only through `CleanOverlaysModel`. Normal visibility is the model's shared flag; a
+- Pixels enter only through `CleanOverlaysModel`. A tool writing several rects of one page as one
+  undo step uses `CanvasView::replace_overlay_regions_px` (one `CleanOverlaysModel::replace_regions`
+  call); a page without an overlay is materialized at `overlay_size` or else `page_layout_size`,
+  TRANSPARENT in the canvas even when the model holds the page (the canvas loads a page from the
+  model lazily, when it draws it): a writer of pages the canvas may never have drawn calls
+  `load_overlay_from_model(page)` first, and `release_overlay_copy(page)` after the write for a
+  page it does not show (the copy would otherwise stay cached; the model keeps the write). Normal visibility is the model's shared flag; a
   canvas-local override (typing) stays inside that `CanvasView` and never mutates the model.
 - `synced_overlays_revision` never jumps past a change the canvas has not applied: it becomes
   `delta.revision` after a delta, or moves through `overlay_runtime::write_own_change` after an own

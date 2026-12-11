@@ -17,11 +17,13 @@ Key structures:
 - OverlayRuntimeState
 
 Key functions:
-- OverlayRuntimeState::ensure_overlay_for_page_size()
+- OverlayRuntimeState::ensure_overlay_for_page_size() / release_page_copy() (lazy load and its
+  undo for batch writers)
 - OverlayRuntimeState::ensure_editable_overlay_for_page()
 - OverlayRuntimeState::draw_overlay_on_page()
 - OverlayRuntimeState::replace_overlay_region()
-- OverlayRuntimeState::replace_overlay_region_px()
+- OverlayRuntimeState::replace_overlay_region_px() / replace_overlay_regions_px() (grouped: one
+  model write, one undo step)
 - OverlayRuntimeState::sync_from_model() + plan_overlay_sync(): non-destructive per-canvas delta apply
 - write_own_change() / synced_revision_after_own_write(): own model writes never skip foreign changes
 - begin_draw_tracking() / has_pending_work(): the pending-work repaint rule
@@ -352,6 +354,31 @@ impl OverlayRuntimeState {
 
     pub(super) fn clean_overlays_visible(&self) -> bool {
         self.overlays_model.is_some() && self.overlays_visible
+    }
+
+    /// Drops this canvas's CPU copy of page `page_idx` again (the counterpart of the lazy load
+    /// `ensure_overlay_for_page_size` for a batch writer that loaded a page the canvas never
+    /// drew). Only when the shared model holds the page (the canvas re-pulls it from there when it
+    /// draws it) and the page was not drawn this frame; its GPU and prepare state go with it and
+    /// its generation moves. Returns whether the copy was dropped.
+    pub(super) fn release_page_copy(&mut self, page_idx: usize) -> bool {
+        if self.drawn_pages.contains(&page_idx) || !self.overlay_images.contains_key(&page_idx) {
+            return false;
+        }
+        let model_holds = self.overlays_model.as_ref().is_some_and(|model| model.lock().is_ok_and(|locked| locked.get(page_idx).is_some()));
+        if !model_holds {
+            return false;
+        }
+        self.overlay_images.remove(&page_idx);
+        self.reset_prepare_state(page_idx);
+        self.overlay_textures.remove(&page_idx);
+        self.overlay_texture_last_used_frame.remove(&page_idx);
+        self.overlay_dirty_tiles.remove(&page_idx);
+        self.overlay_last_upload_s.remove(&page_idx);
+        // Uncached, a later model change of the page is "drop uncached", never "keep own write".
+        self.own_write_stamps.remove(&page_idx);
+        self.note_page_changed(page_idx);
+        true
     }
 
     pub(super) fn ensure_overlay_for_page_size(
@@ -884,6 +911,58 @@ impl OverlayRuntimeState {
         true
     }
 
+    /// The grouped form of [`Self::replace_overlay_region_px`]: writes every `(target, chunk)` pair
+    /// into this canvas's CPU overlay of `page_idx` (materialized transparent at `size_px` when
+    /// absent) and into the shared model as ONE `CleanOverlaysModel::replace_regions` call, i.e.
+    /// one undo step. Per pair the semantics are the single-rect path's: the target is clipped to
+    /// the overlay size and the chunk scaled into it; an empty target or chunk, or a target fully
+    /// outside, is skipped. Later pairs win on overlap. Returns how many pairs were written into
+    /// the canvas overlay (`0`: nothing changed, the model is not touched).
+    pub(super) fn replace_overlay_regions_px(
+        &mut self,
+        page_idx: usize,
+        size_px: [usize; 2],
+        regions: &[(OverlayRectPx, &egui::ColorImage)],
+    ) -> usize {
+        if !regions.iter().any(|(target, chunk)| target.w > 0 && target.h > 0 && chunk.size[0] > 0 && chunk.size[1] > 0) {
+            return 0;
+        }
+        if !self.ensure_editable_overlay_for_page(page_idx, size_px) {
+            return 0;
+        }
+        let Some(dst) = self.overlay_images.get_mut(&page_idx) else {
+            return 0;
+        };
+        let dst = Arc::make_mut(dst);
+        let mut written: Vec<(RegionPx, &egui::ColorImage)> = Vec::with_capacity(regions.len());
+        for &(target, chunk) in regions {
+            if target.w == 0 || target.h == 0 || chunk.size[0] == 0 || chunk.size[1] == 0 {
+                continue;
+            }
+            let clipped = clip_overlay_rect_to_size(target, dst.size);
+            if clipped.w == 0 || clipped.h == 0 {
+                continue;
+            }
+            blit_scaled_chunk(dst, clipped, chunk);
+            written.push((RegionPx { x: clipped.x, y: clipped.y, w: clipped.w, h: clipped.h }, chunk));
+        }
+        if written.is_empty() {
+            return 0;
+        }
+        self.note_page_changed(page_idx);
+        if let Some(model) = self.overlays_model.as_ref()
+            && let Ok(mut locked) = model.lock()
+        {
+            write_own_change(&mut locked, &mut self.synced_overlays_revision, &mut self.own_write_stamps, Some(page_idx), |model| {
+                model.replace_regions(page_idx, size_px, &written)
+            });
+        }
+        for (region, _) in &written {
+            self.mark_dirty_rect(page_idx, region.x, region.y, region.w, region.h);
+        }
+        written.len()
+    }
+
     pub(super) fn commit_overlay_page_to_model(&mut self, page_idx: usize) -> bool {
         let Some(model) = self.overlays_model.as_ref() else {
             return false;
@@ -1319,6 +1398,33 @@ mod tests {
     }
 
     #[test]
+    fn grouped_own_write_is_one_model_undo_step_and_keeps_the_canvas_synced() {
+        let model = two_page_model();
+        let mut runtime = OverlayRuntimeState::default();
+        runtime.set_model(Arc::clone(&model));
+        runtime.synced_overlays_revision = model_revision(&model);
+
+        let chunk = opaque_pixel();
+        let regions = [
+            (OverlayRectPx { x: 0, y: 0, w: 1, h: 1 }, &chunk),
+            (OverlayRectPx { x: 2, y: 1, w: 1, h: 1 }, &chunk),
+            (OverlayRectPx { x: 9, y: 9, w: 1, h: 1 }, &chunk),
+        ];
+        assert_eq!(runtime.replace_overlay_regions_px(0, [3, 2], &regions), 2, "the outside rect is skipped");
+
+        assert_eq!(runtime.synced_overlays_revision, model_revision(&model));
+        assert_eq!(changed_since(&model, runtime.synced_overlays_revision), None);
+        match model.lock() {
+            Ok(mut locked) => {
+                assert!(locked.undo_overlay_history());
+                assert!(!locked.can_undo_overlay_history(), "both rects are one undo step");
+            }
+            Err(err) => panic!("test failed to lock CleanOverlaysModel: {err}"),
+        }
+        runtime.shutdown();
+    }
+
+    #[test]
     fn own_write_does_not_leap_over_a_foreign_change() {
         let model = two_page_model();
         let mut runtime = OverlayRuntimeState::default();
@@ -1330,6 +1436,55 @@ mod tests {
         assert!(runtime.replace_overlay_region_px(0, [1, 1], target, &opaque_pixel(), true));
 
         assert_eq!(changed_since(&model, runtime.synced_overlays_revision), Some(vec![0, 1]), "the foreign page 1 must still be delivered");
+        runtime.shutdown();
+    }
+
+    /// The page the model holds but this canvas never drew: a grouped write WITHOUT the lazy load
+    /// materializes a transparent canvas copy under the rects (the defect batch writers avoid);
+    /// with `ensure_overlay_for_page_size` first the canvas keeps the page's pixels, and
+    /// `release_page_copy` drops the copy again while the model keeps the write.
+    #[test]
+    fn a_write_keeps_the_models_pixels_only_after_the_lazy_load() {
+        let red = Color32::from_rgba_unmultiplied(200, 0, 0, 255);
+        let seeded = || {
+            let model = two_page_model();
+            match model.lock() {
+                Ok(mut locked) => assert!(locked.replace_region(0, [2, 1], RegionPx { x: 0, y: 0, w: 2, h: 1 }, &egui::ColorImage::filled([2, 1], red))),
+                Err(err) => panic!("test failed to lock CleanOverlaysModel: {err}"),
+            }
+            model
+        };
+        let chunk = opaque_pixel();
+        let regions = [(OverlayRectPx { x: 1, y: 0, w: 1, h: 1 }, &chunk)];
+
+        let model = seeded();
+        let mut runtime = OverlayRuntimeState::default();
+        runtime.set_model(Arc::clone(&model));
+        runtime.synced_overlays_revision = model_revision(&model);
+        assert_eq!(runtime.replace_overlay_regions_px(0, [2, 1], &regions), 1);
+        assert_eq!(cached_pixel(&runtime, 0), Some(Color32::TRANSPARENT), "without the load the canvas copy is transparent");
+        runtime.shutdown();
+
+        let model = seeded();
+        let mut runtime = OverlayRuntimeState::default();
+        runtime.set_model(Arc::clone(&model));
+        runtime.synced_overlays_revision = model_revision(&model);
+        assert!(runtime.ensure_overlay_for_page_size(0, [2, 1]));
+        assert_eq!(runtime.replace_overlay_regions_px(0, [2, 1], &regions), 1);
+        assert_eq!(cached_pixel(&runtime, 0), Some(red), "the loaded page keeps its pixels");
+        let generation = runtime.page_generation(0);
+        assert!(runtime.release_page_copy(0));
+        assert!(runtime.overlay_image(0).is_none());
+        assert!(runtime.page_generation(0) > generation);
+        match model.lock() {
+            Ok(locked) => {
+                let page = locked.get(0).expect("the model keeps the page");
+                assert_eq!(page.pixels[0], red);
+                assert_eq!(page.pixels[1], chunk.pixels[0], "the model holds the write");
+            }
+            Err(err) => panic!("test failed to lock CleanOverlaysModel: {err}"),
+        }
+        assert!(!runtime.release_page_copy(1), "no copy, nothing released");
         runtime.shutdown();
     }
 

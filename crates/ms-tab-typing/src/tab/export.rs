@@ -5,8 +5,9 @@ Purpose:
 Export pipeline for the typing tab: rasterizing typed overlays onto page images and
 writing the result, plus the async export job polling/request methods on
 `TypingTextOverlayLayer`. Covers overlay compositing math local to export (bilinear quad
-UV sampling, textured-triangle rasterization, source-over blending, clean-overlay snapshot
-loading, mask sampling).
+UV sampling, textured-triangle rasterization, source-over blending through the
+`ms_raster::straight_over_pixel` owner, the localized clean-overlay snapshot over
+`ms_models::clean_assign::page_clean_snapshot`, mask sampling).
 
 Page flatten = `resolve_flatten_input` (worker I/O: page decode, the on-screen snapshot or the
 `layers.json` disk fallback) + the pure `flatten_page_rgba` over a `FlattenPageInput`, whose order,
@@ -58,10 +59,10 @@ More contracts:
 - `flatten_page_rgba` draws a full-opacity item byte-identically and scales a dimmed one's alpha once;
   a NaN opacity omits the item and is logged once. It honours PS group visibility / opacity for rasters
   and text and the text node's own visibility.
-- Клин fallback (`load_clean_overlay_snapshot_for_export`): when the in-memory `CleanOverlaysModel` holds
-  no overlay for the page, the worker decodes the file the overlay LOADER would load
-  (`clean_assign::probe_page_clean` in `LOADER_CLEAN_SCOPE` + `loadable_file`: staged shadows committed,
-  a size-mismatched file is not exported), READ-ONLY — never written back into the model (that would
+- Клин fallback (`load_clean_overlay_snapshot_for_export` over the owner
+  `clean_assign::page_clean_snapshot`): when the in-memory `CleanOverlaysModel` holds no overlay for
+  the page, the worker decodes the file the overlay LOADER would load (`clean_assign::loader_clean_file`:
+  staged shadows committed, a size-mismatched file is not exported), READ-ONLY — never written back into the model (that would
   mark the page save-dirty and let the autosave overwrite the staged клин). Clean visibility in this tab
   is a UI concern; the export always composites the клин.
 - Alpha: `color_image_to_rgba` returns STRAIGHT RGBA via `to_srgba_unmultiplied` (egui `Color32` is
@@ -94,7 +95,7 @@ use std::sync::Condvar;
 use crate::export_repaginate::{RibbonSlicer, TypingRepaginateSettings, group_pages_into_ribbons, repaginated_page_file_name};
 use crate::pdf_export::TypingPdfBuilder;
 use super::doc_layers::{raster_composite_item, text_composite_item};
-use ms_models::clean_assign::{LOADER_CLEAN_SCOPE, PageCleanPaths, PageCleanResolution, probe_page_clean};
+use ms_models::clean_assign::{CleanSnapshotError, PageCleanPaths, loader_clean_file, page_clean_snapshot};
 use crate::custom_fonts::export::{
     BundleIssue, BundledFontFile, CustomExportFailure, CustomFontExportResolver, ExportFontName, custom_font_use_of_render_data,
 };
@@ -1200,7 +1201,10 @@ fn is_windows_reserved_file_name(name: &str) -> bool {
 }
 
 /// Fills every job's клин snapshot (`clean_overlay_rgba`) on the export worker; see
-/// [`load_clean_overlay_snapshot_for_export`].
+/// [`load_clean_overlay_snapshot_for_export`]. The file is the one the overlay loader would load
+/// (`clean_assign::loader_clean_file`): a staged file shadows the committed one, and a
+/// size-mismatched file is never exported as the page's клин (the page exports without one, as
+/// the canvas shows it).
 ///
 /// # Errors
 /// The first клин file that the loader's rule selects but that cannot be read or decoded
@@ -1213,78 +1217,34 @@ pub(super) fn prepare_export_clean_overlay_snapshots(
         let clean_paths = job.clean_paths.as_ref();
         let page_path = job.page_path.as_path();
         job.clean_overlay_rgba = load_clean_overlay_snapshot_for_export(clean_overlays_model.as_ref(), job.page_idx, || {
-            clean_paths.and_then(|paths| export_clean_file(paths, page_path))
+            clean_paths.and_then(|paths| loader_clean_file(paths, page_path, "typing export"))
         })?;
     }
     Ok(())
 }
 
-/// The клин file the export decodes for a page the clean model holds no overlay for: exactly the
-/// file the overlay loader would load (`probe_page_clean` in [`LOADER_CLEAN_SCOPE`], then
-/// `loadable_file`). A staged file therefore shadows the committed one, and a size-mismatched
-/// file is never exported as the page's клин (the page exports without one, as the canvas shows
-/// it). Synchronous stat + image-header I/O: export worker only.
-fn export_clean_file(clean_paths: &PageCleanPaths, page_path: &Path) -> Option<PathBuf> {
-    let resolution = probe_page_clean(clean_paths, page_path, LOADER_CLEAN_SCOPE);
-    if let PageCleanResolution::SizeMismatch { file, clean, page } = &resolution {
-        ms_log::runtime_log::log_warn(format!(
-            "[typing] export: skipping клин '{}' size {}x{}: source page '{}' size is {}x{}",
-            file.display(), clean[0], clean[1], page_path.display(), page[0], page[1]
-        ));
-    }
-    resolution.loadable_file().map(Path::to_path_buf)
-}
-
-/// One page's клин snapshot for the export: the clean model's in-memory overlay when it holds
-/// one (it includes unsaved edits), otherwise the decode of `clean_file()` — called only in that
-/// case, because it probes the disk — or `None` when that yields no file.
-///
-/// READ-ONLY with respect to the model: a disk decode is never written back into it. Writing it
-/// back would mark the page save-dirty, and the autosave would then overwrite the staged клин
-/// with whatever the export happened to decode.
+/// One page's клин snapshot for the export: `clean_assign::page_clean_snapshot` (the model's
+/// in-memory overlay as a shared `Arc` when it holds one, otherwise the decode of `clean_file()`,
+/// called only then; read-only toward the model) with its failure localized for the export's
+/// error report.
 ///
 /// # Errors
-/// The selected file cannot be read or decoded (localized message).
+/// The selected file cannot be read or decoded (`typing.errors.open_clean_overlay_error`), or is
+/// over the page limits (`ms_project::page_too_large_message`, also logged).
 pub(super) fn load_clean_overlay_snapshot_for_export(
     clean_overlays_model: Option<&Arc<Mutex<CleanOverlaysModel>>>,
     page_idx: usize,
     clean_file: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<Option<Arc<image::RgbaImage>>, String> {
-    // A poisoned model lock is treated like "no in-memory overlay": the disk file is still the
-    // loader's truth for this page, and export must not fail on another thread's panic.
-    if let Some(model) = clean_overlays_model
-        && let Ok(locked) = model.lock()
-        && let Some(image) = locked.overlay_rgba(page_idx)
-    {
-        return Ok(Some(image));
-    }
-    load_clean_overlay_rgba_from_disk(clean_file().as_deref()).map(|image| image.map(Arc::new))
-}
-
-pub(super) fn load_clean_overlay_rgba_from_disk(
-    clean_overlay_path: Option<&Path>,
-) -> Result<Option<image::RgbaImage>, String> {
-    let Some(clean_overlay_path) = clean_overlay_path else {
-        return Ok(None);
-    };
-    let path_str = clean_overlay_path.to_string_lossy();
-    let bytes = ms_storage::global::storage()
-        .read(path_str.as_ref())
-        .map_err(|err| {
-            tf!("typing.errors.open_clean_overlay_error", clean_overlay_path = clean_overlay_path.display(), err = err)
-        })?;
-    let clean = ms_page_ops::page_decode::decode_page_image(&bytes)
-        .map_err(|err| match err {
-            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
-                ms_log::runtime_log::log_warn(format!("[typing::export] clean overlay {} refused by the page limits: {size}", clean_overlay_path.display()));
-                ms_project::page_too_large_message(clean_overlay_path, size)
-            }
-            other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => {
-                tf!("typing.errors.open_clean_overlay_error", clean_overlay_path = clean_overlay_path.display(), err = other)
-            }
-        })?
-        .to_rgba8();
-    Ok(Some(clean))
+    page_clean_snapshot(clean_overlays_model, page_idx, clean_file).map_err(|err| match err {
+        CleanSnapshotError::Read { path, error } | CleanSnapshotError::Decode { path, error } => {
+            tf!("typing.errors.open_clean_overlay_error", clean_overlay_path = path.display(), err = error)
+        }
+        CleanSnapshotError::TooLarge { path, size } => {
+            ms_log::runtime_log::log_warn(format!("[typing::export] clean overlay {} refused by the page limits: {size}", path.display()));
+            ms_project::page_too_large_message(&path, size)
+        }
+    })
 }
 
 pub(super) fn rasterize_textured_triangle(
@@ -1338,7 +1298,7 @@ pub(super) fn rasterize_textured_triangle(
             }
 
             let dst_idx = (y as usize * base_size[0] + x as usize) * 4;
-            blend_source_over(&mut base_rgba[dst_idx..dst_idx + 4], &src);
+            straight_over_into(&mut base_rgba[dst_idx..dst_idx + 4], &src);
         }
     }
 }
@@ -1409,31 +1369,14 @@ pub(super) fn sample_overlay_bilinear_rgba(rgba: &[u8], size: [usize; 2], s: f32
     out
 }
 
-pub(super) fn blend_source_over(dst: &mut [u8], src: &[u8]) {
-    if dst.len() < 4 || src.len() < 4 {
-        return;
+/// Composites the one straight-RGBA pixel `src` over the one pixel `dst` in place with the
+/// owner's rule (`ms_raster::straight_over_pixel`). Every caller slices exactly `idx..idx + 4`
+/// out of buffers whose lengths it checked, so another length cannot occur; it would leave `dst`
+/// unchanged rather than panic.
+fn straight_over_into(dst: &mut [u8], src: &[u8]) {
+    if let (Ok(dst_px), Ok(src_px)) = (<&mut [u8; 4]>::try_from(dst), <[u8; 4]>::try_from(src)) {
+        *dst_px = ms_raster::straight_over_pixel(*dst_px, src_px);
     }
-    let sa = src[3] as f32 / 255.0;
-    if sa <= 0.0 {
-        return;
-    }
-    let da = dst[3] as f32 / 255.0;
-    let out_a = sa + da * (1.0 - sa);
-    if out_a <= 0.0 {
-        dst[0] = 0;
-        dst[1] = 0;
-        dst[2] = 0;
-        dst[3] = 0;
-        return;
-    }
-
-    for c in 0..3 {
-        let s = src[c] as f32 / 255.0;
-        let d = dst[c] as f32 / 255.0;
-        let out = (s * sa + d * da * (1.0 - sa)) / out_a;
-        dst[c] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
-    }
-    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
 /// The default (un-deformed) overlay quad in page UV, clockwise TL, TR, BR, BL: the geometry owner's
@@ -2201,10 +2144,7 @@ pub(crate) fn composite_overlay_full_image_over(
         for x in 0..w {
             let dst_idx = (y * base_size[0] + x) * 4;
             let src_idx = (y * overlay_size[0] + x) * 4;
-            blend_source_over(
-                &mut base_rgba[dst_idx..dst_idx + 4],
-                &overlay_rgba[src_idx..src_idx + 4],
-            );
+            straight_over_into(&mut base_rgba[dst_idx..dst_idx + 4], &overlay_rgba[src_idx..src_idx + 4]);
         }
     }
 }
@@ -2244,10 +2184,7 @@ pub(crate) fn composite_overlay_at_page_position_over(
             let src_x = dst_x - top_left_px[0];
             let dst_idx = (dst_y as usize * base_size[0] + dst_x as usize) * 4;
             let src_idx = (src_y as usize * overlay_size[0] + src_x as usize) * 4;
-            blend_source_over(
-                &mut base_rgba[dst_idx..dst_idx + 4],
-                &overlay_rgba[src_idx..src_idx + 4],
-            );
+            straight_over_into(&mut base_rgba[dst_idx..dst_idx + 4], &overlay_rgba[src_idx..src_idx + 4]);
         }
     }
 }

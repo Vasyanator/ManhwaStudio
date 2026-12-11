@@ -83,8 +83,8 @@ shared wiki view). The studio never references
 - `ms-gifs` — embedded animated hints, streaming decoder.
 - `ms-raster` — generic raster primitives with one owner each: polygon scanline fill
   (re-exported as `ms_tools::fill_polygon_spans`), square binary dilation, enclosed-hole fill,
-  Otsu threshold, integer replicate upscale / box downscale, RGBA-over-white to RGB, exact
-  Euclidean distance transform, and the app's page-size limits (`page_limits`).
+  Otsu threshold, integer replicate upscale / box downscale, RGBA-over-white to RGB, the
+  straight-RGBA source-over composite (`alpha`), exact Euclidean distance transform, and the app's page-size limits (`page_limits`).
 - `ms-log` — session log (`runtime_log`) and opt-in trace log (`trace_log!` / `trace_scope!`).
 - `ms-text-detect` — GUI-free text-detection domain (block sort and cap, mask normalization, DB
   postprocess, glyph mask, per-engine scale/tiling plan, tile stitching and the runner pipeline
@@ -442,7 +442,7 @@ change) through `ms_studio_tab::StudioTab`; drawing and every ordered sequence s
   (API)» (`tools/ai_api_editor`, no Torch, over `ms_ai_api::image_edit`) — and the «Водяные
   знаки» template tool (`tools/watermark_templates`, engine and store `ms-watermark`; builds and
   extends templates and finds a template's copies in the chapter into the tab-owned in-memory
-  `WatermarkDetections`, removes nothing). The local engines are FLUX.2 klein, LaMa, SDXL, `engines/mask_inpaint` (one
+  `WatermarkDetections`, and removes them into the in-memory `WatermarkRemovals` layers that «Применить в клин» writes through `CanvasView` as one undo step per page). The local engines are FLUX.2 klein, LaMa, SDXL, `engines/mask_inpaint` (one
   `MaskInpaintDescriptor` per model) and `engines/reference_edit` (one `EngineDescriptor` per
   model); a capability a descriptor lacks is neither drawn, polled nor sent. Writes only through
   `CleanOverlaysModel`; post-processing ownership, the per-tool post settings and the engine
@@ -681,7 +681,7 @@ logged error); the GUI thread only polls and applies results.
 | Custom font compile (one job per recipe key, memory LRU, disk cache, prune) and the editor's latest-wins subset preview | `ms-tab-typing/src/custom_fonts/` + `hybrid_editor/`, compiler `ms-custom-fonts` |
 | PS editor page decode, raster effects | `ms-tab-ps-editor` |
 | Cleaning region loader, inpaint runs, quick text clean | `ms-tab-cleaning` |
-| Watermark template build / extend (pick intake, per-page scan, growth, save), chapter detection | `ms-tab-cleaning/src/tools/watermark_templates/` + `ms-watermark` |
+| Watermark template build / extend (pick intake, per-page scan, growth, save), chapter detection, copy removal | `ms-tab-cleaning/src/tools/watermark_templates/` + `ms-watermark` |
 | Region-edit post-process re-derivation (latest-wins, one retargeted worker on the shown variant) | `ms-tab-cleaning/src/tools/region_edit_v2/postprocess.rs` + `ms-region-postprocess` |
 | Cloud image-edit run (submit, poll, download, exact-size finish) | `ms-tab-cleaning/src/tools/ai_api_editor` + `ms_ai_api::image_edit` |
 | Characters / Notes / Wiki background work | `ms-tabs-simple` |
@@ -704,7 +704,8 @@ logged error); the GUI thread only polls and applies results.
 - `CanvasView` is the one canvas engine; tab behaviour plugs in via `CanvasHooks`.
 - One owner per rule: any image that may exceed `max_texture_side` reaches the GPU only as tiles
   (`ms_widgets::tiled_image`); page-size limits (`ms_raster::page_limits`) and page decode
-  (`ms_page_ops::page_decode`); the page <-> clean binding (`clean_binding` + `clean_assign`), Python
+  (`ms_page_ops::page_decode`); the page <-> clean binding (`clean_binding` + `clean_assign`, which
+  also owns a page's clean snapshot for workers: model first, then the file), Python
   lookup and spawn (`ms_sysprobe::python_manager`), semantic colours (`ms-theme`), `winit`
   (`ms-window-geometry`), OS integration records (`ms-os-integration`), glyph rendering fonts
   (`ms-fonts` + `ms-text-render`), atomic file replacement (`ms_atomic_file`), the app's Python package set and whether a spec is satisfied (`ms_installer::python_deps`), a layer's effective geometry — footprint quad,

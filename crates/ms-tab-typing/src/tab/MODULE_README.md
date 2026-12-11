@@ -64,7 +64,7 @@ typing-level sibling such as `panel.rs` / `psd_export.rs` calls them).
 - `autotype.rs`: auto-typing (bubble detection -> alignment) and its debug overlay.
 - `helpers.rs`: selection-to-page resolution, seed text, overlay runtime builders, legacy file IO.
 - `geometry.rs` / `mesh_geometry.rs`: pure coordinate, hit-test and deform-mesh math (no state).
-- `tests.rs`, `composite_characterization_tests.rs`, `raster_tiles_tests.rs` (raster layer tiled draw):
+- `tests.rs`, `composite_characterization_tests.rs`, `clean_snapshot_characterization_tests.rs` (worker clean snapshot pinned to the pre-move behaviour), `raster_tiles_tests.rs` (raster layer tiled draw):
   unit and characterization tests (test-only).
 
 ## Contracts and invariants

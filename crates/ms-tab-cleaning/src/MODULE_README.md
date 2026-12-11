@@ -132,7 +132,8 @@ the tab's tool button (`AiButton`, badge from `cleaning_tool_marker`), its width
   (`tools/patch/`, gradient-domain seamless cloning), the AI-backed
   inpaint tool FLUX.1 Fill (`tools/flux_fill.rs`; AOT is an `ai_editor` engine) and the watermark
   template tool «Водяные знаки» (`tools/watermark_templates/`, over `ms-watermark`: library, pick
-  session, build / extension, «Найти в главе» detection, page and scrollbar marks; no removal). See
+  session, build / extension, «Найти в главе» detection, page and scrollbar marks, «Удалить знаки»
+  removal layers and «Применить в клин»). See
   `tools/MODULE_README.md`.
 - `studio_tab.rs`: `impl ms_studio_tab::StudioTab for CleaningTabState` — the studio root's
   order-free per-tab hooks: the input declarations (`input::declarations`) and contexts (the
@@ -156,13 +157,19 @@ the tab's tool button (`AiButton`, badge from `cleaning_tool_marker`), its width
   with the page's real source size, never as a source-sized mask of another image.
 - `watermark_detections.rs`: `WatermarkDetections`, the tab's IN-MEMORY records of where stored
   watermark templates were found in the open chapter (one run per template: id, name and revision
-  at run time, frame, cell grid, chapter key, every copy with its page, page size, window origin and
-  per-cell verdict, skipped pages, run time). `CleaningTabState::default` creates it and hands the
-  `Arc<Mutex<_>>` to the tools at construction: «Водяные знаки» writes it, any cleaning tool (the
-  planned watermark-cleaning step) may read it. Never persisted: a chapter switch, a page op (the
+  at run time, the searched `Template`, a unique run serial, frame, cell grid, chapter key, every
+  copy with its stable id, page, page size, window origin and per-cell verdict, skipped pages,
+  pages whose clean was not used, run time; copies are found on the clean-over-source composite). `CleaningTabState::default` creates it and hands the
+  `Arc<Mutex<_>>` to the tools at construction: «Водяные знаки» writes it (detection; removal
+  drops fully applied copies), any cleaning tool may read it. Never persisted: a chapter switch, a page op (the
   studio rebuilds the tab) or a restart drops it, so it needs no page-op remap. Locked only on the
   GUI thread, briefly; its `revision` moves on every change, so a reader rebuilds derived data
-  (the tool's marks) from one `placements` copy outside the lock instead of scanning per frame.
+  (the tool's marks) after a change instead of scanning per frame.
+- `watermark_removals.rs`: `WatermarkRemovals`, the tab's IN-MEMORY watermark removal layers
+  (one per removed copy, keyed by `(template, run serial, copy id)`: class, parts per page,
+  restored pixels, keep mask, display clean) and the last run's failures. Created beside
+  `WatermarkDetections` and handed to «Водяные знаки»; same lifetime and lock rules. Written into
+  the clean only by «Применить в клин» (`tools/watermark_templates/removal/`).
 - `lib.rs`: module wiring and public re-export of `CleaningTabState`.
 
 ## Contracts and invariants
@@ -278,15 +285,22 @@ tab draws; `CleaningDrawParams::{input, input_registry}` carry the frame and the
   `cleaning.frame.marks_rect_mode` (Ctrl), gestures `cleaning.frame.{paint,erase,marks_rect}` on
   the frame body (60), `move` on the grip (70), `resize` on a handle (90), command
   `cleaning.frame.undo_stroke` (Ctrl+Z, shadows the clean undo while the frame is up). Window
-  scope — `cleaning.editor.{paint,erase}` on a legacy editor window's preview. Brush size is the
+  scope — `cleaning.editor.{paint,erase}` on a legacy editor window's preview. The «Водяные
+  знаки» removal layers (sub scope): `cleaning.watermark.select_copy` (LMB click on
+  `view.surface`, a press action), commands `cleaning.watermark.removal_undo` (Ctrl+Z) /
+  `removal_redo` (Ctrl+Shift+Z | Ctrl+Y), which shadow the clean undo / redo ONLY while their
+  contexts say the local history can step. Brush size is the
   shared `brush.*` set of `ms_tools::mask_brush` (one owner: `MaskBrush::apply_input`).
 - **Contexts** (`StudioTab::input_contexts`): the canvas's (none: it edits no bubbles), then the
   active tool's
   (`CleaningTool::input_contexts`): `cleaning.tool.brush` + `cleaning.tool.zamazka` /
   `cleaning.tool.stamp`, `cleaning.tool.patch`, `cleaning.region.select` (+ `cleaning.region.armed`),
-  `cleaning.region_frame`, `cleaning.editor_window`, and `brush.active` while a brush takes the size
-  actions. The tool-state contexts form one exclusive group (and zamazka / stamp another), so
-  equal bindings of different tools are no conflict.
+  `cleaning.region_frame`, `cleaning.editor_window`, `cleaning.watermark.removal` (the removal
+  select state; its brush state publishes `cleaning.tool.brush`), `cleaning.watermark.removal_undo`
+  / `_redo` (the local history can step), and `brush.active` while a brush takes the size
+  actions. The canvas owners (`input::CANVAS_OWNER_CONTEXTS`) form one exclusive group (and
+  zamazka / stamp another; the region frame and the removal undo a third), so equal bindings of
+  different tools are no conflict; a tool publishes at most one owner (`studio_tab.rs` test).
 - **Order in `draw`**: history commands and the active tool's `apply_input` before
   `canvas.draw`; the stroke driver (`canvas_input.rs`) after it; the tool's `draw_overlay_ui`
   gets the frame for the region frame (targeted gestures through `gesture_for` on its own
@@ -335,10 +349,12 @@ tab draws; `CleaningDrawParams::{input, input_registry}` carry the frame and the
   `canvas_input.rs`; GPU eviction or any other studio-root hook is `studio_tab.rs`.
 - To change brush, stamp, inpaint, or fill behavior, edit the relevant file under `tools/`.
 - To change the watermark template session (picks, build / extension, result, save, the marks it
-  paints on pages) or the «Найти в главе» detection, edit `tools/watermark_templates/` (its
+  paints on pages), the «Найти в главе» detection or the removal layers, edit
+  `tools/watermark_templates/` (removal: its `removal/` subdirectory; its
   `MODULE_README.md` maps the files); the per-page paint hook it uses is
   `draw_active_tool_page_marks` in `tab.rs`, the scrollbar one `active_tool_scrollbar_marks` +
-  `tool_scroll_mark` there; what a detection record holds is `watermark_detections.rs`.
+  `tool_scroll_mark` there; what a detection record holds is `watermark_detections.rs`, what a
+  removal layer holds `watermark_removals.rs`.
 - To change text-mask loading or tiled mask drawing, start in `tab.rs` (the stored-file reader is
   `text_mask_storage.rs`) and check `TextMaskModel` contracts in `crates/ms-models/src/`.
 - Tile size, upload and paint rules of the text-mask overlay, the scratch preview and every tool

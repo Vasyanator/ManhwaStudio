@@ -5,7 +5,7 @@ Purpose:
 Crate root of `ms-watermark`, the single owner of watermark templates: what a template library
 is (a fixed frame, background groups with exact regression sums, accepted copies), how a copy
 is offered to it, how the mark colour `m` and opacity `a` follow from it, its previews, and
-its on-disk store.
+its on-disk store, how one is built and detected, and how a detected copy is removed.
 
 Main responsibilities:
 - `geometry`: `PageKey`, `PxRect`, `Frame`, `PickBackground` (the light / dark rule).
@@ -23,6 +23,8 @@ Main responsibilities:
 - `detect`: `DetectTemplate`, `detect_page`, `drop_seam_duplicates` (copies on any
   background, per page with the next page as context).
 - `median`: the exact per-channel background median.
+- `remove`: `classify`, `remove_copy` (one detected copy: uniform / textured, cut, restored
+  working-page pixels by blend inversion or uniform fill).
 
 Contract:
 GUI-free, no i18n, no logging, no threads of its own (the CPU-bound search, alignment and
@@ -43,6 +45,7 @@ mod library;
 mod median;
 mod pick;
 mod preview;
+mod remove;
 mod search;
 mod store;
 mod template;
@@ -59,6 +62,7 @@ pub use initial::{BuildError, BuildWarning, InitialBuild, PickAlignment, PickInp
 pub use library::{BgGroup, CopyWindow, Library, LibraryConstants, LibraryError, LibraryWarning, OfferOutcome, RefKind, RefRecord};
 pub use pick::{PickCrop, PickError, classify_pick, pick_context_rect, validate_pick_rect};
 pub use preview::{TemplatePreviews, render_previews};
+pub use remove::{Classification, CopyClass, RemovalArea, RemovalError, RemovalParams, RemovalPatch, classify, remove_copy};
 pub use search::{FoundCopy, FoundVerdict, PageScan, ScanError, SearchSetupError, SearchTemplate, scan_page};
 pub use store::{CorruptReason, GroupSummary, ListEntry, StoreError, StoredTemplate, TemplateId, TemplateStore, TemplateSummary};
 pub use template::{Template, TemplateError, TemplatePartsError};

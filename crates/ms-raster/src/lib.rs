@@ -18,6 +18,9 @@ Exports:
   downscale of interleaved 1..=4-channel `u8` rasters; an exact (bit-for-bit) inverse pair.
 - `rgba_over_white_to_rgb`: straight RGBA8 composited over opaque white into RGB8 (PDF image
   streams, JPEG saves).
+- `straight_over_pixel` / `straight_rgba_over_rgba` / `straight_rgba_over_rgb`: the straight-RGBA8
+  source-over rule (`f32`, the typing tab's historical bytes) per pixel and in place over RGBA8 /
+  opaque RGB8 buffers.
 - `squared_distance_to_mask` / `squared_distance_with_costs` + `EDT_COST_INF` / `EDT_MAX_DIMENSION`: the exact
   Euclidean (Felzenszwalb-Huttenlocher) squared distance transform in `f32`, over a `u8` mask or
   a sub-pixel seed-cost field (text-render glow / dry-media effects, region post-processing).
@@ -43,7 +46,7 @@ pub mod page_limits;
 mod polygon;
 mod scale;
 
-pub use alpha::rgba_over_white_to_rgb;
+pub use alpha::{rgba_over_white_to_rgb, straight_over_pixel, straight_rgba_over_rgb, straight_rgba_over_rgba};
 pub use distance::{EDT_COST_INF, EDT_MAX_DIMENSION, squared_distance_to_mask, squared_distance_with_costs};
 pub use fill::fill_enclosed;
 pub use morph::dilate_square;
@@ -120,6 +123,14 @@ pub enum RasterError {
         len: usize,
         /// Bytes per pixel the primitive expects.
         channels: usize,
+    },
+    /// Two interleaved buffers composited pixel for pixel hold different pixel counts.
+    #[error("destination holds {dst} pixels but source holds {src}")]
+    PixelCountMismatch {
+        /// Pixels in the destination buffer.
+        dst: usize,
+        /// Pixels in the source buffer.
+        src: usize,
     },
     /// A width or height exceeds the domain a primitive computes exactly in (the distance
     /// transform: `EDT_MAX_DIMENSION`, the exact-`f32` coordinate range).

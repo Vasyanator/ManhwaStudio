@@ -5,10 +5,13 @@ The «Водяные знаки» cleaning tool: the user's library of watermark
 «Библиотека знаков» dock panel while the tool is active, and the template SESSION that builds a
 new template from 2-4 copies picked on the canvas or extends a stored one from this chapter,
 and «Найти в главе»: the DETECTION of a stored template on every page of the chapter, on any
-background, recorded in the tab's in-memory `WatermarkDetections` (`../../watermark_detections.rs`)
+background, searched on each page as the canvas shows it (its clean over the source), recorded in the tab's in-memory `WatermarkDetections` (`../../watermark_detections.rs`)
 and marked on the pages and the canvas scrollbar. The template itself (maths, pick rules, search, growth, previews, on-disk format, damage
 handling) is owned by `ms-watermark`; this module only drives it, shows it and stores what the
-user saves. It removes nothing: no clean-overlay write, no `CleanOverlaysModel` access.
+user saves. «Удалить знаки» (`removal/`) removes the found copies as in-memory removal layers
+(`../../watermark_removals.rs`) shown over the pages; «Применить в клин» is the module's ONLY
+clean-overlay write (one canvas call, one undo step, per page). Workers only READ the canvas's
+`CleanOverlaysModel` (through `page_source.rs`) so they see what the canvas shows.
 
 ## Architecture
 ```text
@@ -25,9 +28,14 @@ Detect:        DetectionState::Idle --«Найти в главе»--> Running --
                record in WatermarkDetections, Idle | Failed («Закрыть») | Idle (cancel)
 draw_overlay_ui: FoundMarks::refresh — rebuilds the detection marks when the store's revision
                moved (one placements copy under the lock, built outside it)
-draw_page_marks (per drawn page): the page's detection marks (clipped to the page) and their
-               confidence labels, then the session's marks (picks; result: found copies)
-scrollbar_marks (per frame): one stripe per stored detection (window centre), from FoundMarks
+Remove:        draw_ui «Удалить знаки» -> removal/ (job, layers, «Применить в клин»; its readme)
+Edit layers:   on_page_press(select_copy) / stroke_* (brush on) / apply_input (local undo, brush
+               size) / draw_cursor (brush) -> removal/ (selection, redo, brush, history)
+draw_page_marks (per drawn page): removal layers (images, corner brackets), the page's detection
+               marks of copies WITHOUT a layer (clipped to the page) and their confidence
+               labels, then the session's marks (picks; result: found copies)
+scrollbar_marks (per frame): one stripe per removal layer (class colour) and per stored detection
+               without a layer (window centre)
 ```
 
 ## Files and submodules
@@ -41,22 +49,31 @@ scrollbar_marks (per frame): one stripe per stored detection (window centre), fr
   flag, progress + end over a channel, join on answer, cancel + join on drop).
 - `build_job.rs`: `BuildJob` (over `JobWorker`) and `run_job` (build or extension: picks / load,
   search page by page, growth, template, previews, marks).
+- `page_source.rs`: the module's one owner of "a page as the canvas shows it" for its workers:
+  `ChapterPages` (GUI-thread snapshot: pages, clean paths, the canvas's clean model handle),
+  `load_page` -> `SeenPage` (source + clean, or a `CleanNote` why the clean was not used) and its
+  composite (`ms_raster::straight_rgba_over_rgb`). The clean is
+  `ms_models::clean_assign::page_clean_snapshot` + `loader_clean_file`.
 - `detect_job.rs`: `DetectJob` (over `JobWorker`) and `run_detect` (load, `DetectTemplate`,
-  per-page `detect_page` with the next page as context, `drop_seam_duplicates` against the page
-  above, skips).
+  per-page `detect_page` on the composite with the next page as context,
+  `drop_seam_duplicates` against the page above, skips, clean notes).
 - `detection.rs`: `DetectionState`, `DetectCommand`, the result rows (`RunView`, outdated rule),
   every detection text, the detections as page marks and scrollbar marks.
 - `result_view.rs`: the session section of the panel and every session text (exhaustive over
   the engine's error and warning enums), the «Сохранить» rule (`save_block`).
 - `marks.rs`: `PageMark`, `MarkKind` (colours from `ms_theme::canvas`; a detection is `Found` =
   `canvas::FOUND`), the decoded px -> screen mapping and the painter; `ConfidenceLabel`, the
-  label placement rule (`label_origin`, `label_shown`) and its painter.
+  label placement rule (`label_origin`, `label_shown`) and its painter; the corner-bracket
+  painter of removal layers (`paint_corner_brackets`).
 - `store_jobs.rs`: `StoreJobRunner`, `StoreRequest` (list, rename, delete, create, save),
   `LibraryRow`, `StoreJobOutcome`; the preview decode / downscale. Its tests own the
   scratch-root and test-library helpers the module's tests share.
 - `previews.rs`: `PreviewTextures` (list previews, reused per id + revision).
 - `panel.rs`: the template list, `PanelState`, `PanelRow`, `row_actions`, the side summary, the
   per-row «Найти в главе» and detection result, the results of templates no longer listed.
+- `removal/`: removal layers — `RemovalController`, the job, the final clean pixel
+  (`apply.rs`, its one owner), the display, the «Выбранный инструмент» section. Own
+  `MODULE_README.md`.
 
 ## Contracts and invariants
 - **Nothing is written before «Сохранить».** A build or extension produces an unsaved
@@ -95,22 +112,39 @@ scrollbar_marks (per frame): one stripe per stored detection (window centre), fr
   its result is unsaved, its rename and delete are disabled with the reason (either would
   turn the save into a conflict or a vanished template).
 - **Idle, the tool takes no canvas gesture** (no owner context; `takes_canvas_gesture_when_idle`
-  answers `false` for the registration test); while picking it publishes exactly one.
+  answers `false` for the registration test); while picking it publishes exactly one (the
+  region selection), and with removal layers and no picking exactly one too: the removal select
+  state (`WM_REMOVAL`, a click selects a copy) or, with «Кисть» on, the brush (`TOOL_BRUSH` +
+  `brush.active`; strokes go to `removal/`, not to the region base). The removal history's
+  `WM_UNDO_READY` / `WM_REDO_READY` are added in any state while it can step.
 - **Image sets** (`!SessionCapabilities::watermark_templates`): the list, rename and delete
   stay; «Новый шаблон» and «Дополнить из этой главы» are disabled with the reason. «Найти в
   главе» stays (it writes nothing).
-- **Detection.** One run at a time, never beside a build / extension (`build_unavailable` and
-  `detect_unavailable` give each the other's reason; «Построить» too), and never started while a
+- **Detection.** One run at a time, never beside a build / extension, a removal run or an
+  apply of the removal layers (and no apply starts while a detection runs: it reads the live
+  clean page by page: `apply_unavailable`)
+  (`build_unavailable`, `detect_unavailable` and `removal_unavailable` give each the other's
+  reason; «Построить» too), never for a template with unapplied removal layers (nor its
+  «Очистить результаты»: D3; no result is cleared while a removal run or apply is in progress), and never started while a
   store job runs or a store request waits (a rename / delete / save of the template would race
-  its load). The worker holds at most
-  TWO decoded pages (the searched page and the next one, its context below the seam, reused as
+  its load). Every page is searched as the canvas shows it: the clean (the model's in-memory
+  overlay, unsaved edits included, else the file the overlay loader would load) over the source,
+  so a copy already cleaned is not found. A clean of another size than the decoded page, or one
+  that cannot be read, is not used: the page is searched on its source and the run counts it
+  (one panel line, «Клин не учтён на N стр.»); a clean FILE the loader itself skips for its size
+  is not counted (the canvas does not show it either). The worker holds at most
+  TWO composited pages (the searched page and the next one, its context below the seam, reused as
   the next searched page). A copy found from both sides of a seam is kept on the EARLIER page
   (engine rule); only adjacent searched pages are compared. A page that cannot be decoded or that
   the engine refuses (too wide, out of memory) is skipped and listed; a template that cannot be
   loaded or prepared fails the run. The searched template is locked in the list (rename, delete)
   while the run lasts. A finished run REPLACES the template's record; a record whose revision
   differs from the listed template's is shown as outdated, never dropped automatically; a record
-  whose template is no longer listed is shown after the list with «Очистить результаты». A run
+  whose template is no longer listed is shown after the list with «Очистить результаты». `FoundMarks`
+  is the one owner of "which copies show as found": it skips every copy that has a removal layer.
+  A run
+  keeps the exact `Template` it searched with and gets a unique `run_serial` when stored; each
+  copy has a stable `copy_id`, so `drop_copies` addresses copies of one run only. A run
   with skipped pages never reads as «not found»: the headline says the search was partial (or that
   nothing was searched) next to the per-page reasons. The marks hooks never scan the records or
   take the store's lock: they read `FoundMarks`, rebuilt only after a store change.
@@ -145,6 +179,8 @@ scrollbar_marks (per frame): one stripe per stored detection (window centre), fr
   in `ms-i18n` `en.json` / `ru.json`).
 - Canvas mark colours and mapping, confidence label placement and look: `marks.rs`; which detections become page / scrollbar marks:
   `detection.rs`.
+- What a worker sees of a page (source, clean, composite, clean notes): `page_source.rs`.
+- Removal layers, apply, the removal panel section: `removal/` (its `MODULE_README.md`).
 - Detection pipeline, progress, skips: `detect_job.rs`; its texts, state and commands:
   `detection.rs`; the record shape: `../../watermark_detections.rs`.
 - Store operations, their logs, the list preview size: `store_jobs.rs`.

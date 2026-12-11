@@ -15,6 +15,9 @@ Main items:
   unreadable clean images) projected from the inventory.
 - `attach_fit` / `load_clean_for_attach`: OPERATION policy for attaching a picked file (1% aspect
   tolerance, rescales) - deliberately not part of the binding rule.
+- `loader_clean_file` / `page_clean_snapshot` (`CleanSnapshotError`): the one owner of "a page's
+  clean overlay as a worker must see it" — the model's in-memory overlay first, then the file the
+  loader would decode (staged over committed, exact size only); read-only toward the model.
 - `trash_clean_file`: discards staging files or preserves committed files in chapter trash.
 - `DETACHED_CLEAN_SUFFIX` / `is_detached_clean_file`: naming convention for deliberately detached cleans.
 - `detached_clean_name` / `allocate_detached_clean_path`: collision-safe `<stem>[_<n>]_detached.png`
@@ -32,12 +35,14 @@ thread. The pure helpers (`attach_fit`, `PageCleanPaths` constructors, `PageClea
 
 use ms_project::{Page, ProjectPaths};
 use ms_log::runtime_log;
+use crate::clean_overlays_model::CleanOverlaysModel;
 use image::imageops::FilterType;
 use image::RgbaImage;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Identifies which persistence tree contains an orphan clean file.
@@ -110,6 +115,7 @@ pub use ms_page_ops::clean_binding::{
     classify_clean_fit, clean_overlay_file_name, clean_overlay_stem, page_clean_stem, writer_clean_stem, CleanPageFit,
 };
 use ms_page_ops::clean_binding::{clean_name_key, CLEAN_NAMES_CASE_INSENSITIVE};
+use ms_page_ops::page_decode::{decode_page_image, PageDecodeError, PageSizeError};
 
 /// Which clean tree(s) a per-page resolution looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +247,85 @@ pub fn probe_page_clean(clean_paths: &PageCleanPaths, page_path: &Path, scope: C
         return PageCleanResolution::Absent;
     };
     resolution_from_fit(file, header_size(file), || page_header_size(page_path))
+}
+
+/// Typed failure of decoding the clean file a [`page_clean_snapshot`] selected. The `Display`
+/// texts are diagnostic (English) for logs; callers build their own localized message from the
+/// fields.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CleanSnapshotError {
+    /// The storage backend could not read the file; `error` is its error text, verbatim.
+    #[error("could not read clean overlay '{}': {error}", .path.display())]
+    Read { path: PathBuf, error: String },
+    /// The image header names a size outside the page limits; no pixels were decoded.
+    #[error("clean overlay '{}' exceeds the page limits: {size}", .path.display())]
+    TooLarge { path: PathBuf, size: PageSizeError },
+    /// The bytes could not be decoded as an image; `error` is the page decoder's error text
+    /// (`PageDecodeError::Io` / `Image`), verbatim.
+    #[error("could not decode clean overlay '{}': {error}", .path.display())]
+    Decode { path: PathBuf, error: String },
+}
+
+/// The clean file the overlay loader would decode for the page at `page_path`: the result of
+/// [`probe_page_clean`] in [`LOADER_CLEAN_SCOPE`], then [`PageCleanResolution::loadable_file`]. A
+/// staged file therefore shadows the committed one, and a size-mismatched file yields `None` (the
+/// page has no clean, as the canvas shows it) with one warning naming `context` (the consumer, for
+/// the log). Synchronous stat + image-header I/O: worker threads only.
+#[must_use]
+pub fn loader_clean_file(clean_paths: &PageCleanPaths, page_path: &Path, context: &str) -> Option<PathBuf> {
+    let resolution = probe_page_clean(clean_paths, page_path, LOADER_CLEAN_SCOPE);
+    if let PageCleanResolution::SizeMismatch { file, clean, page } = &resolution {
+        runtime_log::log_warn(format!(
+            "[clean_assign] {context}: skipping clean '{}' size {}x{}: source page '{}' size is {}x{}",
+            file.display(), clean[0], clean[1], page_path.display(), page[0], page[1]
+        ));
+    }
+    resolution.loadable_file().map(Path::to_path_buf)
+}
+
+/// Page `page_idx`'s clean overlay as a worker must see it: the model's in-memory straight
+/// overlay when it holds one (a shared `Arc`, unsaved edits included), otherwise the decode of
+/// `clean_file()` — called only in that case, because it usually probes the disk (pass
+/// [`loader_clean_file`] to agree with the canvas) — or `None` when that yields no file.
+///
+/// READ-ONLY toward the model: a disk decode is never written back. Writing it back would mark the
+/// page save-dirty, and the autosave would then overwrite the staged clean with whatever this
+/// decode produced. A poisoned model lock reads as "no in-memory overlay" (the file is still the
+/// loader's truth for the page); the lock is held only for the `Arc` clone. The decode is
+/// synchronous storage I/O: worker threads only.
+///
+/// # Errors
+/// [`CleanSnapshotError`] when the selected file cannot be read, is over the page limits or
+/// cannot be decoded.
+pub fn page_clean_snapshot(
+    model: Option<&Arc<Mutex<CleanOverlaysModel>>>,
+    page_idx: usize,
+    clean_file: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<Arc<RgbaImage>>, CleanSnapshotError> {
+    if let Some(model) = model
+        && let Ok(locked) = model.lock()
+        && let Some(image) = locked.overlay_rgba(page_idx)
+    {
+        return Ok(Some(image));
+    }
+    let Some(path) = clean_file() else {
+        return Ok(None);
+    };
+    decode_clean_file(&path).map(|image| Some(Arc::new(image)))
+}
+
+/// Reads `path` through the storage backend and decodes it under the page limits as straight RGBA8.
+fn decode_clean_file(path: &Path) -> Result<RgbaImage, CleanSnapshotError> {
+    let bytes = ms_storage::global::storage()
+        .read(path.to_string_lossy().as_ref())
+        .map_err(|err| CleanSnapshotError::Read { path: path.to_path_buf(), error: err.to_string() })?;
+    match decode_page_image(&bytes) {
+        Ok(image) => Ok(image.into_rgba8()),
+        Err(PageDecodeError::TooLarge(size)) => Err(CleanSnapshotError::TooLarge { path: path.to_path_buf(), size }),
+        Err(other @ (PageDecodeError::Io(_) | PageDecodeError::Image(_))) => {
+            Err(CleanSnapshotError::Decode { path: path.to_path_buf(), error: other.to_string() })
+        }
+    }
 }
 
 /// One page's canonical clean files as found by [`scan_clean_inventory`].
@@ -1458,6 +1543,138 @@ mod tests {
         assert_eq!(fs::read(paths.clean_layers_dir.join("003.png"))?, b"bound");
         // Already gone: success.
         delete_unassigned_clean(&paths, &pages, OsStr::new("003_detached.png"))?;
+        Ok(())
+    }
+
+    /// A source page and its clean paths in a temp chapter, for the snapshot tests.
+    fn snapshot_fixture(root: &Path, page_size: [u32; 2]) -> Result<(PathBuf, PageCleanPaths), Box<dyn std::error::Error>> {
+        let paths = paths(root);
+        fs::create_dir_all(&paths.src_dir)?;
+        fs::create_dir_all(&paths.clean_layers_dir)?;
+        fs::create_dir_all(&paths.unsaved_clean_layers_dir)?;
+        let page = paths.src_dir.join("001.png");
+        write_image(&page, page_size)?;
+        let clean_paths = PageCleanPaths::for_writer(&paths, &Page { idx: 0, path: page.clone() });
+        Ok((page, clean_paths))
+    }
+
+    /// Writes a solid clean of `size` and colour `rgba` at `path`.
+    fn write_clean(path: &Path, size: [u32; 2], rgba: [u8; 4]) -> Result<(), Box<dyn std::error::Error>> {
+        RgbaImage::from_pixel(size[0], size[1], Rgba(rgba)).save(path)?;
+        Ok(())
+    }
+
+    /// The first pixel of a snapshot, or `None` when there is no clean.
+    fn first_pixel(snapshot: Option<Arc<RgbaImage>>) -> Option<[u8; 4]> {
+        snapshot.map(|image| image.get_pixel(0, 0).0)
+    }
+
+    #[test]
+    fn loader_clean_file_shadows_committed_and_skips_mismatched() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let (page, clean) = snapshot_fixture(temp.path(), [4, 4])?;
+        assert_eq!(loader_clean_file(&clean, &page, "test"), None);
+        write_clean(&clean.committed, [4, 4], [0, 0, 255, 255])?;
+        assert_eq!(loader_clean_file(&clean, &page, "test"), Some(clean.committed.clone()));
+        write_clean(&clean.staged, [4, 4], [255, 0, 0, 255])?;
+        assert_eq!(loader_clean_file(&clean, &page, "test"), Some(clean.staged.clone()));
+        // A mismatched staged file still shadows: the committed clean is NOT resurrected.
+        write_clean(&clean.staged, [5, 4], [255, 0, 0, 255])?;
+        assert_eq!(loader_clean_file(&clean, &page, "test"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_prefers_the_model_arc_and_never_calls_the_disk() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let (page, clean) = snapshot_fixture(temp.path(), [4, 4])?;
+        write_clean(&clean.committed, [4, 4], [0, 0, 255, 255])?;
+        let model = Arc::new(Mutex::new(CleanOverlaysModel::new_from_pages(std::slice::from_ref(&page))));
+        let held = {
+            let mut locked = model.lock().map_err(|_| "model lock")?;
+            locked.replace_from_rgba(0, RgbaImage::from_pixel(4, 4, Rgba([9, 8, 7, 200])));
+            locked.overlay_rgba(0).ok_or("the model holds the overlay")?
+        };
+        let mut calls = 0;
+        let snapshot = page_clean_snapshot(Some(&model), 0, || {
+            calls += 1;
+            Some(clean.committed.clone())
+        })?
+        .ok_or("the model's overlay is returned")?;
+        assert!(Arc::ptr_eq(&snapshot, &held));
+        assert_eq!(calls, 0, "the disk closure must not run");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_falls_back_to_disk_without_writing_the_model() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let (page, clean) = snapshot_fixture(temp.path(), [4, 4])?;
+        let model = Arc::new(Mutex::new(CleanOverlaysModel::new_from_pages(std::slice::from_ref(&page))));
+        let disk = || loader_clean_file(&clean, &page, "test");
+
+        assert_eq!(first_pixel(page_clean_snapshot(Some(&model), 0, disk)?), None);
+        assert_eq!(first_pixel(page_clean_snapshot(None, 0, disk)?), None);
+        write_clean(&clean.committed, [4, 4], [0, 0, 255, 255])?;
+        assert_eq!(first_pixel(page_clean_snapshot(Some(&model), 0, disk)?), Some([0, 0, 255, 255]));
+        assert_eq!(first_pixel(page_clean_snapshot(None, 0, disk)?), Some([0, 0, 255, 255]));
+        write_clean(&clean.staged, [4, 4], [255, 0, 0, 255])?;
+        assert_eq!(first_pixel(page_clean_snapshot(Some(&model), 0, disk)?), Some([255, 0, 0, 255]));
+        write_clean(&clean.staged, [5, 4], [255, 0, 0, 255])?;
+        assert_eq!(first_pixel(page_clean_snapshot(Some(&model), 0, disk)?), None);
+
+        let locked = model.lock().map_err(|_| "model lock")?;
+        assert!(locked.overlay_rgba(0).is_none(), "a disk decode must not be written into the model");
+        assert!(locked.is_overlay_virtual_absent(0), "the page must not become save-dirty");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_reads_disk_when_the_model_lock_is_poisoned() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let (page, clean) = snapshot_fixture(temp.path(), [4, 4])?;
+        write_clean(&clean.committed, [4, 4], [0, 0, 255, 255])?;
+        let model = Arc::new(Mutex::new(CleanOverlaysModel::new_from_pages(std::slice::from_ref(&page))));
+        model.lock().map_err(|_| "model lock")?.replace_from_rgba(0, RgbaImage::from_pixel(4, 4, Rgba([1, 1, 1, 255])));
+        let poisoner = Arc::clone(&model);
+        let joined = std::thread::spawn(move || {
+            let _guard = poisoner.lock();
+            panic!("poison the clean model lock on purpose");
+        })
+        .join();
+        assert!(joined.is_err() && model.is_poisoned());
+        assert_eq!(first_pixel(page_clean_snapshot(Some(&model), 0, || Some(clean.committed.clone()))?), Some([0, 0, 255, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_errors_are_typed_and_carry_the_original_text() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let (_, clean) = snapshot_fixture(temp.path(), [4, 4])?;
+
+        let missing = clean.committed.clone();
+        let read_text = match ms_storage::global::storage().read(missing.to_string_lossy().as_ref()) {
+            Ok(_) => return Err("the file must not exist".into()),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(page_clean_snapshot(None, 0, || Some(missing.clone())), Err(CleanSnapshotError::Read { path: missing.clone(), error: read_text }));
+
+        let garbage = b"definitely not a png".to_vec();
+        fs::write(&clean.committed, &garbage)?;
+        let decode_text = match decode_page_image(&garbage) {
+            Ok(_) => return Err("garbage must not decode".into()),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(page_clean_snapshot(None, 0, || Some(clean.committed.clone())), Err(CleanSnapshotError::Decode { path: clean.committed.clone(), error: decode_text }));
+
+        // One side over `MAX_PAGE_SIDE_PX` (65535): refused before any pixel is decoded.
+        let width = u32::from(u16::MAX) + 1;
+        write_clean(&clean.committed, [width, 1], [0, 0, 255, 255])?;
+        let size = match decode_page_image(&fs::read(&clean.committed)?) {
+            Ok(_) => return Err("an over-limit clean must be refused".into()),
+            Err(err) => err.too_large().ok_or("refused by the page limits")?,
+        };
+        assert_eq!(page_clean_snapshot(None, 0, || Some(clean.committed.clone())), Err(CleanSnapshotError::TooLarge { path: clean.committed.clone(), size }));
         Ok(())
     }
 }

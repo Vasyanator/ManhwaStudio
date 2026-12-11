@@ -155,9 +155,10 @@ CanvasView method map:
   `page_index_at_scene_pos`, `bubble_original_text`, `page_contains_scene_pos`,
   `visible_scene_rect`, `overlay_image`, `clear_overlay_index`,
   `scene_point_to_overlay_xy`, `scene_rect_to_overlay_rect`,
-  `replace_overlay_region`, `replace_overlay_region_px`, `replace_overlay_region_local`,
-  `replace_overlay_region_impl`,
-  `page_scene_rect`, `overlay_size`,
+  `replace_overlay_region`, `replace_overlay_region_px`, `replace_overlay_regions_px`,
+  `replace_overlay_region_local`, `replace_overlay_region_impl`,
+  `page_scene_rect`, `overlay_size`, `page_layout_size`, `load_overlay_from_model`,
+  `release_overlay_copy`,
   `rect_from_coords`, `uv_from_scene`,
   `default_rect_coords_for_page`, `default_rect_coords_for_page_idx`.
 - Main render pipeline:
@@ -1517,6 +1518,61 @@ impl CanvasView {
         };
         self.overlay_runtime
             .replace_overlay_region_px(page_idx, size_px, target, chunk, true)
+    }
+
+    /// The grouped form of [`Self::replace_overlay_region_px`]: writes several `(target, chunk)`
+    /// pairs into page `page_idx` as ONE committed model edit, so one undo step restores all of
+    /// them. Page size, materialization of an absent overlay (transparent), clipping, chunk scaling
+    /// and revision adoption are the single-rect method's, per pair; pairs that method would refuse
+    /// are skipped and later pairs win on overlap. Returns how many pairs were written (`0`:
+    /// nothing changed, no history entry). GUI thread only.
+    pub fn replace_overlay_regions_px(
+        &mut self,
+        page_idx: usize,
+        regions: &[(OverlayRectPx, &egui::ColorImage)],
+    ) -> usize {
+        let Some(size_px) = self
+            .overlay_size(page_idx)
+            .or_else(|| self.page_source_size_from_scene(page_idx))
+        else {
+            return 0;
+        };
+        self.overlay_runtime
+            .replace_overlay_regions_px(page_idx, size_px, regions)
+    }
+
+    /// Makes the canvas hold page `page_idx`'s clean overlay from the shared model BEFORE a write,
+    /// exactly as drawing the page would (the read-only lazy load; the synced revision does not
+    /// move). A batch writer calls it for pages the canvas never drew: otherwise
+    /// [`Self::replace_overlay_regions_px`] materializes a transparent canvas overlay under its
+    /// rects while the model keeps the page's real pixels. Returns whether the canvas now holds an
+    /// overlay for the page (`false`: neither the canvas nor the model has one, or the page size is
+    /// unknown). GUI thread only.
+    pub fn load_overlay_from_model(&mut self, page_idx: usize) -> bool {
+        let Some(size_px) = self
+            .overlay_size(page_idx)
+            .or_else(|| self.page_source_size_from_scene(page_idx))
+        else {
+            return false;
+        };
+        self.ensure_overlay_for_page_size(page_idx, size_px)
+    }
+
+    /// Drops the canvas's CPU copy of page `page_idx` that [`Self::load_overlay_from_model`] made
+    /// for a batch write, so a page the user is not looking at does not stay cached for the rest of
+    /// the session. Only when the shared model holds the page (the canvas reloads it from there
+    /// when drawn) and the page was not drawn this frame. Returns whether it was dropped. GUI
+    /// thread only.
+    pub fn release_overlay_copy(&mut self, page_idx: usize) -> bool {
+        self.overlay_runtime.release_page_copy(page_idx)
+    }
+
+    /// The page's size in source pixels as the canvas lays it out (its unscaled world rect,
+    /// rounded), or `None` for an unknown page or one not laid out yet. This is the size the overlay writes above use for
+    /// a page that has no clean overlay yet, so a caller can size-check such a page before writing.
+    #[must_use]
+    pub fn page_layout_size(&self, page_idx: usize) -> Option<[usize; 2]> {
+        self.page_source_size_from_scene(page_idx)
     }
 
     pub fn replace_overlay_region_local(

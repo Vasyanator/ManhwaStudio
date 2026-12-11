@@ -14,6 +14,8 @@ Key constants:
 - split: CUT_LINE, CUT_HANDLE, CUT_GRIP
 - tool state: REFUSED, OCCUPIED, MASK_TINT
 - search results: FOUND
+- watermark removal: WM_REMOVED_UNIFORM, WM_REMOVED_TEXTURED, WM_REMOVED_CUT,
+  CORNER_BRACKET_OUTER, CORNER_BRACKET_INNER
 - overlays: MODAL_SCRIM
 
 Notes:
@@ -69,6 +71,26 @@ pub const MASK_TINT: Color32 = Color32::from_rgb(255, 220, 0);
 /// An object a search found on a page (the watermark copies the «Водяные знаки» detection found):
 /// a hue no other canvas state uses, so found objects stay apart from selections and tool states.
 pub const FOUND: Color32 = Color32::from_rgb(255, 80, 220);
+
+/// A watermark copy removed on a uniform background (a plain fill): its scrollbar mark and panel
+/// swatch in the «Водяные знаки» tool.
+pub const WM_REMOVED_UNIFORM: Color32 = Color32::from_rgb(80, 200, 255);
+
+/// A watermark copy removed on a non-uniform background (the blend inverted): its scrollbar mark
+/// and panel swatch.
+pub const WM_REMOVED_TEXTURED: Color32 = Color32::from_rgb(255, 170, 40);
+
+/// A watermark copy removed on a non-uniform background whose mark was originally CUT (covered by
+/// the clean layer or reaching past its page): the copies most worth a look; scrollbar mark and
+/// panel swatch.
+pub const WM_REMOVED_CUT: Color32 = Color32::from_rgb(255, 70, 70);
+
+/// Wide dark stroke of the corner brackets around a removal layer; [`CORNER_BRACKET_INNER`] is
+/// drawn over it, so the brackets read on white paper and black ink alike.
+pub const CORNER_BRACKET_OUTER: Color32 = Color32::BLACK;
+
+/// Thin light stroke of the corner brackets, drawn over [`CORNER_BRACKET_OUTER`].
+pub const CORNER_BRACKET_INNER: Color32 = Color32::WHITE;
 
 /// Full-viewport scrim behind a blocking modal or progress veil.
 pub const MODAL_SCRIM: Color32 = Color32::from_black_alpha(150);

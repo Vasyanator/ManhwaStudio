@@ -47,8 +47,8 @@ FILE HEADER (tabs/cleaning/tab.rs)
     tool's `CleaningTool::draw_page_marks` (`draw_active_tool_page_marks`); no other tool paints there.
   - `canvas_scrollbar_marks` (in `CleaningHooks`): the active tool's `CleaningTool::scrollbar_marks`
     (`active_tool_scrollbar_marks`), mapped to content space as thin stripes (`tool_scroll_mark`).
-  - `CleaningTabState::default` creates the tab's `WatermarkDetections` store and hands it to the
-    tools that use it (`watermark_detections.rs`).
+  - `CleaningTabState::default` creates the tab's `WatermarkDetections` and `WatermarkRemovals`
+    stores and hands them to the tools that use them (`watermark_detections.rs`, `watermark_removals.rs`).
   - `active_cursor_occluder`: вычисляет scene-область активного курсора кисти для скрытия on_top/aside пузырей.
   - `start_text_mask_load_job_if_needed/poll_text_mask_load_job`: фоновые загрузка и применение масок.
   - `poll_background_jobs`: the `StudioTab::poll_background` body — the text-mask load and quick
@@ -82,6 +82,7 @@ use super::tools::{
     ZamazkaTool,
 };
 use super::watermark_detections::WatermarkDetections;
+use super::watermark_removals::WatermarkRemovals;
 use ms_models::page_view::{PageImageInfo, PageTexture};
 use ms_canvas::{
     self, CanvasDrawParams, CanvasHooks, CanvasScrollbarContext, CanvasUiStatus, CanvasView,
@@ -853,8 +854,8 @@ impl Default for CleaningTabState {
         let mut canvas = CanvasView::default();
         canvas.editable = false;
 
-        // The tab's watermark detection records: created here, handed to every tool that reads
-        // or writes them, dropped with the tab (chapter switch, page-op rebuild).
+        // The tab's watermark detection records and removal layers: created here, handed to the
+        // tools that use them, dropped with the tab (chapter switch, page-op rebuild).
         let watermark_detections = WatermarkDetections::shared();
         let tools: Vec<Box<dyn CleaningTool>> = vec![
             Box::<ZamazkaTool>::default(),
@@ -865,7 +866,7 @@ impl Default for CleaningTabState {
             Box::<FluxFillInpaintTool>::default(),
             Box::new(ai_editor_tool()),
             Box::new(ai_api_editor_tool()),
-            Box::new(WatermarkTemplatesTool::new(watermark_detections)),
+            Box::new(WatermarkTemplatesTool::new(watermark_detections, WatermarkRemovals::shared())),
         ];
         let mut state = Self {
             canvas,
