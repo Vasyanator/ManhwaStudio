@@ -26,6 +26,8 @@ Modules:
 - `text_mask_storage`: reads a page's stored text-detector mask with the sizes the store
   recorded (the display-cache load and the quick text clean's disk fallback).
 - `input`: the tab's `ms-input` declarations, contexts, gesture targets and hint labels.
+- `watermark_detections`: the tab's in-memory records of where stored watermark templates were
+  found in the chapter (written by the «Водяные знаки» tool, readable by every cleaning tool).
 - `canvas_input`: the stroke driver — the canvas-wide claim (mouse drag or finger long-press
   drag) -> the active tool's stroke calls.
 */
@@ -46,6 +48,7 @@ mod studio_tab;
 mod tab;
 mod text_mask_storage;
 mod tools;
+mod watermark_detections;
 
 pub use tab::{CleaningDrawParams, CleaningTabState};
 /// The «Клининг» dock arrangement builder, handed to the app-owned dock state by

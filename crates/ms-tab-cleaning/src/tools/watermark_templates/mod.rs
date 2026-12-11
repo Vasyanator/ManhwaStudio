@@ -4,14 +4,17 @@ File: crates/ms-tab-cleaning/src/tools/watermark_templates/mod.rs
 Purpose:
 The «Водяные знаки» cleaning tool: the user's library of watermark templates
 (`ms_watermark::TemplateStore` under `ms_config::watermark_templates_dir()`), shown in the
-«Библиотека знаков» dock panel while the tool is active, and the template session that builds
-a new template from 2-4 copies picked on the canvas or extends a stored one from this chapter.
+«Библиотека знаков» dock panel while the tool is active, the template session that builds
+a new template from 2-4 copies picked on the canvas or extends a stored one from this chapter,
+and «Найти в главе»: the detection of a stored template on every page of the chapter, whose
+records go to the tab's `WatermarkDetections` and are marked on the pages and the scrollbar.
 
 Main responsibilities:
 - `WatermarkTemplatesTool`: the `CleaningTool` — asks for the library panel while active,
   lists the store on activation, diverts the canvas selection while picking, feeds finished
-  drags to the pick intake, runs the session's commands (build, extend, save, discard) and polls
-  every worker in `draw_overlay_ui`, paints the session's marks on the pages, turns failures
+  drags to the pick intake, runs the session's commands (build, extend, save, discard) and the
+  detection's (start, cancel, clear), polls every worker in `draw_overlay_ui`, paints the
+  session's marks and the stored detections on the pages and the scrollbar, turns failures
   into user text plus a log line.
 
 Submodules:
@@ -20,7 +23,10 @@ Submodules:
 - `panel`: the template list (rename, delete, «Дополнить из этой главы»).
 - `session`: the session state machine and its pure rules (chapter key, «Построить» rule).
 - `pick_intake`: the pick worker (decode, map, validate, classify, thumbnail).
+- `job_worker`: the one worker lifecycle (thread, cancel, progress, join on drop) of the jobs.
 - `build_job`: the build / extension worker (picks, search, growth, previews).
+- `detect_job`: the «Найти в главе» worker (load, prepare, per-page detection, seam duplicates).
+- `detection`: the detection state, its commands, result rows, texts and canvas marks.
 - `result_view`: the session section of the panel and every session text.
 - `marks`: the canvas marks.
 
@@ -37,10 +43,16 @@ Notes:
   `PICKS_MAX`; the flag is re-synced every frame (base contract). The tool publishes the region
   base's contexts only then, so no drag ever reaches the base's region loader.
 - No removal, no clean-overlay or canvas writes, no `CleanOverlaysModel` access: the tool only
-  builds and manages templates. Nothing is stored before «Сохранить».
+  builds, manages and finds templates. Nothing is stored before «Сохранить»; detection results
+  live only in memory (the tab's `WatermarkDetections`).
+- A detection and a build / extension never run together: each is disabled with the reason
+  while the other runs (two page-decoding workers would double the memory).
 */
 
 mod build_job;
+mod detect_job;
+mod detection;
+mod job_worker;
 mod marks;
 mod panel;
 mod pick_intake;
@@ -66,7 +78,11 @@ use ms_watermark::constants::PICKS_MAX;
 
 use super::base::{CleaningTool, DivertedSelection, RegionEditToolBase, StrokePoint};
 use super::region_edit_v2::engine_settings_file::user_data_suppressed_by_tests;
+use super::base::ToolScrollMark;
 use crate::input::CleaningLabels;
+use crate::watermark_detections::{self as detections, SharedWatermarkDetections};
+use detect_job::{DetectEnd, DetectInput, DetectJob};
+use detection::{DetectCommand, DetectRun, DetectionState, FoundMarks};
 use build_job::{BuildJob, JobEnd, JobInput, JobLost, JobOutput, PageSpec, Phase, PickSpec};
 use marks::PageMark;
 use panel::PanelState;
@@ -127,10 +143,17 @@ pub struct WatermarkTemplatesTool {
     session_chapter: String,
     /// The pick intake worker, started at the first drag.
     intake: Option<PickIntake>,
+    /// The «Найти в главе» run in flight or its failure.
+    detection: DetectionState,
+    /// The tab's detection records (written here when a run finishes, read for the marks).
+    detections: SharedWatermarkDetections,
+    /// The records as ready marks, rebuilt in `draw_overlay_ui` when the store changed.
+    found_marks: FoundMarks,
 }
 
-impl Default for WatermarkTemplatesTool {
-    fn default() -> Self {
+impl WatermarkTemplatesTool {
+    /// The tool, writing its detection results into the tab's `detections`.
+    pub(crate) fn new(detections: SharedWatermarkDetections) -> Self {
         Self {
             store_root_override: None,
             jobs: None,
@@ -145,15 +168,16 @@ impl Default for WatermarkTemplatesTool {
             session_epoch: 0,
             session_chapter: String::new(),
             intake: None,
+            detection: DetectionState::Idle,
+            detections,
+            found_marks: FoundMarks::default(),
         }
     }
-}
 
-impl WatermarkTemplatesTool {
     /// A tool over the store at `root` instead of the user's data directory.
     #[cfg(test)]
     fn with_store_root(root: PathBuf) -> Self {
-        Self { store_root_override: Some(root), ..Self::default() }
+        Self { store_root_override: Some(root), ..Self::new(detections::WatermarkDetections::shared()) }
     }
 
     /// The store root: the test override, else the program's template directory. In a test
@@ -172,9 +196,32 @@ impl WatermarkTemplatesTool {
         self.jobs.as_ref().is_some_and(StoreJobRunner::is_busy)
     }
 
-    /// Why building and extending are unavailable in this session (`None` = available).
+    /// Why building and extending are unavailable now (`None` = available): an image set, or
+    /// a detection running (one page-decoding job at a time).
     fn build_unavailable(&self) -> Option<&'static str> {
-        (!self.templates_allowed).then(|| t!("cleaning.tools.watermark_templates.image_set_tooltip"))
+        if !self.templates_allowed {
+            Some(t!("cleaning.tools.watermark_templates.image_set_tooltip"))
+        } else if self.detection.running_id().is_some() {
+            Some(t!("cleaning.tools.watermark_templates.detect_running_tooltip"))
+        } else {
+            None
+        }
+    }
+
+    /// Why «Найти в главе» is unavailable now (`None` = available): a run is in flight, a
+    /// build / extension runs, or a store job runs or waits. Image sets may detect (nothing is
+    /// written).
+    fn detect_unavailable(&self) -> Option<&'static str> {
+        if self.detection.running_id().is_some() {
+            Some(t!("cleaning.tools.watermark_templates.detect_running_tooltip"))
+        } else if matches!(self.session, Session::Running(_)) {
+            Some(t!("cleaning.tools.watermark_templates.detect_session_busy_tooltip"))
+        } else if self.busy() || self.panel.pending.is_some() {
+            // A rename, delete or save of the template in flight would race the run's load.
+            Some(t!("cleaning.tools.watermark_templates.busy_tooltip"))
+        } else {
+            None
+        }
     }
 
     /// Re-derives the diversion from its reasons and keeps the base flag in step (turning it
@@ -422,14 +469,14 @@ impl WatermarkTemplatesTool {
     fn handle_command(&mut self, command: SessionCommand, chapter: impl FnOnce() -> ChapterView) {
         match command {
             SessionCommand::NewTemplate => {
-                if self.session.is_idle() && self.templates_allowed {
+                if self.session.is_idle() && self.build_unavailable().is_none() {
                     self.session_epoch += 1;
                     self.session_chapter = chapter().key;
                     self.session = Session::Picking(Picking::default());
                 }
             }
             SessionCommand::Extend(target) => {
-                if self.session.is_idle() && self.templates_allowed {
+                if self.session.is_idle() && self.build_unavailable().is_none() {
                     let chapter = chapter();
                     let input = JobInput::Extend { chapter: chapter.key, store_root: self.store_root(), id: target.id.clone(), pages: chapter.pages };
                     self.start_run(SaveTarget::Existing(target), input, None);
@@ -471,8 +518,9 @@ impl WatermarkTemplatesTool {
 
     /// «Построить»: snapshots the picks and the chapter and starts the build.
     fn start_build(&mut self, chapter: impl FnOnce() -> ChapterView) {
+        let unavailable = self.build_unavailable().is_some();
         let Session::Picking(picking) = &mut self.session else { return };
-        if picking.build_block().is_some() {
+        if unavailable || picking.build_block().is_some() {
             return;
         }
         let chapter = chapter();
@@ -516,10 +564,64 @@ impl WatermarkTemplatesTool {
         result.save_error = None;
     }
 
+    /// Runs one detection command. `chapter` snapshots the project when the command needs it.
+    fn handle_detect_command(&mut self, command: DetectCommand, chapter: impl FnOnce() -> ChapterView) {
+        match command {
+            DetectCommand::Start { id, name } => {
+                if self.detect_unavailable().is_some() {
+                    return;
+                }
+                let chapter = chapter();
+                let input = DetectInput { chapter: chapter.key, store_root: self.store_root(), id: id.clone(), pages: chapter.pages };
+                self.detection = match DetectJob::start(input) {
+                    Ok(job) => DetectionState::Running(Box::new(DetectRun { id, name, phase: detect_job::DetectPhase::Starting, job })),
+                    Err(err) => {
+                        runtime_log::log_error(format!("{LOG_TAG} cannot start the detection worker: {err}"));
+                        DetectionState::Failed { error: tf!("cleaning.tools.watermark_templates.job_start_error", error = err) }
+                    }
+                };
+            }
+            DetectCommand::Cancel => {
+                if let DetectionState::Running(run) = &self.detection {
+                    run.job.cancel();
+                }
+            }
+            DetectCommand::Clear(id) => {
+                detections::lock(&self.detections).remove(&id);
+            }
+            DetectCommand::Dismiss => {
+                if matches!(self.detection, DetectionState::Failed { .. }) {
+                    self.detection = DetectionState::Idle;
+                }
+            }
+        }
+    }
+
+    /// Polls the running detection: progress, and its end (a finished run replaces the
+    /// template's stored one).
+    fn poll_detection(&mut self) {
+        let DetectionState::Running(run) = &mut self.detection else { return };
+        let poll = run.job.poll();
+        if let Some(phase) = poll.phase {
+            run.phase = phase;
+        }
+        let Some(end) = poll.end else { return };
+        let name = std::mem::take(&mut run.name);
+        self.detection = match end {
+            Ok(DetectEnd::Done(found)) => {
+                detections::lock(&self.detections).replace(*found);
+                DetectionState::Idle
+            }
+            Ok(DetectEnd::Cancelled) => DetectionState::Idle,
+            Ok(DetectEnd::Failed(failure)) => DetectionState::Failed { error: detection::failure_text(&name, &failure) },
+            Err(JobLost) => DetectionState::Failed { error: t!("cleaning.tools.watermark_templates.job_lost_error").to_owned() },
+        };
+    }
+
     /// Whether any worker of the tool is in flight.
     fn any_work(&self) -> bool {
         let intakes = matches!(&self.session, Session::Picking(picking) if picking.pending_intakes > 0);
-        self.busy() || intakes || matches!(self.session, Session::Running(_))
+        self.busy() || intakes || matches!(self.session, Session::Running(_)) || self.detection.running_id().is_some()
     }
 }
 
@@ -666,9 +768,18 @@ impl CleaningTool for WatermarkTemplatesTool {
         self.region.abort_selection_drag();
     }
 
+    /// The stored detections of the page first (boxes, then their confidence labels), then the
+    /// session's marks over them.
     fn draw_page_marks(&mut self, ui: &mut egui::Ui, page_idx: usize, image_rect: egui::Rect) {
+        marks::paint_page_marks(ui.painter(), self.found_marks.page(page_idx), page_idx, image_rect);
+        marks::paint_confidence_labels(ui.painter(), self.found_marks.labels(page_idx), image_rect);
         let marks: Cow<'_, [PageMark]> = self.session.marks();
         marks::paint_page_marks(ui.painter(), &marks, page_idx, image_rect);
+    }
+
+    /// One stripe per stored detection (from the mark snapshot; no lock).
+    fn scrollbar_marks(&self) -> Vec<ToolScrollMark> {
+        self.found_marks.scroll().to_vec()
     }
 
     fn set_session_capabilities(&mut self, caps: SessionCapabilities) {
@@ -690,14 +801,19 @@ impl CleaningTool for WatermarkTemplatesTool {
             result_view::SessionView { build_unavailable, store_busy: busy || self.panel.pending.is_some(), selection_hint: &hint, command: &mut self.panel.session_command },
         );
         ui.separator();
+        detection::draw_status(ui, &self.detection, &mut self.panel.detect_command);
         let extend_unavailable = build_unavailable.or_else(|| (!self.session.is_idle()).then(|| t!("cleaning.tools.watermark_templates.session_busy_tooltip")));
-        panel::draw_panel(ui, &mut self.panel, busy, extend_unavailable, self.session.extension_target());
+        // A snapshot: the lock is not held while the list draws.
+        let runs = detection::run_views(detections::lock(&self.detections).runs());
+        let detect = panel::DetectView { unavailable: self.detect_unavailable(), running: self.detection.running_id(), runs: &runs };
+        panel::draw_panel(ui, &mut self.panel, busy, extend_unavailable, self.session.extension_target(), &detect);
     }
 
     fn draw_overlay_ui(&mut self, ctx: &egui::Context, _canvas: &mut CanvasView, project: &ProjectData, _input: &InputFrame) {
         self.poll_store(ctx);
         self.poll_intake(ctx);
         self.poll_run(ctx);
+        self.poll_detection();
         // Taken before the diversion is re-synced: turning it off would drop the rect.
         if let Some(selection) = self.region.take_diverted_selection() {
             self.submit_selection(selection, project);
@@ -710,8 +826,16 @@ impl CleaningTool for WatermarkTemplatesTool {
         if let Some(command) = self.panel.session_command.take() {
             self.handle_command(command, || ChapterView::of(project));
         }
+        if let Some(command) = self.panel.detect_command.take() {
+            self.handle_detect_command(command, || ChapterView::of(project));
+        }
         self.sync_diversion();
         self.start_next_job();
+        // The marks hooks ran earlier this frame (inside the canvas draw): a rebuilt snapshot
+        // shows next frame.
+        if self.found_marks.refresh(&self.detections) {
+            ctx.request_repaint();
+        }
         if self.any_work() {
             ctx.request_repaint_after(BUSY_REPAINT);
         }
@@ -746,6 +870,7 @@ mod tests {
             tool.poll_store(ctx);
             tool.poll_intake(ctx);
             tool.poll_run(ctx);
+            tool.poll_detection();
             tool.start_next_job();
         }
     }
@@ -798,13 +923,13 @@ mod tests {
 
     #[test]
     fn a_test_build_never_resolves_the_user_data_dir() {
-        let tool = WatermarkTemplatesTool::default();
+        let tool = WatermarkTemplatesTool::new(detections::WatermarkDetections::shared());
         assert!(tool.store_root().starts_with(std::env::temp_dir()));
     }
 
     #[test]
     fn the_selection_is_diverted_only_while_picking_below_the_maximum() {
-        let mut tool = WatermarkTemplatesTool { active: true, templates_allowed: true, ..WatermarkTemplatesTool::default() };
+        let mut tool = WatermarkTemplatesTool { active: true, templates_allowed: true, ..WatermarkTemplatesTool::new(detections::WatermarkDetections::shared()) };
         tool.sync_diversion();
         assert!(!tool.diverting, "idle: no diversion");
         assert!(tool.input_contexts().is_empty(), "idle: no canvas gesture");
@@ -845,7 +970,7 @@ mod tests {
 
     #[test]
     fn an_image_set_session_cannot_start_a_template() {
-        let mut tool = WatermarkTemplatesTool { active: true, ..WatermarkTemplatesTool::default() };
+        let mut tool = WatermarkTemplatesTool { active: true, ..WatermarkTemplatesTool::new(detections::WatermarkDetections::shared()) };
         tool.set_session_capabilities(SessionCapabilities::IMAGE_SET);
         assert!(tool.build_unavailable().is_some());
         tool.handle_command(SessionCommand::NewTemplate, no_chapter);
@@ -856,7 +981,7 @@ mod tests {
 
     #[test]
     fn discard_drops_intakes_in_flight() {
-        let mut tool = WatermarkTemplatesTool { templates_allowed: true, ..WatermarkTemplatesTool::default() };
+        let mut tool = WatermarkTemplatesTool { templates_allowed: true, ..WatermarkTemplatesTool::new(detections::WatermarkDetections::shared()) };
         tool.handle_command(SessionCommand::NewTemplate, no_chapter);
         let old_epoch = tool.session_epoch;
         tool.handle_command(SessionCommand::Discard, no_chapter);
@@ -879,7 +1004,7 @@ mod tests {
     #[test]
     fn an_intake_answer_of_a_discarded_session_is_ignored() {
         let ctx = egui::Context::default();
-        let mut tool = WatermarkTemplatesTool { templates_allowed: true, ..WatermarkTemplatesTool::default() };
+        let mut tool = WatermarkTemplatesTool { templates_allowed: true, ..WatermarkTemplatesTool::new(detections::WatermarkDetections::shared()) };
         tool.handle_command(SessionCommand::NewTemplate, no_chapter);
         let old_epoch = tool.session_epoch;
         tool.handle_command(SessionCommand::Discard, no_chapter);
@@ -900,7 +1025,7 @@ mod tests {
     #[test]
     fn a_lost_intake_worker_drops_the_picks_in_flight_with_a_notice() {
         let ctx = egui::Context::default();
-        let mut tool = WatermarkTemplatesTool { templates_allowed: true, ..WatermarkTemplatesTool::default() };
+        let mut tool = WatermarkTemplatesTool { templates_allowed: true, ..WatermarkTemplatesTool::new(detections::WatermarkDetections::shared()) };
         tool.handle_command(SessionCommand::NewTemplate, no_chapter);
         if let Session::Picking(picking) = &mut tool.session {
             picking.pending_intakes = 2;
@@ -916,7 +1041,7 @@ mod tests {
     #[test]
     fn a_lost_build_worker_fails_and_keeps_the_picks() {
         let ctx = egui::Context::default();
-        let mut tool = WatermarkTemplatesTool::default();
+        let mut tool = WatermarkTemplatesTool::new(detections::WatermarkDetections::shared());
         let picking = Picking { picks: vec![slot(PickBackground::Light), slot(PickBackground::Dark)], ..Picking::default() };
         tool.session = Session::Running(Box::new(Running { target: SaveTarget::New, phase: Phase::Starting, job: BuildJob::lost(), resume: Some(picking) }));
         tool.poll_run(&ctx);
@@ -1014,5 +1139,78 @@ mod tests {
         let [ms_watermark::ListEntry::Ok(summary)] = listed.as_slice() else { panic!("one stored template") };
         assert_eq!(summary.name, "built");
         assert_eq!(summary.copies, 5);
+    }
+
+    /// A running detection blocks every template build and extension (and the reverse), and
+    /// locks nothing else; a lost worker ends in a failure that «Закрыть» clears.
+    #[test]
+    fn a_detection_and_a_build_exclude_each_other() {
+        let _guard = ms_config::locale_store::GLOBAL_LOCALE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = ms_watermark::TemplateId::parse("0123456789abcdef0123456789abcdef").expect("a valid id");
+        let mut tool = WatermarkTemplatesTool { active: true, ..WatermarkTemplatesTool::new(detections::WatermarkDetections::shared()) };
+        tool.set_session_capabilities(SessionCapabilities::IMAGE_SET);
+        assert!(tool.detect_unavailable().is_none(), "an image set may detect");
+        tool.set_session_capabilities(SessionCapabilities::PROJECT);
+        tool.detection = DetectionState::Running(Box::new(DetectRun { id: id.clone(), name: "mark".to_owned(), phase: detect_job::DetectPhase::Starting, job: DetectJob::lost() }));
+        assert_eq!(tool.build_unavailable(), Some(t!("cleaning.tools.watermark_templates.detect_running_tooltip")));
+        assert!(tool.detect_unavailable().is_some(), "one run at a time");
+        tool.handle_command(SessionCommand::NewTemplate, no_chapter);
+        assert!(tool.session.is_idle(), "no template session starts during a detection");
+        tool.poll_detection();
+        assert!(matches!(tool.detection, DetectionState::Failed { .. }), "a lost worker is a failure");
+        tool.handle_detect_command(DetectCommand::Dismiss, no_chapter);
+        assert!(matches!(tool.detection, DetectionState::Idle));
+        assert!(tool.build_unavailable().is_none());
+        let picking = Picking { picks: vec![slot(PickBackground::Light), slot(PickBackground::Dark)], ..Picking::default() };
+        tool.session = Session::Running(Box::new(Running { target: SaveTarget::New, phase: Phase::Starting, job: BuildJob::lost(), resume: Some(picking) }));
+        assert_eq!(tool.detect_unavailable(), Some(t!("cleaning.tools.watermark_templates.detect_session_busy_tooltip")));
+        tool.handle_detect_command(DetectCommand::Start { id, name: "mark".to_owned() }, no_chapter);
+        assert!(matches!(tool.detection, DetectionState::Idle), "no detection starts during a build");
+    }
+
+    /// The stored detections reach the scrollbar and the clear command drops them.
+    #[test]
+    fn stored_detections_are_marked_and_cleared() {
+        use crate::watermark_detections::tests::{copy_at, run_of};
+        let shared = detections::WatermarkDetections::shared();
+        let mut tool = WatermarkTemplatesTool::new(Arc::clone(&shared));
+        tool.found_marks.refresh(&tool.detections);
+        assert!(tool.scrollbar_marks().is_empty());
+        let run = run_of("0123456789abcdef0123456789abcdef", vec![copy_at(0, [100, 100], 0, 0), copy_at(2, [100, 100], 0, 40)]);
+        let id = run.template_id.clone();
+        detections::lock(&shared).replace(run);
+        assert!(tool.found_marks.refresh(&tool.detections), "a store change rebuilds the marks");
+        assert_eq!(tool.scrollbar_marks().len(), 2);
+        tool.handle_detect_command(DetectCommand::Clear(id), no_chapter);
+        assert!(tool.found_marks.refresh(&tool.detections));
+        assert!(tool.scrollbar_marks().is_empty());
+        assert!(detections::lock(&shared).runs().is_empty(), "the tab's store is the one cleared");
+    }
+
+    /// A detection does not start while a store job runs or waits (a rename, delete or save
+    /// of the template would race the run's load).
+    #[test]
+    fn a_detection_waits_for_store_work() {
+        let _guard = ms_config::locale_store::GLOBAL_LOCALE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = ScratchRoot::new("tool-detect-store-busy");
+        let created = TemplateStore::new(root.0.clone()).create("mark", &test_library()).expect("stored");
+        let ctx = egui::Context::default();
+        let mut tool = WatermarkTemplatesTool::with_store_root(root.0.clone());
+        let start = || DetectCommand::Start { id: created.id.clone(), name: "mark".to_owned() };
+        // A pending request (raised this frame, not started yet).
+        tool.panel.pending = Some(StoreRequest::Rename { id: created.id.clone(), expected_revision: created.revision, name: "renamed".to_owned() });
+        assert_eq!(tool.detect_unavailable(), Some(t!("cleaning.tools.watermark_templates.busy_tooltip")));
+        tool.handle_detect_command(start(), no_chapter);
+        assert!(matches!(tool.detection, DetectionState::Idle), "refused while a request waits");
+        // The same request running.
+        tool.start_next_job();
+        assert!(tool.busy(), "the rename job runs");
+        assert!(tool.detect_unavailable().is_some());
+        tool.handle_detect_command(start(), no_chapter);
+        assert!(matches!(tool.detection, DetectionState::Idle), "refused while a store job runs");
+        run_until_idle(&mut tool, &ctx);
+        assert!(tool.detect_unavailable().is_none(), "free once the store is idle");
+        tool.panel.pending = Some(StoreRequest::Delete { id: created.id.clone() });
+        assert!(tool.detect_unavailable().is_some(), "a pending delete blocks too");
     }
 }

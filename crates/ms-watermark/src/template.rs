@@ -22,7 +22,7 @@ expressions literally; the group sums are added in group order.
 
 use std::fmt;
 
-use crate::constants::{ALPHA_MAX, MARK_ALPHA, OUTSIDE_ALPHA};
+use crate::constants::{ALPHA_MAX, MARK_ALPHA, MAX_FRAME_SIDE, OUTSIDE_ALPHA};
 use crate::geometry::Frame;
 use crate::library::BgGroup;
 
@@ -41,6 +41,39 @@ pub enum TemplateError {
         std_min: f64,
         /// The library's `min_bg_spread`.
         required: f64,
+    },
+}
+
+/// Why raw arrays do not form a template ([`Template::from_parts`]).
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum TemplatePartsError {
+    /// A frame side is zero or above `MAX_FRAME_SIDE`.
+    #[error("frame {frame} is outside 1..={max} px per side")]
+    BadFrame {
+        /// The frame given.
+        frame: Frame,
+        /// `MAX_FRAME_SIDE`.
+        max: u32,
+    },
+    /// An array does not hold `h·w·3` values.
+    #[error("the frame needs {expected} values per array, got m: {m}, a: {a}")]
+    LengthMismatch {
+        /// `h·w·3`.
+        expected: usize,
+        /// Length of `m`.
+        m: usize,
+        /// Length of `a`.
+        a: usize,
+    },
+    /// A value is not finite or outside its range (`a` in `0..=1`, `m` in `0..=255`).
+    #[error("value {index} of {array} is {value}, outside its range")]
+    ValueOutOfRange {
+        /// `"m"` or `"a"`.
+        array: &'static str,
+        /// Index into the array.
+        index: usize,
+        /// The value.
+        value: f32,
     },
 }
 
@@ -143,6 +176,34 @@ impl Template {
         Self { frame, m, a }
     }
 
+    /// A template from raw arrays (`h·w·3` values each, row-major `y, x, c`), e.g. one saved by
+    /// a developer tool. Production templates come from [`crate::Library::template`]; this
+    /// checks only what every consumer relies on, not that the arrays are a least-squares
+    /// solution.
+    ///
+    /// # Errors
+    /// [`TemplatePartsError::BadFrame`] for a side of 0 or above `MAX_FRAME_SIDE`;
+    /// [`TemplatePartsError::LengthMismatch`] when an array is not `h·w·3` long;
+    /// [`TemplatePartsError::ValueOutOfRange`] for a non-finite value, an opacity outside
+    /// `0..=1` or a mark value outside `0..=255`.
+    pub fn from_parts(frame: Frame, m: Vec<f32>, a: Vec<f32>) -> Result<Self, TemplatePartsError> {
+        if frame.w == 0 || frame.h == 0 || frame.w > MAX_FRAME_SIDE || frame.h > MAX_FRAME_SIDE {
+            return Err(TemplatePartsError::BadFrame { frame, max: MAX_FRAME_SIDE });
+        }
+        let expected = frame.value_count().unwrap_or(usize::MAX);
+        if m.len() != expected || a.len() != expected {
+            return Err(TemplatePartsError::LengthMismatch { expected, m: m.len(), a: a.len() });
+        }
+        let bad = |values: &[f32], max: f32| values.iter().position(|&v| !(0.0..=max).contains(&v));
+        if let Some(index) = bad(&a, 1.0) {
+            return Err(TemplatePartsError::ValueOutOfRange { array: "a", index, value: a[index] });
+        }
+        if let Some(index) = bad(&m, 255.0) {
+            return Err(TemplatePartsError::ValueOutOfRange { array: "m", index, value: m[index] });
+        }
+        Ok(Self { frame, m, a })
+    }
+
     /// The template frame.
     #[must_use]
     pub fn frame(&self) -> Frame {
@@ -192,4 +253,27 @@ impl fmt::Debug for Template {
 /// Largest of one pixel's three channel values.
 fn max3(values: &[f32; 3]) -> f32 {
     values.iter().copied().fold(0.0f32, f32::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_parts_validates_frame_lengths_and_ranges() {
+        let frame = Frame { w: 2, h: 1 };
+        let ok = Template::from_parts(frame, vec![10.0; 6], vec![0.5; 6]).expect("valid arrays");
+        assert_eq!((ok.frame(), ok.m().len(), ok.a().len()), (frame, 6, 6));
+        let zero = Frame { w: 0, h: 1 };
+        assert_eq!(Template::from_parts(zero, Vec::new(), Vec::new()).err(), Some(TemplatePartsError::BadFrame { frame: zero, max: MAX_FRAME_SIDE }));
+        let big = Frame { w: MAX_FRAME_SIDE + 1, h: 1 };
+        assert!(matches!(Template::from_parts(big, Vec::new(), Vec::new()), Err(TemplatePartsError::BadFrame { .. })));
+        assert_eq!(Template::from_parts(frame, vec![0.0; 5], vec![0.0; 6]).err(), Some(TemplatePartsError::LengthMismatch { expected: 6, m: 5, a: 6 }));
+        let mut a = vec![0.5; 6];
+        a[4] = 1.5;
+        assert_eq!(Template::from_parts(frame, vec![0.0; 6], a).err(), Some(TemplatePartsError::ValueOutOfRange { array: "a", index: 4, value: 1.5 }));
+        let mut m = vec![0.0; 6];
+        m[1] = f32::NAN;
+        assert!(matches!(Template::from_parts(frame, m, vec![0.0; 6]), Err(TemplatePartsError::ValueOutOfRange { array: "m", index: 1, .. })));
+    }
 }

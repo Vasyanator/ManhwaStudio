@@ -39,6 +39,7 @@ included); it depends on no workspace crate.
   cleaning region editor's «Постобработка» after a generation).
 - `src/canvas.rs`: chrome drawn over content — selection accent, neutral border, outline
   backing, crop frame/shade, split line/handle/grip, refused/occupied tool state, mask tint,
+  found search results,
   modal scrim. Brighter than `status` by design (must read over any page).
 - `src/checkerboard.rs`: `Checkerboard` presets `CANVAS`, `INK_PREVIEW_DARK`,
   `INK_PREVIEW_LIGHT` (+ the two ink-preview border colours); `color_at` for pixel buffers,

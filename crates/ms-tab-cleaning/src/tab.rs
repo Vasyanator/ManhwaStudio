@@ -45,6 +45,10 @@ FILE HEADER (tabs/cleaning/tab.rs)
     после `canvas.draw` в том же порядке, в каком это делали снесённые плавающие поверхности.
   - `draw_canvas_overlay_on_page` (in `CleaningHooks`): forwards each drawn page to the active
     tool's `CleaningTool::draw_page_marks` (`draw_active_tool_page_marks`); no other tool paints there.
+  - `canvas_scrollbar_marks` (in `CleaningHooks`): the active tool's `CleaningTool::scrollbar_marks`
+    (`active_tool_scrollbar_marks`), mapped to content space as thin stripes (`tool_scroll_mark`).
+  - `CleaningTabState::default` creates the tab's `WatermarkDetections` store and hands it to the
+    tools that use it (`watermark_detections.rs`).
   - `active_cursor_occluder`: вычисляет scene-область активного курсора кисти для скрытия on_top/aside пузырей.
   - `start_text_mask_load_job_if_needed/poll_text_mask_load_job`: фоновые загрузка и применение масок.
   - `poll_background_jobs`: the `StudioTab::poll_background` body — the text-mask load and quick
@@ -74,12 +78,13 @@ use super::text_mask_storage::read_stored_text_mask;
 use super::tools::{
     ai_api_editor_tool, ai_editor_tool, CleaningCursorOccluder, CleaningTool,
     FluxFillInpaintTool, GradientFillTool, PatchTool, StampTool,
-    StrokePoint, TextureSynthesisInpaintTool, WatermarkTemplatesTool,
+    StrokePoint, TextureSynthesisInpaintTool, ToolScrollMark, WatermarkTemplatesTool,
     ZamazkaTool,
 };
+use super::watermark_detections::WatermarkDetections;
 use ms_models::page_view::{PageImageInfo, PageTexture};
 use ms_canvas::{
-    self, CanvasDrawParams, CanvasHooks, CanvasUiStatus, CanvasView,
+    self, CanvasDrawParams, CanvasHooks, CanvasScrollbarContext, CanvasUiStatus, CanvasView,
     SourceTextureUploadBudget,
 };
 use ms_memory::{
@@ -99,7 +104,7 @@ use ms_widgets::panel_dock::{
     PanelNode, TabId,
 };
 use ms_widgets::tiled_image::{EDIT_TILE_SIDE, PxRect, TileContent, TileGrid, TiledImage, UploadBudget};
-use ms_widgets::{AiButton, AiCaps, AiRequirement, WheelComboBox, WheelSlider};
+use ms_widgets::{AiButton, AiCaps, AiRequirement, ScrollMark, ScrollSpan, WheelComboBox, WheelSlider};
 use eframe::egui;
 use egui::{Color32, Pos2, Rect, Vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -848,6 +853,9 @@ impl Default for CleaningTabState {
         let mut canvas = CanvasView::default();
         canvas.editable = false;
 
+        // The tab's watermark detection records: created here, handed to every tool that reads
+        // or writes them, dropped with the tab (chapter switch, page-op rebuild).
+        let watermark_detections = WatermarkDetections::shared();
         let tools: Vec<Box<dyn CleaningTool>> = vec![
             Box::<ZamazkaTool>::default(),
             Box::<StampTool>::default(),
@@ -857,7 +865,7 @@ impl Default for CleaningTabState {
             Box::<FluxFillInpaintTool>::default(),
             Box::new(ai_editor_tool()),
             Box::new(ai_api_editor_tool()),
-            Box::<WatermarkTemplatesTool>::default(),
+            Box::new(WatermarkTemplatesTool::new(watermark_detections)),
         ];
         let mut state = Self {
             canvas,
@@ -2172,6 +2180,27 @@ fn draw_active_tool_page_marks(tools: &mut [Box<dyn CleaningTool>], active_tool_
     }
 }
 
+/// The ACTIVE tool's scrollbar marks (the body of `CleaningHooks::canvas_scrollbar_marks`
+/// before the mapping to content space). An out-of-range index asks no tool.
+fn active_tool_scrollbar_marks(tools: &[Box<dyn CleaningTool>], active_tool_idx: usize) -> Vec<ToolScrollMark> {
+    tools.get(active_tool_idx).map(|tool| tool.scrollbar_marks()).unwrap_or_default()
+}
+
+/// Half-height of a tool's scrollbar stripe, in points.
+const TOOL_SCROLL_MARK_HALF_HEIGHT: f32 = 1.5;
+
+/// A thin full-width stripe at `mark`'s position, or `None` when its page was not laid out
+/// this frame.
+fn tool_scroll_mark(ctx: &CanvasScrollbarContext<'_>, mark: ToolScrollMark) -> Option<ScrollMark> {
+    let content_y = ctx.content_y(mark.page_idx, mark.v)?;
+    let colour = mark.colour;
+    Some(ScrollMark::custom(ScrollSpan::pixel_at(content_y), move |painter, _geometry, cell| {
+        let center_y = cell.center().y;
+        let stripe = Rect::from_min_max(Pos2::new(cell.left(), center_y - TOOL_SCROLL_MARK_HALF_HEIGHT), Pos2::new(cell.right(), center_y + TOOL_SCROLL_MARK_HALF_HEIGHT));
+        painter.rect_filled(stripe, 0.0, colour);
+    }))
+}
+
 impl CleaningHooks<'_> {
     fn draw_text_mask_overlay_on_page_if_enabled(
         &mut self,
@@ -2415,6 +2444,11 @@ impl CanvasHooks for CleaningHooks<'_> {
         _zoom: f32,
     ) {
         draw_active_tool_page_marks(self.tools, self.active_tool_idx, ui, page_idx, image_rect);
+    }
+
+    /// The active tool's `CleaningTool::scrollbar_marks`, mapped to content space.
+    fn canvas_scrollbar_marks(&mut self, ctx: &CanvasScrollbarContext<'_>) -> Vec<ScrollMark> {
+        active_tool_scrollbar_marks(self.tools, self.active_tool_idx).into_iter().filter_map(|mark| tool_scroll_mark(ctx, mark)).collect()
     }
 
     fn should_hide_on_top_bubble(
@@ -2891,10 +2925,10 @@ mod tests {
         CLEANING_AREA_EDITOR_TAB, CLEANING_CLEAN_TAB, CLEANING_PANEL_CHROME_WIDTH_PX,
         CLEANING_QUICK_CLEAN_TAB, CLEANING_TOOLS_TAB, CLEANING_WATERMARK_LIBRARY_TAB,
         CleaningTabState, MASK_REMOVAL_TOOL_INDICES, cleaning_default_dock_layout,
-        cleaning_row_width, cleaning_tab_outer_width, cursor_anchor_pos, draw_active_tool_page_marks,
+        active_tool_scrollbar_marks, cleaning_row_width, cleaning_tab_outer_width, cursor_anchor_pos, draw_active_tool_page_marks,
         drawn_tool_indices, scale_blocks_source_to_page, scale_edge_to_i32,
     };
-    use crate::tools::CleaningTool;
+    use crate::tools::{CleaningTool, ToolScrollMark};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::input::StrokeModes;
@@ -2942,6 +2976,31 @@ mod tests {
         let calls: Vec<usize> = counters.iter().map(|(calls, _)| calls.load(Ordering::Relaxed)).collect();
         assert_eq!(calls, vec![0, 2, 0]);
         assert_eq!(counters[1].1.load(Ordering::Relaxed), 5, "the active tool saw the last drawn page");
+    }
+
+    /// A tool stub that asks for one scrollbar mark on its own page.
+    struct ScrollMarkTool {
+        page_idx: usize,
+    }
+
+    impl CleaningTool for ScrollMarkTool {
+        fn title(&self) -> &'static str {
+            "scroll-mark stub"
+        }
+
+        fn scrollbar_marks(&self) -> Vec<ToolScrollMark> {
+            vec![ToolScrollMark { page_idx: self.page_idx, v: 0.5, colour: egui::Color32::WHITE }]
+        }
+    }
+
+    /// The scrollbar-marks hook asks the ACTIVE tool and no other; an index past the tool list
+    /// asks nobody.
+    #[test]
+    fn the_scrollbar_marks_hook_asks_only_the_active_tool() {
+        let tools: Vec<Box<dyn CleaningTool>> = (0..3).map(|page_idx| Box::new(ScrollMarkTool { page_idx }) as Box<dyn CleaningTool>).collect();
+        let marks = active_tool_scrollbar_marks(&tools, 1);
+        assert_eq!(marks, vec![ToolScrollMark { page_idx: 1, v: 0.5, colour: egui::Color32::WHITE }]);
+        assert!(active_tool_scrollbar_marks(&tools, 7).is_empty());
     }
 
     /// A finger long-press drag gives egui no pointer (the router claims the touch), so the

@@ -4,15 +4,17 @@
 The single owner of watermark TEMPLATES: what a template library is, how a found copy is
 offered to it, how the mark colour `m` and opacity `a` follow from it, how its previews look,
 how it is stored, and how it is BUILT: the pick rules (size, light / dark side, context), the
-initial frame from 2-4 picks, the uniform-background search of a page and library growth. A copy of the mark over a background `bg` is modelled as
+initial frame from 2-4 picks, the uniform-background search of a page and library growth, and how
+a template's copies are DETECTED on any background, page by page. A copy of the mark over a background `bg` is modelled as
 `O = m + (1 − a)·bg` per pixel and channel; `m` and `a` are the least-squares fit over every
 accepted copy. The maths authority is the prototype in `dev-docs/watermark_blend_inversion/`
 (`fast/wmfast.py` `Library`, `ch41/wmgen.py` `estimate_template`).
 
 ## Architecture
 Level 1 of the workspace: depends only on `ms-atomic-file` (atomic writes, staging rename,
-directory fsync) and `ms-raster` (preview box downscale). GUI-free, no i18n, no logging, no
-threads of its own (the CPU-bound alignment, prefilter and fits use rayon's global pool):
+directory fsync) and `ms-raster` (preview box downscale) among `ms-*` crates (third party:
+`rustfft` for the detection's matched map). GUI-free, no i18n, no logging, no threads of its
+own (the CPU-bound alignment, prefilter, fits and detection use rayon's global pool):
 errors are typed and carry their context; the caller logs and localizes. Consumer:
 `ms-tab-cleaning` (the «Водяные знаки» tool), which runs every store call, build and scan on a
 worker thread and decodes ONE page at a time.
@@ -25,6 +27,8 @@ TemplateStore: list / load / create / save_library / rename / delete   (<root>/<
 build:  PickInput×2-4 -> build_initial -> InitialBuild { library (picks offered), origins }
 extend: Library::template -> SearchTemplate::new -> scan_page (per page) -> FoundCopy[]
         -> grow (pool, flattest first) -> Library::template
+detect: Template -> DetectTemplate::new -> detect_page(page, next page) -> PageDetections
+        -> drop_seam_duplicates (consecutive pages, earlier page wins)
 ```
 
 ## Files and submodules
@@ -35,7 +39,7 @@ extend: Library::template -> SearchTemplate::new -> scan_page (per page) -> Foun
 - `library.rs`: `Library`, `LibraryConstants`, `BgGroup`, `RefRecord`, `CopyWindow`,
   `OfferOutcome`, `LibraryError`, `LibraryWarning`. Tests in `library/tests.rs`.
 - `template.rs`: the least-squares solve and `Template` (masks, per-channel opacity maxima),
-  `TemplateError`.
+  `TemplateError`; `Template::from_parts` (validated raw arrays, `TemplatePartsError`).
 - `preview.rs`: `render_previews` (mark over grey 128; normalized channel-mean opacity).
 - `store/mod.rs`: `TemplateStore` and its types; `store/format.rs`: `template.json`;
   `store/sums.rs`: the binary sums file. Tests in `store/tests.rs`.
@@ -50,11 +54,16 @@ extend: Library::template -> SearchTemplate::new -> scan_page (per page) -> Foun
   rectangle choice, the three necessary conditions), `fit.rs` (two-pass direct fit), `nms.rs`
   (suppression among candidates). Tests in `search/tests.rs`.
 - `grow.rs`: `grow`, `GrowthReport`. Tests in `grow/tests.rs`.
+- `detect/`: `DetectTemplate`, `detect_page`, `Detection`, `CellVerdict`, `GridCell`,
+  `PageDetections`, `DetectError`, `DetectSetupError`, `drop_seam_duplicates`; its own
+  `MODULE_README.md` holds the contracts.
 - `test_fixture.rs` (tests only): the procedural mark over flat backgrounds.
 - `test_page.rs` (tests only): synthetic 690 px pages (white, black, coloured, textured
   patches) with a mixed-colour mark, the standard picks and build.
 - `../examples/build_template.rs`: developer tool running the whole build on a chapter folder
   with prototype-format picks and printing the golden-run numbers (not part of the app).
+- `../examples/detect_chapter.rs`: developer tool running the detection over the golden
+  chapters with the prototype's `.npy` templates and comparing with `detect-golden.json`.
 
 ## Contracts and invariants
 - **Offer order** (`Library::offer`): frame and background check (errors), then `Duplicate`
@@ -135,6 +144,14 @@ extend: Library::template -> SearchTemplate::new -> scan_page (per page) -> Foun
   failing the prefilter's frame tests never become candidates (one prototype "not flat" reject
   per golden chapter disappears; the pool is unchanged).
 
+- **Detection** (`detect/MODULE_README.md`): per page with the next page's top rows as
+  context (same width only); only copies whose refined origin lies on the page are returned
+  (their window may extend into the next page); consecutive pages go through
+  `drop_seam_duplicates` (earlier page wins). Each record carries the refined origin, the
+  verdict numbers and one `CellVerdict` per kept cell of `cell_grid()`, everything a later
+  cleaning step needs. A page smaller than the frame is an empty result. Golden parity: the
+  four prototype chapters give identical copy sets (example `detect_chapter`).
+
 ## Known gaps
 - **Concurrent writers across processes: last commit wins.** `save_library` / `rename` check
   the revision when they start, not at the commit, and no lock spans the save. Two app
@@ -160,6 +177,7 @@ extend: Library::template -> SearchTemplate::new -> scan_page (per page) -> Foun
 - Offer semantics or group sums: `library.rs` (and the sums layout in `store/sums.rs`).
 - Template maths or masks: `template.rs`; thresholds: `constants.rs`.
 - Pick rules: `pick.rs`; the initial frame and alignment: `initial.rs`.
+- Detection thresholds: `constants.rs` (detection section); its maths: `detect/`.
 - Search conditions or speed: `search/` (`fit.rs` closed form, `prefilter.rs` necessary
   conditions, `nms.rs`, banding in `mod.rs`); growth order: `grow.rs`.
 - Preview look: `preview.rs`.

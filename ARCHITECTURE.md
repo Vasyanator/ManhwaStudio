@@ -93,8 +93,9 @@ shared wiki view). The studio never references
   caller through `ProbMapRunner`. No logging, wasm-buildable.
 - `ms-watermark` — GUI-free watermark templates: picks -> initial frame, per-page search for
   copies on uniform backgrounds, background-colour groups of exact regression sums, the template
-  (premultiplied colour + opacity), previews, and the on-disk template store (caller-given root,
-  `ms_config::watermark_templates_dir`). No logging, no threads of its own.
+  (premultiplied colour + opacity), previews, the on-disk template store (caller-given root,
+  `ms_config::watermark_templates_dir`), and per-page detection of a template's copies on any
+  background (FFT matched map + per-cell verdict). No logging, no threads of its own.
 - `ms-custom-fonts` — GUI-free custom fonts: the kind-tagged recipe (hybrid = weighted blend of
   2-4 real fonts by one of five blend algorithms, optionally split shape / spacing / kerning
   weights; combined planned), its SHA-256 key and the compiler that turns a recipe plus
@@ -440,7 +441,8 @@ change) through `ms_studio_tab::StudioTab`; drawing and every ordered sequence s
   `AiEngine`) — the local AI region editor (`tools/ai_editor`) and the cloud «ИИ редактирование
   (API)» (`tools/ai_api_editor`, no Torch, over `ms_ai_api::image_edit`) — and the «Водяные
   знаки» template tool (`tools/watermark_templates`, engine and store `ms-watermark`; builds and
-  extends templates, removes nothing). The local engines are FLUX.2 klein, LaMa, SDXL, `engines/mask_inpaint` (one
+  extends templates and finds a template's copies in the chapter into the tab-owned in-memory
+  `WatermarkDetections`, removes nothing). The local engines are FLUX.2 klein, LaMa, SDXL, `engines/mask_inpaint` (one
   `MaskInpaintDescriptor` per model) and `engines/reference_edit` (one `EngineDescriptor` per
   model); a capability a descriptor lacks is neither drawn, polled nor sent. Writes only through
   `CleanOverlaysModel`; post-processing ownership, the per-tool post settings and the engine
@@ -679,7 +681,7 @@ logged error); the GUI thread only polls and applies results.
 | Custom font compile (one job per recipe key, memory LRU, disk cache, prune) and the editor's latest-wins subset preview | `ms-tab-typing/src/custom_fonts/` + `hybrid_editor/`, compiler `ms-custom-fonts` |
 | PS editor page decode, raster effects | `ms-tab-ps-editor` |
 | Cleaning region loader, inpaint runs, quick text clean | `ms-tab-cleaning` |
-| Watermark template build / extend (pick intake, per-page scan, growth, save) | `ms-tab-cleaning/src/tools/watermark_templates/` + `ms-watermark` |
+| Watermark template build / extend (pick intake, per-page scan, growth, save), chapter detection | `ms-tab-cleaning/src/tools/watermark_templates/` + `ms-watermark` |
 | Region-edit post-process re-derivation (latest-wins, one retargeted worker on the shown variant) | `ms-tab-cleaning/src/tools/region_edit_v2/postprocess.rs` + `ms-region-postprocess` |
 | Cloud image-edit run (submit, poll, download, exact-size finish) | `ms-tab-cleaning/src/tools/ai_api_editor` + `ms_ai_api::image_edit` |
 | Characters / Notes / Wiki background work | `ms-tabs-simple` |

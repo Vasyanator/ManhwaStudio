@@ -4,8 +4,10 @@ File: crates/ms-tab-cleaning/src/tools/watermark_templates/panel.rs
 Purpose:
 The template list of the «Библиотека знаков» dock panel while «Водяные знаки» is active (under
 the session section, `result_view.rs`): previews, names, copy counts and the per-side group
-summary, inline rename, the two-click delete and «Дополнить из этой главы». Damaged folders are
-listed with their error and can only be deleted.
+summary, inline rename, the two-click delete, «Дополнить из этой главы», «Найти в главе» and
+the template's stored detection result (with «Очистить результаты»); results of templates no
+longer listed follow the list. Damaged folders are listed with their error and can only be
+deleted.
 
 Key structures:
 - `PanelState`: rows, the inline rename and delete arm, the error line and the request the
@@ -20,7 +22,8 @@ Key functions:
 
 Notes:
 Draw only: the panel runs inside `CanvasView::draw` and never starts a job; a button stores a
-`StoreRequest` in `PanelState::pending` (or a `SessionCommand` in `session_command`), which the
+`StoreRequest` in `PanelState::pending` (or a `SessionCommand` in `session_command`, a
+`DetectCommand` in `detect_command`), which the
 tool starts in its next `draw_overlay_ui` (`CleaningTool::draw_library_panel` contract). Every
 store action is disabled while a job runs or a request is pending.
 */
@@ -29,6 +32,7 @@ use eframe::egui;
 use ms_watermark::{GroupSummary, PickBackground, TemplateId, TemplateSummary};
 use ms_widgets::{ArmedDeleteButton, ArmedDeleteStep, warning_mark};
 
+use super::detection::{self, DetectCommand, RunView};
 use super::session::{ExtendTarget, SessionCommand};
 use super::store_jobs::StoreRequest;
 
@@ -84,6 +88,18 @@ pub(super) struct PanelState {
     pub(super) pending: Option<StoreRequest>,
     /// The session command a button raised this frame (session section or «Дополнить»).
     pub(super) session_command: Option<SessionCommand>,
+    /// The detection command a button raised this frame («Найти в главе», its block, a result).
+    pub(super) detect_command: Option<DetectCommand>,
+}
+
+/// What the list needs to know about detection this frame.
+pub(super) struct DetectView<'a> {
+    /// Why «Найти в главе» is disabled on every row (`None` = enabled).
+    pub(super) unavailable: Option<&'a str>,
+    /// The template a run is searching for (its rename and delete are disabled).
+    pub(super) running: Option<&'a TemplateId>,
+    /// The stored runs.
+    pub(super) runs: &'a [RunView],
 }
 
 impl PanelState {
@@ -157,7 +173,8 @@ fn rename_is_valid(buffer: &str, current: &str) -> bool {
 /// `extend_unavailable`: why «Дополнить из этой главы» is disabled (`None` = enabled).
 /// `in_use`: the template an extension session is working on; its rename and delete are
 /// disabled (they would make the session's save a revision conflict or a vanished template).
-pub(super) fn draw_panel(ui: &mut egui::Ui, state: &mut PanelState, busy: bool, extend_unavailable: Option<&str>, in_use: Option<&TemplateId>) {
+/// `detect`: the detection facts (the searched template is locked the same way).
+pub(super) fn draw_panel(ui: &mut egui::Ui, state: &mut PanelState, busy: bool, extend_unavailable: Option<&str>, in_use: Option<&TemplateId>, detect: &DetectView<'_>) {
     let busy = busy || state.pending.is_some();
     if busy {
         ui.horizontal(|ui| {
@@ -171,8 +188,8 @@ pub(super) fn draw_panel(ui: &mut egui::Ui, state: &mut PanelState, busy: bool, 
     if state.listed && state.rows.is_empty() {
         ui.weak(t!("cleaning.tools.watermark_templates.empty_label"));
     }
-    let PanelState { rows, rename, armed_delete, pending, session_command, .. } = state;
-    let mut edits = RowEdits { busy, extend_unavailable, in_use, rename, armed_delete, pending, session_command };
+    let PanelState { rows, listed, rename, armed_delete, pending, session_command, detect_command, .. } = state;
+    let mut edits = RowEdits { busy, extend_unavailable, in_use, detect, rename, armed_delete, pending, session_command, detect_command };
     for row in rows.iter() {
         let actions = row_actions(row);
         egui::Frame::group(ui.style()).show(ui, |ui| match row {
@@ -191,6 +208,23 @@ pub(super) fn draw_panel(ui: &mut egui::Ui, state: &mut PanelState, busy: bool, 
             }
         });
     }
+    // Results whose template is no longer listed (deleted since the run). Before the first
+    // listing nothing is known to be gone.
+    if *listed {
+        for run in detect.runs.iter().filter(|run| !is_listed(rows, &run.id)) {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.push_id(("cleaning.tools.watermark_templates.orphan_run", run.id.as_str()), |ui| {
+                    ui.strong(tf!("cleaning.tools.watermark_templates.detect_orphan_label", name = run.name));
+                    detection::draw_run_summary(ui, run, None, edits.detect_command);
+                });
+            });
+        }
+    }
+}
+
+/// Whether template `id` is listed as a readable template.
+fn is_listed(rows: &[PanelRow], id: &TemplateId) -> bool {
+    rows.iter().any(|row| matches!(row, PanelRow::Template { summary, .. } if &summary.id == id))
 }
 
 /// The parts of `PanelState` a row may change, borrowed apart from the rows being iterated.
@@ -201,17 +235,21 @@ struct RowEdits<'a> {
     extend_unavailable: Option<&'a str>,
     /// The template an extension session works on (its rename and delete are disabled).
     in_use: Option<&'a TemplateId>,
+    detect: &'a DetectView<'a>,
     rename: &'a mut Option<RenameEdit>,
     armed_delete: &'a mut Option<TemplateId>,
     pending: &'a mut Option<StoreRequest>,
     session_command: &'a mut Option<SessionCommand>,
+    detect_command: &'a mut Option<DetectCommand>,
 }
 
 /// Why a store action on template `id` is disabled now (`None` = enabled): an extension
-/// session works on it, or a store job runs.
-pub(super) fn row_block(id: &TemplateId, busy: bool, in_use: Option<&TemplateId>) -> Option<&'static str> {
+/// session works on it, a detection searches for it, or a store job runs.
+pub(super) fn row_block(id: &TemplateId, busy: bool, in_use: Option<&TemplateId>, detecting: Option<&TemplateId>) -> Option<&'static str> {
     if in_use == Some(id) {
         Some(t!("cleaning.tools.watermark_templates.template_in_use_tooltip"))
+    } else if detecting == Some(id) {
+        Some(t!("cleaning.tools.watermark_templates.template_detecting_tooltip"))
     } else if busy {
         Some(t!("cleaning.tools.watermark_templates.busy_tooltip"))
     } else {
@@ -221,7 +259,7 @@ pub(super) fn row_block(id: &TemplateId, busy: bool, in_use: Option<&TemplateId>
 
 /// One readable template: preview, name, counts, summary and its actions.
 fn draw_template_row(ui: &mut egui::Ui, summary: &TemplateSummary, texture: Option<&egui::TextureHandle>, actions: RowActions, edits: &mut RowEdits<'_>) {
-    let blocked = row_block(&summary.id, edits.busy, edits.in_use);
+    let blocked = row_block(&summary.id, edits.busy, edits.in_use, edits.detect.running);
     ui.horizontal(|ui| {
         match texture {
             Some(texture) => {
@@ -289,7 +327,18 @@ fn draw_template_row(ui: &mut egui::Ui, summary: &TemplateSummary, texture: Opti
                     if extend.clicked() {
                         *edits.session_command = Some(SessionCommand::Extend(ExtendTarget { id: summary.id.clone(), revision: summary.revision, name: summary.name.clone() }));
                     }
+                    let detect = ui.add_enabled(edits.detect.unavailable.is_none(), egui::Button::new(t!("cleaning.tools.watermark_templates.detect_button")));
+                    let detect = match edits.detect.unavailable {
+                        Some(reason) => detect.on_disabled_hover_text(reason),
+                        None => detect.on_hover_text(t!("cleaning.tools.watermark_templates.detect_button_tooltip")),
+                    };
+                    if detect.clicked() {
+                        *edits.detect_command = Some(DetectCommand::Start { id: summary.id.clone(), name: summary.name.clone() });
+                    }
                 }
+            }
+            if let Some(run) = edits.detect.runs.iter().find(|run| run.id == summary.id) {
+                detection::draw_run_summary(ui, run, Some(summary.revision), edits.detect_command);
             }
         });
     });
@@ -298,7 +347,7 @@ fn draw_template_row(ui: &mut egui::Ui, summary: &TemplateSummary, texture: Opti
 /// The two-click delete of one folder; a confirm raises a `Delete` request.
 fn draw_delete_button(ui: &mut egui::Ui, id: &TemplateId, edits: &mut RowEdits<'_>) {
     let armed = edits.armed_delete.as_ref() == Some(id);
-    let blocked = row_block(id, edits.busy, edits.in_use);
+    let blocked = row_block(id, edits.busy, edits.in_use, edits.detect.running);
     let (response, step) = ArmedDeleteButton::new(t!("cleaning.tools.watermark_templates.delete_button"), t!("cleaning.tools.watermark_templates.delete_confirm_button"))
         .idle_fill(ms_theme::status::DESTRUCTIVE_IDLE_FILL)
         .enabled(blocked.is_none())
@@ -378,10 +427,20 @@ mod tests {
         let _guard = locale_guard();
         let id = TemplateId::parse("0123456789abcdef0123456789abcdef").expect("a valid id");
         let other = TemplateId::parse("fedcba9876543210fedcba9876543210").expect("a valid id");
-        assert_eq!(row_block(&id, false, Some(&id)), Some(t!("cleaning.tools.watermark_templates.template_in_use_tooltip")));
-        assert_eq!(row_block(&id, true, Some(&id)), Some(t!("cleaning.tools.watermark_templates.template_in_use_tooltip")), "the reason names the session first");
-        assert_eq!(row_block(&other, false, Some(&id)), None);
-        assert_eq!(row_block(&other, true, None), Some(t!("cleaning.tools.watermark_templates.busy_tooltip")));
+        assert_eq!(row_block(&id, false, Some(&id), None), Some(t!("cleaning.tools.watermark_templates.template_in_use_tooltip")));
+        assert_eq!(row_block(&id, true, Some(&id), None), Some(t!("cleaning.tools.watermark_templates.template_in_use_tooltip")), "the reason names the session first");
+        assert_eq!(row_block(&other, false, Some(&id), None), None);
+        assert_eq!(row_block(&other, true, None, None), Some(t!("cleaning.tools.watermark_templates.busy_tooltip")));
+    }
+
+    #[test]
+    fn the_template_under_detection_cannot_be_renamed_or_deleted() {
+        let _guard = locale_guard();
+        let id = TemplateId::parse("0123456789abcdef0123456789abcdef").expect("a valid id");
+        let other = TemplateId::parse("fedcba9876543210fedcba9876543210").expect("a valid id");
+        assert_eq!(row_block(&id, false, None, Some(&id)), Some(t!("cleaning.tools.watermark_templates.template_detecting_tooltip")));
+        assert_eq!(row_block(&id, true, None, Some(&id)), Some(t!("cleaning.tools.watermark_templates.template_detecting_tooltip")));
+        assert_eq!(row_block(&other, false, None, Some(&id)), None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ Key structures:
 - `JobInput` (+ `PickSpec`, `PageSpec`): the GUI-thread snapshot a job works from.
 - `Phase`: progress events; `JobEnd`: done / cancelled / failed; `JobFailure`: typed failures.
 - `JobOutput`, `BuildReport`, `SkippedPage`: what the result view shows and saves.
-- `BuildJob`: the running worker (poll, cancel, join on drop).
+- `BuildJob`: the running worker (poll, cancel, join on drop) over the shared `JobWorker`.
 
 Key functions:
 - `run_job()`: the worker body (synchronous; the tests drive it directly too).
@@ -35,12 +35,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use eframe::egui;
 use ms_log::runtime_log;
 use ms_page_ops::page_decode::open_page_image;
-use ms_thread::JoinHandle;
 use ms_watermark::constants::MAX_POOL;
 use ms_watermark::Frame;
 use ms_watermark::{
@@ -48,6 +46,8 @@ use ms_watermark::{
     SearchTemplate, StoreError, TemplateError, TemplateId, TemplateStore, build_initial, grow, pick_context_rect, render_previews, scan_page,
 };
 
+use super::job_worker::JobWorker;
+pub(super) use super::job_worker::JobLost;
 use super::marks::{MarkKind, PageMark};
 use super::store_jobs::LOG_TAG;
 
@@ -117,7 +117,7 @@ impl Phase {
 }
 
 /// `done / total` as `f32` (both are page counts, far below `f32`'s exact integer range).
-fn ratio(done: usize, total: usize) -> f32 {
+pub(super) fn ratio(done: usize, total: usize) -> f32 {
     let to_f32 = |v: usize| u16::try_from(v).map_or(f32::from(u16::MAX), f32::from);
     to_f32(done) / to_f32(total).max(1.0)
 }
@@ -236,30 +236,11 @@ pub(super) enum JobEnd {
     Failed(JobFailure),
 }
 
-/// One worker message.
-enum JobEvent {
-    Progress(Phase),
-    End(JobEnd),
-}
+/// What one poll of a build found.
+pub(super) type JobPoll = super::job_worker::JobPoll<Phase, JobEnd>;
 
-/// The worker ended without an answer (it panicked); the details are in the log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct JobLost;
-
-/// What one poll found.
-pub(super) struct JobPoll {
-    /// The latest progress, if any arrived.
-    pub(super) phase: Option<Phase>,
-    /// The job's end, if it arrived (or the worker died).
-    pub(super) end: Option<Result<JobEnd, JobLost>>,
-}
-
-/// A running build or extension.
-pub(super) struct BuildJob {
-    rx: Receiver<JobEvent>,
-    cancel: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
+/// A running build or extension (the tool's one worker lifecycle, `job_worker`).
+pub(super) struct BuildJob(JobWorker<Phase, JobEnd>);
 
 impl BuildJob {
     /// Starts `input` on a worker.
@@ -267,74 +248,23 @@ impl BuildJob {
     /// # Errors
     /// The OS refused the thread.
     pub(super) fn start(input: JobInput) -> std::io::Result<Self> {
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
-        let handle = ms_thread::Builder::new().name("cleaning-wm-build".to_owned()).spawn(move || {
-            let end = run_job(input, &worker_cancel, &mut |phase| send(&tx, JobEvent::Progress(phase)));
-            send(&tx, JobEvent::End(end));
-        })?;
-        Ok(Self { rx, cancel, handle: Some(handle) })
+        JobWorker::start("template build", "cleaning-wm-build", move |cancel, progress| run_job(input, cancel, progress)).map(Self)
     }
 
     /// Test seam: a job whose worker died without answering.
     #[cfg(test)]
     pub(super) fn lost() -> Self {
-        let (tx, rx) = mpsc::channel();
-        drop(tx);
-        Self { rx, cancel: Arc::new(AtomicBool::new(false)), handle: None }
+        Self(JobWorker::lost("template build"))
     }
 
     /// Asks the worker to stop; it answers `JobEnd::Cancelled` at its next check.
     pub(super) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.0.cancel();
     }
 
     /// Drains the worker's messages.
     pub(super) fn poll(&mut self) -> JobPoll {
-        let mut phase = None;
-        loop {
-            match self.rx.try_recv() {
-                Ok(JobEvent::Progress(next)) => phase = Some(next),
-                Ok(JobEvent::End(end)) => {
-                    self.join();
-                    return JobPoll { phase, end: Some(Ok(end)) };
-                }
-                Err(TryRecvError::Empty) => return JobPoll { phase, end: None },
-                Err(TryRecvError::Disconnected) => {
-                    self.join();
-                    runtime_log::log_error(format!("{LOG_TAG} template build worker ended without an answer"));
-                    return JobPoll { phase, end: Some(Err(JobLost)) };
-                }
-            }
-        }
-    }
-
-    /// Joins the worker (it has sent its last message or died); a panic is logged.
-    fn join(&mut self) {
-        if let Some(handle) = self.handle.take()
-            && handle.join().is_err()
-        {
-            runtime_log::log_error(format!("{LOG_TAG} template build worker panicked"));
-        }
-    }
-}
-
-impl Drop for BuildJob {
-    /// Cancels and joins a job still running: the worker checks the flag between pages and
-    /// inside each page scan, so the wait is at most one page decode. Runs at studio teardown,
-    /// on the teardown worker.
-    fn drop(&mut self) {
-        self.cancel();
-        self.join();
-    }
-}
-
-/// Sends one event; a closed channel means the tool was dropped (its `Drop` joins the worker
-/// after cancelling it), so the event is only logged.
-fn send(tx: &Sender<JobEvent>, event: JobEvent) {
-    if tx.send(event).is_err() {
-        runtime_log::log_info(format!("{LOG_TAG} template build message discarded: the tool is gone"));
+        self.0.poll()
     }
 }
 

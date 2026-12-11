@@ -4,21 +4,29 @@ File: crates/ms-tab-cleaning/src/tools/watermark_templates/marks.rs
 Purpose:
 The canvas marks of the «Водяные знаки» tool: the boxes it paints over a page through
 `CleaningTool::draw_page_marks` — the user's picks and, in a build or extension result, every
-copy the search found, coloured by what the library did with it.
+copy the search found, coloured by what the library did with it; and the copies a «Найти в
+главе» detection found (`detection.rs` builds those marks from the tab's records).
 
 Key structures:
-- `MarkKind`: pick / accepted / refused (duplicate or full group) / not flat.
+- `MarkKind`: pick / accepted / refused (duplicate or full group) / not flat / found by a
+  detection.
 - `PageMark`: one box in DECODED page pixels plus the decoded size of its page.
+- `ConfidenceLabel`: the ready text shown under one found copy (its confidence).
 
 Key functions:
 - `mark_screen_rect()`: decoded px -> screen rect inside the page's on-screen image rect (pure).
 - `paint_page_marks()`: strokes the marks of one page.
+- `label_shown()`, `label_origin()`: whether a found copy's label is shown at the current zoom
+  and where its plate goes (pure).
+- `paint_confidence_labels()`: the labels of one page, text on a dark plate.
 
 Notes:
 Paint only (the hook runs inside `CanvasView::draw`). Decoded px map onto the screen by the
 ratio of the page's decoded size to its on-screen rect, through the tools' one
 `overlay_rect_to_scene_rect`; the layout size of the canvas is never re-derived here. Colours
-are the semantic canvas tokens of `ms_theme::canvas`.
+are the semantic canvas tokens of `ms_theme::canvas`. Labels are screen-constant (font size in
+points, not page px) so they stay readable at any zoom, and are dropped when the mark is too
+small on screen to carry one.
 */
 
 use eframe::egui;
@@ -29,6 +37,24 @@ use ms_canvas::OverlayRectPx;
 
 /// Stroke width of a mark, in points.
 const MARK_STROKE_WIDTH: f32 = 2.0;
+
+/// Font size of a confidence label, in points (screen-constant: it does not follow the zoom).
+const LABEL_FONT_SIZE: f32 = 11.0;
+/// Horizontal / vertical padding of a label's plate around its text, in points.
+const LABEL_PAD_X: f32 = 3.0;
+const LABEL_PAD_Y: f32 = 1.0;
+/// Gap between a mark's edge and its label's plate, in points.
+const LABEL_GAP: f32 = 2.0;
+/// Corner radius of a label's plate, in points.
+const LABEL_CORNER_RADIUS: f32 = 2.0;
+/// Smallest on-screen size (points) of a found copy's box that still gets a label. A label is
+/// about 80 × 15 pt; under a box narrower than 40 pt (the chapter zoomed out) every copy's
+/// label would be wider than the copy itself and the page would turn into a wall of text.
+const LABEL_MIN_MARK_WIDTH: f32 = 40.0;
+const LABEL_MIN_MARK_HEIGHT: f32 = 8.0;
+/// How far above or below its box a label's plate can reach, with room to spare (a plate is
+/// about 15 pt high plus `LABEL_GAP`), in points: the off-screen cull margin.
+const LABEL_CULL_MARGIN: f32 = 40.0;
 
 /// What a mark stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +67,8 @@ pub(super) enum MarkKind {
     Refused,
     /// A found copy whose surroundings are not flat enough to be offered.
     NotFlat,
+    /// A copy a «Найти в главе» detection found.
+    Found,
 }
 
 impl MarkKind {
@@ -51,6 +79,7 @@ impl MarkKind {
             Self::Accepted => ms_theme::canvas::OCCUPIED,
             Self::Refused => ms_theme::canvas::NEUTRAL_BORDER,
             Self::NotFlat => ms_theme::canvas::REFUSED,
+            Self::Found => ms_theme::canvas::FOUND,
         }
     }
 }
@@ -65,6 +94,70 @@ pub(super) struct PageMark {
     /// `[width, height]` of the decoded page the box is expressed against.
     pub(super) page_size: [u32; 2],
     pub(super) kind: MarkKind,
+}
+
+/// The confidence label of one found copy, ready to paint (formatted when the snapshot was
+/// built, never per frame).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ConfidenceLabel {
+    /// The copy's box clipped to its page, decoded page px (the same box its mark strokes).
+    pub(super) rect: PxRect,
+    /// `[width, height]` of the decoded page the box is expressed against.
+    pub(super) page_size: [u32; 2],
+    /// The confidence in whole percent (`CopyPlacement::confidence_percent`).
+    pub(super) percent: u8,
+    /// The localized text (`detect_confidence_label`).
+    pub(super) text: String,
+}
+
+/// Whether a found copy whose box is `screen` on screen gets its label: at least
+/// `LABEL_MIN_MARK_WIDTH` × `LABEL_MIN_MARK_HEIGHT` points.
+pub(super) fn label_shown(screen: egui::Rect) -> bool {
+    screen.width() >= LABEL_MIN_MARK_WIDTH && screen.height() >= LABEL_MIN_MARK_HEIGHT
+}
+
+/// Top-left corner of a `size` label plate for the box `mark` (screen, already clipped to its
+/// page) on a page shown in `image_rect`. The plate goes `LABEL_GAP` under the box when it fits
+/// above the page's bottom edge; otherwise `LABEL_GAP` over the box's top when that fits under
+/// the page's top edge; otherwise inside the box at its bottom. It must stay on the page because
+/// the canvas paints page by page: anything past the bottom edge is covered by the next page's
+/// image. Horizontally it starts at the box's left edge, moved left only as far as needed to
+/// end at the page's right edge (never past the page's left edge).
+pub(super) fn label_origin(image_rect: egui::Rect, mark: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
+    let below = mark.bottom() + LABEL_GAP;
+    let above = mark.top() - LABEL_GAP - size.y;
+    let y = if below + size.y <= image_rect.bottom() {
+        below
+    } else if above >= image_rect.top() {
+        above
+    } else {
+        (mark.bottom() - size.y).max(mark.top())
+    };
+    let x = mark.left().min(image_rect.right() - size.x).max(image_rect.left());
+    egui::pos2(x, y)
+}
+
+/// Paints the confidence labels of one page (`labels` = that page's) shown in `image_rect`:
+/// the text in the found-mark colour on an `OUTLINE_BACKING` plate, so it reads on white paper
+/// and black ink alike. A label whose box is too small on screen (`label_shown`) is skipped.
+pub(super) fn paint_confidence_labels(painter: &egui::Painter, labels: &[ConfidenceLabel], image_rect: egui::Rect) {
+    let colour = MarkKind::Found.colour();
+    for label in labels {
+        let Some(screen) = mark_screen_rect(image_rect, label.page_size, label.rect) else {
+            continue;
+        };
+        // Vertical cull only: the plate stays within `LABEL_CULL_MARGIN` above or below its box,
+        // while horizontally it may be pushed left of the box (`label_origin`).
+        let clip = painter.clip_rect();
+        if !label_shown(screen) || screen.top() - LABEL_CULL_MARGIN > clip.bottom() || screen.bottom() + LABEL_CULL_MARGIN < clip.top() {
+            continue;
+        }
+        let galley = painter.layout_no_wrap(label.text.clone(), egui::FontId::proportional(LABEL_FONT_SIZE), colour);
+        let size = galley.size() + egui::vec2(LABEL_PAD_X, LABEL_PAD_Y) * 2.0;
+        let origin = label_origin(image_rect, screen, size);
+        painter.rect_filled(egui::Rect::from_min_size(origin, size), LABEL_CORNER_RADIUS, ms_theme::canvas::OUTLINE_BACKING);
+        painter.galley(origin + egui::vec2(LABEL_PAD_X, LABEL_PAD_Y), galley, colour);
+    }
 }
 
 /// The screen rect of `rect` (decoded px of a `page_size` page) inside the page's on-screen
@@ -109,10 +202,45 @@ mod tests {
     }
 
     #[test]
+    fn a_label_goes_under_its_box_inside_the_page() {
+        let page = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 1000.0));
+        let size = egui::vec2(80.0, 15.0);
+        let mark = egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(120.0, 40.0));
+        assert_eq!(label_origin(page, mark, size), egui::pos2(100.0, 240.0 + LABEL_GAP));
+        // A box clipped at the page bottom: under it would be the next page, so over its top.
+        let bottom = egui::Rect::from_min_max(egui::pos2(100.0, 980.0), egui::pos2(220.0, 1000.0));
+        assert_eq!(label_origin(page, bottom, size), egui::pos2(100.0, 980.0 - LABEL_GAP - 15.0));
+        // A box filling the page's height: inside it, at its bottom.
+        let tall = egui::Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(220.0, 1000.0));
+        assert_eq!(label_origin(page, tall, size), egui::pos2(100.0, 985.0));
+        // A box at the page's right edge: the plate ends at the edge.
+        let right = egui::Rect::from_min_size(egui::pos2(450.0, 200.0), egui::vec2(50.0, 40.0));
+        assert_eq!(label_origin(page, right, size).x, 420.0);
+    }
+
+    #[test]
+    fn the_label_anchor_follows_the_clipped_box() {
+        // A 100 × 100 page shown 1:1; a 40 × 20 window at y 90 keeps 10 rows on its page.
+        let page = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let clipped = mark_screen_rect(page, [100, 100], PxRect { x: 10, y: 90, w: 40, h: 10 }).expect("on the page");
+        let origin = label_origin(page, clipped, egui::vec2(30.0, 10.0));
+        assert!(origin.y + 10.0 <= clipped.top(), "over the clipped box, never past the page: {origin:?}");
+    }
+
+    #[test]
+    fn a_box_too_small_on_screen_gets_no_label() {
+        let at = |w: f32, h: f32| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        assert!(label_shown(at(LABEL_MIN_MARK_WIDTH, LABEL_MIN_MARK_HEIGHT)));
+        assert!(!label_shown(at(LABEL_MIN_MARK_WIDTH - 1.0, 50.0)));
+        assert!(!label_shown(at(200.0, LABEL_MIN_MARK_HEIGHT - 1.0)));
+    }
+
+    #[test]
     fn each_kind_has_its_canvas_colour() {
         assert_eq!(MarkKind::Pick.colour(), ms_theme::canvas::SELECTION);
         assert_eq!(MarkKind::Accepted.colour(), ms_theme::canvas::OCCUPIED);
         assert_eq!(MarkKind::Refused.colour(), ms_theme::canvas::NEUTRAL_BORDER);
         assert_eq!(MarkKind::NotFlat.colour(), ms_theme::canvas::REFUSED);
+        assert_eq!(MarkKind::Found.colour(), ms_theme::canvas::FOUND);
     }
 }

@@ -117,7 +117,9 @@ downloads are cancellable because the run's JOB object owns the `EnsureCtx` flag
   `CanvasView::draw` and may mutate only the tool; each `wants_*` is re-asked every frame (`base.rs`).
   `watermark_templates/` answers `wants_library_panel` while active. Its pick session is the one
   user of the selection diversion of `RegionEditToolBase` (`set_selection_diverted`,
-  `take_diverted_selection`, `take_selection_refusal`) and of `CleaningTool::draw_page_marks`.
+  `take_diverted_selection`, `take_selection_refusal`) and of `CleaningTool::draw_page_marks` and
+  `CleaningTool::scrollbar_marks` (data only: `ToolScrollMark { page_idx, v, colour }`; the tab maps
+  it to the canvas scrollbar, asked of the ACTIVE tool only, every frame the bar exists).
 - Session capabilities, tool side: `CleaningTool::set_session_capabilities`
   (`ms_models::SessionCapabilities`, defaulted no-op) is pushed every frame BEFORE `canvas.draw`.
   The stamp tool reacts: without `alt_versions` (a single-image session) it forces `CurrentImage`

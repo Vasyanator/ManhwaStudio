@@ -12,18 +12,21 @@ Main responsibilities:
 - `constants`: the engine's constants with their recorded rationale.
 - `library`: `Library`, `LibraryConstants`, `BgGroup`, `RefRecord`, `CopyWindow`, `offer`
   with `OfferOutcome`, `LibraryError`, `LibraryWarning`.
-- `template`: `Template` and `TemplateError` (least squares over every accepted copy).
+- `template`: `Template` and `TemplateError` (least squares over every accepted copy),
+  `Template::from_parts` with `TemplatePartsError`.
 - `preview`: `render_previews` -> `TemplatePreviews`.
 - `store`: `TemplateStore` (format 1) and its types.
 - `pick`: one pick's rules (`classify_pick`, `validate_pick_rect`, `pick_context_rect`).
 - `initial`: `build_initial` (picks -> frame, origins, first library).
 - `search`: `SearchTemplate`, `scan_page` (uniform-background copies of one page).
 - `grow`: `grow` (offer the pool, flattest first).
+- `detect`: `DetectTemplate`, `detect_page`, `drop_seam_duplicates` (copies on any
+  background, per page with the next page as context).
 - `median`: the exact per-channel background median.
 
 Contract:
-GUI-free, no i18n, no logging, no threads of its own (the CPU-bound search and alignment use
-rayon's global pool): errors are typed and carry their context
+GUI-free, no i18n, no logging, no threads of its own (the CPU-bound search, alignment and
+detection use rayon's global pool): errors are typed and carry their context
 for the caller to log and localize. The store does blocking file I/O; callers run it on a
 worker thread. Detail: `MODULE_README.md` next to this file.
 */
@@ -32,6 +35,7 @@ worker thread. Detail: `MODULE_README.md` next to this file.
 #![warn(clippy::pedantic)]
 
 pub mod constants;
+mod detect;
 mod geometry;
 mod grow;
 mod initial;
@@ -48,6 +52,7 @@ mod test_fixture;
 #[cfg(test)]
 mod test_page;
 
+pub use detect::{CellVerdict, DetectError, DetectSetupError, DetectTemplate, Detection, GridCell, PageDetections, detect_page, drop_seam_duplicates};
 pub use geometry::{Frame, PageKey, PickBackground, PxRect};
 pub use grow::{GrowthReport, grow};
 pub use initial::{BuildError, BuildWarning, InitialBuild, PickAlignment, PickInput, build_initial};
@@ -56,4 +61,4 @@ pub use pick::{PickCrop, PickError, classify_pick, pick_context_rect, validate_p
 pub use preview::{TemplatePreviews, render_previews};
 pub use search::{FoundCopy, FoundVerdict, PageScan, ScanError, SearchSetupError, SearchTemplate, scan_page};
 pub use store::{CorruptReason, GroupSummary, ListEntry, StoreError, StoredTemplate, TemplateId, TemplateStore, TemplateSummary};
-pub use template::{Template, TemplateError};
+pub use template::{Template, TemplateError, TemplatePartsError};

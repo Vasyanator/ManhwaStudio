@@ -161,3 +161,119 @@ pub const INTEGRAL_BAND_BYTES: usize = 64 * 1024 * 1024;
 /// Most pool copies `grow` offers (the flattest are kept). Not from the prototype: the step-2
 /// plan's bound (a window of 177 × 147 is about 78 KB).
 pub const MAX_POOL: usize = 4096;
+
+// ---------------------------------------------------------------- detection (`detect/`)
+// Prototype source: `G:26-35` and the literals of `G:280-365` (`make_cells`, `matched_map`,
+// `nms2d`, `cell_state`, `verdict`, `detect`). Engine constants, never stored.
+
+/// Side in pixels of one detection cell: the template frame is cut into a row-major grid of
+/// `CELL_SIDE` squares, the last row / column partial (`G:27`, `CELL`). No recorded rationale
+/// for the value.
+pub const CELL_SIDE: u32 = 12;
+
+/// A cell is KEPT when its detail energy `ΣM² + Σ(128·A)²` is at least this share of the median
+/// energy of the cells with any energy (`G:280`, `min_share`). No recorded rationale for the
+/// value.
+pub const CELL_KEEP_SHARE: f64 = 0.25;
+
+/// Cells with an energy at most this are left out of the median of `CELL_KEEP_SHARE`
+/// (`G:289`, `e > 1e-6`): a fully transparent part of the frame has none.
+pub const CELL_ENERGY_FLOOR: f64 = 1e-6;
+
+/// The grey level that converts opacity detail into luminance units in the cell energy and the
+/// informative test (`G:287`, `G:320`, "128").
+pub const CELL_GREY: f64 = 128.0;
+
+/// A matched-map position is a detection CANDIDATE when its value (the fraction of the
+/// expected high-pass detail found there) is above this (`G:349`, `mm > 0.25`). No recorded
+/// rationale for the value; golden copies score far above it.
+pub const MATCH_MIN: f32 = 0.25;
+
+/// The candidate suppression radii are the frame height and width divided by this (`G:349`,
+/// `H//3, W//3`): a peak must be the maximum of its `(2·h/3 + 1) × (2·w/3 + 1)` neighbourhood.
+pub const NMS_DIVISOR: u32 = 3;
+
+/// Half-range in pixels of the verdict's origin refinement around a candidate, per axis
+/// (`G:326-327`, `range(-2, 3)`): the matched map's peak can be a pixel or two off.
+pub const REFINE_SHIFT: u32 = 2;
+
+/// Shift in pixels of the four side windows the peak sharpness is measured against
+/// (`G:337`, `(±5, 0), (0, ±5)`).
+pub const SIDE_SHIFT: u32 = 5;
+
+/// A cell AGREES with the mark when its score is above this (`G:333`, `s > 0.5`).
+pub const CELL_AGREE_SCORE: f64 = 0.5;
+
+/// Fewest informative cells a window needs to be judged at all (`G:329`, `G:339`). Also the
+/// least number of kept cells a template needs to be detectable.
+pub const MIN_INFORMATIVE_CELLS: usize = 6;
+
+/// A cell is INFORMATIVE when the window's high-pass energy over it exceeds this share of the
+/// energy the mark's own detail would have there over the grey `CELL_GREY` (`G:28`,
+/// `INFO_SHARE`): a flat window shows nothing about the mark, so its cells do not vote.
+pub const INFO_SHARE: f64 = 0.25;
+
+/// Smallest accepted median cell score (`G:27`, `MED_MIN`): the window shows at least this
+/// fraction of the mark's own amplitude.
+pub const MED_MIN: f64 = 0.7;
+
+/// Largest accepted median cell score (`G:27`, `MED_MAX`): far above 1 is a STRONGER
+/// look-alike, e.g. a coloured variant of the mark (golden: 3.2-3.3).
+pub const MED_MAX: f64 = 1.5;
+
+/// Smallest share of the kept cells that must be informative (`G:27`, `INFO_MIN`).
+pub const INFO_MIN: f64 = 0.4;
+
+/// The median at the best origin must exceed the best side window's median by at least this
+/// (`G:31-32`, `PEAK_MIN`): "a flat area plus one edge matches about as well shifted, so it is
+/// no peak".
+pub const PEAK_MIN: f64 = 0.9;
+
+/// Largest accepted side-window median (`G:31-32`, `SIDE_MAX`).
+pub const SIDE_MAX: f64 = 0.2;
+
+/// Smallest accepted share of informative cells scoring above `CELL_AGREE_SCORE` (`G:31-32`,
+/// `AGREE_MIN`): "text and lines that happen to match part of a small mark leave a mixed set of
+/// informative cells".
+pub const AGREE_MIN: f64 = 0.7;
+
+/// Rows of the NEXT page appended below a page as detection context, beyond `h + h / 3`:
+/// `context = h + DETECT_CONTEXT_EXTRA_ROWS + h / NMS_DIVISOR` (capped by the next page's
+/// height). Not from the prototype, which scans one stitched strip. Derivation: a copy is the
+/// page's own when its final origin `f < page_h`; refinement (±`REFINE_SHIFT`) puts its
+/// candidate at `c ≤ page_h + 1`; the peak test at `c` reads map rows down to `c + h/3`; a map
+/// row `r` equals the strip's when the high-pass rows down to `r + h − 1 + 6` (Gaussian radius)
+/// are real page rows. Hence `page_h + 1 + h/3 + h − 1 + 6 + 1` rows: `h + 7 + h/3` of context.
+/// The verdict windows alone (side shift +5) need only `h + 4`. The explorer measured `h + 7`
+/// (no NMS term) exact on all four golden chapters; this adds the NMS term so the peak test
+/// itself matches the strip.
+pub const DETECT_CONTEXT_EXTRA_ROWS: u32 = 7;
+
+/// Memory budget in bytes of one FFT block of the matched map (complex block, its transpose,
+/// the kernel spectrum: 48 bytes per FFT pixel, plus the f64 luminance band). Not from the
+/// prototype (which takes 6000-row chunks of any width). FFT sides are 5-smooth: at page width
+/// 690 (FFT width 720) a block holds 1620 rows, at 800 1458, at 1600 729. When not even the
+/// smallest block (FFT height = smallest 5-smooth number ≥ the frame height) fits, that block is
+/// still taken up to `DETECT_BLOCK_HARD_BYTES`. The page's f32 matched map and its row-maximum
+/// map (4 bytes per window origin each) and the raw peaks are outside this budget.
+pub const DETECT_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hard cap in bytes of the smallest FFT block (see `DETECT_BLOCK_BYTES`); a page whose
+/// smallest block exceeds it is `DetectError::PageTooWideForBudget`. Not from the prototype:
+/// chosen so that detection covers every page and frame the build search scans (its band of
+/// `h + 1` rows at 48 bytes per pixel within `INTEGRAL_BAND_BYTES`): at the search's widest page
+/// the smallest block is at most 1.6 times that band (5-smooth rounding of both sides plus the
+/// luminance band), and the test `detection_covers_every_page_the_search_scans` checks every
+/// frame height. Limits: a 177 px high frame up to page width 13122 (the search: 7853), the
+/// largest frame (1100) up to 2048 (the search: 1268).
+pub const DETECT_BLOCK_HARD_BYTES: usize = 128 * 1024 * 1024;
+
+/// Memory budget in bytes of the verdict phase: every parallel verdict task holds one window's
+/// luminance and high-pass (`2 · w · h` f64) plus small per-cell lists, reused for all the
+/// windows it judges. At most `DETECT_VERDICT_BYTES / per-task bytes` tasks run at once (at
+/// least one, at most rayon's thread count): e.g. 177 × 147 frames (~0.4 MB per task) are not
+/// limited, the largest 1100 × 1100 frame (~19.4 MB) runs 3 tasks. Not from the prototype.
+pub const DETECT_VERDICT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Candidates judged between two cancel checks of `detect_page`.
+pub const DETECT_CANDIDATE_BATCH: usize = 64;

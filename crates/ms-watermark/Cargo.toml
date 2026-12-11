@@ -6,9 +6,10 @@ edition = "2024"
 # Watermark templates: the one owner of what a watermark template is (a fixed frame, background
 # groups with exact f64 regression sums, the accepted reference copies), how the mark colour
 # `m` and opacity `a` follow from it (per-pixel least squares over every accepted copy), its
-# previews, its on-disk store (`<root>/<id>/`, format 1), and how one is built: picks, the
-# uniform-background search of a page and library growth. GUI-free, no i18n, no logging, no
-# threads of its own (the search uses rayon's global pool): errors are typed and carry their context for the caller to log and
+# previews, its on-disk store (`<root>/<id>/`, format 1), how one is built (picks, the
+# uniform-background search of a page, library growth) and how its copies are DETECTED on any
+# background, page by page. GUI-free, no i18n, no logging, no threads of its own (search and
+# detection use rayon's global pool): errors are typed and carry their context for the caller to log and
 # localize. Layer: level 1 (depends only on the level-0 `ms-atomic-file` and `ms-raster`).
 # Consumer: `ms-tab-cleaning` («Водяные знаки»).
 
@@ -19,9 +20,14 @@ image.workspace = true
 ms-atomic-file = { path = "../ms-atomic-file" }
 # The integer box downscale of the previews (its one owner).
 ms-raster = { path = "../ms-raster" }
-# Data parallelism of the CPU-bound search (prefilter rows, direct fits) and crop alignment;
+# Data parallelism of the CPU-bound search (prefilter rows, direct fits), crop alignment and
+# detection (FFT passes, peaks, verdicts);
 # the global pool only, the crate starts no thread of its own.
 rayon.workspace = true
+# Complex FFT of the detection's matched map (overlap-save in row blocks): a direct correlation
+# of a whole page is ~4.5e11 multiply-adds. Pure Rust, no C, wasm-buildable. Local (not in
+# `[workspace.dependencies]`): this crate is its only user (the table's header rule).
+rustfft = "6"
 # The on-disk `template.json` document.
 serde.workspace = true
 # `float_roundtrip`: background means are reused for grouping after a reload, so every f64 must

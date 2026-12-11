@@ -37,7 +37,8 @@ const SWATCH_POINTS: f32 = 14.0;
 
 /// What the section needs from the tool besides the session.
 pub(super) struct SessionView<'a> {
-    /// `None` when templates may be built and extended in this session, else the reason.
+    /// `None` when templates may be built and extended now, else the reason (an image set, or a
+    /// detection running).
     pub(super) build_unavailable: Option<&'a str>,
     /// A store job runs or waits: saving is disabled.
     pub(super) store_busy: bool,
@@ -125,10 +126,12 @@ fn draw_picking(ui: &mut egui::Ui, picking: &Picking, view: SessionView<'_>) {
     }
     let block = picking.build_block();
     ui.horizontal(|ui| {
-        let build = ui.add_enabled(block.is_none(), egui::Button::new(t!("cleaning.tools.watermark_templates.build_button")));
-        let build = match block {
-            Some(block) => build.on_disabled_hover_text(build_block_text(block)),
-            None => build,
+        // The session-wide reason (a detection runs) first, then the picks' own rule.
+        let build = ui.add_enabled(block.is_none() && view.build_unavailable.is_none(), egui::Button::new(t!("cleaning.tools.watermark_templates.build_button")));
+        let build = match (view.build_unavailable, block) {
+            (Some(reason), _) => build.on_disabled_hover_text(reason),
+            (None, Some(block)) => build.on_disabled_hover_text(build_block_text(block)),
+            (None, None) => build,
         };
         if build.clicked() {
             *view.command = Some(SessionCommand::Build);

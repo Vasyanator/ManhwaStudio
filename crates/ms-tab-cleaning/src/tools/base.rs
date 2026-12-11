@@ -7,7 +7,8 @@ FILE HEADER (cleaning/tools/base.rs)
     (`apply_input`), gestures from the tab's stroke driver (`stroke_*`, `on_page_press`), the
     tool's own surfaces' gestures from the `InputFrame` of `draw_overlay_ui`, hint texts
     (`set_input_labels`). No raw key / modifier / wheel read anywhere in this subtree.
-    Per-page canvas marks of the active tool: `draw_page_marks` (paint only, inside the canvas draw).
+    Per-page canvas marks of the active tool: `draw_page_marks` (paint only, inside the canvas draw);
+    its scrollbar marks: `scrollbar_marks` (data only, `ToolScrollMark`; the tab maps them).
   - `StrokePoint`: page, screen position and the sampled `StrokeModes` of one stroke point.
   - `BrushToolBase`: переиспользуемая логика кисти (радиус через единственного владельца
     `ms_tools::MaskBrush` и общие `brush.*`, hardness, subpixel coverage/strict pixel режим —
@@ -197,6 +198,19 @@ pub struct StrokePoint {
     pub modes: StrokeModes,
 }
 
+/// One mark a cleaning tool asks for on the canvas's vertical scrollbar: a point inside a page.
+/// The tool owns the content, the canvas the geometry: the tab maps `(page_idx, v)` to content
+/// space through `CanvasScrollbarContext::content_y` and paints a thin stripe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolScrollMark {
+    /// Canvas page index (`Page::idx`).
+    pub page_idx: usize,
+    /// Vertical position inside the page as a fraction of its height, `0.0..=1.0`.
+    pub v: f32,
+    /// Stripe colour (a `ms_theme::canvas` token).
+    pub colour: egui::Color32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CleaningCursorOccluder {
     pub page_idx: usize,
@@ -303,6 +317,13 @@ pub trait CleaningTool: Send {
     /// caches: the canvas is mid-draw, so it must not touch the canvas or any shared model.
     /// Default: nothing.
     fn draw_page_marks(&mut self, _ui: &mut egui::Ui, _page_idx: usize, _image_rect: egui::Rect) {}
+
+    /// The marks the tool wants on the canvas's vertical scrollbar this frame. Asked every frame
+    /// the bar exists (inside `CanvasView::draw`, `CanvasHooks::canvas_scrollbar_marks`), and only
+    /// of the ACTIVE tool: keep it cheap and side-effect free. Default: none.
+    fn scrollbar_marks(&self) -> Vec<ToolScrollMark> {
+        Vec::new()
+    }
 
     /// Whether the tool owns a canvas gesture in its IDLE state, i.e. publishes exactly one
     /// canvas-owner context (`crate::input` exclusive group) from `input_contexts`. `false`

@@ -2,7 +2,7 @@
 FILE HEADER (tabs/cleaning/tools/mod.rs)
 - Назначение: корневой модуль инструментов клининга.
 - Экспорт:
-  - `CleaningTool`, `StrokePoint` из `base.rs` (the stroke modes are `crate::input::StrokeModes`).
+  - `CleaningTool`, `StrokePoint`, `ToolScrollMark` из `base.rs` (the stroke modes are `crate::input::StrokeModes`).
   - Конкретные инструменты вкладки cleaning:
     `ZamazkaTool`, `StampTool`, `PatchTool`, `GradientFillTool`,
     `TextureSynthesisInpaintTool`,
@@ -50,7 +50,7 @@ mod region_png;
 
 mod backend_call;
 
-pub use base::{CleaningCursorOccluder, CleaningTool, StrokePoint};
+pub use base::{CleaningCursorOccluder, CleaningTool, StrokePoint, ToolScrollMark};
 
 mod gradient;
 pub use gradient::GradientFillTool;

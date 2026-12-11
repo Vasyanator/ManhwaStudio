@@ -13,6 +13,7 @@ Key constants:
 - crop: CROP_FRAME, CROP_HANDLE_STROKE, OUTSIDE_SHADE
 - split: CUT_LINE, CUT_HANDLE, CUT_GRIP
 - tool state: REFUSED, OCCUPIED, MASK_TINT
+- search results: FOUND
 - overlays: MODAL_SCRIM
 
 Notes:
@@ -64,6 +65,10 @@ pub const OCCUPIED: Color32 = Color32::from_rgb(90, 255, 130);
 
 /// Tint of an editable removal mask shown over the page (and its legend swatch).
 pub const MASK_TINT: Color32 = Color32::from_rgb(255, 220, 0);
+
+/// An object a search found on a page (the watermark copies the «Водяные знаки» detection found):
+/// a hue no other canvas state uses, so found objects stay apart from selections and tool states.
+pub const FOUND: Color32 = Color32::from_rgb(255, 80, 220);
 
 /// Full-viewport scrim behind a blocking modal or progress veil.
 pub const MODAL_SCRIM: Color32 = Color32::from_black_alpha(150);
