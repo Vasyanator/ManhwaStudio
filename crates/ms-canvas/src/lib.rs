@@ -706,7 +706,9 @@ pub trait CanvasHooks {
     /// A `canvas.page.click` gesture on page `page_idx` at `scene_pos` (screen points). Called for
     /// read-only canvases too, before the canvas' own handling; return `true` to consume the
     /// click (the canvas then neither deselects nor places a bubble in move mode). Default:
-    /// `false`.
+    /// `false`. A finger tap never reaches this hook: the canvas applies only the bare-page
+    /// bubble deselect for it (`CanvasView::touch_tap`), so an implementation that starts
+    /// consuming clicks must decide whether a tap at that point may still deselect.
     fn on_page_click(&mut self, _page_idx: usize, _scene_pos: Pos2) -> bool {
         false
     }
@@ -1668,6 +1670,8 @@ impl CanvasView {
         self.scene.aside_card_hit_rects.clear();
         // Rebuilt next to each small handle's `ui.interact` during the scene pass (touch holes).
         self.scene.handle_hit_rects.clear();
+        // Rebuilt next to each click-sensing bubble widget on the page (finger tap deselect).
+        self.scene.bubble_page_widget_rects.clear();
         self.refresh_page_aside_presence();
         let canvas_rect = ui.max_rect();
         let (suppress_wheel_scroll, zoom_drag_active) =

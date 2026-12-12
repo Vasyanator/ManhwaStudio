@@ -199,8 +199,9 @@ pub struct TouchOutput {
     /// A finger tapped the canvas at this point (its press point): it was the owner's only
     /// claimed touch, was lifted within the click distance before its long-press armed, no
     /// mouse/pen button was held and the touch did not stop a running fling. Reported on the
-    /// lift frame only. Consumers use it ONLY for dismiss/commit decisions a mouse click outside
-    /// would make — never to place, select or paint (see `MODULE_README.md`).
+    /// lift frame only. The router has already surrendered keyboard focus for it (as egui does
+    /// for the click it strips). Consumers use it ONLY for the other dismiss/commit decisions a
+    /// mouse click outside would make — never to place, select or paint (see `MODULE_README.md`).
     pub tap_at: Option<Pos2>,
 }
 

@@ -16,8 +16,10 @@ Main responsibilities:
 - declare the long-press selection on the surface while the input router would claim a finger's
   long-press drag for a declared touch binding (`InputFrame::touch_selection_available`); the
   drag itself reaches the tab as the router's claim (`InputFrame::claimed`), not through here;
-- hand this frame's finger tap point to the tab (`touch_tap`), for dismiss/commit decisions
-  and layer selection (the canvas itself does nothing on a tap), and the armed long-press point
+- deselect the selected bubble on a finger tap on bare page, through the same rule as the mouse
+  page click (`touch_tap_deselects_bubble` -> `scene.rs::deselect_bubble_at_page_point`), and
+  hand the tap point to the tab (`touch_tap`) for its dismiss/commit decisions and layer
+  selection; the armed long-press point
   (`touch_long_press_armed_at`) and lift (`touch_long_press_at`), so a tab can find what a
   long-press is on and open that object's menu instead of the page menu;
 - publish the tab's drag regions (`add_touch_drag_region`: objects a finger drags without a
@@ -28,6 +30,7 @@ Key functions:
 - `CanvasView::touch_owner_id`
 - `CanvasView::take_touch_output_for_frame` / `apply_touch_navigation`
 - `CanvasView::publish_touch_surface` / `draw_touch_long_press_feedback`
+- `CanvasView::touch_tap_deselects_bubble` / `note_bubble_page_widget_rect`
 - `CanvasView::touch_tap` / `touch_long_press_armed_at` / `touch_long_press_at` /
   `add_touch_drag_region` / `touch_region_drag`
 - `context_menu_open_pos`: the one rule for "where does the page menu open this frame".
@@ -58,10 +61,18 @@ Contracts:
   `zoom_anchor_capture_matches_frozen_characterization`). The router's axis lock and the fling after
   a locked lift arrive as ordinary navigation frames (a fling frame has `touches == 0` and asks for
   the next frame), so the canvas keeps no kinetic state.
-- Tap: `touch_tap()` is valid from `draw`'s input step on. The canvas acts on no tap; a tab may use
-  it only where a mouse click OUTSIDE something dismisses / commits it (Typing create editor) and to
-  select its own layers (Typing). Bubble placement, aside selection, Translation line presses and
-  Cleaning / PS tools stay mouse-only.
+- Tap: `touch_tap()` is valid from `draw`'s input step on. Keyboard focus is surrendered by the
+  router itself (as egui does for the click it strips), so a focused bubble field commits and
+  unfocuses. The canvas' ONE tap action is the bare-page deselect: a tap that the stripped primary
+  click would have delivered to a page row clears the bubble selection through the mouse page
+  click's own rule (`deselect_bubble_at_page_point`; gates in `touch_tap_deselects_bubble`: row
+  rect, no zoom drag / claim / armed tool mode, no foreign layer on top, not
+  on a bubble or a click-sensing bubble widget on the page, no pending placement). A tap on a
+  bubble card or field is a hole and never reaches this code, so the bubble stays selected.
+  `CanvasHooks::on_page_click` is not asked for a tap. A tab may use the tap only where a mouse
+  click OUTSIDE something dismisses / commits it (Typing create editor) and to select its own
+  layers (Typing); both apply independently of the canvas deselect. Bubble placement, aside
+  selection, Translation line presses and Cleaning / PS tools stay mouse-only.
 - Long-press menu: `scene.touch_long_press_at` reaches `handle_canvas_page_interactions`; the menu
   is drawn with `ms_input::touch::context_menu_popup(response, long_press)`, never
   `response.context_menu` (it anchors at a hover position a finger does not have), behind the same
@@ -76,9 +87,10 @@ Contracts:
   does nothing with either.
 */
 
+use super::types::CanvasScenePageFrame;
 use super::{CANVAS_ZOOM_MAX, CANVAS_ZOOM_MIN, CanvasView};
 use eframe::egui;
-use egui::{Id, Pos2, Rect, Stroke};
+use egui::{Id, LayerId, Pos2, Rect, Stroke};
 use ms_input::touch::{self, TouchNavigation, TouchSelection, TouchSurface};
 
 /// Radius (screen points) of the armed long-press feedback ring: about a fingertip, so the
@@ -134,7 +146,10 @@ impl CanvasView {
     /// This frame's finger tap on this canvas (the press point, screen points), if any.
     ///
     /// A tap is a lone finger lifted within the click distance before its long-press armed
-    /// (`TouchOutput::tap_at`). Valid from `draw`'s input step on, and reported on the lift frame only. The canvas acts on no tap. A tab may use it only for
+    /// (`TouchOutput::tap_at`). Valid from `draw`'s input step on, and reported on the lift frame
+    /// only. The router already surrendered keyboard focus for it, and the canvas' page pass
+    /// already applied its only tap action, the bare-page bubble deselect
+    /// (`touch_tap_deselects_bubble`). A tab may use it only for
     /// what a mouse click OUTSIDE something does (dismiss / commit, e.g. the typing create editor)
     /// and for selecting / deselecting its own layers (the typing text layers); never to place or
     /// paint — every other bare-canvas click action stays mouse-only.
@@ -261,6 +276,75 @@ impl CanvasView {
     pub(super) fn note_touch_handle_hole(&mut self, ui: &egui::Ui, hit_rect: Rect) {
         let radius = ui.ctx().global_style().interaction.interact_radius;
         self.scene.handle_hit_rects.push(hit_rect.expand(radius));
+    }
+
+    /// Records `rect` (screen points), a click-sensing bubble widget drawn on the page this frame,
+    /// for the tap deselect (`scene.bubble_page_widget_rects`). Skipped while the bubble widgets
+    /// sense hover only (`bubble_widgets_locked`): a mouse click then falls through to the page
+    /// row and deselects, so a tap there must too.
+    pub(super) fn note_bubble_page_widget_rect(&mut self, rect: Rect) {
+        if !self.bubble_widgets_locked() {
+            self.scene.bubble_page_widget_rects.push(rect);
+        }
+    }
+
+    /// Applies this frame's finger tap to the bubble selection of one page row: the tap clears the
+    /// selection exactly where a primary mouse click would have reached the row and deselected
+    /// (`deselect_bubble_at_page_point`). Returns whether a selection was cleared.
+    ///
+    /// `row_rect` / `row_layer` are the page row response's rect and layer. The tap counts only
+    /// when every gate the mouse click passes holds for it too:
+    /// - it lies inside `row_rect` (the area a click must land in to reach the row);
+    /// - no zoom drag runs (`zoom_drag_active`), the input frame exists and is not suppressed;
+    /// - no canvas-wide gesture owns the canvas: none is claimed or armed on this view (while a
+    ///   tool mode owns the canvas, the mouse press goes to the capture area, not the row). A
+    ///   long-press-drag binding being available (`touch_selection_available`) does NOT block a
+    ///   tap: it only arms on a long press, and the Translation tab keeps one available at all
+    ///   times, so gating on it would make the tap never deselect there;
+    /// - the topmost interactable layer at the tap is none or the row's own (a tab's capture
+    ///   overlay, such as the region-edit frame or the raised canvas capture area, takes the click);
+    /// - it is not inside a click-sensing bubble widget drawn on the page this frame
+    ///   (`bubble_page_widget_rects`) or on an on-top bubble / aside card (the shared rule);
+    /// - no one-shot bubble placement is pending (`move_active_bid`: the click would place, and a
+    ///   tap never places).
+    ///
+    /// Precedence: `CanvasHooks::on_page_click` is NOT asked (it is the mouse click's hook and may
+    /// act); a tab's own tap use (`touch_tap`: Typing's create-editor commit and layer selection)
+    /// runs independently, in the tab's hooks, and both apply.
+    pub(super) fn touch_tap_deselects_bubble(
+        &mut self,
+        ctx: &egui::Context,
+        page_frame: CanvasScenePageFrame,
+        row_rect: Rect,
+        row_layer: LayerId,
+        zoom_drag_active: bool,
+    ) -> bool {
+        let Some(tap) = self.scene.touch_tap_at else {
+            return false;
+        };
+        if zoom_drag_active || !row_rect.contains(tap) || self.bubble_runtime.move_active_bid.is_some() {
+            return false;
+        }
+        let view = self.view_id();
+        let canvas_free = self.input_frame.as_ref().is_some_and(|frame| {
+            !frame.suppressed()
+                && frame.claimed(view).is_none()
+                && !frame.canvas_wide_armed(view)
+        });
+        if !canvas_free {
+            return false;
+        }
+        if ctx.layer_id_at(tap).is_some_and(|layer| layer != row_layer) {
+            return false;
+        }
+        if self.scene.bubble_page_widget_rects.iter().any(|rect| rect.contains(tap)) {
+            return false;
+        }
+        let cleared = self.deselect_bubble_at_page_point(page_frame, tap);
+        if cleared {
+            ms_log::trace_log!(ms_log::trace::cat::INPUT, "canvas tap deselected the bubble page={} at={tap:?}", page_frame.page_idx);
+        }
+        cleared
     }
 
     /// Rects inside the surface where a finger stays with egui (bubble widgets, scrollbars,
@@ -487,6 +571,88 @@ mod tests {
         unlaid.add_touch_drag_region(outline);
         assert_eq!(unlaid.take_touch_surface(), None);
         assert!(unlaid.scene.touch_drag_regions.is_empty(), "consumed even without a surface");
+    }
+
+    /// A canvas mid-draw for the tap deselect: an input frame with nothing armed or claimed
+    /// (as `draw` holds it), bubble 7 selected and a tap at `tap`.
+    fn tapped_view(tap: Pos2) -> CanvasView {
+        let registry = match ms_input::InputRegistry::new(ms_input::Declarations::default()) {
+            Ok(registry) => registry,
+            Err(err) => panic!("an empty declaration set must be valid: {err}"),
+        };
+        let mut view = view_with(1.0, Vec2::ZERO, viewport());
+        view.input_frame = Some(ms_input::InputRouter::new(registry).frame().clone());
+        view.bubble_runtime.selected_bubble = Some(7);
+        view.scene.touch_tap_at = Some(tap);
+        view
+    }
+
+    fn tap_page_frame() -> crate::types::CanvasScenePageFrame {
+        crate::types::CanvasScenePageFrame {
+            page_idx: 0,
+            row_rect: Rect::from_min_size(pos2(37.0, 64.0), vec2(900.0, 1500.0)),
+            image_rect: Rect::from_min_size(pos2(187.0, 64.0), vec2(600.0, 1500.0)),
+            page_in_view: true,
+        }
+    }
+
+    /// Runs the tap deselect of the page row of `tap_page_frame` (row layer: the background).
+    fn tap_deselects(view: &mut CanvasView, zoom_drag_active: bool) -> bool {
+        let ctx = egui::Context::default();
+        let frame = tap_page_frame();
+        view.touch_tap_deselects_bubble(&ctx, frame, frame.row_rect, LayerId::background(), zoom_drag_active)
+    }
+
+    #[test]
+    fn a_tap_on_bare_page_deselects_the_bubble() {
+        let mut view = tapped_view(pos2(400.0, 500.0));
+        assert!(tap_deselects(&mut view, false));
+        assert_eq!(view.bubble_runtime.selected_bubble, None);
+    }
+
+    #[test]
+    fn a_tap_on_bare_page_takes_the_mouse_clicks_rule() {
+        // The same point through the mouse page click's rule gives the same answer.
+        let mut by_tap = tapped_view(pos2(400.0, 500.0));
+        let mut by_click = tapped_view(pos2(400.0, 500.0));
+        assert_eq!(tap_deselects(&mut by_tap, false), by_click.deselect_bubble_at_page_point(tap_page_frame(), pos2(400.0, 500.0)));
+        assert_eq!(by_tap.bubble_runtime.selected_bubble, by_click.bubble_runtime.selected_bubble);
+    }
+
+    #[test]
+    fn a_tap_keeps_the_selection_where_the_mouse_click_would_not_deselect() {
+        // Outside the page row.
+        let mut view = tapped_view(pos2(400.0, 20.0));
+        assert!(!tap_deselects(&mut view, false));
+        assert_eq!(view.bubble_runtime.selected_bubble, Some(7));
+        // During a zoom drag.
+        let mut view = tapped_view(pos2(400.0, 500.0));
+        assert!(!tap_deselects(&mut view, true));
+        assert_eq!(view.bubble_runtime.selected_bubble, Some(7));
+        // While a bubble waits for its one-shot placement (the click would place it; a tap never does).
+        let mut view = tapped_view(pos2(400.0, 500.0));
+        view.bubble_runtime.move_active_bid = Some(7);
+        assert!(!tap_deselects(&mut view, false));
+        assert_eq!(view.bubble_runtime.selected_bubble, Some(7));
+        assert_eq!(view.bubble_runtime.move_active_bid, Some(7), "a tap never ends the placement");
+        // Inside a click-sensing bubble widget on the page (the selected bubble's region rect).
+        let mut view = tapped_view(pos2(400.0, 500.0));
+        view.note_bubble_page_widget_rect(Rect::from_min_size(pos2(350.0, 450.0), vec2(100.0, 100.0)));
+        assert!(!tap_deselects(&mut view, false));
+        assert_eq!(view.bubble_runtime.selected_bubble, Some(7));
+        // Outside a draw (no input frame): the mouse click resolves no gesture either.
+        let mut view = tapped_view(pos2(400.0, 500.0));
+        view.input_frame = None;
+        assert!(!tap_deselects(&mut view, false));
+        assert_eq!(view.bubble_runtime.selected_bubble, Some(7));
+    }
+
+    #[test]
+    fn no_tap_changes_nothing() {
+        let mut view = tapped_view(pos2(400.0, 500.0));
+        view.scene.touch_tap_at = None;
+        assert!(!tap_deselects(&mut view, false));
+        assert_eq!(view.bubble_runtime.selected_bubble, Some(7));
     }
 
     #[test]

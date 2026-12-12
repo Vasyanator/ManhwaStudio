@@ -232,7 +232,10 @@ Declared in `lib.rs`; every method has a no-op / `false` / empty default. The ON
   hint, the Hangul window and the scrollbars. Sole wheel exception: the capture-area wheel replay
   (`scene.rs` header). Full contract: `input.rs` header.
 - The finger decision is `ms_input::touch`'s; the canvas publishes its surface, applies navigation
-  and hands taps / long-presses / drag regions to the tab. Contract: `touch.rs` header.
+  and hands taps / long-presses / drag regions to the tab. Its one own tap action is the bare-page
+  bubble deselect, which shares the mouse page click's rule
+  (`scene.rs::deselect_bubble_at_page_point`) and runs only where that click would have reached a
+  page row; `CanvasHooks::on_page_click` is never asked for a tap. Contract: `touch.rs` header.
 - Bubble text fields (aside and on-top, every field that opens the bubble menu): a finger long
   press on an UNFOCUSED field opens the bubble menu (`touch_select_when_unfocused(false)`), on a
   FOCUSED one it is the egui fork's Android text selection. Contract: `input.rs` header.

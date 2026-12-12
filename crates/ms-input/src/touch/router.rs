@@ -17,6 +17,8 @@ Main responsibilities:
   drag regions drags (`TouchOutput::region_drag`) instead of panning;
 - lock a one-finger pan to one axis (or none) and run the kinetic fling after its lift;
 - report a tap (a short, still, lone touch) to its owner;
+- restore the generic egui effects of the click it strips: a claim closes open popups, and a
+  tap (or a claim, per `InputOptions::surrender_focus_on`) surrenders keyboard focus;
 - hand the result to `mod.rs` for take-once delivery.
 
 Key structures:
@@ -27,7 +29,7 @@ Key structures:
 
 Key functions:
 - `TouchRouter::route` (egui adapter: viewport check, pending on/off request, freeze,
-  thresholds, dismiss, store deliveries);
+  thresholds, dismiss, focus surrender, store deliveries);
 - `TouchRouter::set_enabled` (live on/off request, applied at a safe frame start);
 - `TouchRouter::route_events` (pure core over an event list, unit-tested).
 
@@ -58,8 +60,8 @@ kinetic law (`egui-0.36.2/src/containers/scroll_area.rs:829,859-877`), emitted a
 use std::collections::BTreeMap;
 
 use egui::{
-    Context, Event, Id, LayerId, Order, PointerButton, Popup, Pos2, RawInput, TouchDeviceId,
-    TouchId, TouchPhase, Vec2, ViewportId, util::History,
+    Context, Event, Id, LayerId, Order, PointerButton, Popup, Pos2, RawInput, SurrenderFocusOn,
+    TouchDeviceId, TouchId, TouchPhase, Vec2, ViewportId, util::History,
 };
 use ms_log::trace::cat;
 
@@ -68,6 +70,27 @@ use super::{
     TouchOutput, TouchSelection, TouchSelectionEnd, TouchSurface, freeze_publications,
     polygon_contains, set_router_live, store_deliveries,
 };
+
+/// Does for a claimed touch what egui's own `SurrenderFocusOn` rule (`Context::create_widget`)
+/// would have done with the click or press the router stripped: the focused widget loses
+/// keyboard focus when any of `points` lies outside its last-pass interact rect (egui's
+/// "not hovered"), or when it was not laid out last pass. No-op without points or focus.
+///
+/// Runs between passes, so a widget that loses focus here still sees `lost_focus()` in the
+/// next pass (egui compares against the focus of the two previous passes).
+fn surrender_focus_at(ctx: &Context, points: &[Pos2]) {
+    if points.is_empty() {
+        return;
+    }
+    let Some(focused) = ctx.memory(egui::Memory::focused) else {
+        return;
+    };
+    let widget_rect = ctx.read_response(focused).map(|response| response.interact_rect);
+    if points.iter().any(|point| !widget_rect.is_some_and(|rect| rect.contains(*point))) {
+        ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        ms_log::trace_log!(cat::INPUT, "touch_nav surrender focus id={focused:?}: canvas touch stands in for a click outside");
+    }
+}
 
 /// Identity of one touch: egui's device hash plus the platform's touch id.
 type TouchKey = (TouchDeviceId, TouchId);
@@ -137,12 +160,30 @@ pub(super) struct OwnerResult {
 pub(super) struct RouteResult {
     /// One entry per owner that has an output or a pending deadline this frame.
     pub(super) owners: Vec<OwnerResult>,
-    /// A touch was claimed this frame: close any open popup (a finger on the canvas does what
-    /// a mouse click outside a menu does, without the click).
-    pub(super) dismiss_popups: bool,
+    /// Start positions of the touches claimed this frame, in event order.
+    pub(super) claim_starts: Vec<Pos2>,
 }
 
 impl RouteResult {
+    /// A touch was claimed this frame: close any open popup (a finger on the canvas does what
+    /// a mouse click outside a menu does, without the click).
+    pub(super) fn dismiss_popups(&self) -> bool {
+        !self.claim_starts.is_empty()
+    }
+
+    /// Points at which this frame's claimed touches stand in for the pointer event that makes
+    /// egui surrender keyboard focus under `mode` (`InputOptions::surrender_focus_on`): every
+    /// tap for `Clicks` (the stripped click), every claim start for `Presses` (the stripped
+    /// press), none for `Never`. Pans, flings, long-presses and selections yield no point, as a
+    /// mouse drag yields no click.
+    pub(super) fn focus_surrender_points(&self, mode: SurrenderFocusOn) -> Vec<Pos2> {
+        match mode {
+            SurrenderFocusOn::Clicks => self.owners.iter().filter_map(|owner| owner.output.tap_at).collect(),
+            SurrenderFocusOn::Presses => self.claim_starts.clone(),
+            SurrenderFocusOn::Never => Vec::new(),
+        }
+    }
+
     /// Earliest pending long-press deadline over all owners.
     #[cfg(test)]
     pub(super) fn next_deadline(&self) -> Option<f64> {
@@ -300,7 +341,7 @@ struct OwnerFrame {
 #[derive(Debug, Default)]
 struct FrameAcc {
     owners: Vec<(Id, OwnerFrame)>,
-    dismiss_popups: bool,
+    claim_starts: Vec<Pos2>,
 }
 
 impl FrameAcc {
@@ -399,7 +440,8 @@ impl TouchRouter {
     ///
     /// Acts only on the ROOT viewport (the hook also runs for child viewports, whose input
     /// carries no canvas). Applies a pending on/off request ([`Self::set_enabled`]), freezes last frame's publications, marks publishing live (enabled
-    /// router) or off (disabled), strips claimed touches' emulated mouse events from `raw.events`, closes open popups when a touch is claimed
+    /// router) or off (disabled), strips claimed touches' emulated mouse events from `raw.events`, closes open popups when a touch is claimed,
+    /// surrenders keyboard focus where the stripped click / press would have (`surrender_focus_at`)
     /// and stores this frame's per-owner outputs for [`super::take_touch_output`].
     ///
     /// Hook-time `Context` reads (`layer_id_at`, popup memory) use egui memory of
@@ -429,10 +471,12 @@ impl TouchRouter {
         };
         let layer_at = |pos: Pos2| ctx.layer_id_at(pos);
         let result = self.route_events(&mut raw.events, now, cfg, &surfaces, &capture, &layer_at);
-        if result.dismiss_popups && Popup::is_any_open(ctx) {
+        if result.dismiss_popups() && Popup::is_any_open(ctx) {
             Popup::close_all(ctx);
             ms_log::trace_log!(cat::INPUT, "touch_nav dismiss popups: canvas touch claimed");
         }
+        let surrender_on = ctx.options(|options| options.input_options.surrender_focus_on);
+        surrender_focus_at(ctx, &result.focus_surrender_points(surrender_on));
         let deliveries = result
             .owners
             .into_iter()
@@ -543,7 +587,7 @@ impl TouchRouter {
                 other => events.push(other),
             }
         }
-        self.finish_frame(now, cfg, &acc)
+        self.finish_frame(now, cfg, acc)
     }
 
     /// Claims the touch when it starts on a published surface; returns whether it did.
@@ -609,7 +653,7 @@ impl TouchRouter {
                 samples: History::new(2..1000, FLING_HISTORY_S),
             },
         );
-        acc.dismiss_popups = true;
+        acc.claim_starts.push(pos);
         ms_log::trace_log!(cat::INPUT, "touch_nav claim owner={owner:?} pos={pos:?} pending={pending} region={region}");
         true
     }
@@ -818,7 +862,7 @@ impl TouchRouter {
     }
 
     /// Arms due long-presses, builds per-owner outputs and rolls navigation positions over.
-    fn finish_frame(&mut self, now: f64, cfg: RouterConfig, acc: &FrameAcc) -> RouteResult {
+    fn finish_frame(&mut self, now: f64, cfg: RouterConfig, acc: FrameAcc) -> RouteResult {
         self.recent_ends.retain(|(_, time)| now - time <= PROMOTION_GRACE_S);
         let palm = !self.passthrough_down.is_empty();
         for claim in self.claims.values_mut().filter(|claim| claim.phase == Phase::Pending) {
@@ -849,7 +893,7 @@ impl TouchRouter {
                 owners.push(owner);
             }
         }
-        let mut result = RouteResult { owners: Vec::new(), dismiss_popups: acc.dismiss_popups };
+        let mut result = RouteResult { owners: Vec::new(), claim_starts: acc.claim_starts };
         for owner in owners {
             let frame = acc.owners.iter().find(|(id, _)| *id == owner).map(|(_, frame)| *frame).unwrap_or_default();
             let mine = || self.claims.values().filter(move |claim| claim.owner == owner);

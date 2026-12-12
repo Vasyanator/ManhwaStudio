@@ -12,6 +12,7 @@ Main responsibilities:
 - headless `Context::run_ui` tests of the egui adapter (`TouchRouter::route`), of the
   background-layer fact `Context::layer_id_at` reports over bare canvas, and of
   `context_menu_popup` against egui's own `Popup::context_menu`;
+- headless tests of the keyboard-focus surrender a claimed tap (or press) stands in for;
 - the non-consuming `peek_selection` read.
 
 Notes:
@@ -21,7 +22,7 @@ event first, then the emulated mouse events of the touch that owns the emulated 
 
 use egui::{
     Context, Event, Id, LayerId, Modifiers, Order, PointerButton, Popup, Pos2, RawInput, Rect,
-    Sense, TouchDeviceId, TouchId, TouchPhase, Ui, ViewportId, pos2, vec2,
+    Sense, SurrenderFocusOn, TouchDeviceId, TouchId, TouchPhase, Ui, ViewportId, pos2, vec2,
 };
 
 use super::router::{
@@ -147,7 +148,7 @@ fn claimed_touch_strips_its_start_move_and_end_emulation() {
     let (out, result) = bench.step(concat(vec![owning_start(1, start), owning_move(1, moved), owning_end(1, end, moved)]), 0.0);
     assert!(only_touch_events(&out), "only the Touch events may remain: {out:?}");
     assert_eq!(out.len(), 3);
-    assert!(result.dismiss_popups, "a claim start must request popup dismissal");
+    assert!(result.dismiss_popups(), "a claim start must request popup dismissal");
 }
 
 #[test]
@@ -174,7 +175,7 @@ fn unclaimed_touches_keep_their_emulation() {
         let input = concat(vec![owning_start(1, point), owning_move(1, point + vec2(30.0, 0.0)), owning_end(1, point + vec2(30.0, 0.0), point + vec2(30.0, 0.0))]);
         let (out, result) = bench.step(input.clone(), 0.0);
         assert_eq!(out, input, "{name}: events must pass untouched");
-        assert!(!result.dismiss_popups, "{name}: no claim, no dismissal");
+        assert!(!result.dismiss_popups(), "{name}: no claim, no dismissal");
         assert_eq!(result.output(owner()), TouchOutput::default(), "{name}");
     }
 }
@@ -504,7 +505,7 @@ fn second_finger_after_arming_cancels_and_dismisses() {
     let (_, _) = bench.step(owning_start(1, start), 0.0);
     let (_, _) = bench.step(Vec::new(), LONG_PRESS_ARM_S);
     let (_, result) = bench.step(bare(2, TouchPhase::Start, pos2(200.0, 200.0)), LONG_PRESS_ARM_S + 0.1);
-    assert!(result.dismiss_popups, "the second finger's claim closes an open menu");
+    assert!(result.dismiss_popups(), "the second finger's claim closes an open menu");
     assert_eq!(result.output(owner()).long_press_armed_at, None);
     // The spent finger never navigates, the second finger pans alone.
     let output = bench.output(concat(vec![owning_move(1, pos2(160.0, 100.0)), bare(2, TouchPhase::Move, pos2(210.0, 200.0))]), LONG_PRESS_ARM_S + 0.2);
@@ -1547,4 +1548,158 @@ fn peek_selection_does_not_take_the_output() {
     assert_eq!(peek_selection(&ctx, Id::new("touch_nav.test.other")), None);
     assert_eq!(take_touch_output(&ctx, owner()), output, "the owner still takes the whole output");
     assert_eq!(peek_selection(&ctx, owner()), None, "nothing is left after the take");
+}
+
+// ---------------------------------------------------------------------------------------
+// Keyboard focus: a claimed tap stands in for the click it strips
+// ---------------------------------------------------------------------------------------
+
+/// A text field in the root background layer, outside the canvas surface.
+const FIELD_OUTSIDE: Rect = Rect::from_min_max(Pos2::new(450.0, 420.0), Pos2::new(650.0, 450.0));
+/// A text field drawn over the canvas without being a hole (claimed like bare canvas).
+const FIELD_ON_CANVAS: Rect = Rect::from_min_max(Pos2::new(50.0, 340.0), Pos2::new(250.0, 370.0));
+/// A spot of bare canvas, outside every field and the hole.
+const BARE_CANVAS: Pos2 = Pos2::new(120.0, 140.0);
+
+fn field_id() -> Id {
+    Id::new("touch_nav.test.field")
+}
+
+/// What one focus frame observed of the field.
+#[derive(Clone, Copy, Debug, Default)]
+struct FieldFrame {
+    has_focus: bool,
+    lost_focus: bool,
+}
+
+/// Routes one frame (router enabled), then runs a canvas that publishes its surface plus a
+/// single-line text field at `field`, focusing it when `request_focus` is set.
+fn run_field_frame(ctx: &Context, router: &mut TouchRouter, events: Vec<Event>, time: f64, field: Rect, request_focus: bool) -> (Vec<Event>, FieldFrame) {
+    let mut raw = RawInput { screen_rect: Some(SCREEN), time: Some(time), events, ..RawInput::default() };
+    router.route(ctx, &mut raw);
+    let passed_events = raw.events.clone();
+    let mut frame = FieldFrame::default();
+    ctx.run_ui(raw, |ui: &mut Ui| {
+        let _canvas = ui.allocate_rect(canvas_rect(), Sense::click());
+        publish_surface(ui.ctx(), surface(true));
+        let _taken = take_touch_output(ui.ctx(), owner());
+        let mut text = String::from("bubble");
+        let response = ui.put(field, egui::TextEdit::singleline(&mut text).id(field_id()));
+        if request_focus {
+            response.request_focus();
+        }
+        frame.has_focus = response.has_focus();
+        frame.lost_focus = response.lost_focus();
+    })
+    .drop_without_applying_deltas();
+    (passed_events, frame)
+}
+
+/// A context whose field holds keyboard focus after two settling frames; returns the router.
+fn focused_field(ctx: &Context, field: Rect) -> TouchRouter {
+    let mut router = TouchRouter::new(true);
+    let _first = run_field_frame(ctx, &mut router, Vec::new(), 0.0, field, true);
+    let (_, settled) = run_field_frame(ctx, &mut router, Vec::new(), 0.02, field, false);
+    assert!(settled.has_focus, "the field holds focus before the touch");
+    router
+}
+
+fn focused(ctx: &Context) -> Option<Id> {
+    ctx.memory(egui::Memory::focused)
+}
+
+#[test]
+fn claimed_tap_surrenders_focus_like_the_click_it_strips() {
+    let ctx = Context::default();
+    let mut router = focused_field(&ctx, FIELD_OUTSIDE);
+    let (_, down) = run_field_frame(&ctx, &mut router, owning_start(1, BARE_CANVAS), 0.1, FIELD_OUTSIDE, false);
+    assert!(down.has_focus, "Clicks: the press alone keeps focus");
+    let (passed_events, lifted) = run_field_frame(&ctx, &mut router, owning_end(1, BARE_CANVAS, BARE_CANVAS), 0.15, FIELD_OUTSIDE, false);
+    assert!(only_touch_events(&passed_events), "the tap stays claimed: egui sees no click");
+    assert!(!lifted.has_focus, "the tap surrenders focus");
+    assert!(lifted.lost_focus, "the field still sees lost_focus() (its commit path runs)");
+    assert_eq!(focused(&ctx), None);
+}
+
+#[test]
+fn claimed_pan_and_long_press_keep_focus() {
+    let ctx = Context::default();
+    let mut router = focused_field(&ctx, FIELD_OUTSIDE);
+    let far = BARE_CANVAS + vec2(0.0, 60.0);
+    let _down = run_field_frame(&ctx, &mut router, owning_start(1, BARE_CANVAS), 0.1, FIELD_OUTSIDE, false);
+    let _moved = run_field_frame(&ctx, &mut router, owning_move(1, far), 0.15, FIELD_OUTSIDE, false);
+    let (_, lifted) = run_field_frame(&ctx, &mut router, owning_end(1, far, far), 0.2, FIELD_OUTSIDE, false);
+    assert!(lifted.has_focus, "a pan keeps focus, as a mouse drag does");
+
+    let _down = run_field_frame(&ctx, &mut router, owning_start(2, BARE_CANVAS), 1.0, FIELD_OUTSIDE, false);
+    let _armed = run_field_frame(&ctx, &mut router, Vec::new(), 1.0 + LONG_PRESS_ARM_S, FIELD_OUTSIDE, false);
+    let (_, lifted) = run_field_frame(&ctx, &mut router, owning_end(2, BARE_CANVAS, BARE_CANVAS), 1.1 + LONG_PRESS_ARM_S, FIELD_OUTSIDE, false);
+    assert!(lifted.has_focus, "a long-press keeps focus");
+}
+
+#[test]
+fn surrender_focus_on_never_keeps_focus_and_presses_surrenders_on_the_claim() {
+    let ctx = Context::default();
+    ctx.options_mut(|options| options.input_options.surrender_focus_on = SurrenderFocusOn::Never);
+    let mut router = focused_field(&ctx, FIELD_OUTSIDE);
+    let _down = run_field_frame(&ctx, &mut router, owning_start(1, BARE_CANVAS), 0.1, FIELD_OUTSIDE, false);
+    let (_, lifted) = run_field_frame(&ctx, &mut router, owning_end(1, BARE_CANVAS, BARE_CANVAS), 0.15, FIELD_OUTSIDE, false);
+    assert!(lifted.has_focus, "Never: a tap keeps focus");
+
+    let ctx = Context::default();
+    ctx.options_mut(|options| options.input_options.surrender_focus_on = SurrenderFocusOn::Presses);
+    let mut router = focused_field(&ctx, FIELD_OUTSIDE);
+    let (_, down) = run_field_frame(&ctx, &mut router, owning_start(1, BARE_CANVAS), 0.1, FIELD_OUTSIDE, false);
+    assert!(!down.has_focus, "Presses: the claim start surrenders focus");
+    assert!(down.lost_focus);
+}
+
+#[test]
+fn claimed_tap_on_the_focused_field_itself_keeps_focus() {
+    // A field over the canvas that is not a hole is claimed like bare canvas; egui's rule
+    // spares the hovered widget, and so does the router.
+    let ctx = Context::default();
+    let mut router = focused_field(&ctx, FIELD_ON_CANVAS);
+    let on_field = FIELD_ON_CANVAS.center();
+    let _down = run_field_frame(&ctx, &mut router, owning_start(1, on_field), 0.1, FIELD_ON_CANVAS, false);
+    let (passed_events, lifted) = run_field_frame(&ctx, &mut router, owning_end(1, on_field, on_field), 0.15, FIELD_ON_CANVAS, false);
+    assert!(only_touch_events(&passed_events), "the touch was claimed");
+    assert!(lifted.has_focus, "a tap on the focused field keeps its focus");
+}
+
+#[test]
+fn unclaimed_tap_in_a_hole_leaves_focus_to_egui() {
+    let ctx = Context::default();
+    let mut router = focused_field(&ctx, FIELD_OUTSIDE);
+    let in_hole = hole_rect().center();
+    let (passed_events, _) = run_field_frame(&ctx, &mut router, owning_start(1, in_hole), 0.1, FIELD_OUTSIDE, false);
+    assert!(!only_touch_events(&passed_events), "a hole is never claimed: the emulated press passes");
+    let mut raw = RawInput { screen_rect: Some(SCREEN), time: Some(0.15), events: owning_end(1, in_hole, in_hole), ..RawInput::default() };
+    router.route(&ctx, &mut raw);
+    assert!(!only_touch_events(&raw.events), "the emulated release passes");
+    assert_eq!(focused(&ctx), Some(field_id()), "the router does not surrender for an unclaimed touch");
+    // egui's own click rule then surrenders it inside the pass.
+    let mut frame = FieldFrame::default();
+    ctx.run_ui(raw, |ui: &mut Ui| {
+        let _canvas = ui.allocate_rect(canvas_rect(), Sense::click());
+        publish_surface(ui.ctx(), surface(true));
+        let mut text = String::from("bubble");
+        let response = ui.put(FIELD_OUTSIDE, egui::TextEdit::singleline(&mut text).id(field_id()));
+        frame.has_focus = response.has_focus();
+    })
+    .drop_without_applying_deltas();
+    assert!(!frame.has_focus, "egui's click elsewhere surrenders focus");
+}
+
+#[test]
+fn focus_surrender_points_follow_the_mode() {
+    let mut bench = Bench::new();
+    let _start = bench.step(owning_start(1, BARE_CANVAS), 0.0);
+    let (_, tapped) = bench.step(owning_end(1, BARE_CANVAS, BARE_CANVAS), 0.05);
+    assert_eq!(tapped.focus_surrender_points(SurrenderFocusOn::Clicks), vec![BARE_CANVAS]);
+    assert!(tapped.focus_surrender_points(SurrenderFocusOn::Presses).is_empty(), "no claim starts in the lift frame");
+    assert!(tapped.focus_surrender_points(SurrenderFocusOn::Never).is_empty(), "Never: no point");
+    let (_, pressed) = bench.step(owning_start(2, BARE_CANVAS), 1.0);
+    assert_eq!(pressed.focus_surrender_points(SurrenderFocusOn::Presses), vec![BARE_CANVAS]);
+    assert!(pressed.focus_surrender_points(SurrenderFocusOn::Clicks).is_empty(), "a press is not a click");
 }

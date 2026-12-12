@@ -29,6 +29,8 @@ Key functions:
 - CanvasView::handle_canvas_page_interactions() / canvas_context_menu_target_at() (page menu:
   the `canvas.page.menu` gesture and a finger long-press share the target code and
   `context_menu_popup`; `canvas.page.click` goes to `CanvasHooks::on_page_click` first)
+- CanvasView::deselect_bubble_at_page_point() (the one bare-page deselect rule of a mouse page
+  click and a finger tap, `touch.rs::touch_tap_deselects_bubble`)
 - CanvasView::bubble_widgets_locked() (zoom drag or `view.pan`: bubble widgets sense hover only)
 - forward_wheel_hidden_by_capture_layer() (wheel scroll egui drops while the capture `Area`
   covers the scene `ScrollArea`; replays egui's wheel branch on its stored state)
@@ -335,6 +337,12 @@ pub(super) struct CanvasSceneState {
     /// radius. Holes of the touch surface, so a finger drags a handle; the large image-bubble
     /// rects and text areas stay pannable. Cleared at the start of every `draw`.
     pub(super) handle_hit_rects: Vec<Rect>,
+    /// Screen rects of the click-sensing bubble widgets drawn ON the page this frame (the selected
+    /// aside bubble's region rect, an image bubble's red rect and text-area rects), collected while
+    /// they sense clicks (`bubble_widgets_locked` off). Not touch holes (a finger there pans), but
+    /// a finger tap inside one keeps the bubble selected, as the mouse click it stands for would
+    /// land on that widget instead of the page row. Cleared at the start of every `draw`.
+    pub(super) bubble_page_widget_rects: Vec<Rect>,
     /// Drag regions of this frame's touch surface (`TouchSurface::drag_regions`), closed
     /// outlines in screen points. One-frame: tabs add them every frame (`CanvasView::add_touch_drag_region`) and `publish_touch_surface` drains them.
     pub(super) touch_drag_regions: Vec<Vec<Pos2>>,
@@ -348,7 +356,8 @@ pub(super) struct CanvasSceneState {
     /// long_press_armed_at`), drawn as feedback. Set by `apply_input_frame`.
     pub(super) touch_long_press_armed_at: Option<Pos2>,
     /// Finger tap point of this frame (`TouchOutput::tap_at`), read by tabs through
-    /// `CanvasView::touch_tap` for dismiss/commit decisions only. Set by `apply_input_frame`.
+    /// `CanvasView::touch_tap` for dismiss/commit decisions, and by the page pass for the bare-page
+    /// bubble deselect (`CanvasView::touch_tap_deselects_bubble`). Set by `apply_input_frame`.
     pub(super) touch_tap_at: Option<Pos2>,
     /// Screen rect of the collapsible bottom-center keyboard-shortcut hint drawn this frame, or
     /// `None` when the owning tab supplied no hint. A hole of the view surface (no canvas zoom /
@@ -436,6 +445,7 @@ impl Default for CanvasSceneState {
             on_top_hit_rects: HashMap::new(),
             aside_card_hit_rects: Vec::new(),
             handle_hit_rects: Vec::new(),
+            bubble_page_widget_rects: Vec::new(),
             touch_drag_regions: Vec::new(),
             touch_region_drag: None,
             touch_long_press_at: None,
@@ -1860,19 +1870,43 @@ impl CanvasView {
                     );
                     self.bubble_runtime.move_active_bid = None;
                 } else {
-                    let clicked_on_bubble =
-                        bubble_on_top_ui::on_top_hit_test(
-                            self,
-                            page_frame.page_idx,
-                            page_frame.image_rect,
-                            mouse_pos,
-                        ) || bubble_aside_ui::aside_hit_test(self, page_frame.page_idx, mouse_pos);
-                    if !clicked_on_bubble {
-                        self.bubble_runtime.selected_bubble = None;
-                    }
+                    self.deselect_bubble_at_page_point(page_frame, mouse_pos);
                 }
             }
         }
+        // A finger tap stands for a primary click the touch router stripped: on bare page it runs
+        // the same deselect, never the hook, placement or menu side of the click.
+        if self.touch_tap_deselects_bubble(
+            &response.ctx,
+            page_frame,
+            response.rect,
+            response.layer_id,
+            frame.zoom_drag_active,
+        ) {
+            response.ctx.request_repaint();
+        }
+    }
+
+    /// The ONE "a primary press on the page deselects" rule, shared by the mouse page click
+    /// (`canvas.page.click`, after `CanvasHooks::on_page_click` declined it and outside move mode)
+    /// and the finger tap (`touch_tap_deselects_bubble`): `pos` (screen points) on page
+    /// `page_frame` clears the bubble selection unless it lies on an on-top bubble or an aside
+    /// card. Returns whether a selection was cleared.
+    pub(super) fn deselect_bubble_at_page_point(
+        &mut self,
+        page_frame: CanvasScenePageFrame,
+        pos: Pos2,
+    ) -> bool {
+        let on_bubble = bubble_on_top_ui::on_top_hit_test(
+            self,
+            page_frame.page_idx,
+            page_frame.image_rect,
+            pos,
+        ) || bubble_aside_ui::aside_hit_test(self, page_frame.page_idx, pos);
+        if on_bubble {
+            return false;
+        }
+        self.bubble_runtime.selected_bubble.take().is_some()
     }
 
     pub(super) fn draw_canvas_viewport_ui(

@@ -13,6 +13,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Old watermark tool removed** — the previous «Удаление водяных знаков» tool, its mark library and the «Водяной знак» source of «Сгенерировать маску» are gone; marks saved in the old library are not carried over to the new templates. Already downloaded watermark models stay listed in Settings › Models, where they can be deleted.
 
 ### Fixes
+- **Tapping empty space ends text editing on touch screens** — on Android a tap on empty canvas or on the page image now takes focus from the text field being edited (the keyboard hides and the text is kept) and deselects the selected bubble, as a mouse click does.
 - **Text selection by long press on Android** — in any text field a long press with a finger selects a word (keep holding and drag to extend it), then two handles adjust the selection and a bar offers Cut, Copy, Paste and Select all; a finger drag across a field scrolls instead of selecting, and mouse or stylus selection is unchanged. On a bubble text field that is not being edited, a long press still opens the bubble menu.
 - **No more black screen after returning to the app on Android** — switching away (Home) and back with separate windows enabled no longer leaves the window black.
 - **Clipboard on Android** — copying text from the app now puts it on the Android clipboard, pasting (Ctrl+V on a hardware keyboard, the canvas context menu) takes text copied in other apps, and pasting an image from the clipboard works.
@@ -35,6 +36,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Старый инструмент водяных знаков удалён** — прежний инструмент «Удаление водяных знаков», его библиотека знаков и источник «Водяной знак» в «Сгенерировать маску» убраны; знаки из старой библиотеки в новые шаблоны не переносятся. Уже скачанные модели водяных знаков остаются в Настройки › Модели, где их можно удалить.
 
 ### Исправления
+- **Касание пустого места завершает редактирование текста на сенсорных экранах** — на Android касание пустого места холста или картинки страницы теперь снимает фокус с редактируемого текстового поля (клавиатура скрывается, текст сохраняется) и выделение с бабла, как щелчок мышью.
 - **Выделение текста долгим нажатием на Android** — в любом текстовом поле долгое нажатие пальцем выделяет слово (не отпуская палец, выделение можно растянуть), затем две ручки подстраивают выделение, а панель предлагает «Вырезать», «Копировать», «Вставить» и «Выделить всё»; движение пальцем по полю прокручивает его, а не выделяет, выделение мышью и стилусом не изменилось. На неактивном текстовом поле бабла долгое нажатие по-прежнему открывает меню бабла.
 - **Больше нет чёрного экрана после возврата в приложение на Android** — при включённых отдельных окнах переход на рабочий стол и обратно больше не оставляет окно чёрным.
 - **Буфер обмена на Android** — скопированный в программе текст теперь попадает в буфер обмена Android, вставка (Ctrl+V на физической клавиатуре, контекстное меню холста) берёт текст, скопированный в других приложениях, и работает вставка картинки из буфера.

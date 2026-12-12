@@ -35,14 +35,20 @@ deliveries through `peek_selection`, to match touch binding alternatives (`Butto
   the canvas published, e.g. the buttons and handles of a capture overlay), with the top layer
   the background layer (or `None`) or one of that owner's capture layers. A bare
   `ctx.layer_painter` on a higher order is not an `Area` and never blocks a claim
-  (`Context::layer_id_at` skips layers without area state). A claim lasts until End/Cancel; a claim start closes any open popup.
+  (`Context::layer_id_at` skips layers without area state). A claim lasts until End/Cancel; a claim start closes any open popup
+  (and surrenders keyboard focus under `SurrenderFocusOn::Presses`, see Tap).
 - **Pending** (sole claimed touch of its owner, no mouse/pen button held): no navigation while
   within `InputOptions::max_click_dist` of the start. Moving beyond it starts a pan (below).
   After `LONG_PRESS_ARM_S` it **arms** (`long_press_armed_at` = start, every frame while held).
 - **Tap**: a Pending touch lifted (not cancelled) within the click distance, before the arm
   time, with no button held and without having stopped a fling → `tap_at` = start, lift frame
-  only. Consumers use it for dismiss/commit decisions a mouse click outside would make and for
-  selecting their own layers (Typing text layers); never to place or paint.
+  only. The router itself surrenders keyboard focus for it, as egui does for the click it strips
+  (`InputOptions::surrender_focus_on`: `Clicks` on the tap, `Presses` on the claim, `Never` not
+  at all; the focused widget is spared when the point lies in its last-pass interact rect), so a
+  focused field unfocuses and still sees `lost_focus()`. Pans, flings, long-presses and
+  selections keep focus, as a mouse drag does. Consumers use the tap for the remaining
+  dismiss/commit decisions a mouse click outside would make and for selecting their own layers
+  (Typing text layers); never to place or paint.
 - **Axis lock** (lone finger): the pan does not move the page until the finger is
   `AXIS_LOCK_DECIDE_PT` (10 pt) from its anchor (the press point; under a held pen/mouse button
   the anchor follows the finger, so the gesture restarts where the palm lifted). Then
@@ -140,7 +146,8 @@ deliveries through `peek_selection`, to match touch binding alternatives (`Butto
   changed in that frame yields a region drag the owner refuses.
 
 ## Editing map
-- Claim / strip / state machine / navigation math / axis lock / fling / tap → `router.rs`.
+- Claim / strip / state machine / navigation math / axis lock / fling / tap / popup dismissal and
+  focus surrender (`surrender_focus_at`) → `router.rs`.
 - New output field or publication → `mod.rs` (`TouchOutput`, `TouchSurface`) + `router.rs`
   `finish_frame`.
 - Context-menu open path → `menu.rs`.

@@ -2127,6 +2127,7 @@ fn draw_aside_slots(
                         Stroke::new(3.0, ms_theme::canvas::SELECTION),
                         egui::StrokeKind::Inside,
                     );
+                    canvas.note_bubble_page_widget_rect(rect);
                     let rect_drag_response = ui.interact(
                         rect,
                         Id::new(("aside_rect_drag", bid)),
@@ -2818,6 +2819,7 @@ fn draw_image_bubble_page_overlay(
             Stroke::new(3.0, Color32::from_rgb(220, 60, 60)),
             egui::StrokeKind::Inside,
         );
+        canvas.note_bubble_page_widget_rect(red);
         let red_resp = ui.interact(red, Id::new(("aside_img_red", bid)), sense);
         // Move the red rect only when not over a resize handle, a sub-area, or any anchor point.
         let on_red_handle = red_resp.interact_pointer_pos().is_some_and(|pos| {
@@ -2882,6 +2884,7 @@ fn draw_image_bubble_page_overlay(
                 Stroke::new(2.0, color),
                 egui::StrokeKind::Inside,
             );
+            canvas.note_bubble_page_widget_rect(area_rect);
             let area_resp = ui.interact(area_rect, Id::new(("aside_img_area", bid, idx)), sense);
             let on_handle = area_resp.interact_pointer_pos().is_some_and(|pos| {
                 image_area_handle_points(area_rect).iter().any(|point| {
