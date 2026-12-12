@@ -73,7 +73,11 @@ How `lib.rs` applies the frame (`apply_input_frame`, before the scene pass):
   The wheel it hides is replayed by `scene::forward_wheel_hidden_by_capture_layer`.
 - Menus open through the one canvas menu path (`ms_input::touch::context_menu_popup`) from the menu
   gestures or egui's long touch on a touch hole; a secondary click the menu binding does not own
-  skips the popup for that frame (`CanvasView::bubble_menu_popup` / `page_menu_clicked`).
+  skips the popup for that frame (`CanvasView::bubble_menu_popup` / `page_menu_clicked`). Bubble
+  text fields opt out of Android touch selection while unfocused
+  (`SpellcheckedTextEdit::touch_select_when_unfocused(false)`), so their long touch opens the
+  bubble menu; on a FOCUSED field the egui fork's selection takes the long press (it fires at
+  0.45 s and clears egui's pending click, so egui's 0.8 s long touch never reaches the menu).
 - Widget-owned, not bindings: the primary press that selects a bubble at once (on-top body, aside
   card, the `OnTopFocusMode::Aside` pre-pass), text editing, the card-drag refusal while a widget has
   keyboard focus, buttons, the ribbon tab widgets, the scrollbars, the bottom-hint arrow and the
@@ -432,6 +436,10 @@ impl CanvasView {
     /// held, the menu rebound elsewhere) skips the popup for this frame, so it neither opens nor
     /// stays open. A binding on another button opens the popup at the pointer. Returns
     /// `(opened_now, popup)`.
+    ///
+    /// No focus gate here: on Android a long press on a FOCUSED text field is consumed by the egui
+    /// fork's touch selection before egui's long touch can fire, and elsewhere a focused field has
+    /// no touch selection, so its long touch must keep opening the menu.
     pub(crate) fn bubble_menu_popup<'r>(&self, response: &'r Response, target: TargetId) -> Option<(bool, egui::Popup<'r>)> {
         let owned = self.gesture_clicked(response, target, BUBBLE_MENU);
         if foreign_secondary_click(response, owned) {

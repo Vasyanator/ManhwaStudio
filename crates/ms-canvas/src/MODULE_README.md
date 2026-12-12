@@ -233,6 +233,9 @@ Declared in `lib.rs`; every method has a no-op / `false` / empty default. The ON
   (`scene.rs` header). Full contract: `input.rs` header.
 - The finger decision is `ms_input::touch`'s; the canvas publishes its surface, applies navigation
   and hands taps / long-presses / drag regions to the tab. Contract: `touch.rs` header.
+- Bubble text fields (aside and on-top, every field that opens the bubble menu): a finger long
+  press on an UNFOCUSED field opens the bubble menu (`touch_select_when_unfocused(false)`), on a
+  FOCUSED one it is the egui fork's Android text selection. Contract: `input.rs` header.
 
 ## Other contracts
 - Never block the GUI thread (decode, disk I/O, long computation, worker waits); never hold a shared

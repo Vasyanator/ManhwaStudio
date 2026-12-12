@@ -1555,7 +1555,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "ecolor"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "bytemuck",
  "emath",
@@ -1565,7 +1565,7 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1599,7 +1599,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "accesskit",
  "ahash",
@@ -1645,7 +1645,7 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1664,7 +1664,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -1684,7 +1684,7 @@ dependencies = [
 [[package]]
 name = "egui_extras"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "ahash",
  "egui",
@@ -1698,7 +1698,7 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1711,7 +1711,7 @@ dependencies = [
 [[package]]
 name = "egui_inspection"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "egui",
  "image 0.25.10",
@@ -1730,7 +1730,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "emath"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "bytemuck",
  "serde",
@@ -1821,7 +1821,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1846,7 +1846,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.36.2"
-source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#342a683e08742b4849e8efa5e7e8e97611c70c3c"
+source = "git+https://github.com/Vasyanator/egui?branch=manhwastudio-android#4fe5504fd912d29a0fb6f7cfcced0bf01e67a265"
 
 [[package]]
 name = "equator"
@@ -3411,6 +3411,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui-shader-layers",
+ "egui-winit",
  "image 0.25.10",
  "jni",
  "log",
@@ -4084,6 +4085,7 @@ name = "ms-platform"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "image 0.25.10",
  "jni",
  "ms-i18n",
  "ms-log",

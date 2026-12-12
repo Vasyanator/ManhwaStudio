@@ -13,6 +13,9 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Old watermark tool removed** — the previous «Удаление водяных знаков» tool, its mark library and the «Водяной знак» source of «Сгенерировать маску» are gone; marks saved in the old library are not carried over to the new templates. Already downloaded watermark models stay listed in Settings › Models, where they can be deleted.
 
 ### Fixes
+- **Text selection by long press on Android** — in any text field a long press with a finger selects a word (keep holding and drag to extend it), then two handles adjust the selection and a bar offers Cut, Copy, Paste and Select all; a finger drag across a field scrolls instead of selecting, and mouse or stylus selection is unchanged. On a bubble text field that is not being edited, a long press still opens the bubble menu.
+- **No more black screen after returning to the app on Android** — switching away (Home) and back with separate windows enabled no longer leaves the window black.
+- **Clipboard on Android** — copying text from the app now puts it on the Android clipboard, pasting (Ctrl+V on a hardware keyboard, the canvas context menu) takes text copied in other apps, and pasting an image from the clipboard works.
 - **Ribbon stitching keeps every page whole** — stitching a ribbon (also when slicing it automatically, by lines, at uneven spots, or in batch processing) no longer loses part of a page or blurs the seam between pages: pages are joined edge to edge without trimming or blending. Slicing by a chapter example joins the pages the same way before cutting.
 
 ---
@@ -32,4 +35,7 @@ Changes not yet released; new entries go under "Unreleased" (and "Не выпу�
 - **Старый инструмент водяных знаков удалён** — прежний инструмент «Удаление водяных знаков», его библиотека знаков и источник «Водяной знак» в «Сгенерировать маску» убраны; знаки из старой библиотеки в новые шаблоны не переносятся. Уже скачанные модели водяных знаков остаются в Настройки › Модели, где их можно удалить.
 
 ### Исправления
+- **Выделение текста долгим нажатием на Android** — в любом текстовом поле долгое нажатие пальцем выделяет слово (не отпуская палец, выделение можно растянуть), затем две ручки подстраивают выделение, а панель предлагает «Вырезать», «Копировать», «Вставить» и «Выделить всё»; движение пальцем по полю прокручивает его, а не выделяет, выделение мышью и стилусом не изменилось. На неактивном текстовом поле бабла долгое нажатие по-прежнему открывает меню бабла.
+- **Больше нет чёрного экрана после возврата в приложение на Android** — при включённых отдельных окнах переход на рабочий стол и обратно больше не оставляет окно чёрным.
+- **Буфер обмена на Android** — скопированный в программе текст теперь попадает в буфер обмена Android, вставка (Ctrl+V на физической клавиатуре, контекстное меню холста) берёт текст, скопированный в других приложениях, и работает вставка картинки из буфера.
 - **Сшивка ленты сохраняет страницы целиком** — при сшивке ленты (в том числе с автоматической нарезкой, по линиям, только в неровных местах и в пакетной обработке) больше не теряется часть страницы и не размывается стык между страницами: страницы стыкуются встык, без обрезки и смешивания. Нарезка по примеру главы перед разрезанием склеивает страницы так же.

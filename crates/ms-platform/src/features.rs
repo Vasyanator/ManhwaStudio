@@ -125,12 +125,14 @@ impl PlatformFeature {
     #[must_use]
     pub const fn is_available(self) -> bool {
         match self {
-            // Desktop has rfd / arboard / keyring; Android gets SAF, JNI ClipboardManager and the
-            // Keystore-backed credential store. Native ONNX: desktop downloads the official
+            // Desktop has rfd / arboard / keyring; Android gets SAF, JNI ClipboardManager (text,
+            // and images through the clip's content URI) and the Keystore-backed credential
+            // store. Native ONNX: desktop downloads the official
             // release dylib, Android loads the onnxruntime library the APK bundles (official
             // `onnxruntime-android` AAR). None of them exist on wasm.
             PlatformFeature::FilePicker
             | PlatformFeature::ClipboardText
+            | PlatformFeature::ClipboardImage
             | PlatformFeature::CredentialStore
             | PlatformFeature::NativeOnnxRuntime
             | PlatformFeature::Telemetry => DESKTOP || ANDROID,
@@ -150,7 +152,6 @@ impl PlatformFeature {
             | PlatformFeature::ExternalArchiveTools
             | PlatformFeature::PersistentDirectoryPicker
             | PlatformFeature::NativeMessageBox
-            | PlatformFeature::ClipboardImage
             | PlatformFeature::ClipboardRichFormats
             | PlatformFeature::ShellOpen
             | PlatformFeature::BrowserExtension => DESKTOP,

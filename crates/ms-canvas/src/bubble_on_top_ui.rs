@@ -239,6 +239,8 @@ pub(super) fn draw_on_top_for_page(
                         let text_resp = with_bubble_text_font(ui, |ui| {
                             SpellcheckedTextEdit::multiline(&mut new_text)
                                 .id(text_edit_id)
+                                // An unfocused long press opens the bubble menu (spellcheck suggestions included).
+                                .touch_select_when_unfocused(false)
                                 .hint_text(if show_original_fallback {
                                     ""
                                 } else {
@@ -390,6 +392,8 @@ pub(super) fn draw_on_top_for_page(
             let orig_resp = with_bubble_text_font(&mut original_ui, |ui| {
                 SpellcheckedTextEdit::multiline(&mut new_original)
                     .id_salt(("on_top_original", bid))
+                    // An unfocused long press opens the bubble menu (spellcheck suggestions included).
+                    .touch_select_when_unfocused(false)
                     .hint_text(t!("canvas.bubble.original_label"))
                     .desired_width(original_field_width)
                     .desired_rows(1)

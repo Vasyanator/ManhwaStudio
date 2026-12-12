@@ -19,7 +19,7 @@ Key functions:
 
 Dependencies:
 - `ms_platform::clipboard` for every system clipboard read (it decides per platform what is
-  readable: everything on desktop, text only on Android, nothing on wasm);
+  readable: everything on desktop, text and image on Android, nothing on wasm);
 - `image` for decoding referenced image files and Linux helper output;
 - `wl-paste`, `xclip`, `xsel` as optional runtime helpers on Linux.
 
@@ -66,8 +66,8 @@ pub struct ClipboardImage {
 ///
 /// Tries the clipboard image, then the alternative representations (file list, an image
 /// path or `file://` URI in the text, then in the HTML), then — on Linux — the command-line
-/// helpers. A platform without a reader for some representation (Android: no image, file
-/// list or HTML; wasm: nothing) answers that step with a typed `Unavailable`, which is logged
+/// helpers. A platform without a reader for some representation (Android: no file list or
+/// HTML; wasm: nothing) answers that step with a typed `Unavailable`, which is logged
 /// and skipped like any other failed alternative.
 ///
 /// # Errors
@@ -146,7 +146,8 @@ fn log_alternative_read_failure(representation: &str, err: &ClipboardError) {
         ClipboardError::Unavailable(unavailable) => {
             runtime_log::log_info(format!("[paste-image] clipboard {representation} reader unavailable: {unavailable:?}"));
         }
-        ClipboardError::Backend { detail } => {
+        // `WriteFailed` cannot come from a read; matched with `Backend` for exhaustiveness.
+        ClipboardError::Backend { detail } | ClipboardError::WriteFailed { detail } => {
             runtime_log::log_warn(format!("[paste-image] clipboard {representation} read failed: {detail}"));
         }
     }

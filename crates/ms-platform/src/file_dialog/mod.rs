@@ -27,8 +27,9 @@ outcome is logged here at info level with the kind and file names only, never fu
 
 mod mime;
 
+// `pub(crate)`: the clipboard image read reuses its `SafBridge` class and `copyToFile` helper.
 #[cfg(target_os = "android")]
-mod android;
+pub(crate) mod android;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod desktop;
 #[cfg(target_arch = "wasm32")]

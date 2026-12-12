@@ -364,8 +364,12 @@ web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlC
 # `tracing` is not used by this package: it is listed only to turn on its `log` feature, so the
 # `tracing` events of the winit fork (and of any other dependency) become `log` records, and
 # therefore logcat lines, while no `tracing` subscriber is installed (none is on Android).
+# `egui-winit` (the same crate eframe uses, so no second copy; defaults off, eframe enables
+# what it needs) is named only for its Android clipboard hook `set_external_clipboard`, which
+# `src/android_entry.rs` points at the system clipboard (`ms_platform::clipboard`).
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { workspace = true, features = ["android-game-activity"] }
+egui-winit = { version = "0.36.2", default-features = false }
 android_logger = { version = "0.15", default-features = false }
 log = "0.4"
 tracing = { version = "0.1.40", default-features = false, features = ["log"] }

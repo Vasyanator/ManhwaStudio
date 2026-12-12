@@ -421,8 +421,9 @@ fn release_uris(bridge: &Global<JClass<'static>>, uris: &[&str]) {
 }
 
 /// The `SafBridge` class, loaded once through the application class loader, with
-/// `nativeOnResult` bound to this library (only a fully bound class is cached).
-fn bridge_class() -> Result<&'static Global<JClass<'static>>, JniBridgeError> {
+/// `nativeOnResult` bound to this library (only a fully bound class is cached). Also used by
+/// the clipboard image read (`clipboard/android.rs`) for `copyToFile`.
+pub(crate) fn bridge_class() -> Result<&'static Global<JClass<'static>>, JniBridgeError> {
     if let Some(bridge) = BRIDGE.get() {
         return Ok(bridge);
     }
@@ -472,7 +473,7 @@ fn transfer_dirs() -> Result<&'static TransferDirs, JniBridgeError> {
 }
 
 /// `context.<getter>().getAbsolutePath()` for a `File`-returning `Context` getter.
-fn absolute_path_of(env: &mut Env<'_>, context: &JObject<'_>, getter: &'static jni::strings::JNIStr) -> Result<String, JniError> {
+pub(crate) fn absolute_path_of(env: &mut Env<'_>, context: &JObject<'_>, getter: &'static jni::strings::JNIStr) -> Result<String, JniError> {
     let file = env.call_method(context, getter, jni_sig!("()Ljava/io/File;"), &[])?.l()?;
     if file.is_null() {
         return Err(JniError::NullPtr("Context directory getter"));
@@ -534,8 +535,9 @@ fn call_status_helper(bridge: &Global<JClass<'static>>, method: &'static jni::st
     }
 }
 
-/// `SafBridge.copyToFile(uri, dest)`: one document into one local file (blocking).
-fn call_copy_to_file(bridge: &Global<JClass<'static>>, uri: &str, dest: &Path) -> Result<(), String> {
+/// `SafBridge.copyToFile(uri, dest)`: one document into one local file (blocking). `Err` is the
+/// Kotlin failure text or the JNI failure. Also used by the clipboard image read.
+pub(crate) fn call_copy_to_file(bridge: &Global<JClass<'static>>, uri: &str, dest: &Path) -> Result<(), String> {
     call_status_helper(bridge, jni_str!("copyToFile"), uri, &dest.to_string_lossy())
 }
 

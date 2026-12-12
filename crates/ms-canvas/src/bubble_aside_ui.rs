@@ -1728,6 +1728,8 @@ fn draw_aside_slots(
                         let hint_resp = with_bubble_text_font(ui, |ui| {
                             SpellcheckedTextEdit::singleline(&mut new_text)
                                 .id_salt(("aside_hint", bid))
+                                // An unfocused long press opens the bubble menu (spellcheck suggestions included).
+                                .touch_select_when_unfocused(false)
                                 .hint_text(t!("canvas.bubble.hint_text_placeholder"))
                                 .desired_width(text_width)
                                 .spellcheck_enabled(
@@ -1791,6 +1793,8 @@ fn draw_aside_slots(
                         let orig_resp = with_bubble_text_font(ui, |ui| {
                             SpellcheckedTextEdit::multiline(&mut new_original)
                                 .id_salt(("aside_original", bid))
+                                // An unfocused long press opens the bubble menu (spellcheck suggestions included).
+                                .touch_select_when_unfocused(false)
                                 .hint_text(t!("canvas.bubble.original_label"))
                                 .desired_width(text_width)
                                 .desired_rows(1)
@@ -1855,6 +1859,8 @@ fn draw_aside_slots(
                         let tr_resp = with_bubble_text_font(ui, |ui| {
                             SpellcheckedTextEdit::multiline(&mut new_text)
                                 .id_salt(("aside_translation", bid))
+                                // An unfocused long press opens the bubble menu (spellcheck suggestions included).
+                                .touch_select_when_unfocused(false)
                                 .hint_text(t!("canvas.bubble.translation_label"))
                                 .desired_width(text_width)
                                 .desired_rows(1)

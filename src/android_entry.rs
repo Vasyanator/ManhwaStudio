@@ -11,6 +11,8 @@ Key functions:
   dedicated main-loop thread.
 - start(): the fallible body of `android_main`.
 - init_tls_verifier(): hands the application context to `rustls-platform-verifier`.
+- install_system_clipboard(): points egui-winit's Android clipboard hook at the system
+  clipboard (`SystemClipboard` over `ms_platform::clipboard`).
 - runtime_root_path(): `<internal data dir>/ms_root`.
 - check_bundled_assets(): refuses to start until the Kotlin `AssetInstaller` has installed the
   bundled assets of THIS APK into the runtime root.
@@ -18,6 +20,7 @@ Key functions:
 
 Key structures:
 - AndroidStartError: why the startup could not reach `native_main`.
+- SystemClipboard: the `egui_winit::ExternalClipboard` adapter.
 
 Notes:
 Logging: android-activity already forwards stdout/stderr (so `eprintln!` and the default panic
@@ -37,6 +40,9 @@ itself and stops instead of running on stale or half-copied files; `MainActivity
 the user to `LaunchActivity`. The stamp names below are shared with `AssetInstaller.kt`.
 android-activity may call `android_main` again for a re-created Activity; every step here is
 idempotent or replaces its previous state.
+egui-winit has no Android clipboard of its own: without the hook, copy/cut and Ctrl+V /
+`RequestPaste` would only see a private per-window string. The hook is process-wide and covers
+every viewport (immediate ones too, which bypass the app's `raw_input_hook`).
 */
 
 use std::ffi::CStr;
@@ -118,6 +124,7 @@ fn android_main(app: AndroidApp) {
 fn start(app: AndroidApp) -> Result<(), AndroidStartError> {
     // Before any window: every `NativeOptions` builder reads the handle from there.
     android_app::install(app.clone());
+    install_system_clipboard();
     let root = runtime_root_path(&app)?;
     check_bundled_assets(&app, &root)?;
     // A failure here is fatal on purpose: rustls-platform-verifier panics on its first
@@ -127,6 +134,35 @@ fn start(app: AndroidApp) -> Result<(), AndroidStartError> {
     enter_runtime_root(&root)?;
     log::info!("android_main: runtime root '{}'", root.display());
     crate::native_main().map_err(AndroidStartError::Startup)
+}
+
+/// egui-winit's clipboard on Android: the system `ClipboardManager` through
+/// `ms_platform::clipboard`. Called on the event-loop thread only on an explicit copy, cut or
+/// paste; failures are logged with the typed error, never with the clipboard text.
+struct SystemClipboard;
+
+impl egui_winit::ExternalClipboard for SystemClipboard {
+    fn get_text(&self) -> Option<String> {
+        match ms_platform::clipboard::read_text() {
+            Ok(text) => text,
+            Err(err) => {
+                log::warn!("clipboard: system clipboard read failed: {err:?}");
+                None
+            }
+        }
+    }
+
+    fn set_text(&self, text: &str) {
+        if let Err(err) = ms_platform::clipboard::write_text(text) {
+            log::warn!("clipboard: system clipboard write failed: {err:?}");
+        }
+    }
+}
+
+/// Installs [`SystemClipboard`] as egui-winit's process-wide clipboard. Before the first
+/// window; a repeated call (re-created Activity) replaces the earlier, identical adapter.
+fn install_system_clipboard() {
+    egui_winit::set_external_clipboard(Box::new(SystemClipboard));
 }
 
 /// Initializes `rustls-platform-verifier` with the APPLICATION context.

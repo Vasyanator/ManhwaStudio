@@ -50,6 +50,8 @@ Notes:
 - The title `settings.json` is read, probed and updated ONLY through `ms_docstore`
   (`read_value`, `signature`, serialized `update` that edits only
   `canvas.project_custom_spellcheck_words`); `.aff`/`.dic` files stay plain files.
+- Android touch text selection (egui fork) is on by default; a caller whose field opens its own
+  long-press menu while unfocused opts out with `touch_select_when_unfocused(false)`.
 - A caller that needs a genuinely one-line value picks `singleline`, never
   `multiline().desired_rows(1)` (`desired_rows` only sets a multiline field's
   initial height).
@@ -342,6 +344,8 @@ pub struct SpellcheckedTextEdit<'a> {
     horizontal_align: Align,
     vertical_align: Align,
     spellcheck_enabled: bool,
+    /// Forwarded to the egui fork's `TextEdit::touch_select_when_unfocused` (Android only).
+    touch_select_when_unfocused: bool,
     /// `true` -> `egui::TextEdit::multiline`, `false` -> `egui::TextEdit::singleline`.
     /// Chosen by the constructor and never changed afterwards.
     multiline: bool,
@@ -363,6 +367,7 @@ impl<'a> SpellcheckedTextEdit<'a> {
             horizontal_align: Align::LEFT,
             vertical_align: Align::TOP,
             spellcheck_enabled: true,
+            touch_select_when_unfocused: true,
             multiline: true,
         }
     }
@@ -383,6 +388,7 @@ impl<'a> SpellcheckedTextEdit<'a> {
             horizontal_align: Align::LEFT,
             vertical_align: Align::TOP,
             spellcheck_enabled: true,
+            touch_select_when_unfocused: true,
             multiline: false,
         }
     }
@@ -436,6 +442,18 @@ impl<'a> SpellcheckedTextEdit<'a> {
         self
     }
 
+    /// Whether a finger's long press on the UNFOCUSED field selects the word under it (Android
+    /// touch text selection of the egui fork; default `true`, no effect elsewhere).
+    ///
+    /// `false` leaves that long press to the caller as egui's `Response::long_touched` /
+    /// `secondary_clicked` (e.g. a context menu); a long press on the FOCUSED field always
+    /// selects, and the fork consumes it there, so the caller's long touch does not fire.
+    #[must_use]
+    pub fn touch_select_when_unfocused(mut self, select: bool) -> Self {
+        self.touch_select_when_unfocused = select;
+        self
+    }
+
     /// Draws the editor and returns the full `TextEditOutput` (response, galley, cursor state).
     ///
     /// The spellcheck layouter is identical in both modes; only the underlying `TextEdit`
@@ -456,7 +474,8 @@ impl<'a> SpellcheckedTextEdit<'a> {
         let mut edit = base
             .hint_text(self.hint_text)
             .horizontal_align(self.horizontal_align)
-            .vertical_align(self.vertical_align);
+            .vertical_align(self.vertical_align)
+            .touch_select_when_unfocused(self.touch_select_when_unfocused);
         if let Some(id) = self.id {
             edit = edit.id(id);
         }
@@ -1564,13 +1583,16 @@ mod tests {
         assert!(!single.multiline);
         assert!(single.spellcheck_enabled);
         assert!(single.id.is_none());
+        assert!(single.touch_select_when_unfocused);
 
         let mut other = String::new();
         let multi = SpellcheckedTextEdit::multiline(&mut other)
             .id_salt("test_salt")
             .desired_rows(4)
-            .spellcheck_enabled(false);
+            .spellcheck_enabled(false)
+            .touch_select_when_unfocused(false);
         assert!(multi.multiline);
+        assert!(!multi.touch_select_when_unfocused);
         assert_eq!(multi.desired_rows, 4);
         assert!(!multi.spellcheck_enabled);
         assert!(multi.id.is_some());

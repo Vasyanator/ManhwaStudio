@@ -27,6 +27,8 @@ Key functions:
   (`crate::studio::StudioOutput`: title through `apply_title`, close, received-images decline,
   reload); called after the studio draw, from `poll_workers` and after the OS close hand-over.
 - `AppShell::raw_input_hook`: feeds every frame's raw input to the canvas `TouchRouter`.
+- `text_selection::TextSelectionLabelSync`: the localized Android text-selection bar labels in
+  the window's context (stored by the creator, re-stored by `ui` after a UI-language switch).
 - `resolve_open_event(pending, event)`: the `pending_open` bookkeeping before the table.
 
 Notes:
@@ -60,6 +62,8 @@ pub(crate) mod studio;
 pub(crate) mod style;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod target;
+#[cfg(not(target_arch = "wasm32"))]
+mod text_selection;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{InitialScreen, ShellConfig, run};
@@ -75,6 +79,7 @@ mod native {
     use crate::studio::StudioOutput;
     use super::style;
     use super::target::{StartupTarget, received_count};
+    use super::text_selection::TextSelectionLabelSync;
     use crate::ai_backend_supervisor::AiBackendHandle;
     use crate::studio::PendingCloseAction;
     use crate::launcher::app::{LauncherApp, LauncherEntry};
@@ -320,6 +325,9 @@ mod native {
         /// user turned `General.touch_gestures` off, and then it only drops the per-frame
         /// surface publications. Toggled live, never recreated (`TouchRouter::set_enabled`).
         touch_router: TouchRouter,
+        /// Keeps the localized touch text-selection bar labels in this window's context
+        /// (`text_selection.rs`): stored by the creator, re-stored by `ui` after a language switch.
+        text_selection_labels: TextSelectionLabelSync,
     }
 
     impl AppShell {
@@ -365,7 +373,9 @@ mod native {
                 incoming_take_unavailable: false,
                 incoming_error,
                 touch_router: TouchRouter::new(touch_gestures_enabled()),
+                text_selection_labels: TextSelectionLabelSync::default(),
             };
+            shell.text_selection_labels.sync(ctx);
             let effect = match initial {
                 InitialScreen::Launcher => Effect::PrepareLauncher,
                 InitialScreen::Studio(target) => Effect::LoadStudio { target, tab: None },
@@ -797,6 +807,8 @@ mod native {
             // Cloned out of `frame` first: the studio takes `frame` mutably below.
             let window = frame.winit_window().cloned();
             self.geometry.observe(&ctx, window.as_deref());
+            // No UI-language change signal exists: a cheap per-frame compare (`text_selection.rs`).
+            self.text_selection_labels.sync(&ctx);
             #[cfg(target_os = "windows")]
             if self.maximize_on_first_frame {
                 self.maximize_on_first_frame = false;
@@ -915,6 +927,7 @@ mod native {
                 incoming_take_unavailable: false,
                 incoming_error: None,
                 touch_router: TouchRouter::new(false),
+                text_selection_labels: TextSelectionLabelSync::default(),
             }
         }
 

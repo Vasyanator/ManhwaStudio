@@ -2,7 +2,8 @@
 
 ## Purpose
 GUI-free platform seams. The one owner of "does this platform offer X" (`PlatformFeature`),
-of file open/save dialogs (`file_dialog`), of system clipboard reads (`clipboard`), of images
+of file open/save dialogs (`file_dialog`), of the system clipboard (`clipboard`: reads, plus
+the Android text write behind egui-winit's Android clipboard hook), of images
 other apps hand over (`incoming`: Android Share / "Open with"), of the Android credential store
 (`credentials`), of the installed package's native library directory (`native_libs`, Android),
 of handing a URL or folder to the OS shell (`shell_open`) and of the pre-window native error box
@@ -40,9 +41,20 @@ Android backends talk to the JVM through `jni` + `ndk-context`. Level 2 of the c
     (see "SAF bridge" below); an APK without the class answers
     `Unavailable { FilePicker, BridgeMissing }`;
   - wasm (`unavailable.rs`): `Unavailable { FilePicker, NotOnThisPlatform }`.
-- **Clipboard** (`clipboard/`): blocking, short reads. Desktop = arboard; Android text = JNI
-  `ClipboardManager` on the calling thread (`android.rs`); Android image / file list / HTML
-  and every wasm read = typed `Unavailable`.
+- **Clipboard** (`clipboard/`): blocking. Desktop = arboard reads (egui writes its own
+  clipboard). Android (`android.rs`, JNI `ClipboardManager`): text read and `write_text` on the
+  calling thread; `read_image` takes the first image content URI of the primary clip (clip
+  description `image/*`, else `ContentResolver.getType`), copies it with `SafBridge.copyToFile`
+  into `<cacheDir>/clipboard_in/` (purged on the first image read of a process, each copy
+  deleted after reading) and decodes it in Rust (`decode.rs`, straight alpha; never
+  `Bitmap.copyPixelsToBuffer`, which is premultiplied); worker threads only. Android file list
+  / HTML and every wasm read = typed `Unavailable`. egui-winit has no Android clipboard: the
+  root installs an `egui_winit::ExternalClipboard` (egui fork) over `read_text` / `write_text`
+  (`src/android_entry.rs`), so egui copy / cut / Ctrl+V / `RequestPaste` reach the system
+  clipboard in every viewport. Known gap: the soft keyboard toolbar's Paste / Copy
+  (`InputConnection.performContextMenuAction`) does nothing, because games-activity's
+  GameTextInput connection does not implement it; the keyboard's clipboard chip (commitText)
+  reaches a TextEdit as typed text.
 - **JNI** (`android/jni_ctx.rs`): `with_env` attaches the thread and passes the application
   context; `load_app_class` uses `Context.getClassLoader()` because `FindClass` on a native
   thread cannot see app classes.
@@ -143,7 +155,8 @@ Android backends talk to the JVM through `jni` + `ndk-context`. Level 2 of the c
   `use … as backend`).
 - `file_dialog/mime.rs`: filter -> MIME mapping for SAF. One unmapped extension widens the whole
   request to `*/*` (logged at info with the extension); callers guard their filters with a test.
-- `clipboard/{mod,desktop,android,unavailable}.rs`: clipboard API and backends.
+- `clipboard/{mod,desktop,android,unavailable}.rs`: clipboard API and backends;
+  `clipboard/decode.rs`: the pure image decode of the Android image read (host-tested).
 - `incoming/mod.rs`: the cross-target API (`IncomingBatch`, `IncomingSkip`, `IncomingSkipKind`,
   `IncomingError`, `init`, `set_waker`, `has_pending`, `take_pending_blocking`,
   `release_batch_blocking`) and the pending flag + waker.
@@ -183,8 +196,10 @@ Android backends talk to the JVM through `jni` + `ndk-context`. Level 2 of the c
   callers run them on workers only.
 - No JNI on the GUI thread: Android backends run every JVM call on a worker
   (`FolderTarget::has_entries` answers from a probe taken at pick time). The one
-  exception is the synchronous clipboard text read (`clipboard/android.rs`): a single short
-  binder round trip, the same cost class as the desktop arboard read it replaces.
+  exception is the synchronous clipboard text read AND write (`clipboard/android.rs`): each a
+  single short binder round trip, the same cost class as the desktop arboard call it
+  replaces, and egui-winit calls them on the event-loop thread on copy / paste. The image
+  read is NOT part of the exception (provider stream + decode).
 - Logs: outcome per dialog at info level with the kind and file names only (never full paths);
   failures at warn level with the typed error.
 - No egui types: callers own the UI and pass a repaint `Waker`.
@@ -206,8 +221,12 @@ Android backends talk to the JVM through `jni` + `ndk-context`. Level 2 of the c
 - Android incoming images: Kotlin `IncomingImages.kt` (layout, copy, markers) +
   `incoming/android.rs` (JNI) + `incoming/listing.rs` (wire decoding); the intent filters are in
   `android/app/src/main/AndroidManifest.xml` (`LaunchActivity`).
-- Android clipboard reads: `clipboard/android.rs` + the `read_text_backend` dispatch in
-  `clipboard/mod.rs`.
+- Android clipboard: `clipboard/android.rs` (JNI) + the `read_*_backend` dispatch in
+  `clipboard/mod.rs`; image decoding `clipboard/decode.rs`; the egui-side hook is the root's
+  `SystemClipboard` (`src/android_entry.rs`) over the egui fork's
+  `egui_winit::set_external_clipboard`. The image copy shares `SafBridge.copyToFile` with the
+  SAF path (`file_dialog/android.rs`, `pub(crate)` helpers). A device test app lives in the
+  untracked `android-test/` (its `README.md`).
 - Android native library directory (bundled onnxruntime): `native_libs.rs`; the directory is
   only populated because `android/app/build.gradle.kts` keeps `useLegacyPackaging = true`.
 - Android credential store: Kotlin `CredentialBridge.kt` (storage, crypto) +

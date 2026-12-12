@@ -10,7 +10,8 @@ Main responsibilities:
   `Unavailable` error every gated entry point returns;
 - the async-shaped file-dialog seam (`file_dialog`): rfd on desktop, Storage Access Framework
   on Android (Kotlin `SafBridge`), typed `Unavailable` on wasm;
-- system clipboard reads (`clipboard`): arboard on desktop, JNI text on Android, typed
+- the system clipboard (`clipboard`): reads via arboard on desktop, JNI text + image reads
+  and the text write on Android (the write backs egui-winit's Android clipboard hook), typed
   `Unavailable` for the rest;
 - images handed over by other apps (`incoming`): the Android Share / "Open with" inbox (Kotlin
   `IncomingImages`), "nothing incoming" on every other target;

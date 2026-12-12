@@ -113,7 +113,7 @@ shared wiki view). The studio never references
 - `ms-backend-ipc` — framed IPC client for the Python backend.
 - `ms-platform` — GUI-free platform seams: the capability table
   (`PlatformFeature::is_available()`, typed `Unavailable`), the async-shaped file-dialog seam
-  (rfd on desktop, Storage Access Framework on Android), clipboard reads, the pre-window
+  (rfd on desktop, Storage Access Framework on Android), system clipboard, the pre-window
   error box, the Android credential store (`credentials`) and the Android package's native
   library directory (`native_libs`), opening URLs and folders in other programs (`shell_open`).
   The only crate naming `rfd` / `arboard`, and the one place JNI is used for platform services.
@@ -715,7 +715,7 @@ logged error); the GUI thread only polls and applies results.
   (`ms_models::layer_model::ordering`, consumed by the typing canvas, the typing
   flatten/export and the PS composite, layers tree and structural order), platform
   capability decisions (`ms_platform::PlatformFeature`), file dialogs
-  (`ms_platform::file_dialog`), system clipboard reads (`ms_platform::clipboard`), input
+  (`ms_platform::file_dialog`), system clipboard access (`ms_platform::clipboard`), input
   bindings, their labels and conflicts (`ms-input`), finger gestures on canvases
   (`ms_input::touch`), custom-font synthesis and compiled-face naming (`ms-custom-fonts`), watermark template
   estimation and the template store (`ms-watermark`), and the

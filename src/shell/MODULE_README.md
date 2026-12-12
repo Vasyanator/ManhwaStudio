@@ -77,6 +77,11 @@ by `into_parts` on `Shutdown` when a close arrived during the load), the load er
   `sources_from_batches` (batches -> one ordered `ImageSources`, Kotlin skips as localized
   `SkippedSource`s), the `incoming-take` worker (`spawn_take`), `cold_start_target` (pre-window,
   for `startup::run_native`), `discard_target` (log + release the inbox batches on a worker).
+- `text_selection.rs`: `TextSelectionLabelSync` — the one owner of the touch text-selection bar
+  labels (`egui::text_selection::touch::TouchSelectionLabels`, egui fork; drawn on Android only)
+  in the window's `Context`: stored by the creator and re-stored from `ui` whenever the active
+  catalog's `shell.text_selection.*` labels differ from the stored ones (no language-change
+  signal exists; the compare is four allocation-free lookups per frame).
 - `closing.rs`: `StudioShutdownJob` (teardown worker, `poll`, `finish_blocking`),
   `ClosingScreen` (spinner, or the failure + Continue), `teardown_blocking`.
 
@@ -102,7 +107,8 @@ by `into_parts` on `Shutdown` when a close arrived during the load), the load er
 - **Created once per process**: UI fonts (`ui_fonts::install(Tier::Full)`), UI scale, the
   shader-layer GL backend (destroyed in `on_exit`), `zoom_with_keyboard = false`, the
   `WindowGeometryTracker` (the `Window` config section describes this window), the window
-  identity (`ms_window_geometry::identity`). A screen never closes, maximizes, titles or styles
+  identity (`ms_window_geometry::identity`), the touch text-selection bar labels (kept current
+  by `text_selection.rs`; secondary windows share the `Context`). A screen never closes, maximizes, titles or styles
   the window.
 - **One outbound channel from the studio**: everything a running `StudioApp` asks of the window
   (`crate::studio::StudioOutput`: `Title`, `Close`, `IncomingDeclined`, `ReloadRequested`) is drained

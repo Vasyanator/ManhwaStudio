@@ -2,25 +2,33 @@
 File: clipboard/mod.rs
 
 Purpose:
-System clipboard READS for every platform: text, image, file list and HTML.
+System clipboard access for every platform: reads of text, image, file list and HTML, and the
+Android text write.
 
 Key structures:
 - ClipboardRgba: a clipboard image as tightly packed RGBA8.
 - ClipboardError: typed error with a localized `user_message()`.
 
 Key functions:
-- read_text(), read_image(), read_file_list(), read_html().
+- read_text(), read_image(), read_file_list(), read_html(); write_text() (Android only).
 
 Notes:
-Blocking and short; callers may use them on the GUI thread exactly as they used arboard.
-Writing to the clipboard goes through egui's `OutputCommand`, never through this module.
-Backends: `desktop.rs` (arboard, a fresh handle per read), `android.rs` (text over the JNI
-`ClipboardManager`, on the calling thread), `unavailable.rs` (Android image / file list /
-HTML, and every read on wasm).
+Blocking. Text reads (and the Android text write) are short and may run on the GUI thread
+exactly as the arboard calls did; the image read may stream a file (Android) and belongs on a
+worker. On desktop egui writes the clipboard itself (`OutputCommand` -> arboard); on Android
+egui-winit has no clipboard of its own, so the application installs an
+`egui_winit::ExternalClipboard` over `read_text` / `write_text` (root `src/android_entry.rs`).
+Backends: `desktop.rs` (arboard, a fresh handle per read), `android.rs` (JNI
+`ClipboardManager`: text read/write on the calling thread, image read through the clip's
+content URI + `decode.rs`), `unavailable.rs` (Android file list / HTML, and every read on
+wasm).
 */
 
 #[cfg(target_os = "android")]
 mod android;
+// The pure image decode of the Android image read; also compiled for host tests.
+#[cfg(any(target_os = "android", test))]
+mod decode;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod desktop;
 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
@@ -30,11 +38,11 @@ mod unavailable;
 use desktop as backend;
 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
 use unavailable as backend;
-// Android reads text through its JNI backend; image, file list and HTML stay unavailable.
+// Android reads text and images through its JNI backend; file list and HTML stay unavailable.
 #[cfg(target_os = "android")]
-use android::read_text as read_text_backend;
+use android::{read_image as read_image_backend, read_text as read_text_backend};
 #[cfg(not(target_os = "android"))]
-use backend::read_text as read_text_backend;
+use backend::{read_image as read_image_backend, read_text as read_text_backend};
 
 use std::fmt;
 use std::path::PathBuf;
@@ -62,6 +70,8 @@ pub enum ClipboardError {
     NoContent,
     /// The platform clipboard failed (busy, conversion failure, unsupported configuration).
     Backend { detail: String },
+    /// Writing to the platform clipboard failed (Android `write_text`).
+    WriteFailed { detail: String },
 }
 
 impl ClipboardError {
@@ -71,6 +81,7 @@ impl ClipboardError {
             ClipboardError::Unavailable(unavailable) => unavailable.feature.message_key(),
             ClipboardError::NoContent => "platform.clipboard.no_content_error",
             ClipboardError::Backend { .. } => "platform.clipboard.backend_error",
+            ClipboardError::WriteFailed { .. } => "platform.clipboard.write_error",
         }
     }
 
@@ -80,7 +91,7 @@ impl ClipboardError {
         match self {
             ClipboardError::Unavailable(unavailable) => unavailable.user_message(),
             ClipboardError::NoContent => ms_i18n::resolve_key(self.message_key()).to_owned(),
-            ClipboardError::Backend { detail } => {
+            ClipboardError::Backend { detail } | ClipboardError::WriteFailed { detail } => {
                 ms_i18n::interpolate(ms_i18n::resolve_key(self.message_key()), &[("detail", detail as &dyn fmt::Display)])
             }
         }
@@ -97,7 +108,7 @@ impl std::error::Error for ClipboardError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ClipboardError::Unavailable(unavailable) => Some(unavailable),
-            ClipboardError::NoContent | ClipboardError::Backend { .. } => None,
+            ClipboardError::NoContent | ClipboardError::Backend { .. } | ClipboardError::WriteFailed { .. } => None,
         }
     }
 }
@@ -116,13 +127,26 @@ pub fn read_text() -> Result<Option<String>, ClipboardError> {
     read_text_backend()
 }
 
-/// Reads an image.
+/// Reads an image. Blocking; on Android it copies the clip's content into the app cache and
+/// decodes it, so call it from a worker thread.
 ///
 /// # Errors
 /// [`ClipboardError::NoContent`] when there is no image, [`ClipboardError::Unavailable`]
-/// (`ClipboardImage`) or [`ClipboardError::Backend`].
+/// (`ClipboardImage`; on Android `BridgeMissing` when the APK lacks the Kotlin `SafBridge` that
+/// copies the content) or [`ClipboardError::Backend`] (read, copy or decode failure).
 pub fn read_image() -> Result<ClipboardRgba, ClipboardError> {
-    backend::read_image()
+    read_image_backend()
+}
+
+/// Replaces the system clipboard content with the plain text `text` (Android
+/// `ClipboardManager.setPrimaryClip`). Short, synchronous, allowed on the GUI thread. Desktop
+/// has no counterpart here: egui writes its clipboard itself through arboard.
+///
+/// # Errors
+/// [`ClipboardError::WriteFailed`] for any JNI / JVM failure.
+#[cfg(target_os = "android")]
+pub fn write_text(text: &str) -> Result<(), ClipboardError> {
+    android::write_text(text)
 }
 
 /// Reads a copied file list (e.g. files copied in a file manager).
@@ -150,7 +174,7 @@ mod tests {
 
     #[test]
     fn every_message_key_is_shipped() {
-        for error in [ClipboardError::NoContent, ClipboardError::Backend { detail: "x".to_owned() }] {
+        for error in [ClipboardError::NoContent, ClipboardError::Backend { detail: "x".to_owned() }, ClipboardError::WriteFailed { detail: "x".to_owned() }] {
             assert_key_in_shipped_catalogs(error.message_key());
         }
     }
@@ -160,6 +184,9 @@ mod tests {
         install_english();
         let backend = ClipboardError::Backend { detail: "occupied-by-test".to_owned() };
         assert!(backend.user_message().contains("occupied-by-test"));
+        let write = ClipboardError::WriteFailed { detail: "write-detail".to_owned() };
+        assert!(write.user_message().contains("write-detail"));
+        assert_ne!(write.user_message(), ClipboardError::Backend { detail: "write-detail".to_owned() }.user_message());
         let unavailable = Unavailable::new(PlatformFeature::ClipboardImage, UnavailableReason::NotOnThisPlatform);
         assert_eq!(ClipboardError::from(unavailable).user_message(), unavailable.user_message());
         assert_ne!(ClipboardError::NoContent.user_message(), "");

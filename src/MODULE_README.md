@@ -64,7 +64,10 @@ one opened session and talks to the window only through its `StudioOutput` queue
   ignored there (logged).
 - `android_entry.rs` (`cfg(target_os = "android")`): the unmangled `android_main(AndroidApp)`.
   Order is a contract: register the handle in `ms_window_geometry::android_app` (every
-  `NativeOptions` reads `android_app` from there), refuse to start unless the Kotlin
+  `NativeOptions` reads `android_app` from there), install egui-winit's process-wide clipboard
+  hook (`SystemClipboard` over `ms_platform::clipboard::{read_text, write_text}`: egui-winit
+  has no Android clipboard of its own, and the hook reaches every viewport, which an app-level
+  `raw_input_hook` cannot), refuse to start unless the Kotlin
   `AssetInstaller` installed THIS APK's bundled files into the runtime root (bundled stamp asset
   `ms_root.stamp` == `ms_root/.ms_assets_stamp`; names shared with `AssetInstaller.kt`, see
   `android/README.md`), init `rustls-platform-verifier` with the application context (fatal on

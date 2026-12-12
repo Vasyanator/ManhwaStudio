@@ -67,7 +67,8 @@ Each file's header carries its full contract; one line each here.
   Hunspell-compatible checking following the TYPESETTING language, dictionary download through
   `ms_download` (each `.aff` / `.dic` pinned to an upstream commit with size + sha256 in
   `dictionary_spec`; a mismatching body is never published), project word list through
-  `ms_docstore`.
+  `ms_docstore`. `touch_select_when_unfocused(false)` hands a long press on the unfocused field
+  to the caller's menu instead of Android touch selection (bubble fields of `ms-canvas`).
 - `text_edit_plus.rs` — multiline editor with per-range text colour and ordered highlights.
 - `seed_spin_box.rs` — seed input with random generation.
 - `byte_cap_edit.rs` — `ByteCapEdit`, an optional byte cap in GiB on a 0.5 GiB grid (large-model
