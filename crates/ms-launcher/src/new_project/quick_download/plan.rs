@@ -208,6 +208,12 @@ fn site_plan_for_host(host: &str) -> Option<SitePlanFn> {
     if host.contains("weebcentral.com") {
         return Some(sites::weebcentral::weebcentral_plan);
     }
+    if host.contains("nhentai.net") {
+        return Some(sites::nhentai::nhentai_plan);
+    }
+    if host.contains("hentaiera.com") {
+        return Some(sites::hentaiera::hentaiera_plan);
+    }
     None
 }
 

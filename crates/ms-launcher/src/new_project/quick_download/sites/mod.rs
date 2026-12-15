@@ -13,6 +13,7 @@ Key submodules:
 - manganelo (mirror family with Cloudflare fallback), mangapark (mirror family), weebdex, mangataro, dankefuerslesen
 - dynastyscans, kaliscan, hentai2read, tcbscans, rawkuma, mangafreak, dandadan
 - hiperdex, komikcast, mangaread, senmanga, weebcentral
+- nhentai (v2 JSON API), hentaiera (gallery-page markers)
 
 Notes:
 Site knowledge (hosts, endpoints, markers, decoders, ordering) must stay inside these files.
@@ -35,6 +36,7 @@ pub(crate) const SUPPORTED_SITE_HOSTS: &[&str] = &[
     "danke.moe",
     "dynasty-scans.com",
     "hentai2read.com",
+    "hentaiera.com",
     "hiperdex.com",
     "kakamanga.com",
     "kaliscan.me",
@@ -52,6 +54,7 @@ pub(crate) const SUPPORTED_SITE_HOSTS: &[&str] = &[
     "mpark.to",
     "natomanga.com",
     "nelomanga.net",
+    "nhentai.net",
     "onepiecechapters.com",
     "raw.senmanga.com",
     "rawkuma.net",
@@ -69,6 +72,7 @@ pub(super) mod dandadan;
 pub(super) mod dankefuerslesen;
 pub(super) mod dynastyscans;
 pub(super) mod hentai2read;
+pub(super) mod hentaiera;
 pub(super) mod hiperdex;
 pub(super) mod kaliscan;
 pub(super) mod komikcast;
@@ -80,6 +84,7 @@ pub(super) mod mangapark;
 pub(super) mod mangaread;
 pub(super) mod mangataro;
 pub(super) mod naver;
+pub(super) mod nhentai;
 pub(super) mod rawkuma;
 pub(super) mod readcomiconline;
 pub(super) mod senmanga;

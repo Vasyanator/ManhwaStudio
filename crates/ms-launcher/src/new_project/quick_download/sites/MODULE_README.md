@@ -38,6 +38,10 @@ Sites whose page list comes from a JSON or GraphQL API:
 - `dankefuerslesen.rs`: danke.moe `/api/series/{slug}/`; URL `-` maps to JSON key `.`.
 - `mangapark.rs`: the mangapark/comicpark/readpark/parkmanga/mpark mirror family, GraphQL POST to
   `/apo/`. Origin is taken from the input URL, so every mirror works without a host table.
+- `nhentai.rs`: nhentai.net public v2 API (`/api/v2/galleries/{id}` + `/api/v2/cdn`); a gallery
+  or page URL downloads the whole gallery from `pages[].path` (never `thumbnail`), primary server
+  rotated per page, the other image servers as fallbacks; page numbers must be exactly
+  1..=`num_pages`. Adult site.
 
 Sites whose page list is an inline script literal (shared scanners in `../html.rs`):
 - `manganelo.rs`: the mirror family nelomanga.net / natomanga.com / manganato.gg /
@@ -50,6 +54,10 @@ Sites whose page list is an inline script literal (shared scanners in `../html.r
 - `hentai2read.rs`: hentai2read.com `'images'`, CDN base differs from the site root. Adult site.
 - `kuaikan.rs`: kuaikanmanhua.com inline JSON blob scan.
 - `bato.rs`: bato.to Astro island props with the legacy `imgHttps` fallback.
+- `hentaiera.rs`: hentaiera.com (imhentai/hentaifox template); a gallery or view URL fetches the
+  gallery page once: hidden `load_*` inputs + `var g_th = $.parseJSON('...')` (page -> extension
+  code) give the full-size `m{server}` URLs; no fallbacks (only that server serves the gallery).
+  Adult site.
 
 Sites scraped from page markup:
 - `naver.rs`: comic.naver.com viewer HTML; pages are the `id="content_image_*"` images under
@@ -87,6 +95,8 @@ Sites scraped from page markup:
   (naver, webtoons, mangadex, manganelo, comicfury, kuaikan). Elsewhere a series URL is rejected up
   front with `invalid_url_error` naming the accepted shape — inventing a chapter-ordering rule is
   worse than a clear error.
+- A gallery site (nhentai, hentaiera) has no chapters: its gallery URL and every single-page URL
+  of it resolve to the WHOLE gallery, full-size images only (never the thumbnails).
 - `path_contains` strips the host AND the leading slash, so a first-segment check like
   `path_contains(url, "/chapter/")` never matches. Use `path_segments` for that.
 
