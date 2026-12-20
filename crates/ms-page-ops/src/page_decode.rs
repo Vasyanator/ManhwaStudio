@@ -5,7 +5,9 @@ Purpose:
 The one decode entry for page-sized images (source pages, clean overlays, page-sized layer
 rasters, stitch sources). It applies the page limits of `ms_raster::page_limits` to the `image`
 crate explicitly, instead of the crate's default 512 MiB `max_alloc`, which refuses an RGBA page
-above ~134 M pixels that the stitch engine is allowed to write.
+above ~134 M pixels that the stitch engine is allowed to write. A second entry family decodes
+INTAKE images (raw sources gathered before they become pages, e.g. the New Project window's
+imports and downloads): no page limits, only a caller-given memory budget.
 
 Key items:
 - `page_decode_limits()`: the `image::Limits` every page decode runs under.
@@ -16,6 +18,11 @@ Key items:
   replacements for `image::open` / `image::load_from_memory` (same format selection).
 - `PageDecodeError`: typed failure; `TooLarge` carries the rejected size for the caller's
   localized message (`project.page.decode_too_large_error`, formatted in `ms-project`).
+- `decode_intake_reader()` / `open_intake_image()` / `decode_intake_image()`: the intake twins
+  of the three entries above. No side or area limit; the caller's admission (`admit_within` for
+  a fixed budget, or a reservation of a shared one) decides from the header's `IntakeSize`
+  (import peak bytes, `ms_memory::decode_budget`) before any pixel allocation, and is held for
+  the whole decode; refusal `IntakeDecodeError::ExceedsMemory`.
 - Re-exports of the owner's numbers (`MAX_PAGE_SIDE_PX`, `MAX_PAGE_PIXELS`, `check_page_size`,
   `PageSizeError`) for crates above that do not depend on `ms-raster` directly.
 
@@ -35,6 +42,14 @@ pub use ms_raster::page_limits::{MAX_PAGE_PIXELS, MAX_PAGE_SIDE_PX, PageSizeErro
 /// Bytes per pixel the decode budget allows for: RGBA with 16-bit channels, the widest
 /// non-float page format a source can carry.
 const DECODE_BYTES_PER_PIXEL: u64 = 8;
+
+/// The allocation budget of every page decoder ([`page_decode_limits`]`.max_alloc`):
+/// [`MAX_PAGE_PIXELS`] RGBA16 pixels.
+pub const PAGE_DECODE_MAX_ALLOC_BYTES: u64 = MAX_PAGE_PIXELS * DECODE_BYTES_PER_PIXEL;
+
+// The decode-budget floor (`ms_memory::decode_budget`) is this budget, so a budgeted intake
+// decode never refuses an image the page decoder would accept.
+const _: () = assert!(PAGE_DECODE_MAX_ALLOC_BYTES == ms_memory::decode_budget::DECODE_BUDGET_FLOOR_BYTES);
 
 /// Why a page-sized image could not be decoded.
 #[derive(Debug, thiserror::Error)]
@@ -69,7 +84,7 @@ pub fn page_decode_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_PAGE_SIDE_PX);
     limits.max_image_height = Some(MAX_PAGE_SIDE_PX);
-    limits.max_alloc = Some(MAX_PAGE_PIXELS * DECODE_BYTES_PER_PIXEL);
+    limits.max_alloc = Some(PAGE_DECODE_MAX_ALLOC_BYTES);
     limits
 }
 
@@ -121,6 +136,120 @@ pub fn decode_page_image(bytes: &[u8]) -> Result<DynamicImage, PageDecodeError> 
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let decoder = page_decoder(reader)?;
     Ok(DynamicImage::from_decoder(decoder)?)
+}
+
+/// Why an intake image could not be decoded. Intake decodes apply no page limits, so there is
+/// no `TooLarge` here: the only size refusal is the memory budget.
+#[derive(Debug, thiserror::Error)]
+pub enum IntakeDecodeError {
+    /// The file could not be opened or its format probed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// The admission refused the image: decoding it would need more memory than the budget
+    /// (decided from the header; nothing was allocated for pixels).
+    #[error("decoding a {width}x{height} image needs about {needed_bytes} bytes, over the memory budget of {budget_bytes} bytes")]
+    ExceedsMemory {
+        /// Image width from the header, in pixels.
+        width: u32,
+        /// Image height from the header, in pixels.
+        height: u32,
+        /// [`IntakeSize::needed_bytes`] of the image.
+        needed_bytes: u64,
+        /// The budget the image was compared with, in bytes.
+        budget_bytes: u64,
+    },
+    /// The format is unsupported or the data is corrupt (the `image` crate's own error, which
+    /// includes a format-inherent size cap such as JPEG's 65535 px).
+    #[error(transparent)]
+    Image(#[from] image::ImageError),
+}
+
+/// What an intake admission decides on, read from the header before any pixel allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntakeSize {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Bytes the import is counted as holding at its peak
+    /// (`ms_memory::decode_budget::image_import_peak_bytes`: native decode + 2 x RGBA8).
+    pub needed_bytes: u64,
+}
+
+impl IntakeSize {
+    /// The typed refusal of this image against `budget_bytes`.
+    #[must_use]
+    pub fn exceeds(self, budget_bytes: u64) -> IntakeDecodeError {
+        IntakeDecodeError::ExceedsMemory { width: self.width, height: self.height, needed_bytes: self.needed_bytes, budget_bytes }
+    }
+}
+
+/// An admission for a fixed `budget_bytes` with nothing to hold: refuses an image whose
+/// [`IntakeSize::needed_bytes`] exceeds the budget. Callers that decode concurrently share their
+/// budget with an admission returning a reservation guard instead.
+pub fn admit_within(budget_bytes: u64) -> impl FnOnce(IntakeSize) -> Result<(), IntakeDecodeError> {
+    move |size| if size.needed_bytes > budget_bytes { Err(size.exceeds(budget_bytes)) } else { Ok(()) }
+}
+
+/// The limits the header of an intake image is parsed under: no side limit, and the decode
+/// budget floor as `max_alloc` (bounding metadata such as ICC chunks, not the image size).
+fn intake_header_limits() -> Limits {
+    intake_limits(ms_memory::decode_budget::DECODE_BUDGET_FLOOR_BYTES)
+}
+
+/// No side limit and `max_alloc` = `max_alloc_bytes`.
+fn intake_limits(max_alloc_bytes: u64) -> Limits {
+    // `Limits` is `#[non_exhaustive]`: start from the default and set every field.
+    let mut limits = Limits::default();
+    limits.max_image_width = None;
+    limits.max_image_height = None;
+    limits.max_alloc = Some(max_alloc_bytes);
+    limits
+}
+
+/// Decodes the intake image of `reader` (its format already chosen by the caller), of any size
+/// that `admit` accepts.
+///
+/// The header is parsed first; `admit` gets the [`IntakeSize`] and returns a value (for example a
+/// memory reservation guard) that is held until the decode has finished, or a refusal. After
+/// admission the output buffer is reserved and the codec gets `max_alloc` =
+/// `ms_memory::decode_budget::decoder_max_alloc(needed_bytes)` (headroom above the admitted size,
+/// so a near-budget image is refused by the admission, never by the codec's own allocations).
+///
+/// # Errors
+/// - whatever `admit` returns (normally [`IntakeDecodeError::ExceedsMemory`]);
+/// - [`IntakeDecodeError::Image`] when no format is set, the format is unsupported, the header or
+///   pixel data is corrupt, or the codec refuses the size on its own.
+pub fn decode_intake_reader<R: BufRead + Seek, G>(mut reader: ImageReader<R>, admit: impl FnOnce(IntakeSize) -> Result<G, IntakeDecodeError>) -> Result<DynamicImage, IntakeDecodeError> {
+    // Without this the header would be parsed under `image`'s 512 MiB default.
+    reader.limits(intake_header_limits());
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    let needed_bytes = ms_memory::decode_budget::image_import_peak_bytes(width, height, decoder.total_bytes());
+    // Held to the end of this function: the admission covers the whole decode.
+    let _admission = admit(IntakeSize { width, height, needed_bytes })?;
+    let mut limits = intake_limits(ms_memory::decode_budget::decoder_max_alloc(needed_bytes));
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    Ok(DynamicImage::from_decoder(decoder)?)
+}
+
+/// [`decode_intake_reader`] for the file at `path`; the format comes from the file extension, as
+/// with `image::open`.
+///
+/// # Errors
+/// [`IntakeDecodeError::Io`] when the file cannot be opened; otherwise as [`decode_intake_reader`].
+pub fn open_intake_image<G>(path: &Path, admit: impl FnOnce(IntakeSize) -> Result<G, IntakeDecodeError>) -> Result<DynamicImage, IntakeDecodeError> {
+    decode_intake_reader(ImageReader::open(path)?, admit)
+}
+
+/// [`decode_intake_reader`] for an image held in memory; the format is guessed from the content,
+/// as with `image::load_from_memory`.
+///
+/// # Errors
+/// As [`decode_intake_reader`]; [`IntakeDecodeError::Io`] only when the format probe fails.
+pub fn decode_intake_image<G>(bytes: &[u8], admit: impl FnOnce(IntakeSize) -> Result<G, IntakeDecodeError>) -> Result<DynamicImage, IntakeDecodeError> {
+    decode_intake_reader(ImageReader::new(Cursor::new(bytes)).with_guessed_format()?, admit)
 }
 
 #[cfg(test)]
@@ -245,6 +374,70 @@ mod tests {
         assert!(matches!(decode_page_image(b"not an image"), Err(PageDecodeError::Image(_))));
     }
 
+    /// A real 1 x 70000 grayscale PNG: refused by the page decoder, decoded by the intake
+    /// decoder (from memory and from a file) with its pixels intact.
+    #[test]
+    fn intake_decodes_an_image_taller_than_a_page() {
+        let source = image::GrayImage::from_fn(1, 70_000, |_, y| image::Luma([u8::try_from(y % 251).unwrap_or(0)]));
+        let mut bytes = Vec::new();
+        source.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap_or_else(|err| panic!("encode: {err}"));
+        assert!(matches!(decode_page_image(&bytes), Err(PageDecodeError::TooLarge(PageSizeError::SideTooLarge { .. }))));
+        let decoded = decode_intake_image(&bytes, admit_within(1 << 30)).unwrap_or_else(|err| panic!("intake decode: {err}"));
+        assert_eq!(decoded.to_luma8(), source);
+        let dir = TempDir::new("intake_tall");
+        let path = write_file(&dir.0, "tall.png", &bytes);
+        let opened = open_intake_image(&path, admit_within(1 << 30)).unwrap_or_else(|err| panic!("intake open: {err}"));
+        assert_eq!((opened.width(), opened.height()), (1, 70_000));
+    }
+
+    #[test]
+    fn intake_refuses_an_image_over_the_memory_budget_from_the_header() {
+        // 1000 x 200000 RGBA8: 800 MB native + 2 x 800 MB RGBA8 = 2.4 GB, against 100 MB.
+        let err = decode_intake_image(&header_only_png(1_000, 200_000), admit_within(100_000_000)).expect_err("over the budget");
+        assert!(
+            matches!(err, IntakeDecodeError::ExceedsMemory { width: 1_000, height: 200_000, needed_bytes: 2_400_000_000, budget_bytes: 100_000_000 }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn intake_admits_a_header_past_the_page_limits_and_the_default_budget() {
+        // 1000 x 200000 (side over the page limit, 800 MB over `image`'s 512 MiB default) and
+        // 20100 x 10000 (201 MP) are admitted under a 4 GB budget with their header size; only
+        // the missing pixel data fails afterwards.
+        for (width, height) in [(1_000_u32, 200_000_u32), (20_100, 10_000)] {
+            let mut seen = None;
+            let err = decode_intake_image(&header_only_png(width, height), |size: IntakeSize| {
+                seen = Some(size);
+                admit_within(4_000_000_000)(size)
+            })
+            .expect_err("no pixel data");
+            assert!(matches!(err, IntakeDecodeError::Image(_)), "{err:?}");
+            let rgba8 = u64::from(width) * u64::from(height) * 4;
+            assert_eq!(seen, Some(IntakeSize { width, height, needed_bytes: 3 * rgba8 }));
+        }
+    }
+
+    /// The admission's value is held until the decode has finished, and its refusal is returned
+    /// verbatim.
+    #[test]
+    fn intake_admission_guard_lives_across_the_decode() {
+        struct Guard<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let mut bytes = Vec::new();
+        image::GrayImage::new(2, 2).write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap_or_else(|err| panic!("encode: {err}"));
+        let dropped = std::cell::Cell::new(false);
+        let decoded = decode_intake_image(&bytes, |_| Ok(Guard(&dropped))).unwrap_or_else(|err| panic!("decode: {err}"));
+        assert!(dropped.get(), "released after the decode");
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        let err = decode_intake_image(&bytes, |size: IntakeSize| Err::<(), _>(size.exceeds(1))).expect_err("refused");
+        assert!(matches!(err, IntakeDecodeError::ExceedsMemory { budget_bytes: 1, .. }), "{err:?}");
+    }
+
     /// Decodes a real 4000 x 34000 RGBA page (136 M pixels, ~550 MB decoded), which `image`'s
     /// default limits refuse. Opt-in because of its memory use: set `MS_TEST_LARGE_PAGE_DECODE=1`.
     #[test]
@@ -259,5 +452,21 @@ mod tests {
         assert!(image::open(&path).is_err(), "the default limits refuse this page");
         let decoded = open_page_image(&path).unwrap_or_else(|err| panic!("page decode: {err}"));
         assert_eq!((decoded.width(), decoded.height()), (4_000, 34_000));
+    }
+
+    /// Decodes a real 1000 x 140000 RGBA intake image (560 MB decoded: over the side limit and
+    /// over `image`'s 512 MiB default). Opt-in like the test above: `MS_TEST_LARGE_PAGE_DECODE=1`.
+    #[test]
+    fn a_1000x140000_intake_image_decodes_when_opted_in() {
+        if std::env::var_os("MS_TEST_LARGE_PAGE_DECODE").is_none() {
+            eprintln!("skipped: set MS_TEST_LARGE_PAGE_DECODE=1 to decode a 1000x140000 intake image (~560 MB)");
+            return;
+        }
+        let dir = TempDir::new("large_intake");
+        let path = dir.0.join("large.png");
+        image::RgbaImage::new(1_000, 140_000).save(&path).unwrap_or_else(|err| panic!("save: {err}"));
+        assert!(open_page_image(&path).is_err(), "the page limits refuse this image");
+        let decoded = open_intake_image(&path, admit_within(4_000_000_000)).unwrap_or_else(|err| panic!("intake decode: {err}"));
+        assert_eq!((decoded.width(), decoded.height()), (1_000, 140_000));
     }
 }

@@ -971,8 +971,9 @@ where
 ///
 /// # Errors
 /// Returns `QuickDownloadError` (`download_page_error`) on a digest mismatch,
-/// (`decode_image_error`) when the bytes are not a decodable image, or the shared
-/// `ms_project::page_too_large_message` when the image is over the page limits.
+/// (`decode_image_error`) when the bytes are not a decodable image, or
+/// `launcher.new_project.open.image_exceeds_memory_error` when decoding would exceed the memory
+/// budget (`intake_decode`). No page limit applies here.
 fn verify_and_decode(
     url: &str,
     bytes: &[u8],
@@ -992,12 +993,11 @@ fn verify_and_decode(
             });
         }
     }
-    // A downloaded page can be page-sized: decoded under the page limits.
-    ms_page_ops::page_decode::decode_page_image(bytes).map_err(|err| QuickDownloadError {
-        user_message: match &err {
-            ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => ms_project::page_too_large_message(std::path::Path::new(url), *size),
-            ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_) => t!("launcher.new_project.quick_dl.decode_image_error").to_string(),
-        },
+    // A downloaded page is a source image of any size: decoded through the intake decoder (no
+    // page limits; admitted against the process-wide intake budget, which the parallel page
+    // decodes share); the page limits gate only the save into a project.
+    ms_page_ops::page_decode::decode_intake_image(bytes, crate::new_project::intake_decode::admit_reserved).map_err(|err| QuickDownloadError {
+        user_message: crate::new_project::intake_decode::exceeds_memory_message(&err, url).unwrap_or_else(|| t!("launcher.new_project.quick_dl.decode_image_error").to_string()),
         log_message: format!("failed to decode downloaded image '{url}': {err}"),
     })
 }

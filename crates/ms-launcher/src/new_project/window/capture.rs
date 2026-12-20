@@ -35,7 +35,7 @@ impl NewProjectWindowState {
         self.import_status = t!("launcher.new_project.reading_clipboard_status").to_string();
         let page_name = self.next_clipboard_page_name();
         thread::spawn(move || {
-            let result = match paste_image::read_image_from_clipboard() {
+            let result = match paste_image::read_image_from_clipboard_within_budget(crate::new_project::intake_decode::intake_memory_budget()) {
                 Ok(image) => {
                     let rgba = image::RgbaImage::from_raw(
                         u32::try_from(image.width).unwrap_or(u32::MAX),
@@ -43,15 +43,17 @@ impl NewProjectWindowState {
                         image.rgba,
                     );
                     match rgba {
+                        // The ribbon page (and its preview tiles) is built here on the worker,
+                        // so the GUI thread copies no pixels of a large paste.
                         Some(rgba) => ClipboardPasteResult {
-                            image: Some(ImportedImage {
+                            pages: Some(build_ribbon_pages(vec![ImportedImage {
                                 name: page_name,
                                 image: DynamicImage::ImageRgba8(rgba),
-                            }),
+                            }])),
                             error: None,
                         },
                         None => ClipboardPasteResult {
-                            image: None,
+                            pages: None,
                             error: Some(
                                 t!("launcher.new_project.clipboard_unsupported_size_error")
                                     .to_string(),
@@ -60,11 +62,14 @@ impl NewProjectWindowState {
                     }
                 }
                 Err(error) => ClipboardPasteResult {
-                    image: None,
+                    pages: None,
                     error: Some(error),
                 },
             };
-            let _ = tx.send(result);
+            // The receiver is gone only when the window was closed meanwhile; the result is moot.
+            if tx.send(result).is_err() {
+                ms_log::runtime_log::log_warn("[new-project] clipboard paste finished after the window closed; result dropped");
+            }
         });
     }
 
@@ -76,7 +81,7 @@ impl NewProjectWindowState {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => Some(ClipboardPasteResult {
-                image: None,
+                pages: None,
                 error: Some(t!("launcher.new_project.clipboard_read_interrupted_error").to_string()),
             }),
         };
@@ -86,11 +91,8 @@ impl NewProjectWindowState {
         self.clipboard_paste_in_flight = false;
         self.clipboard_paste_rx = None;
 
-        if let Some(image) = result.image {
-            self.apply_source_import_result(
-                PathBuf::from("[clipboard]"),
-                build_ribbon_pages(vec![image]),
-            );
+        if let Some(pages) = result.pages {
+            self.apply_source_import_result(PathBuf::from("[clipboard]"), pages);
             self.crop_editor = None;
             self.manual_cut_guides.clear();
             self.import_status = t!("launcher.new_project.clipboard_image_pasted_status").to_string();
@@ -212,7 +214,10 @@ impl NewProjectWindowState {
                     error: Some(error),
                 },
             };
-            let _ = tx.send(result);
+            // The receiver is gone only when the window was closed meanwhile; the result is moot.
+            if tx.send(result).is_err() {
+                ms_log::runtime_log::log_warn("[new-project] screen capture finished after the window closed; result dropped");
+            }
         });
     }
 

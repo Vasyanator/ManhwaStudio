@@ -2138,12 +2138,10 @@ fn load_ribbon_pages_from_dir(dir: &Path) -> Result<Vec<RibbonPage>, AdvancedDow
 
     let mut images = Vec::with_capacity(files.len());
     for path in files {
-        // A downloaded page can be page-sized: decoded under the page limits.
-        let image = ms_page_ops::page_decode::open_page_image(&path).map_err(|err| AdvancedDownloadError {
-            user_message: match &err {
-                ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => ms_project::page_too_large_message(&path, *size),
-                ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_) => t!("launcher.adv_dl.open_downloaded_image_error").to_string(),
-            },
+        // A downloaded page is a source image of any size: decoded through the intake decoder
+        // (no page limits, the shared intake budget); the page limits gate only the project save.
+        let image = ms_page_ops::page_decode::open_intake_image(&path, crate::new_project::intake_decode::admit_reserved).map_err(|err| AdvancedDownloadError {
+            user_message: crate::new_project::intake_decode::exceeds_memory_message(&err, &path.display().to_string()).unwrap_or_else(|| t!("launcher.adv_dl.open_downloaded_image_error").to_string()),
             log_message: format!(
                 "failed to decode advanced downloader image '{}': {err}",
                 path.display()
@@ -2187,11 +2185,9 @@ fn load_auto_candidate_set_from_dir(
     let mut items = Vec::with_capacity(downloaded_items.len());
     for (id, item) in downloaded_items.into_iter().enumerate() {
         let path = dir.join(&item.file_name);
-        let image = ms_page_ops::page_decode::open_page_image(&path).map_err(|err| AdvancedDownloadError {
-            user_message: match &err {
-                ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => ms_project::page_too_large_message(&path, *size),
-                ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_) => t!("launcher.adv_dl.open_autofind_image_error").to_string(),
-            },
+        // An auto candidate is a source image of any size (intake decoder, as above).
+        let image = ms_page_ops::page_decode::open_intake_image(&path, crate::new_project::intake_decode::admit_reserved).map_err(|err| AdvancedDownloadError {
+            user_message: crate::new_project::intake_decode::exceeds_memory_message(&err, &path.display().to_string()).unwrap_or_else(|| t!("launcher.adv_dl.open_autofind_image_error").to_string()),
             log_message: format!(
                 "failed to decode auto candidate '{}': {err}",
                 path.display()

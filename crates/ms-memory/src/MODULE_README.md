@@ -7,7 +7,7 @@ which cached resources should be dropped first. It never owns a pixel, a
 `egui::TextureHandle`, or any tab state — cache owners keep their storage and ask this
 crate what to evict.
 
-Single-file crate (`lib.rs`). `src/lib.rs` mounts it with
+Mostly one file (`lib.rs`) plus the `decode_budget` module. `src/lib.rs` mounts it with
 `pub use ms_memory as memory_manager;`, so application call sites keep writing
 `crate::memory_manager::…`.
 
@@ -31,7 +31,15 @@ Three layers, all pure except the middle one:
   is the one place per-owner reports are summed (saturating byte total, resources in order).
 
 ## Files and submodules
-- `lib.rs`: everything above. Edit the profile enum for a new user-facing profile, the
+- `decode_budget.rs`: the one owner of the memory budget of an unbounded source-image decode
+  (`decode_budget_from_available` / `current_decode_budget`: available memory minus the larger
+  of a quarter and 1 GiB, never below `DECODE_BUDGET_FLOOR_BYTES` = the page decoder's 1.6 GB),
+  the bytes an import is counted as holding (`image_import_peak_bytes`: native + 2 x RGBA8) and
+  the codec headroom once admitted (`decoder_max_alloc`). Pure numbers; consumers are
+  `ms_page_ops::page_decode` (intake decoder), the launcher's New Project intake and
+  `ms_sysprobe::paste_image`'s budgeted entry. Sharing the budget between concurrent decodes is
+  the consumer's job.
+- `lib.rs`: everything else above. Edit the profile enum for a new user-facing profile, the
   probe for a new OS, the thresholds for a new pressure rule, and the selector for a new
   eviction ordering.
 
@@ -54,5 +62,7 @@ Three layers, all pure except the middle one:
 - To support a new OS memory probe, see `current_memory_availability`.
 - To change when the app considers itself under pressure, see `PressureThresholds` /
   `classify_memory_pressure`.
+- To change how much memory one source-image decode may use, see `decode_budget.rs` (every
+  consumer follows; never re-derive the rule at a call site).
 - To change what gets dropped first, see `select_eviction_candidates` — and add the case to
   its tests, which are the only guard on the ordering.

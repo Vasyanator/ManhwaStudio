@@ -10,7 +10,9 @@ Key items:
 - `open_folder_dialog` / `open_file_dialog`, `start_quick_download`, `start_test_chapter_download`,
   `start_waifu2x`, `start_reline`, `start_image_processing`.
 - `poll_*` for every controller (called from `NewProjectWindowState::poll`); `poll_stitch` turns
-  a refused width mismatch into the open width-mismatch question (`width_mismatch.rs`).
+  a refused width mismatch into the open width-mismatch question (`width_mismatch.rs`) and hands
+  an oversized-page cut to `apply_oversized_cut`; `poll_save` records a refusal for oversized
+  pages (`oversized_save_refusal`) so the error area offers the cut.
 - `show_reline_code_confirm`, `reline_code_modal`: the question before a Reline model that can run
   code.
 - `handle_window_closed`, `cancel_quick_download_slot`.
@@ -597,6 +599,9 @@ impl NewProjectWindowState {
                         self.manual_cut_guides.len(),
                     ));
                 }
+                StitchEvent::OversizedCutCompleted(result) => {
+                    self.apply_oversized_cut(result);
+                }
                 StitchEvent::Failed {
                     user_message,
                     log_message,
@@ -692,6 +697,23 @@ impl NewProjectWindowState {
                     self.last_error = Some(user_message);
                     ms_log::runtime_log::log_error(format!(
                         "[new-project] save failed: {log_message}"
+                    ));
+                }
+                ProjectSaveEvent::RefusedOversizedPages {
+                    user_message,
+                    log_message,
+                    cuttable_pages,
+                } => {
+                    self.open_after_save_requested = false;
+                    self.return_to_import_after_save_requested = false;
+                    self.pending_open_selection = None;
+                    self.active_progress = None;
+                    self.import_status = t!("launcher.new_project.save_failed_error").to_string();
+                    // The error area offers the oversized-page cut while this message is shown.
+                    self.oversized_save_refusal = (cuttable_pages > 0).then(|| user_message.clone());
+                    self.last_error = Some(user_message);
+                    ms_log::runtime_log::log_warn(format!(
+                        "[new-project] save refused ({cuttable_pages} pages can be cut): {log_message}"
                     ));
                 }
                 ProjectSaveEvent::WorkerDisconnected => {

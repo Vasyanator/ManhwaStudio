@@ -145,6 +145,12 @@ impl RibbonState {
         self.pages = pages;
     }
 
+    /// Moves the current pages out, leaving the ribbon empty until `replace_current`. Moving
+    /// (not cloning) keeps each page's uploaded GPU textures, which a `RibbonTiles` clone drops.
+    pub fn take_current(&mut self) -> Vec<RibbonPage> {
+        std::mem::take(&mut self.pages)
+    }
+
     pub fn insert_pages(
         &mut self,
         source_path: PathBuf,
@@ -308,8 +314,12 @@ pub fn build_ribbon_pages(images: Vec<ImportedImage>) -> Vec<RibbonPage> {
         .collect()
 }
 
+/// Builds one ribbon page from an owned decoded image. An RGBA8 image is MOVED into the page
+/// (`into_rgba8`), any other layout converted once, so the page never holds a second full-size
+/// copy of the decode; the preview tiles are split here (call it off the GUI thread for large
+/// pages).
 fn build_ribbon_page(name: String, image: DynamicImage) -> RibbonPage {
-    let source_image = Arc::new(image.to_rgba8());
+    let source_image = Arc::new(image.into_rgba8());
     let full_image = Arc::clone(&source_image);
     let original_size = [
         usize::try_from(full_image.width()).unwrap_or(usize::MAX),

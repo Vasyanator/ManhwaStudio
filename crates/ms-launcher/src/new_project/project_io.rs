@@ -8,8 +8,11 @@ Main responsibilities:
 - scan the configured projects root for titles and chapters on a background thread;
 - save ribbon pages as zero-padded PNG files into project `src`, `alt_vers`, or any folder;
 - refuse a save into a project (`src` / `alt_vers`) when a page violates the page-size limit
-  (`ms_page_ops::page_decode::check_page_size`), before anything is written, since the project
-  could not open it; a picked folder (plain image export) takes any size;
+  (`stitching::classify_page_size` over the page-size owner), before anything is written, since
+  the project could not open it; the refusal (`ProjectSaveEvent::RefusedOversizedPages`) counts
+  the pages that cutting can fix, so the window can offer its cut, and names the button; pages
+  wider than the side limit get their own sentence (cutting cannot fix them); a picked folder
+  (plain image export) takes any size;
 - keep filesystem work off the GUI thread and stream structured progress back to the UI.
 
 Key structures:
@@ -27,9 +30,10 @@ desktop, the publish step where the picked folder is not directly writable).
 */
 
 use ms_config as config;
+use crate::new_project::stitching::{PageFit, classify_page_size};
 use crate::state::OpenProjectSelection;
 use ms_platform::file_dialog::FolderTarget;
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbaImage};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs;
@@ -70,9 +74,11 @@ struct ProjectCatalogError {
     log_message: String,
 }
 
+/// One page to save: the ribbon's own pixel buffer, shared, so starting a save copies no pixels
+/// on the GUI thread (the worker encodes straight from it).
 #[derive(Clone)]
 pub struct ProjectSaveImage {
-    pub image: RgbaImage,
+    pub image: Arc<RgbaImage>,
 }
 
 pub enum ProjectSaveTarget {
@@ -123,6 +129,15 @@ pub enum ProjectSaveEvent {
         user_message: String,
         log_message: String,
     },
+    /// A save into a project was refused before anything was written: some pages are not valid
+    /// pages. `cuttable_pages` of them can be cut into valid pages
+    /// (`stitching::StitchRequest::CutOversizedPages`); the rest are wider than the page side
+    /// limit. `user_message` names the cut button when `cuttable_pages > 0`.
+    RefusedOversizedPages {
+        user_message: String,
+        log_message: String,
+        cuttable_pages: usize,
+    },
     WorkerDisconnected,
 }
 
@@ -132,13 +147,35 @@ enum ProjectSaveWorkerEvent {
         current: usize,
         total: usize,
     },
-    Finished(Result<ProjectSaveSuccess, ProjectSaveError>),
+    Finished(Result<ProjectSaveSuccess, SaveFault>),
 }
 
 #[derive(Debug)]
 struct ProjectSaveError {
     user_message: String,
     log_message: String,
+}
+
+/// A project save refused for pages that are not valid pages ([`check_project_page_sizes`]).
+#[derive(Debug)]
+struct OversizedPagesRefusal {
+    user_message: String,
+    log_message: String,
+    /// How many of the refused pages vertical cuts can make valid.
+    cuttable_pages: usize,
+}
+
+/// Why a save produced nothing: an error, or a refusal for oversized pages.
+#[derive(Debug)]
+enum SaveFault {
+    Failed(ProjectSaveError),
+    Oversized(OversizedPagesRefusal),
+}
+
+impl From<ProjectSaveError> for SaveFault {
+    fn from(err: ProjectSaveError) -> Self {
+        Self::Failed(err)
+    }
 }
 
 struct SaveResolvedTarget {
@@ -252,10 +289,10 @@ impl ProjectSaveController {
                 let (fallback_tx, fallback_rx) = mpsc::channel();
                 self.pending = Some(PendingProjectSave { rx: fallback_rx });
                 if fallback_tx
-                    .send(ProjectSaveWorkerEvent::Finished(Err(ProjectSaveError {
+                    .send(ProjectSaveWorkerEvent::Finished(Err(SaveFault::Failed(ProjectSaveError {
                         user_message: t!("launcher.new_project.io.start_save_error").to_string(),
                         log_message: format!("failed to spawn save worker: {err}"),
-                    })))
+                    }))))
                     .is_err()
                 {
                     ms_log::runtime_log::log_warn(
@@ -288,10 +325,18 @@ impl ProjectSaveController {
                         ctx.request_repaint();
                         return Some(ProjectSaveEvent::Completed(success));
                     }
-                    Err(err) => {
+                    Err(SaveFault::Failed(err)) => {
                         return Some(ProjectSaveEvent::Failed {
                             user_message: err.user_message,
                             log_message: err.log_message,
+                        });
+                    }
+                    Err(SaveFault::Oversized(refusal)) => {
+                        ctx.request_repaint();
+                        return Some(ProjectSaveEvent::RefusedOversizedPages {
+                            user_message: refusal.user_message,
+                            log_message: refusal.log_message,
+                            cuttable_pages: refusal.cuttable_pages,
                         });
                     }
                 },
@@ -385,22 +430,29 @@ fn load_project_catalog(
     })
 }
 
+/// Runs one save on the worker: the project page-size gate, target resolution, clearing and the
+/// parallel PNG write (then the folder commit for a picked folder).
+///
+/// # Errors
+/// [`SaveFault::Oversized`] when a project save holds pages that are not valid pages (nothing
+/// written); [`SaveFault::Failed`] for no images, a bad target or any I/O failure.
 fn run_save_request(
     projects_root: &Path,
     request: ProjectSaveRequest,
     tx: mpsc::Sender<ProjectSaveWorkerEvent>,
-) -> Result<ProjectSaveSuccess, ProjectSaveError> {
+) -> Result<ProjectSaveSuccess, SaveFault> {
     if request.images.is_empty() {
         return Err(ProjectSaveError {
             user_message: t!("launcher.new_project.no_images_to_save_error").to_string(),
             log_message: "save request received without images".to_string(),
-        });
+        }
+        .into());
     }
 
     // Before any directory is created or cleared: a refused save leaves the target untouched.
     match &request.target {
         ProjectSaveTarget::ProjectSource { .. } | ProjectSaveTarget::AltVersion { .. } => {
-            check_project_page_sizes(&request.images)?;
+            check_project_page_sizes(&request.images).map_err(SaveFault::Oversized)?;
         }
         ProjectSaveTarget::Folder { .. } => {}
     }
@@ -426,7 +478,8 @@ fn run_save_request(
                 "save target '{}' produced zero files",
                 resolved.output_dir.display()
             ),
-        });
+        }
+        .into());
     }
     // A picked folder is published only after every page was written; a failed publish is a
     // failed save.
@@ -449,50 +502,78 @@ fn run_save_request(
 const OVERSIZED_PAGES_LISTED: usize = 10;
 
 /// Refuses a save into a project when any page is not a valid page for the page-size owner
-/// (`ms_page_ops::page_decode::check_page_size`): the project could not open it. Reads only the
-/// dimensions of images already in memory.
+/// (classified by `stitching::classify_page_size`): the project could not open it. Reads only
+/// the dimensions of images already in memory.
 ///
 /// # Errors
-/// A [`ProjectSaveError`] with `launcher.new_project.io.save_page_too_large_error` naming the
-/// oversized pages by their 1-based number (the saved file's number) and size; every rejected
-/// page is logged.
-fn check_project_page_sizes(images: &[ProjectSaveImage]) -> Result<(), ProjectSaveError> {
-    let oversized = images
-        .iter()
-        .enumerate()
-        .filter_map(|(index, page)| {
-            ms_page_ops::page_decode::check_page_size(page.image.width(), page.image.height())
-                .err()
-                .map(|err| (index.saturating_add(1), page.image.width(), page.image.height(), err))
-        })
-        .collect::<Vec<_>>();
-    if oversized.is_empty() {
+/// An [`OversizedPagesRefusal`] naming the oversized pages by their 1-based number (the saved
+/// file's number) and size: the pages cutting can fix under
+/// `launcher.new_project.io.save_page_too_large_hint_error` (which names the cut button), the
+/// pages wider than the side limit under `launcher.new_project.io.save_page_too_wide_error`;
+/// every rejected page is logged.
+fn check_project_page_sizes(images: &[ProjectSaveImage]) -> Result<(), OversizedPagesRefusal> {
+    let mut cuttable = Vec::new();
+    let mut uncuttable = Vec::new();
+    for (index, page) in images.iter().enumerate() {
+        let (width, height) = page.image.dimensions();
+        let entry = (index.saturating_add(1), width, height);
+        match classify_page_size(width, height) {
+            PageFit::Valid => {}
+            PageFit::Cuttable => cuttable.push(entry),
+            PageFit::Uncuttable => uncuttable.push(entry),
+        }
+    }
+    if cuttable.is_empty() && uncuttable.is_empty() {
         return Ok(());
     }
+    let mut oversized = cuttable.iter().chain(&uncuttable).copied().collect::<Vec<_>>();
+    oversized.sort_unstable();
     let log_message = oversized
         .iter()
-        .map(|(number, _, _, err)| format!("page {number}: {err}"))
+        .map(|&(number, width, height)| {
+            let reason = ms_page_ops::page_decode::check_page_size(width, height).err().map_or_else(String::new, |err| err.to_string());
+            format!("page {number}: {reason}")
+        })
         .collect::<Vec<_>>()
         .join("; ");
-    let mut pages = oversized
+    let mut sentences = Vec::new();
+    if !cuttable.is_empty() {
+        sentences.push(tf!(
+            "launcher.new_project.io.save_page_too_large_hint_error",
+            pages = oversized_page_list(&cuttable),
+            max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX,
+            max_mp = ms_project::MAX_PAGE_MEGAPIXELS,
+            button = t!("launcher.new_project.cut_oversized_pages_button")
+        ));
+    }
+    if !uncuttable.is_empty() {
+        sentences.push(tf!(
+            "launcher.new_project.io.save_page_too_wide_error",
+            pages = oversized_page_list(&uncuttable),
+            max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX
+        ));
+    }
+    Err(OversizedPagesRefusal {
+        user_message: sentences.join(" "),
+        log_message: format!("project save refused, pages over the page-size limit: {log_message}"),
+        cuttable_pages: cuttable.len(),
+    })
+}
+
+/// The localized list of `(number, width, height)` pages for a refusal message: at most
+/// [`OVERSIZED_PAGES_LISTED`] by name, the rest counted.
+fn oversized_page_list(pages: &[(usize, u32, u32)]) -> String {
+    let mut list = pages
         .iter()
         .take(OVERSIZED_PAGES_LISTED)
-        .map(|(number, width, height, _)| tf!("launcher.new_project.io.save_page_too_large_item", number = number, width = width, height = height))
+        .map(|(number, width, height)| tf!("launcher.new_project.io.save_page_too_large_item", number = number, width = width, height = height))
         .collect::<Vec<_>>()
         .join(", ");
-    let hidden = oversized.len().saturating_sub(OVERSIZED_PAGES_LISTED);
+    let hidden = pages.len().saturating_sub(OVERSIZED_PAGES_LISTED);
     if hidden > 0 {
-        pages.push_str(&tf!("launcher.new_project.io.save_page_too_large_more", count = hidden));
+        list.push_str(&tf!("launcher.new_project.io.save_page_too_large_more", count = hidden));
     }
-    Err(ProjectSaveError {
-        user_message: tf!(
-            "launcher.new_project.io.save_page_too_large_error",
-            pages = pages,
-            max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX,
-            max_mp = ms_project::MAX_PAGE_MEGAPIXELS
-        ),
-        log_message: format!("project save refused, pages over the page-size limit: {log_message}"),
-    })
+    list
 }
 
 fn resolve_target(
@@ -589,7 +670,8 @@ fn save_png_images_parallel(
         |(index, image)| -> Result<(), ProjectSaveError> {
             let file_name = format!("{:0width$}.png", index + 1, width = pad);
             let path = output_dir.join(&file_name);
-            DynamicImage::ImageRgba8(image.image.clone())
+            image
+                .image
                 .save_with_format(&path, ImageFormat::Png)
                 .map_err(|err| ProjectSaveError {
                     user_message: t!("launcher.new_project.io.save_png_error").to_string(),
@@ -626,17 +708,24 @@ fn send_progress(
 mod tests {
     use super::*;
 
+    /// The log text of a save fault, for `?` in tests.
+    fn fault_log(fault: SaveFault) -> std::io::Error {
+        match fault {
+            SaveFault::Failed(err) => std::io::Error::other(err.log_message),
+            SaveFault::Oversized(refusal) => std::io::Error::other(refusal.log_message),
+        }
+    }
+
     #[test]
     fn folder_save_writes_every_page_into_the_picked_folder() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let folder = root.path().join("picked");
         let request = ProjectSaveRequest {
             target: ProjectSaveTarget::Folder { target: FolderTarget::for_test(folder.clone()) },
-            images: vec![ProjectSaveImage { image: RgbaImage::new(2, 2) }; 2],
+            images: vec![ProjectSaveImage { image: Arc::new(RgbaImage::new(2, 2)) }; 2],
         };
         let (tx, _rx) = mpsc::channel();
-        let success = run_save_request(root.path(), request, tx)
-            .map_err(|err| std::io::Error::other(err.log_message))?;
+        let success = run_save_request(root.path(), request, tx).map_err(fault_log)?;
         assert_eq!(success.saved_images, 2);
         assert_eq!(success.target_dir, folder);
         assert!(folder.join("001.png").is_file() && folder.join("002.png").is_file());
@@ -645,34 +734,66 @@ mod tests {
     }
 
     /// A save into a project refuses a page over the page-size limit before writing anything
-    /// (the project directory is not even created), naming the page; a folder export accepts it.
+    /// (the project directory is not even created), naming the page and the cut button and
+    /// counting it as cuttable; a folder export accepts it.
     #[test]
     fn project_save_refuses_an_oversized_page_and_folder_export_accepts_it() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX.saturating_add(1);
-        let images = vec![ProjectSaveImage { image: RgbaImage::new(2, 2) }, ProjectSaveImage { image: RgbaImage::new(1, side) }];
+        let images = vec![ProjectSaveImage { image: Arc::new(RgbaImage::new(2, 2)) }, ProjectSaveImage { image: Arc::new(RgbaImage::new(1, side)) }];
         let request = ProjectSaveRequest {
             target: ProjectSaveTarget::ProjectSource { title: "T".to_string(), chapter: "C".to_string() },
             images: images.clone(),
         };
         let (tx, _rx) = mpsc::channel();
-        let Err(err) = run_save_request(root.path(), request, tx) else { panic!("oversized page must be refused") };
+        let Err(SaveFault::Oversized(refusal)) = run_save_request(root.path(), request, tx) else { panic!("oversized page must be refused") };
         // Catalog-independent: the expected text is built from the same keys.
         let expected = tf!(
-            "launcher.new_project.io.save_page_too_large_error",
+            "launcher.new_project.io.save_page_too_large_hint_error",
             pages = tf!("launcher.new_project.io.save_page_too_large_item", number = 2, width = 1, height = side),
             max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX,
-            max_mp = ms_project::MAX_PAGE_MEGAPIXELS
+            max_mp = ms_project::MAX_PAGE_MEGAPIXELS,
+            button = t!("launcher.new_project.cut_oversized_pages_button")
         );
-        assert_eq!(err.user_message, expected);
-        assert!(err.log_message.contains("page 2"), "{}", err.log_message);
+        assert_eq!(refusal.user_message, expected);
+        assert_eq!(refusal.cuttable_pages, 1);
+        assert!(refusal.log_message.contains("page 2"), "{}", refusal.log_message);
         assert!(!root.path().join("T").exists(), "nothing is written");
 
         let folder = root.path().join("export");
         let request = ProjectSaveRequest { target: ProjectSaveTarget::Folder { target: FolderTarget::for_test(folder.clone()) }, images };
         let (tx, _rx) = mpsc::channel();
-        let success = run_save_request(root.path(), request, tx).map_err(|err| std::io::Error::other(err.log_message))?;
+        let success = run_save_request(root.path(), request, tx).map_err(fault_log)?;
         assert_eq!(success.saved_images, 2);
         Ok(())
+    }
+
+    /// A page wider than the side limit is refused with the "cutting cannot fix it" sentence and
+    /// is not counted as cuttable; with a cuttable page beside it both sentences are shown.
+    #[test]
+    fn project_save_names_too_wide_pages_separately() {
+        let side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX.saturating_add(1);
+        let wide = ProjectSaveImage { image: Arc::new(RgbaImage::new(side, 1)) };
+        let tall = ProjectSaveImage { image: Arc::new(RgbaImage::new(1, side)) };
+        let wide_sentence = tf!(
+            "launcher.new_project.io.save_page_too_wide_error",
+            pages = tf!("launcher.new_project.io.save_page_too_large_item", number = 1, width = side, height = 1),
+            max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX
+        );
+        let Err(refusal) = check_project_page_sizes(std::slice::from_ref(&wide)) else { panic!("a too-wide page is refused") };
+        assert_eq!(refusal.user_message, wide_sentence);
+        assert_eq!(refusal.cuttable_pages, 0);
+
+        let Err(refusal) = check_project_page_sizes(&[wide, tall]) else { panic!("both pages are refused") };
+        let hint = tf!(
+            "launcher.new_project.io.save_page_too_large_hint_error",
+            pages = tf!("launcher.new_project.io.save_page_too_large_item", number = 2, width = 1, height = side),
+            max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX,
+            max_mp = ms_project::MAX_PAGE_MEGAPIXELS,
+            button = t!("launcher.new_project.cut_oversized_pages_button")
+        );
+        assert_eq!(refusal.user_message, format!("{hint} {wide_sentence}"));
+        assert_eq!(refusal.cuttable_pages, 1);
+        assert!(refusal.log_message.contains("page 1") && refusal.log_message.contains("page 2"), "{}", refusal.log_message);
     }
 }

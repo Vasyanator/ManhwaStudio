@@ -7,7 +7,8 @@ workers, the parsers that turn the typed option fields into stitch / waifu2x / R
 and the `can_start_*` predicates.
 
 Key items:
-- `current_stitch_images`, `current_waifu2x_images`, `current_reline_images`, `current_save_images`.
+- `current_stitch_images`, `current_waifu2x_images`, `current_reline_images`, `current_save_images`
+  (stitch and save share the ribbon's buffers; waifu2x and Reline still copy each page).
 - `parse_stitch_options`, `parse_waifu2x_options`, `parse_reline_options`,
   `build_reline_simple_options`, `parse_required_*` / `parse_optional_*` field parsers.
 - `can_start_waifu2x`, `can_start_reline`, `can_start_image_processing`.
@@ -15,7 +16,8 @@ Key items:
 Notes:
 A parse failure sets the window's error status and returns `None`; no fallback values. The
 stitch `Hmax` is clamped to the page side limit (`ms_page_ops::page_decode::MAX_PAGE_SIDE_PX`);
-width x `Hmax` is checked against the page area by the stitch worker (`stitching.rs`).
+the stitch worker lowers it per segment to the tallest valid page for the segment's width
+(`stitching.rs` `max_page_height_for_width`).
 Part of the `window` module split: methods are `impl NewProjectWindowState` blocks over the
 type declared in `mod.rs`; items are `pub(super)` and reach siblings through `mod.rs`.
 */
@@ -99,13 +101,15 @@ impl NewProjectWindowState {
         })
     }
 
-    pub(super) fn current_stitch_images(&self) -> Vec<StitchInputImage> {
+    /// The ribbon pages for a stitch run: names and SHARED buffers (no pixel copy on the GUI
+    /// thread; the stitch worker copies only where a mode consumes them).
+    pub(super) fn current_stitch_images(&self) -> Vec<SharedStitchImage> {
         self.ribbon
             .pages()
             .iter()
-            .map(|page| StitchInputImage {
+            .map(|page| SharedStitchImage {
                 name: page.name.clone(),
-                image: arc_image_clone(page.full_image()),
+                image: page.full_image(),
             })
             .collect()
     }
@@ -137,7 +141,7 @@ impl NewProjectWindowState {
             .pages()
             .iter()
             .map(|page| ProjectSaveImage {
-                image: arc_image_clone(page.full_image()),
+                image: page.full_image(),
             })
             .collect()
     }

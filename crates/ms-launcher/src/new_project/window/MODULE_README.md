@@ -36,7 +36,9 @@ overlay, overwrite confirm, Reline code confirm, width mismatch).
   download button share ONE hover-card body, `supported_sites_card`, shown through
   `ms_widgets::show_hover_card` (stays open on hover, wheel-scrollable list, selectable text).
 - `ribbon_view.rs`: viewer panel, ribbon layout/resize, per-page controls and edits, manual cut
-  guides, cut-like / stitch-split entry points, ribbon geometry helpers.
+  guides, cut-like / stitch-split entry points, the oversized-page cut (`start_cut_oversized_pages`
+  / `apply_oversized_cut`, offered under a save refusal and in the stitch section), ribbon
+  geometry helpers.
 - `crop_editor.rs`: the per-page crop editor window and crop drag math.
 - `capture.rs`: clipboard paste and screen-capture overlay (macOS-only bounds helper and its test
   module included).
@@ -70,6 +72,15 @@ overlay, overwrite confirm, Reline code confirm, width mismatch).
   check the crate with and without `--features tutorial`.
 - Ribbon and crop-editor images are painted only through `ribbon::paint_ribbon_tiles`.
 - The batch child window has one close path, `close_batch_window` (`widgets.rs`).
+- Starting a stitch run, a save or the oversized-page cut copies no pixels on the GUI thread:
+  the requests carry the ribbon's shared `Arc` buffers (`SharedStitchImage`, `ProjectSaveImage`,
+  `OversizedPageInput`), and a pasted clipboard image becomes ribbon pages (tiles) on its worker.
+  Waifu2x and Reline starts still copy each page (`arc_image_clone`).
+- The oversized-page cut sends the ribbon's own `Arc` buffers to the worker (no GUI-thread
+  copy) and splices the pieces in place only if every cut page is still the same buffer at the
+  same index (`Arc::ptr_eq`); otherwise the result is discarded with an error. The save-error
+  area offers it while `last_error` equals `oversized_save_refusal` (the refusal's own message),
+  so any later error hides the offer without extra bookkeeping.
 - Every stitch entry starts through `start_stitch_split_with` / `start_cut_like_reference_with`
   (`ribbon_view.rs`), which record the run (`last_stitch_run`) so a width-mismatch answer re-runs
   it with the chosen policy, close an open width question (a new run supersedes it), and leave the

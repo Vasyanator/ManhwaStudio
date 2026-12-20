@@ -31,6 +31,9 @@ ms-project = { path = "../ms-project" }
 # clean the PSD import writes; also chapter document names (`chapter_docs::layers_doc`) for the
 # chapter-conversion test fixtures.
 ms-page-ops = { path = "../ms-page-ops" }
+# Host available memory (`current_memory_availability`): the New Project window's memory budget
+# of one source-image decode (`new_project/intake_decode.rs`).
+ms-memory = { path = "../ms-memory" }
 # Storage formats of chapter documents: the open page compares a chapter's format report
 # with `default_format()` (the current Dev/Prod mode) and offers converting it.
 ms-docstore = { path = "../ms-docstore" }

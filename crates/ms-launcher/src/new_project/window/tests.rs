@@ -3,19 +3,19 @@ File: crates/ms-launcher/src/new_project/window/tests.rs
 
 Purpose:
 Unit tests of the New Project window: batch child-window close path, quick-download
-cancellation, ribbon geometry helpers, the overwrite-confirm check and the width-mismatch
-dialog's dismiss answer.
+cancellation, ribbon geometry helpers, the overwrite-confirm check, the width-mismatch
+dialog's dismiss answer and the manual-cut guide remap after an oversized-page cut.
 */
 
 use super::{
     BatchProcessingWindowState, OperationProgress, RIBBON_MIN_WIDTH_FRACTION, TestChapterAvailabilityResult, cancel_quick_download_slot,
     clamp_ribbon_width_fraction, close_batch_window, ribbon_page_display_size, ribbon_page_left_inset,
-    ribbon_scale_base_px,
+    ribbon_scale_base_px, remap_guides_to_kept_pages,
 };
 use super::save::needs_overwrite_confirm;
 use super::width_mismatch::width_mismatch_modal;
 use super::WidthMismatchAnswer;
-use crate::new_project::stitching::{OffWidthPage, WidthMismatch};
+use crate::new_project::stitching::{ManualCutGuide, OffWidthPage, WidthMismatch};
 use std::sync::mpsc;
 
 fn quick_download_progress() -> Option<OperationProgress> {
@@ -262,4 +262,18 @@ fn escape_cancels_the_width_mismatch_dialog() {
     assert_eq!(frame(Vec::new()), WidthMismatchAnswer::Pending);
     let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     assert_eq!(frame(vec![escape]), WidthMismatchAnswer::Cancel);
+}
+
+/// After an oversized-page cut, guides of kept pages follow their page to its new index (in
+/// order) and guides on a replaced page are dropped and counted.
+#[test]
+fn guides_follow_kept_pages_and_are_dropped_on_cut_pages() {
+    // Old pages 0, 1, 2: page 1 was cut into three pieces, so page 2 moved to index 4.
+    let kept_index = [Some(0), None, Some(4)];
+    let guide = |page_index, y| ManualCutGuide { page_index, y };
+    let (kept, dropped) = remap_guides_to_kept_pages(vec![guide(0, 10), guide(1, 20), guide(1, 30), guide(2, 40), guide(7, 50)], &kept_index);
+    assert_eq!(kept.iter().map(|guide| (guide.page_index, guide.y)).collect::<Vec<_>>(), vec![(0, 10), (4, 40)]);
+    assert_eq!(dropped, 3, "two on the cut page, one on an index past the ribbon");
+    let (kept, dropped) = remap_guides_to_kept_pages(Vec::new(), &kept_index);
+    assert!(kept.is_empty() && dropped == 0);
 }

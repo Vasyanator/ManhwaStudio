@@ -73,9 +73,9 @@ use crate::new_project::ribbon::{
     build_ribbon_pages, build_ribbon_tiles, paint_ribbon_tiles, ribbon_upload_budget,
 };
 use crate::new_project::stitching::{
-    ManualCutGuide, StitchController, StitchEvent, StitchInputImage, StitchOptions, StitchRequest,
-    ReferenceWidthPolicy, StitchSplitMode, StitchSuccessKind, WidthMismatch, WidthMismatchPolicy,
-    WidthTarget,
+    ManualCutGuide, OversizedCutResult, OversizedPageInput, PageFit, StitchController, StitchEvent,
+    SharedStitchImage, StitchOptions, StitchRequest, ReferenceWidthPolicy, StitchSplitMode,
+    StitchSuccessKind, WidthMismatch, WidthMismatchPolicy, WidthTarget, classify_page_size,
 };
 use crate::new_project::waifu2x::{
     Waifu2xController, Waifu2xEvent, Waifu2xInputImage, Waifu2xOptions,
@@ -544,8 +544,10 @@ struct CropEditorState {
     window_rect: Option<egui::Rect>,
 }
 
+/// What the clipboard-paste worker answers: the pasted image as ready ribbon pages (tiles built
+/// on the worker), or a user-facing error.
 struct ClipboardPasteResult {
-    image: Option<ImportedImage>,
+    pages: Option<Vec<RibbonPage>>,
     error: Option<String>,
 }
 
@@ -690,6 +692,10 @@ pub struct NewProjectWindowState {
     project_catalog_error: Option<String>,
     import_status: String,
     last_error: Option<String>,
+    /// The message of the last project save refused for pages that cutting can fix: while
+    /// `last_error` still shows exactly this message, the error area offers the oversized-page
+    /// cut (`ribbon_view.rs`). Any other error replaces `last_error` and so hides the offer.
+    oversized_save_refusal: Option<String>,
     source_import: SourceImportController,
     project_catalog: ProjectCatalogController,
     advanced_download: AdvancedDownloadController,
@@ -868,6 +874,7 @@ impl NewProjectWindowState {
             project_catalog_error: None,
             import_status: t!("launcher.new_project.no_images_loaded_hint").to_string(),
             last_error: None,
+            oversized_save_refusal: None,
             source_import: SourceImportController::new(),
             project_catalog: ProjectCatalogController::new(projects_root.clone()),
             advanced_download,

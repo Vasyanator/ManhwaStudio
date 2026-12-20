@@ -29,6 +29,9 @@ ms-atomic-file = { path = "../ms-atomic-file" }
 # The one owner of the app's page-size limits (`page_limits`): the stitch caps alias it and
 # `page_decode` checks every page header against it before decoding.
 ms-raster = { path = "../ms-raster" }
+# The memory-budget rule of the intake decoder (`page_decode`: import peak bytes, codec
+# headroom, and the budget floor asserted equal to the page decoder's own budget).
+ms-memory = { path = "../ms-memory" }
 # The on-disk journal and every page-keyed document the remap pass rewrites.
 serde.workspace = true
 serde_json.workspace = true

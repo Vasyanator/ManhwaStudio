@@ -706,12 +706,11 @@ fn run_reline(
             let output_path = work_dir.join(format!("{stem}_output.png"));
             save_rgba_png(&input_path, &input.image)?;
             process_one_image(&input_path, &output_path, &options)?;
-            let output_image = ms_page_ops::page_decode::open_page_image(&output_path)
+            // The output is a source image of any size (an upscaled page may exceed the page
+            // limits): decoded through the intake decoder; the page limits gate only the save.
+            let output_image = ms_page_ops::page_decode::open_intake_image(&output_path, crate::new_project::intake_decode::admit_reserved)
                 .map_err(|err| RelineError {
-                    user_message: match &err {
-                        ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => ms_project::page_too_large_message(&output_path, *size),
-                        ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_) => t!("launcher.new_project.reline.corrupt_image_error").to_string(),
-                    },
+                    user_message: crate::new_project::intake_decode::exceeds_memory_message(&err, &input.name).unwrap_or_else(|| t!("launcher.new_project.reline.corrupt_image_error").to_string()),
                     log_message: format!(
                         "failed to decode Reline output '{}': {err}",
                         output_path.display()

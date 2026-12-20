@@ -11,6 +11,7 @@ Main responsibilities:
 
 pub mod advanced_download;
 pub mod batch_processing;
+mod intake_decode;
 pub mod open_source;
 pub mod project_io;
 pub mod quick_download;

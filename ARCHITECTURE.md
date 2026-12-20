@@ -108,7 +108,7 @@ shared wiki view). The studio never references
   publishing and UI text. Detail: `crates/ms-download/src/MODULE_README.md`.
 - `ms-fonts` — the bundled `fonts/ui` stack, shared by egui UI fonts and the text renderer.
 - `ms-memory` — image-memory profiles and eviction policy, host RAM total / available on every
-  platform (`current_memory_availability`); owns no pixels.
+  platform (`current_memory_availability`), the image-import decode budget (`decode_budget`); owns no pixels.
 - `ms-onnx` — onnxruntime (`ort`, load-dynamic) inference: MangaOCR, PaddleOCR.
 - `ms-backend-ipc` — framed IPC client for the Python backend.
 - `ms-platform` — GUI-free platform seams: the capability table

@@ -9,6 +9,9 @@ stitch-split entry points that act on the ribbon.
 Key items:
 - `show_viewer_panel` -> `show_ribbon`, `apply_ribbon_resize`, `apply_ribbon_action`.
 - Manual cut: `add_manual_cut_guide`, `apply_manual_cut_guides`, `draw_manual_cut_guides`.
+- Oversized pages: `oversized_page_counts`, `start_cut_oversized_pages` (worker cut of the pages
+  that are not valid pages but cutting can fix), `apply_oversized_cut` (splices the pieces in
+  place; offered from the save-refusal error area and the stitch section).
 - Stitch entries: `start_stitch_split_with`, `start_cut_like_reference_with` (record the run for a
   width-mismatch re-run, close an open width question, keep the manual-cut guides until a run
   completes); `start_stitch_split` / `start_cut_like_reference` start them under `Refuse`.
@@ -77,6 +80,18 @@ impl NewProjectWindowState {
                     if let Some(error) = &self.last_error {
                         ui.add_space(4.0);
                         ui.colored_label(egui::Color32::from_rgb(255, 120, 120), error);
+                    }
+                    // A project save refused for pages that cutting can fix: offer the cut right
+                    // under its message (the message names this button).
+                    if self.last_error.is_some() && self.last_error == self.oversized_save_refusal {
+                        ui.add_space(4.0);
+                        let can_cut = self.can_start_stitch();
+                        if button_sized(ui, t!("launcher.new_project.cut_oversized_pages_button"), egui::vec2(0.0, 30.0), can_cut)
+                            .on_hover_text(t!("launcher.new_project.cut_oversized_pages_tooltip"))
+                            .clicked()
+                        {
+                            self.start_cut_oversized_pages();
+                        }
                     }
 
                     ui.add_space(6.0);
@@ -670,6 +685,119 @@ impl NewProjectWindowState {
         });
     }
 
+    /// Counts the ribbon pages that are not valid pages: `(cuttable, uncuttable)` per
+    /// `stitching::classify_page_size` (only sizes are read).
+    pub(super) fn oversized_page_counts(&self) -> (usize, usize) {
+        self.ribbon.pages().iter().fold((0, 0), |(cuttable, uncuttable), page| {
+            let image = page.full_image();
+            match classify_page_size(image.width(), image.height()) {
+                PageFit::Valid => (cuttable, uncuttable),
+                PageFit::Cuttable => (cuttable + 1, uncuttable),
+                PageFit::Uncuttable => (cuttable, uncuttable + 1),
+            }
+        })
+    }
+
+    /// Starts the worker cut of every ribbon page that is not a valid page but cutting can fix
+    /// (`StitchRequest::CutOversizedPages`); the workers share the ribbon's buffers, nothing is
+    /// copied here. The uniform-band preferences come from the stitch fields (an invalid field
+    /// shows its error and nothing starts); the cut height is the tallest valid page per width.
+    pub(super) fn start_cut_oversized_pages(&mut self) {
+        if !self.can_start_stitch() {
+            return;
+        }
+        let Some(options) = self.parse_stitch_options(StitchSplitMode::AutoCut, WidthMismatchPolicy::Refuse) else {
+            return;
+        };
+        let pages = self
+            .ribbon
+            .pages()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, page)| {
+                let image = page.full_image();
+                (classify_page_size(image.width(), image.height()) == PageFit::Cuttable).then(|| OversizedPageInput { index, name: page.name.clone(), image })
+            })
+            .collect::<Vec<_>>();
+        self.oversized_save_refusal = None;
+        if pages.is_empty() {
+            self.last_error = None;
+            self.import_status = t!("launcher.new_project.cut_oversized_none_status").to_string();
+            return;
+        }
+        // A new stitch-controller run supersedes an open width-mismatch question.
+        self.width_mismatch_prompt = None;
+        self.last_error = None;
+        self.active_progress = Some(OperationProgress {
+            operation: "stitch",
+            stage: "split".to_string(),
+            current: 0,
+            total: pages.len(),
+        });
+        self.import_status = t!("launcher.new_project.cut_oversized_progress").to_string();
+        ms_log::runtime_log::log_info(format!("[new-project] cutting {} oversized ribbon pages", pages.len()));
+        self.stitch.begin(StitchRequest::CutOversizedPages { pages, settings: options.band_settings() });
+    }
+
+    /// Applies a finished oversized-page cut: each cut page is replaced in place by its pieces,
+    /// every other page is MOVED over as it is (keeping its uploaded textures), and manual-cut
+    /// guides of kept pages follow their page. Guides on a cut page are dropped (their rows no
+    /// longer belong to one page) and the status line says how many; the manual-cut preview ends
+    /// when no guide is left. Refused, with the ribbon unchanged, when the ribbon no longer holds
+    /// a cut page's source buffer at its index.
+    pub(super) fn apply_oversized_cut(&mut self, result: OversizedCutResult) {
+        self.active_progress = None;
+        let pages = self.ribbon.pages();
+        let ribbon_changed = result
+            .cuts
+            .iter()
+            .any(|cut| pages.get(cut.index).is_none_or(|page| !Arc::ptr_eq(&page.full_image(), &cut.source)));
+        if ribbon_changed {
+            ms_log::runtime_log::log_warn("[new-project] oversized cut discarded: the ribbon changed while it ran");
+            self.import_status = t!("launcher.new_project.stitch_cut_failed_error").to_string();
+            self.last_error = Some(t!("launcher.new_project.cut_oversized_ribbon_changed_error").to_string());
+            return;
+        }
+        let cut_pages = result.cuts.len();
+        let mut pieces_by_index = result.cuts.into_iter().map(|cut| (cut.index, cut.pieces)).collect::<HashMap<_, _>>();
+        let old_pages = self.ribbon.take_current();
+        let mut new_pages = Vec::with_capacity(old_pages.len().saturating_add(pieces_by_index.values().map(Vec::len).sum()));
+        // Old page index -> new index, for the pages kept as they are.
+        let mut kept_index = vec![None; old_pages.len()];
+        let mut piece_count = 0usize;
+        for (index, page) in old_pages.into_iter().enumerate() {
+            if let Some(pieces) = pieces_by_index.remove(&index) {
+                piece_count += pieces.len();
+                new_pages.extend(pieces);
+            } else {
+                kept_index[index] = Some(new_pages.len());
+                new_pages.push(page);
+            }
+        }
+        self.ribbon.replace_current(new_pages);
+        let (guides, dropped_guides) = remap_guides_to_kept_pages(std::mem::take(&mut self.manual_cut_guides), &kept_index);
+        self.manual_cut_guides = guides;
+        self.clamp_manual_cut_guides_to_current_pages();
+        if self.manual_cut_guides.is_empty() {
+            self.simple_manual_cut_preview_active = false;
+        }
+        self.selected_ribbon_page = self.default_selected_page();
+        self.crop_editor = None;
+        self.last_error = None;
+        let mut status = tf!("launcher.new_project.cut_oversized_done_status", cut_count = cut_pages, piece_count = piece_count);
+        if dropped_guides > 0 {
+            status.push(' ');
+            status.push_str(&tf!("launcher.new_project.cut_oversized_guides_dropped_status", count = dropped_guides));
+        }
+        let (_, uncuttable) = self.oversized_page_counts();
+        if uncuttable > 0 {
+            status.push(' ');
+            status.push_str(&tf!("launcher.new_project.cut_oversized_wide_left_status", count = uncuttable, max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX));
+        }
+        self.import_status = status;
+        ms_log::runtime_log::log_info(format!("[new-project] oversized cut applied: {cut_pages} pages -> {piece_count} pages, {dropped_guides} guides dropped, {uncuttable} too wide left"));
+    }
+
     pub(super) fn start_cut_like_project_chapter(&mut self) {
         let Some(title) = self.current_cut_title_name().map(str::to_string) else {
             self.last_error = Some(t!("launcher.new_project.select_title_for_example_error").to_string());
@@ -1214,4 +1342,17 @@ pub(super) fn ribbon_crop_button() -> Button<'static> {
         egui::Color32::from_rgba_premultiplied(255, 220, 170, 150),
     ))
     .corner_radius(10.0)
+}
+
+/// Remaps manual-cut guides after ribbon pages were replaced: `kept_index[old] = Some(new)` for a
+/// page kept as it is, `None` for a page that was replaced. Returns the guides of kept pages on
+/// their new index (order kept) and how many guides were dropped (on replaced or unknown pages).
+pub(super) fn remap_guides_to_kept_pages(guides: Vec<ManualCutGuide>, kept_index: &[Option<usize>]) -> (Vec<ManualCutGuide>, usize) {
+    let total = guides.len();
+    let kept = guides
+        .into_iter()
+        .filter_map(|guide| kept_index.get(guide.page_index).copied().flatten().map(|page_index| ManualCutGuide { page_index, y: guide.y }))
+        .collect::<Vec<_>>();
+    let dropped = total - kept.len();
+    (kept, dropped)
 }

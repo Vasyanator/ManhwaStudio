@@ -24,6 +24,7 @@ main thread to keep the launcher responsive. The source picker is a non-blocking
 `is_loading` covers the open picker too, so every import trigger stays disabled meanwhile.
 */
 
+use crate::new_project::intake_decode;
 use crate::new_project::ribbon::{ImportedImage, RibbonPage, build_ribbon_pages};
 use image::{DynamicImage, ImageFormat, ImageReader};
 use ms_platform::file_dialog::{self, DialogKind, FileDialogError, FileDialogRequest, PendingDialog, Waker};
@@ -446,7 +447,7 @@ fn load_from_file(
         });
         let image = decode_image_path(path).map_err(|err| SourceLoadError {
             user_message: match &err {
-                PathDecodeError::TooLarge(message) => message.clone(),
+                PathDecodeError::ExceedsMemory(message) => message.clone(),
                 PathDecodeError::Other(_) => t!("launcher.new_project.source.open_image_error").to_string(),
             },
             log_message: format!("failed to decode image '{}': {err}", path.display()),
@@ -753,8 +754,9 @@ fn decode_images_from_paths(
 /// Why [`decode_image_path`] failed.
 #[derive(Debug)]
 enum PathDecodeError {
-    /// Over the page limits; the payload is the localized `ms_project::page_too_large_message`.
-    TooLarge(String),
+    /// Over the intake memory budget; the payload is the localized
+    /// `intake_decode::exceeds_memory_message`.
+    ExceedsMemory(String),
     /// Unknown signature, unreadable file or corrupt data (technical text for the log).
     Other(String),
 }
@@ -762,18 +764,20 @@ enum PathDecodeError {
 impl std::fmt::Display for PathDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge(message) | Self::Other(message) => f.write_str(message),
+            Self::ExceedsMemory(message) | Self::Other(message) => f.write_str(message),
         }
     }
 }
 
 impl std::error::Error for PathDecodeError {}
 
-/// Decodes the image at `path`, its format taken from the content signature, under the page
-/// limits (`ms_page_ops::page_decode`).
+/// Decodes the source image at `path`, its format taken from the content signature, through the
+/// intake decoder (`ms_page_ops::page_decode::decode_intake_reader`): any size admitted by the
+/// shared memory budget of `intake_decode`; the page limits are checked only when saving into a
+/// project.
 ///
 /// # Errors
-/// [`PathDecodeError::TooLarge`] for an image over the page limits (logged),
+/// [`PathDecodeError::ExceedsMemory`] for an image over the memory budget (logged),
 /// [`PathDecodeError::Other`] for every other failure.
 fn decode_image_path(path: &Path) -> Result<DynamicImage, PathDecodeError> {
     let format = guess_image_format_from_path(path).map_err(PathDecodeError::Other)?.ok_or_else(|| {
@@ -784,14 +788,12 @@ fn decode_image_path(path: &Path) -> Result<DynamicImage, PathDecodeError> {
     })?;
     let file =
         File::open(path).map_err(|err| PathDecodeError::Other(format!("failed to open '{}': {err}", path.display())))?;
-    let decoder = ms_page_ops::page_decode::page_decoder(ImageReader::with_format(BufReader::new(file), format)).map_err(|err| match err {
-        ms_page_ops::page_decode::PageDecodeError::TooLarge(size) => {
-            ms_log::runtime_log::log_warn(format!("[new-project] source image {} refused by the page limits: {size}", path.display()));
-            PathDecodeError::TooLarge(ms_project::page_too_large_message(path, size))
+    ms_page_ops::page_decode::decode_intake_reader(ImageReader::with_format(BufReader::new(file), format), intake_decode::admit_reserved).map_err(|err| {
+        match intake_decode::exceeds_memory_message(&err, &file_name_or_display(path)) {
+            Some(message) => PathDecodeError::ExceedsMemory(message),
+            None => PathDecodeError::Other(format!("failed to decode '{}': {err}", path.display())),
         }
-        other @ (ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => PathDecodeError::Other(format!("failed to decode '{}': {other}", path.display())),
-    })?;
-    DynamicImage::from_decoder(decoder).map_err(|err| PathDecodeError::Other(format!("failed to decode '{}': {err}", path.display())))
+    })
 }
 
 fn guess_image_format_from_path(path: &Path) -> Result<Option<ImageFormat>, String> {
@@ -1187,15 +1189,16 @@ fn list_images_sorted(folder: &Path) -> Result<Vec<PathBuf>, SourceLoadError> {
 }
 
 fn decode_image_bytes(bytes: &[u8], name: &str) -> Option<ImportedImage> {
-    // An archive entry is a page: decoded under the page limits; one over them is logged and
-    // skipped like an undecodable entry.
-    let image = match ms_page_ops::page_decode::decode_page_image(bytes) {
+    // An archive entry is a source image: decoded through the intake decoder (no page limits);
+    // one over the memory budget (logged by `exceeds_memory_message`) or undecodable is skipped.
+    let image = match ms_page_ops::page_decode::decode_intake_image(bytes, intake_decode::admit_reserved) {
         Ok(image) => image,
-        Err(ms_page_ops::page_decode::PageDecodeError::TooLarge(size)) => {
-            ms_log::runtime_log::log_warn(format!("[new-project] archive image '{name}' refused by the page limits: {size}"));
+        Err(err) => {
+            if intake_decode::exceeds_memory_message(&err, name).is_none() {
+                ms_log::runtime_log::log_warn(format!("[new-project] failed to decode archive image '{name}': {err}"));
+            }
             return None;
         }
-        Err(ms_page_ops::page_decode::PageDecodeError::Io(_) | ms_page_ops::page_decode::PageDecodeError::Image(_)) => return None,
     };
     Some(ImportedImage {
         name: Path::new(name)
@@ -1662,18 +1665,35 @@ mod tests {
         png
     }
 
-    /// A source image over the page limits is refused from its header with the shared
-    /// localized message; an archive entry over them is skipped.
+    /// A source image over the page limits is accepted at intake (the page limits gate only the
+    /// save into a project): the header passes, only the missing pixel data fails, so the
+    /// failure is a plain decode error, never a size refusal. The same holds for archive entries.
     #[test]
-    fn oversized_sources_are_refused_with_the_page_limit_message() -> Result<(), Box<dyn Error>> {
-        use ms_page_ops::page_decode::{MAX_PAGE_SIDE_PX, PageSizeError};
+    fn sources_over_the_page_limits_are_not_refused_by_size() -> Result<(), Box<dyn Error>> {
         let path = std::env::temp_dir().join(format!("manhwastudio_page_limit_decode_{}.png", std::process::id()));
         fs::write(&path, header_only_png(10, 70_000))?;
         let result = decode_image_path(&path);
         fs::remove_file(&path)?;
-        let expected = ms_project::page_too_large_message(&path, PageSizeError::SideTooLarge { width: 10, height: 70_000, max_side: MAX_PAGE_SIDE_PX });
-        assert!(matches!(result, Err(PathDecodeError::TooLarge(ref message)) if *message == expected), "{result:?}");
+        assert!(matches!(result, Err(PathDecodeError::Other(_))), "{result:?}");
         assert!(decode_image_bytes(&header_only_png(20_100, 10_000), "big.png").is_none());
+        Ok(())
+    }
+
+    /// A real source image taller than a page (1 x 70000) imports from a file and from an
+    /// archive entry.
+    #[test]
+    fn a_source_taller_than_a_page_is_imported() -> Result<(), Box<dyn Error>> {
+        let source = image::GrayImage::from_pixel(1, 70_000, image::Luma([9u8]));
+        let mut bytes = Vec::new();
+        source.write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png)?;
+        let path = std::env::temp_dir().join(format!("manhwastudio_tall_source_{}.png", std::process::id()));
+        fs::write(&path, &bytes)?;
+        let result = decode_image_path(&path);
+        fs::remove_file(&path)?;
+        let decoded = result.map_err(std::io::Error::other)?;
+        assert_eq!((decoded.width(), decoded.height()), (1, 70_000));
+        let entry = decode_image_bytes(&bytes, "dir/tall.png").ok_or_else(|| std::io::Error::other("archive entry not decoded"))?;
+        assert_eq!((entry.name.as_str(), entry.image.height()), ("tall.png", 70_000));
         Ok(())
     }
 

@@ -11,6 +11,8 @@ Main items:
 - `MemoryPressure` / `MemoryBudget`: pressure classification and profile-derived budgets.
 - `CacheResourceInfo` and eviction request/report types: typed policy boundary for cache owners;
   `CacheEvictionReport::append` is the one owner of summing per-owner reports.
+- `decode_budget`: the memory-budget rule of an unbounded source-image decode (budget from the
+  probe, floor, import peak bytes, codec headroom).
 
 Notes:
 This crate does not own pixels, `TextureHandle`s, or tab state. Cache owners keep storage local and
@@ -26,6 +28,8 @@ The binary mounts it under its historical module path with `pub use ms_memory as
 // `#[macro_use]` is enough, mirroring `src/lib.rs`.
 #[macro_use]
 extern crate ms_i18n;
+
+pub mod decode_budget;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

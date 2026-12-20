@@ -7,7 +7,8 @@ picker, waifu2x settings and the Reline section (simplified gallery and full/exp
 its model catalog combo.
 
 Key items:
-- `show_stitch_section`, `show_image_processing_section`, `show_waifu_section`.
+- `show_stitch_section` (also the "cut oversized pages" button while the ribbon has such pages),
+  `show_image_processing_section`, `show_waifu_section`.
 - `show_reline_section` -> `show_reline_simple` / `show_reline_full`, `show_reline_model_gallery`.
 - `ensure_reline_model_catalog_requested`, `refresh_reline_model_catalog`, `show_reline_model_combo`.
 
@@ -81,6 +82,15 @@ impl NewProjectWindowState {
         .clicked()
         {
             self.start_stitch_split(StitchSplitMode::HeterogeneousBottoms);
+        }
+        // Shown only while the ribbon holds pages that are too large to save into a project but
+        // cutting can fix.
+        if self.oversized_page_counts().0 > 0
+            && button_sized(ui, t!("launcher.new_project.cut_oversized_pages_button"), wide_button, can_start)
+                .on_hover_text(t!("launcher.new_project.cut_oversized_pages_tooltip"))
+                .clicked()
+        {
+            self.start_cut_oversized_pages();
         }
         if button_sized(ui, t!("launcher.new_project.restore_original_button"), ACTION_BUTTON_SIZE, can_restore).clicked()
         {

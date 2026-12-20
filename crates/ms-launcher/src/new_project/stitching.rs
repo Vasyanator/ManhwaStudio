@@ -17,11 +17,19 @@ Main responsibilities:
 - stitch the pages of one segment into one tape by stacking them edge to edge
   (`concat_vertical`); stitching never searches for overlaps, trims or blends, so the tape height
   is the sum of the page heights and every tape row is a source row;
-- compute recommended cut positions on that tape and support manual cut apply;
+- compute recommended cut positions on that tape (`plan_cuts`: cost-scored greedy cuts moved to
+  uniform bands, then a hard cap so EVERY piece, the last one included, is at most the requested
+  height) and support manual cut apply;
+- cut the ribbon pages that are too tall (or too large in area) to be valid pages into valid
+  pages in place (`StitchRequest::CutOversizedPages`, `cut_oversized_page`, bounded by
+  `max_page_height_for_width`);
 - selectively stack adjacent pages whose bottom edge does not look like a safe cut band;
 - cut a tape like a reference chapter (`cut_like_reference`, top-offset auto-alignment);
 - keep long-running image processing off the GUI thread;
-- refuse any produced page the page-size owner would not accept (`check_stitch_page_size`);
+- keep every cut page a valid page: the cut height of a segment is at most the tallest valid page
+  for its width (`max_page_height_for_width`); a segment wider than the page side limit is
+  refused (vertical cuts cannot narrow it), and an uneven-bottoms merge is checked by
+  `check_stitch_page_size`;
 - decode reference pages through `ms_page_ops::page_decode` (page limits).
 
 Key structures:
@@ -30,6 +38,7 @@ Key structures:
 - StitchOptions
 - WidthMismatchPolicy / WidthTarget / WidthMismatch
 - StitchEvent
+- CutBandSettings / OversizedPageInput / OversizedCutResult
 
 Notes:
 The cut heuristics follow the legacy Python flow (`modules/new_project/stitching.py`) with
@@ -45,6 +54,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use ms_thread as thread;
 
@@ -59,6 +69,21 @@ pub struct StitchInputImage {
     pub image: RgbaImage,
 }
 
+/// A ribbon page handed to a [`StitchRequest`]: its name and the ribbon's own pixel buffer,
+/// shared, so starting a run copies no pixels on the GUI thread. The worker takes its own copy
+/// ([`into_stitch_inputs`]) only for the modes that consume the pages.
+#[derive(Clone, Debug)]
+pub struct SharedStitchImage {
+    pub name: String,
+    pub image: Arc<RgbaImage>,
+}
+
+/// Turns shared request pages into owned stitch inputs, on the worker: a buffer the ribbon still
+/// shares is copied here (off the GUI thread), a sole owner is moved.
+fn into_stitch_inputs(images: Vec<SharedStitchImage>) -> Vec<StitchInputImage> {
+    images.into_iter().map(|image| StitchInputImage { name: image.name, image: Arc::unwrap_or_clone(image.image) }).collect()
+}
+
 #[derive(Clone, Copy)]
 pub struct StitchOptions {
     pub parts: Option<usize>,
@@ -70,6 +95,50 @@ pub struct StitchOptions {
     pub mode: StitchSplitMode,
     /// What to do when the input pages differ in width (see [`WidthMismatchPolicy`]).
     pub width_policy: WidthMismatchPolicy,
+}
+
+impl StitchOptions {
+    /// The uniform-band preferences of these options, as the cut planner takes them.
+    #[must_use]
+    pub fn band_settings(&self) -> CutBandSettings {
+        CutBandSettings { band_rows: self.band_rows, tolerance: self.tolerance, search_radius: self.search_radius, prefer_up_first: self.prefer_up_first }
+    }
+}
+
+/// How the cut planner prefers rows to cut at: a cut is moved onto a row where a band of
+/// `band_rows` rows below it is uniform (every channel within `tolerance` across the row),
+/// searching up to `search_radius` rows from the planned cut, upward first when
+/// `prefer_up_first`.
+#[derive(Clone, Copy, Debug)]
+pub struct CutBandSettings {
+    pub band_rows: usize,
+    pub tolerance: u8,
+    pub search_radius: usize,
+    pub prefer_up_first: bool,
+}
+
+/// One ribbon page handed to [`StitchRequest::CutOversizedPages`]: its ribbon position, name
+/// and the ribbon's own pixel buffer (shared, not copied).
+#[derive(Clone, Debug)]
+pub struct OversizedPageInput {
+    pub index: usize,
+    pub name: String,
+    pub image: Arc<RgbaImage>,
+}
+
+/// One page cut by [`StitchRequest::CutOversizedPages`]: the input it came from (`index` and the
+/// very `source` buffer, so the caller can check the ribbon still holds that page) and its
+/// pieces, top to bottom, as ready ribbon pages (tiles built on the worker). The pieces stacked
+/// are exactly `source`.
+pub struct OversizedPageCut {
+    pub index: usize,
+    pub source: Arc<RgbaImage>,
+    pub pieces: Vec<RibbonPage>,
+}
+
+/// Result of [`StitchRequest::CutOversizedPages`]: one entry per input page, in input order.
+pub struct OversizedCutResult {
+    pub cuts: Vec<OversizedPageCut>,
 }
 
 /// The width every page is resampled to under [`WidthMismatchPolicy::Scale`].
@@ -172,18 +241,25 @@ pub enum StitchSplitMode {
 
 pub enum StitchRequest {
     StitchSplit {
-        images: Vec<StitchInputImage>,
+        images: Vec<SharedStitchImage>,
         options: StitchOptions,
     },
     CutLikeReference {
-        images: Vec<StitchInputImage>,
+        images: Vec<SharedStitchImage>,
         reference_dir: PathBuf,
         /// What to do when the input pages differ in width (no split for this entry).
         width_policy: ReferenceWidthPolicy,
     },
     ApplyManualCutsToPages {
-        images: Vec<StitchInputImage>,
+        images: Vec<SharedStitchImage>,
         cut_guides: Vec<ManualCutGuide>,
+    },
+    /// Cut each given page into valid pages ([`cut_oversized_page`]); the caller passes only the
+    /// pages that are not valid pages and are at most `MAX_PAGE_SIDE_PX` wide. Answers
+    /// [`StitchEvent::OversizedCutCompleted`].
+    CutOversizedPages {
+        pages: Vec<OversizedPageInput>,
+        settings: CutBandSettings,
     },
 }
 
@@ -224,6 +300,9 @@ pub enum StitchEvent {
         total: usize,
     },
     Completed(StitchSuccess),
+    /// [`StitchRequest::CutOversizedPages`] finished: the caller replaces each listed page with
+    /// its pieces.
+    OversizedCutCompleted(OversizedCutResult),
     Failed {
         user_message: String,
         log_message: String,
@@ -263,13 +342,19 @@ pub enum StitchSyncError {
     Failed { log_message: String },
 }
 
+/// What a finished worker run produced: new ribbon pages, or the per-page oversized cuts.
+enum StitchOutcome {
+    Pages(StitchSuccess),
+    OversizedCut(OversizedCutResult),
+}
+
 enum StitchWorkerEvent {
     Progress {
         stage: &'static str,
         current: usize,
         total: usize,
     },
-    Finished(Result<StitchSuccess, StitchFault>),
+    Finished(Result<StitchOutcome, StitchFault>),
 }
 
 impl StitchController {
@@ -305,9 +390,13 @@ impl StitchController {
                     });
                 }
                 Ok(StitchWorkerEvent::Finished(result)) => match result {
-                    Ok(success) => {
+                    Ok(StitchOutcome::Pages(success)) => {
                         ctx.request_repaint();
                         return Some(StitchEvent::Completed(success));
+                    }
+                    Ok(StitchOutcome::OversizedCut(result)) => {
+                        ctx.request_repaint();
+                        return Some(StitchEvent::OversizedCutCompleted(result));
                     }
                     Err(StitchFault::Failed(err)) => {
                         return Some(StitchEvent::Failed {
@@ -365,30 +454,80 @@ fn spawn_stitch_worker(request: StitchRequest) -> Receiver<StitchWorkerEvent> {
 fn run_stitch_request(
     request: StitchRequest,
     progress_tx: &Sender<StitchWorkerEvent>,
-) -> Result<StitchSuccess, StitchFault> {
+) -> Result<StitchOutcome, StitchFault> {
     match request {
         StitchRequest::StitchSplit { images, options } => {
-            stitch_split(images, options, progress_tx)
+            stitch_split(into_stitch_inputs(images), options, progress_tx).map(StitchOutcome::Pages)
         }
         StitchRequest::CutLikeReference {
             images,
             reference_dir,
             width_policy,
-        } => cut_like_reference(images, &reference_dir, width_policy, progress_tx),
+        } => cut_like_reference(into_stitch_inputs(images), &reference_dir, width_policy, progress_tx).map(StitchOutcome::Pages),
         StitchRequest::ApplyManualCutsToPages { images, cut_guides } => {
-            apply_manual_cuts_to_pages(images, cut_guides, progress_tx).map_err(StitchFault::from)
+            apply_manual_cuts_to_pages(images, cut_guides, progress_tx).map(StitchOutcome::Pages).map_err(StitchFault::from)
+        }
+        StitchRequest::CutOversizedPages { pages, settings } => {
+            cut_oversized_pages(pages, settings, progress_tx).map(StitchOutcome::OversizedCut).map_err(StitchFault::from)
         }
     }
+}
+
+/// Cuts every page of `pages` into valid pages ([`cut_oversized_page`]) and builds the pieces'
+/// ribbon pages (tiles) here on the worker. Piece names are `<page stem>_<NNN>.png`.
+///
+/// # Errors
+/// The first page that cannot be cut into valid pages (wider than the page side limit, empty,
+/// or a planner result the page-size owner rejects); nothing is returned then.
+fn cut_oversized_pages(
+    pages: Vec<OversizedPageInput>,
+    settings: CutBandSettings,
+    progress_tx: &Sender<StitchWorkerEvent>,
+) -> Result<OversizedCutResult, StitchError> {
+    let total = pages.len().max(1);
+    let mut cuts = Vec::with_capacity(pages.len());
+    for (done, page) in pages.into_iter().enumerate() {
+        send_stitch_progress(progress_tx, "split", done, total);
+        let pieces = cut_oversized_page(&page.image, settings).map_err(|err| {
+            stitch_error(
+                t!("launcher.new_project.stitch.cut_ribbon_error"),
+                format!("cut of oversized page '{}' at index {} failed: {}", page.name, page.index, err.log_message),
+            )
+        })?;
+        let stem = Path::new(&page.name).file_stem().map_or_else(|| page.name.clone(), |stem| stem.to_string_lossy().into_owned());
+        ms_log::runtime_log::log_info(format!(
+            "[new-project] cut oversized page '{}' ({}x{}) at index {} into {} pages",
+            page.name,
+            page.image.width(),
+            page.image.height(),
+            page.index,
+            pieces.len()
+        ));
+        let imported = pieces
+            .into_iter()
+            .enumerate()
+            .map(|(piece_index, piece)| ImportedImage {
+                name: format!("{stem}_{:03}.png", piece_index.saturating_add(1)),
+                image: image::DynamicImage::ImageRgba8(piece),
+            })
+            .collect();
+        cuts.push(OversizedPageCut { index: page.index, source: page.image, pieces: build_ribbon_pages(imported) });
+    }
+    send_stitch_progress(progress_tx, "split", total, total);
+    Ok(OversizedCutResult { cuts })
 }
 
 /// Stitch-split entry: resolves the page widths by `options.width_policy` ([`resolve_widths`]),
 /// then runs `options.mode` on every same-width segment and concatenates the outputs in order
 /// (one segment unless the policy is [`WidthMismatchPolicy::Split`] and the widths differ).
 ///
+/// Each segment is cut at most `min(Hmax, max_page_height_for_width(width))` rows high, so a
+/// wide segment gets a lower cut height instead of a refusal.
+///
 /// # Errors
-/// Zero images, a refused width mismatch ([`StitchFault::WidthMismatch`]), a segment whose
-/// `width` x `Hmax` the page-size owner rejects (checked before any stitching), or a failed
-/// stitch / cut.
+/// Zero images, a refused width mismatch ([`StitchFault::WidthMismatch`]), a segment wider than
+/// the page side limit (checked before any stitching; vertical cuts cannot narrow it), or a
+/// failed stitch / cut.
 fn stitch_split(
     images: Vec<StitchInputImage>,
     options: StitchOptions,
@@ -407,13 +546,13 @@ fn stitch_split(
     send_stitch_progress(progress_tx, "normalize", 0, rgba_images.len().max(1));
     let segments = resolve_widths(names.clone(), rgba_images, options.width_policy)?;
     send_stitch_progress(progress_tx, "normalize", 1, 1);
-    // The cut modes produce pages `segment width` x at most `Hmax` (stitch only and the manual-cut
-    // preview produce one tape per segment, which may be taller: saving into a project refuses
-    // such a page, `project_io.rs`). Refuse before any work when the page-size owner would not
-    // accept `segment width` x `Hmax` (the side alone is clamped in the options).
-    let max_page_height = u32::try_from(options.target_height).unwrap_or(u32::MAX);
+    // The cut modes produce pages `segment width` x at most the segment's cut height (stitch only
+    // and the manual-cut preview produce one tape per segment, which may be taller: saving into a
+    // project refuses such a page, `project_io.rs`, and the window offers to cut it). Refuse
+    // before any work only a segment no cut height can make valid: one wider than the page side.
+    let mut segment_heights = Vec::with_capacity(segments.len());
     for segment in &segments {
-        check_stitch_page_size(segment.width(), max_page_height)?;
+        segment_heights.push(segment_cut_height(segment.width(), options.target_height)?);
     }
     let kind = match options.mode {
         StitchSplitMode::HeterogeneousBottoms => {
@@ -437,8 +576,8 @@ fn stitch_split(
     let parts_per_segment = segment_parts(options.parts, &segments);
     let mut imported = Vec::new();
     let mut cut_guides = Vec::new();
-    for (segment_index, (segment, parts)) in segments.into_iter().zip(parts_per_segment).enumerate() {
-        let segment_options = StitchOptions { parts, ..options };
+    for (segment_index, ((segment, parts), target_height)) in segments.into_iter().zip(parts_per_segment).zip(segment_heights).enumerate() {
+        let segment_options = StitchOptions { parts, target_height, ..options };
         let (tape, cuts) = build_stitched_tape_and_cuts(&segment.images, segment_options, progress_tx)
             .map_err(|err| {
                 stitch_error(
@@ -559,8 +698,13 @@ fn stitch_heterogeneous_bottoms(
     Ok(pages)
 }
 
+/// Cuts each page at its manual guides (rows strictly inside the page), reading the shared
+/// buffers without copying them whole; the pieces become the new ribbon pages.
+///
+/// # Errors
+/// A failed split, or no piece at all.
 fn apply_manual_cuts_to_pages(
-    images: Vec<StitchInputImage>,
+    images: Vec<SharedStitchImage>,
     cut_guides: Vec<ManualCutGuide>,
     progress_tx: &Sender<StitchWorkerEvent>,
 ) -> Result<StitchSuccess, StitchError> {
@@ -847,7 +991,8 @@ fn cut_tape_like_reference(
 }
 
 /// Builds the stitched tape of one same-width segment (the pages stacked edge to edge, height =
-/// their sum) and the cut positions on it (tape rows, first 0, last the tape height).
+/// their sum) and the cut positions on it ([`plan_cuts`]: tape rows, first 0, last the tape
+/// height, no piece taller than `options.target_height`).
 ///
 /// # Errors
 /// No images, a zero-height tape, or a failed compose (pages of different widths).
@@ -862,68 +1007,12 @@ fn build_stitched_tape_and_cuts(
     if superframes.is_empty() {
         anyhow::bail!("no stitched superframes produced");
     }
-
-    let heights = superframes
-        .iter()
-        .map(|image| image.height() as usize)
-        .collect::<Vec<_>>();
-    let total_height = heights.iter().sum::<usize>();
-    if total_height == 0 {
+    if superframes.iter().all(|image| image.height() == 0) {
         anyhow::bail!("stitched tape height is zero");
     }
 
-    let mut parts = options.parts.unwrap_or_else(|| {
-        ((total_height as f32) / options.target_height.max(1) as f32).ceil() as usize
-    });
-    parts = parts.max(1);
-    let min_required =
-        ((total_height as f32) / options.target_height.max(1) as f32).ceil() as usize;
-    if parts < min_required {
-        parts = min_required;
-    }
-
     send_stitch_progress(progress_tx, "cuts", 0, superframes.len().max(1));
-    let candidate_analyses = analyze_superframe_candidates(superframes);
-    let (positions, cost_map) = build_candidates(superframes, &candidate_analyses);
-    let mut cuts = greedy_cut_positions(
-        &positions,
-        &cost_map,
-        total_height,
-        parts,
-        options.target_height,
-    );
-
-    let mut fixed = vec![cuts[0]];
-    for index in 1..cuts.len() {
-        let prev = *fixed.last().unwrap_or(&0);
-        let mut current = cuts[index];
-        let is_last = index + 1 == cuts.len();
-        if !is_last && current.saturating_sub(prev) > options.target_height {
-            let hi = prev + options.target_height;
-            let best = positions_in_range(&positions, prev.saturating_add(1), hi)
-                .iter()
-                .copied()
-                .min_by(|left, right| {
-                    let left_cost = cost_map.get(left).copied().unwrap_or(0.0);
-                    let right_cost = cost_map.get(right).copied().unwrap_or(0.0);
-                    left_cost
-                        .partial_cmp(&right_cost)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-            current = best.unwrap_or(hi);
-        }
-        fixed.push(current);
-    }
-
-    cuts = refine_cuts_to_uniform_bands(
-        superframes,
-        &fixed,
-        options.target_height,
-        options.band_rows,
-        options.tolerance,
-        options.search_radius,
-        options.prefer_up_first,
-    );
+    let cuts = plan_cuts(superframes, options.parts, options.target_height, options.band_settings());
     send_stitch_progress(
         progress_tx,
         "cuts",
@@ -1079,6 +1168,209 @@ fn check_stitch_page_size(width: u32, height: u32) -> Result<(), StitchError> {
             ),
             format!("stitched page is not a valid page: {err}"),
         )
+    })
+}
+
+/// Whether a page of a given size is a valid page and, if not, whether vertical cuts can make it
+/// one ([`classify_page_size`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageFit {
+    /// The page-size owner accepts the page as it is.
+    Valid,
+    /// Too tall or too large in area, but at most `MAX_PAGE_SIDE_PX` wide: cutting it into
+    /// pieces of at most [`max_page_height_for_width`] rows makes every piece valid.
+    Cuttable,
+    /// Wider than `MAX_PAGE_SIDE_PX` (or with a zero side): no vertical cut can make it valid.
+    Uncuttable,
+}
+
+/// The one decision whether a `width` x `height` page is valid, cuttable into valid pages, or
+/// neither; used by the oversized-page cut and the project save gate.
+#[must_use]
+pub fn classify_page_size(width: u32, height: u32) -> PageFit {
+    if ms_page_ops::page_decode::check_page_size(width, height).is_ok() {
+        PageFit::Valid
+    } else if height > 0 && max_page_height_for_width(width).is_some() {
+        PageFit::Cuttable
+    } else {
+        PageFit::Uncuttable
+    }
+}
+
+/// The tallest valid page for `width`: `min(MAX_PAGE_SIDE_PX, MAX_PAGE_PIXELS / width)` (the
+/// page-size owner's limits). `None` for a zero width or one over `MAX_PAGE_SIDE_PX`, which no
+/// height makes valid. Always at least 1 otherwise (3051 at the widest valid width).
+#[must_use]
+pub fn max_page_height_for_width(width: u32) -> Option<u32> {
+    let max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX;
+    if width == 0 || width > max_side {
+        return None;
+    }
+    let by_area = ms_page_ops::page_decode::MAX_PAGE_PIXELS / u64::from(width);
+    Some(u32::try_from(by_area).unwrap_or(u32::MAX).min(max_side))
+}
+
+/// The cut height of a stitch segment `width` px wide: the user's `hmax`, lowered to the tallest
+/// valid page for the width, at least 1.
+///
+/// # Errors
+/// `launcher.new_project.stitch.page_too_wide_error` when `width` is over the page side limit
+/// (no cut height makes such a page valid; logged).
+fn segment_cut_height(width: u32, hmax: usize) -> Result<usize, StitchError> {
+    let max_height = cut_height_limit(width)?;
+    if hmax > max_height {
+        ms_log::runtime_log::log_info(format!("[new-project] stitch cut height {hmax} lowered to {max_height} for segment width {width} (page area limit)"));
+    }
+    Ok(hmax.min(max_height).max(1))
+}
+
+/// [`max_page_height_for_width`] as a row count.
+///
+/// # Errors
+/// `launcher.new_project.stitch.page_too_wide_error` when no height makes a `width` px wide page
+/// valid (over the page side limit, or zero; logged).
+fn cut_height_limit(width: u32) -> Result<usize, StitchError> {
+    let Some(max_height) = max_page_height_for_width(width) else {
+        let max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX;
+        ms_log::runtime_log::log_warn(format!("[new-project] cut refused: width {width} is outside the 1..={max_side} px page side limit"));
+        return Err(stitch_error(
+            tf!("launcher.new_project.stitch.page_too_wide_error", width = width, max_side = max_side),
+            format!("width {width} is outside the page side limit {max_side}: no cut height makes it a valid page"),
+        ));
+    };
+    Ok(usize::try_from(max_height).unwrap_or(usize::MAX))
+}
+
+/// Cuts one page that is not a valid page into valid pages: cut rows planned by [`plan_cuts`]
+/// with the tallest valid height for its width ([`max_page_height_for_width`]), preferring
+/// uniform bands per `settings`. The pieces, top to bottom, stack to exactly `image`.
+///
+/// # Errors
+/// A zero-height page or one wider than the page side limit (cutting cannot fix it), or a piece
+/// the page-size owner still rejects (a planner defect; the bound is guaranteed by
+/// [`cap_cut_spans`]).
+fn cut_oversized_page(image: &RgbaImage, settings: CutBandSettings) -> Result<Vec<RgbaImage>, StitchError> {
+    let max_height = cut_height_limit(image.width())?;
+    if image.height() == 0 {
+        return Err(stitch_error(
+            t!("launcher.new_project.stitch.cut_ribbon_error"),
+            format!("oversized cut requested for an empty {}x0 page", image.width()),
+        ));
+    }
+    let cuts = plan_cuts(std::slice::from_ref(image), None, max_height, settings);
+    let pieces = split_tape_by_cuts(image, &cuts).map_err(|err| {
+        stitch_error(t!("launcher.new_project.stitch.cut_ribbon_error"), format!("split of an oversized page failed: {err}"))
+    })?;
+    for piece in &pieces {
+        check_stitch_page_size(piece.width(), piece.height())?;
+    }
+    Ok(pieces)
+}
+
+/// The cut planner of every automatic cut: on the tape made of `frames` stacked edge to edge
+/// (same width), returns the cut rows, first 0 and last the tape height, strictly increasing,
+/// such that EVERY piece, the last one included, is at most `max_piece_height` rows (at least 1).
+///
+/// The tape is cut into `parts` pieces (raised to the fewest pieces that fit
+/// `max_piece_height`; `None` = that fewest count): cost-scored greedy cuts near equal spacing
+/// ([`greedy_cut_positions`]), moved onto uniform bands per `band`
+/// ([`refine_cuts_to_uniform_bands`]), then capped ([`cap_cut_spans`]). A zero-height tape yields
+/// `[0]`.
+fn plan_cuts(frames: &[RgbaImage], parts: Option<usize>, max_piece_height: usize, band: CutBandSettings) -> Vec<usize> {
+    let max_piece_height = max_piece_height.max(1);
+    let total_height = frames.iter().map(|image| usize::try_from(image.height()).unwrap_or(usize::MAX)).fold(0usize, usize::saturating_add);
+    if total_height == 0 {
+        return vec![0];
+    }
+    let min_required = total_height.div_ceil(max_piece_height);
+    let parts = parts.unwrap_or(min_required).max(min_required).max(1);
+
+    let candidate_analyses = analyze_superframe_candidates(frames);
+    let (positions, cost_map) = build_candidates(frames, &candidate_analyses);
+    let cuts = greedy_cut_positions(&positions, &cost_map, total_height, parts, max_piece_height);
+
+    // A middle cut further than `max_piece_height` below the previous one is moved to the
+    // cheapest candidate inside the allowed span (or to the span's end).
+    let mut fixed = vec![cuts.first().copied().unwrap_or(0)];
+    for (index, &cut) in cuts.iter().enumerate().skip(1) {
+        let prev = fixed.last().copied().unwrap_or(0);
+        let mut current = cut;
+        let is_last = index + 1 == cuts.len();
+        if !is_last && current.saturating_sub(prev) > max_piece_height {
+            let hi = prev + max_piece_height;
+            let best = positions_in_range(&positions, prev.saturating_add(1), hi)
+                .iter()
+                .copied()
+                .min_by(|left, right| {
+                    let left_cost = cost_map.get(left).copied().unwrap_or(0.0);
+                    let right_cost = cost_map.get(right).copied().unwrap_or(0.0);
+                    left_cost
+                        .partial_cmp(&right_cost)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            current = best.unwrap_or(hi);
+        }
+        fixed.push(current);
+    }
+
+    let bands = analyze_uniform_bands(frames, band.tolerance);
+    let refined = refine_cuts_to_uniform_bands(&bands, &fixed, max_piece_height, band);
+    cap_cut_spans(&refined, &bands, max_piece_height, band)
+}
+
+/// The final pass of [`plan_cuts`] that GUARANTEES the bound: normalizes `cuts` (inside the
+/// tape, sorted, deduplicated, framed by 0 and the tape height) and splits every span taller
+/// than `max_piece_height` into the fewest pieces that fit. Each added cut lies where the rest of
+/// the span still fits the remaining pieces; inside that window it is the uniform-band row
+/// ([`has_uniform_band`]) nearest the balanced position, else the balanced position itself
+/// (a hard cut, never above the limit).
+fn cap_cut_spans(cuts: &[usize], analysis: &UniformBandAnalysis, max_piece_height: usize, band: CutBandSettings) -> Vec<usize> {
+    let max_piece_height = max_piece_height.max(1);
+    let total_height = analysis.offsets.last().copied().unwrap_or(0);
+    if total_height == 0 {
+        return vec![0];
+    }
+    let mut ends = cuts.iter().copied().filter(|cut| *cut > 0 && *cut < total_height).collect::<Vec<_>>();
+    ends.sort_unstable();
+    ends.dedup();
+    ends.push(total_height);
+
+    let mut capped = Vec::with_capacity(ends.len().saturating_add(1));
+    capped.push(0usize);
+    for end in ends {
+        loop {
+            let prev = capped.last().copied().unwrap_or(0);
+            // `end > prev`: `ends` is strictly increasing and every cut added below is `< end`.
+            let span = end - prev;
+            if span <= max_piece_height {
+                break;
+            }
+            let pieces = span.div_ceil(max_piece_height);
+            // Every row in `lo..=hi` leaves a first piece of at most `max_piece_height` rows and a
+            // rest that fits `pieces - 1` pieces; `(pieces - 1) * max_piece_height < span`, so
+            // `lo > prev`, and `hi < end` because `span > max_piece_height`.
+            let lo = (prev + 1).max(end - (pieces - 1) * max_piece_height);
+            let hi = prev + max_piece_height;
+            let balanced = (prev + span.div_ceil(pieces)).clamp(lo, hi);
+            let cut = nearest_uniform_cut(analysis, balanced, lo, hi, band).unwrap_or(balanced);
+            capped.push(cut);
+        }
+        capped.push(end);
+    }
+    capped
+}
+
+/// The row in `lo..=hi` nearest to `target` where a uniform band of `band.band_rows` rows starts
+/// (ties: upward first when `band.prefer_up_first`), or `None` when there is none.
+fn nearest_uniform_cut(analysis: &UniformBandAnalysis, target: usize, lo: usize, hi: usize, band: CutBandSettings) -> Option<usize> {
+    let total_height = analysis.offsets.last().copied().unwrap_or(0);
+    let band_rows = band.band_rows.max(1);
+    let reach = target.saturating_sub(lo).max(hi.saturating_sub(target));
+    (0..=reach).find_map(|delta| {
+        let up = target.checked_sub(delta).filter(|row| *row >= lo);
+        let down = target.checked_add(delta).filter(|row| *row <= hi);
+        let ordered = if band.prefer_up_first { [up, down] } else { [down, up] };
+        ordered.into_iter().flatten().find(|&row| has_uniform_band(analysis, row, band_rows, total_height))
     })
 }
 
@@ -1566,16 +1858,17 @@ fn greedy_cut_positions(
     cuts
 }
 
+/// Moves every middle cut of `cuts` onto the nearest row (within `band.search_radius`) where a
+/// uniform band of `band.band_rows` rows starts, keeping each piece at most `target_height`
+/// rows; the first and the last cut stay as they are (the last piece is capped by
+/// [`cap_cut_spans`]).
 fn refine_cuts_to_uniform_bands(
-    superframes: &[RgbaImage],
+    analysis: &UniformBandAnalysis,
     cuts: &[usize],
     target_height: usize,
-    band_rows: usize,
-    tolerance: u8,
-    search_radius: usize,
-    prefer_up_first: bool,
+    band: CutBandSettings,
 ) -> Vec<usize> {
-    let analysis = analyze_uniform_bands(superframes, tolerance);
+    let CutBandSettings { band_rows, search_radius, prefer_up_first, .. } = band;
     let total_height = *analysis.offsets.last().unwrap_or(&0);
     let mut refined = vec![cuts.first().copied().unwrap_or(0)];
 
@@ -1603,7 +1896,7 @@ fn refine_cuts_to_uniform_bands(
                 if candidate <= prev || candidate > max_down {
                     continue;
                 }
-                if has_uniform_band(&analysis, candidate, band_rows, total_height) {
+                if has_uniform_band(analysis, candidate, band_rows, total_height) {
                     best = candidate;
                     found = true;
                     break;
@@ -2320,26 +2613,177 @@ mod tests {
         assert_eq!(stacked.dimensions(), (4, 5));
     }
 
-    /// A ribbon whose width times `Hmax` exceeds the page area limit is refused before any
-    /// stitching work, in both stitch modes, with the dedicated localized message.
+    /// A segment whose width times `Hmax` exceeds the page area is no longer refused: its cut
+    /// height is lowered to the tallest valid page for its width, in every stitch mode.
     #[test]
-    fn stitch_refuses_width_times_hmax_over_the_page_area() {
-        let expected = tf!(
-            "launcher.new_project.stitch.page_too_large_error",
-            width = 20_000,
-            height = 10_001,
-            max_side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX,
-            max_mp = ms_project::MAX_PAGE_MEGAPIXELS
-        );
-        for mode in [StitchSplitMode::AutoCut, StitchSplitMode::HeterogeneousBottoms] {
+    fn wide_segment_gets_a_lower_cut_height_instead_of_a_refusal() {
+        for mode in [StitchSplitMode::StitchOnly, StitchSplitMode::AutoCut, StitchSplitMode::ManualCutPreview, StitchSplitMode::HeterogeneousBottoms] {
             let (tx, _rx) = mpsc::channel();
-            let options = StitchOptions { parts: None, target_height: 10_001, band_rows: 4, tolerance: 15, search_radius: 10, prefer_up_first: true, mode, width_policy: WidthMismatchPolicy::Refuse };
-            let images = vec![StitchInputImage { name: "001.png".to_string(), image: solid_image(20_000, 4, 255) }];
-            // 20000 x 10001 = 200.02 M pixels, over `MAX_PAGE_PIXELS`; each side is inside the limit.
-            let Err(StitchFault::Failed(err)) = stitch_split(images, options, &tx) else { panic!("{mode:?}: area over the page limit") };
+            let images = vec![StitchInputImage { name: "001.png".to_string(), image: solid_image(4_000, 4, 255) }];
+            // 4000 x 65535 = 262 M pixels: the old pre-check refused this ribbon.
+            let result = stitch_split(images, stitch_options(mode, 65_535), &tx);
+            assert!(result.is_ok(), "{mode:?}: a 4000-px-wide ribbon is not refused");
+        }
+        let cut_height = |width, hmax| match segment_cut_height(width, hmax) {
+            Ok(height) => height,
+            Err(err) => panic!("width {width} is cuttable: {err:?}"),
+        };
+        assert_eq!(cut_height(4_000, 65_535), 50_000);
+        assert_eq!(cut_height(20_000, 10_001), 10_000);
+        assert_eq!(cut_height(800, 19_000), 19_000, "a narrow page keeps the user's Hmax");
+    }
+
+    /// A segment wider than the page side limit is refused before any work, in every mode, with
+    /// the dedicated "cannot be fixed by cutting" message.
+    #[test]
+    fn stitch_refuses_a_segment_wider_than_the_side_limit() {
+        let side = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX;
+        let width = side + 1;
+        let expected = tf!("launcher.new_project.stitch.page_too_wide_error", width = width, max_side = side);
+        for mode in [StitchSplitMode::StitchOnly, StitchSplitMode::AutoCut, StitchSplitMode::HeterogeneousBottoms] {
+            let (tx, _rx) = mpsc::channel();
+            let images = vec![StitchInputImage { name: "001.png".to_string(), image: solid_image(width, 2, 255) }];
+            let Err(StitchFault::Failed(err)) = stitch_split(images, stitch_options(mode, 1_000), &tx) else { panic!("{mode:?}: too wide") };
             assert_eq!(err.user_message, expected, "{mode:?}");
         }
-        assert!(check_stitch_page_size(20_000, 10_000).is_ok());
+    }
+
+    /// The tallest valid page is `min(side, area / width)`; no height fits a zero or too wide page.
+    #[test]
+    fn max_page_height_follows_the_width() {
+        assert_eq!(max_page_height_for_width(1), Some(65_535));
+        assert_eq!(max_page_height_for_width(3_051), Some(65_535));
+        assert_eq!(max_page_height_for_width(3_052), Some(65_530));
+        assert_eq!(max_page_height_for_width(4_000), Some(50_000));
+        assert_eq!(max_page_height_for_width(20_000), Some(10_000));
+        assert_eq!(max_page_height_for_width(65_535), Some(3_051));
+        assert_eq!(max_page_height_for_width(65_536), None);
+        assert_eq!(max_page_height_for_width(0), None);
+        for width in [1, 777, 3_052, 4_000, 65_535] {
+            let Some(height) = max_page_height_for_width(width) else { panic!("{width} has a height") };
+            assert!(ms_page_ops::page_decode::check_page_size(width, height).is_ok(), "{width}x{height} is valid");
+            assert!(ms_page_ops::page_decode::check_page_size(width, height + 1).is_err(), "{width}x{} is not", height + 1);
+        }
+    }
+
+    /// Valid, cuttable (too tall / too large, width inside the side limit) and uncuttable (too
+    /// wide, or a zero side) pages are told apart.
+    #[test]
+    fn classify_page_size_separates_cuttable_from_too_wide() {
+        assert_eq!(classify_page_size(800, 20_000), PageFit::Valid);
+        assert_eq!(classify_page_size(800, 70_000), PageFit::Cuttable);
+        assert_eq!(classify_page_size(4_000, 60_000), PageFit::Cuttable);
+        assert_eq!(classify_page_size(70_000, 10), PageFit::Uncuttable);
+        assert_eq!(classify_page_size(800, 0), PageFit::Uncuttable);
+        assert_eq!(classify_page_size(0, 800), PageFit::Uncuttable);
+    }
+
+    fn band() -> CutBandSettings {
+        CutBandSettings { band_rows: 4, tolerance: 15, search_radius: 50, prefer_up_first: true }
+    }
+
+    /// `image` with rows `rows` painted flat white (a uniform band).
+    fn with_white_rows(mut image: RgbaImage, rows: Range<u32>) -> RgbaImage {
+        for y in rows {
+            for x in 0..image.width() {
+                image.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        image
+    }
+
+    /// Plans single-page cuts with the injected `max_height`, checks the cut list's shape, every
+    /// piece's height (the last included) and exact pixel conservation, and returns the pieces.
+    fn planned_pieces(image: &RgbaImage, max_height: usize) -> Vec<RgbaImage> {
+        let cuts = plan_cuts(std::slice::from_ref(image), None, max_height, band());
+        assert_eq!(cuts.first(), Some(&0));
+        assert_eq!(cuts.last().copied(), usize::try_from(image.height()).ok());
+        assert!(cuts.windows(2).all(|pair| pair[0] < pair[1]), "strictly increasing: {cuts:?}");
+        let pieces = match split_tape_by_cuts(image, &cuts) {
+            Ok(pieces) => pieces,
+            Err(err) => panic!("split: {err}"),
+        };
+        for piece in &pieces {
+            assert!(usize::try_from(piece.height()).is_ok_and(|height| height <= max_height), "piece {} > {max_height}: {cuts:?}", piece.height());
+        }
+        assert!(expected_stack(&pieces) == *image, "pieces must stack back to the source exactly");
+        pieces
+    }
+
+    /// No uniform row anywhere: the planner still bounds every piece (hard cuts), the last too.
+    #[test]
+    fn planner_bounds_every_piece_with_hard_cuts() {
+        let image = textured_image(64, 1_000, 81);
+        let pieces = planned_pieces(&image, 300);
+        assert_eq!(pieces.len(), 4, "the fewest pieces that fit");
+        for max_height in [1, 7, 333, 999, 1_000, 5_000] {
+            planned_pieces(&image, max_height);
+        }
+    }
+
+    /// A uniform band inside the allowed window is preferred over a cut in textured content.
+    #[test]
+    fn planner_prefers_a_uniform_band_inside_the_window() {
+        let image = with_white_rows(textured_image(64, 1_000, 82), 400..420);
+        let pieces = planned_pieces(&image, 600);
+        assert_eq!(pieces.len(), 2);
+        assert!((400..420).contains(&pieces[0].height()), "cut lands in the white band: {}", pieces[0].height());
+    }
+
+    /// The final cap splits a span too tall for one piece inside the window where both parts fit:
+    /// at the uniform band nearest the balanced position, else at the balanced position itself.
+    #[test]
+    fn cap_pass_prefers_a_uniform_band_inside_the_window() {
+        let cap = |image: &RgbaImage| cap_cut_spans(&[0, 1_000], &analyze_uniform_bands(std::slice::from_ref(image), 15), 600, band());
+        // The band at 300 would leave 700 rows below (over 600): not eligible, hard cut at 500.
+        assert_eq!(cap(&with_white_rows(textured_image(64, 1_000, 83), 300..310)), vec![0, 500, 1_000]);
+        // Rows 450..460 are white: the nearest 4-row band start above 500 is 456.
+        assert_eq!(cap(&with_white_rows(textured_image(64, 1_000, 84), 450..460)), vec![0, 456, 1_000]);
+        // Unsorted, duplicated and out-of-range cuts are normalized first.
+        let image = textured_image(64, 1_000, 86);
+        let bands = analyze_uniform_bands(std::slice::from_ref(&image), 15);
+        assert_eq!(cap_cut_spans(&[700, 0, 400, 400, 5_000], &bands, 600, band()), vec![0, 400, 700, 1_000]);
+    }
+
+    /// The real limit: a 1-px-wide page 65536 rows tall (valid up to 65535) is cut into valid
+    /// pages that stack back to it; the worker entry names the pieces and returns the source.
+    #[test]
+    fn oversized_page_is_cut_into_valid_pages() {
+        let height = ms_page_ops::page_decode::MAX_PAGE_SIDE_PX + 1;
+        let image = Arc::new(RgbaImage::from_fn(1, height, |_, y| Rgba([u8::try_from(y % 251).unwrap_or(0), 0, 0, 255])));
+        let pieces = match cut_oversized_page(&image, band()) {
+            Ok(pieces) => pieces,
+            Err(err) => panic!("cuttable: {err:?}"),
+        };
+        assert!(pieces.len() >= 2);
+        assert!(pieces.iter().all(|piece| ms_page_ops::page_decode::check_page_size(piece.width(), piece.height()).is_ok()));
+        assert!(expected_stack(&pieces) == *image);
+
+        let (tx, _rx) = mpsc::channel();
+        let input = OversizedPageInput { index: 3, name: "long.png".to_string(), image: Arc::clone(&image) };
+        let result = match cut_oversized_pages(vec![input], band(), &tx) {
+            Ok(result) => result,
+            Err(err) => panic!("worker cut: {err:?}"),
+        };
+        assert_eq!(result.cuts.len(), 1);
+        let cut = &result.cuts[0];
+        assert_eq!(cut.index, 3);
+        assert!(Arc::ptr_eq(&cut.source, &image));
+        assert_eq!(cut.pieces.len(), pieces.len());
+        assert_eq!(cut.pieces[0].name, "long_001.png");
+
+        let wide = RgbaImage::new(ms_page_ops::page_decode::MAX_PAGE_SIDE_PX + 1, 1);
+        assert!(cut_oversized_page(&wide, band()).is_err(), "too wide: cutting cannot fix it");
+    }
+
+    /// AutoCut never leaves a last piece above `Hmax`: here the cheap white band pulls the greedy
+    /// cut up to ~640, which left a 1350-row last piece before the final cap.
+    #[test]
+    fn auto_cut_caps_the_last_piece() {
+        let page = with_white_rows(textured_image(64, 1_990, 85), 560..640);
+        let result = run_ok(vec![page.clone()], stitch_options(StitchSplitMode::AutoCut, 1_000));
+        assert!(result.iter().all(|piece| piece.height() <= 1_000), "{:?}", result.iter().map(RgbaImage::height).collect::<Vec<_>>());
+        assert!(expected_stack(&result) == page);
     }
 
     #[test]

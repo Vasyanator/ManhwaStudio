@@ -137,6 +137,19 @@ Deliberately NOT touched:
   zero-sized header is not refused here. The crate is i18n-free: callers turn `TooLarge` into
   `project.page.decode_too_large_error` through `ms_project::page_too_large_message` and log
   with their context. The owner's numbers are re-exported here for crates without `ms-raster`.
+- **Intake decode (`page_decode`).** Raw sources gathered before they become pages (the New
+  Project window's imports, downloads and Reline output) decode through `open_intake_image` /
+  `decode_intake_image` / `decode_intake_reader` instead: NO side or area limit. The header is
+  parsed (no side limit, metadata bounded by the budget floor), then the caller's admission gets
+  an `IntakeSize` whose `needed_bytes` is `ms_memory::decode_budget::image_import_peak_bytes`
+  (native + 2 x RGBA8) and returns a value held for the whole decode (a reservation guard of a
+  shared budget, or `()` from `admit_within(budget)`) or a refusal
+  (`IntakeDecodeError::ExceedsMemory`), before any pixel allocation. Once admitted, the codec's
+  `max_alloc` is `decoder_max_alloc(needed)` (headroom), so a near-budget image is refused by the
+  admission, never as a codec error. The budget RULE is owned by `ms_memory::decode_budget`,
+  whose floor is asserted at compile time to equal `PAGE_DECODE_MAX_ALLOC_BYTES`.
+  Format-inherent caps (JPEG / GIF 65535 px, WebP 16383 px) remain codec errors. Intake output
+  is not a valid page by itself: whoever writes it into a project checks `check_page_size`.
 - **Stitch bounds are the page limits.** `STITCH_MAX_SIDE_PX` / `STITCH_MAX_TOTAL_PX` are
   aliases of `MAX_PAGE_SIDE_PX` / `MAX_PAGE_PIXELS` and the planner checks the canvas with
   `check_page_size`, so a stitched page always reopens (pinned by
